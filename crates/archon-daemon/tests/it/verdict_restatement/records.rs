@@ -675,7 +675,10 @@ async fn an_unknown_id_whose_stand_in_cannot_be_read_is_never_counted() {
         h.backend
             .fail_next_outcome(ArchonError::Forbidden("no such task".into()));
         let told = refusal(precheck(&h, &lead, proposed.clone()).await);
-        assert!(told.contains("Aether could not show"), "{told}");
+        assert!(
+            told.contains("failed") && told.contains("Open blocking finding IDs"),
+            "{told}"
+        );
         assert!(!told.contains("correction"), "{told}");
     }
 }

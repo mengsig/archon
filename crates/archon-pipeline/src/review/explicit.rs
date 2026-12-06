@@ -14,9 +14,16 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
         .filter(|(kind, _)| *kind == LineKind::Prose)
         .map(|(_, line)| line.trim_end())
         .filter(|line| {
-            line.split(|c: char| !c.is_alphanumeric())
-                .next()
-                .is_some_and(|label| label.eq_ignore_ascii_case("verdict"))
+            let Some(label) = line.get(..7) else {
+                return false;
+            };
+            if !label.eq_ignore_ascii_case("verdict") {
+                return false;
+            }
+            let rest = line[7..].trim_start();
+            rest.starts_with(':')
+                || rest.eq_ignore_ascii_case("PASS")
+                || rest.eq_ignore_ascii_case("FAIL")
         })
         .last();
     match line {
@@ -118,7 +125,7 @@ mod tests {
             assert!(explicit_verdict(text).is_err(), "{text}");
         }
         assert_eq!(
-            explicit_verdict("VERDICT: PASS\nVERDICT: FAIL\nAcknowledged."),
+            explicit_verdict("VERDICT: PASS\nVERDICT: FAIL\nVerdict acknowledged."),
             Ok(false)
         );
         assert_eq!(explicit_verdict("VERDICT: FAIL\nVERDICT: PASS"), Ok(true));

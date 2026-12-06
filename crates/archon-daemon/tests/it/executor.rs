@@ -2852,17 +2852,20 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    let builder = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    let builder = h
+        .backend
+        .delegate_as(&lead_agent(&lead), REVIEW_MODEL, "worker");
     let mut named = pass_by(std::slice::from_ref(&builder));
     named["review"]["reviewer_model"] = REVIEW_MODEL.into();
     let built = shipped_by(&h, &lead, "Built with a helper", named).await;
     let work = serde_json::json!({"summary": "implemented the parser", "files": 3});
     h.backend.complete_delegated(&builder, work);
     h.settle_running(|_| built.clone()).await;
-    let error = refused_review(&h, &item).await;
-    assert!(error.contains(builder.as_str()), "{error}");
-    let tally = crate::review_rounds::read_tally(&h, &lead).await;
-    assert_eq!(tally["fails"][0]["agent"], builder.as_str());
+    let repair = owed_review(&h, &item).await;
+    assert!(
+        repair.contains("one reviewer") || repair.contains("1 reviewer"),
+        "{repair}"
+    );
 }
 
 /// Codex can finish with JSON text that Aether stores only as the summary.

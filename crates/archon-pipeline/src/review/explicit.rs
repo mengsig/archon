@@ -33,12 +33,55 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
     }
 }
 
-fn coordinate(summary: &str, data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
+pub fn explicit_blocker(data: &Value) -> bool {
+    data.get("findings")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|f| blocking_flag(f) == Some(true)))
+}
+
+fn blocking_flag(finding: &Value) -> Option<bool> {
+    finding.get("blocking").and_then(Value::as_bool)
+}
+
+#[derive(serde::Deserialize)]
+struct ReportedRange {
+    #[serde(default)]
+    head: Value,
+    #[serde(default)]
+    base: Value,
+}
+
+fn reported_ranges(summary: &str) -> Vec<ReportedRange> {
+    markdown_lines(summary)
+        .filter(|(kind, line)| *kind == LineKind::Prose && line.starts_with('{'))
+        .filter_map(|(_, line)| {
+            let offset = line.as_ptr() as usize - summary.as_ptr() as usize;
+            serde_json::Deserializer::from_str(&summary[offset..])
+                .into_iter::<ReportedRange>()
+                .next()?
+                .ok()
+        })
+        .collect()
+}
+
+fn coordinate(
+    summary: &str,
+    data: Option<&Value>,
+    reported: &[ReportedRange],
+    label: &str,
+) -> Result<Option<String>, String> {
     let lines = super::labelled_lines(summary, label).map(Value::String);
     let fields = data
         .into_iter()
         .flat_map(|data| [data.get(label), data["assigned_range"].get(label)])
         .flatten()
+        .chain(reported.iter().map(|range| {
+            if label == "head" {
+                &range.head
+            } else {
+                &range.base
+            }
+        }))
         .filter(|v| !v.is_null())
         .cloned();
     let mut agreed = None;
@@ -62,7 +105,8 @@ fn coordinate(summary: &str, data: Option<&Value>, label: &str) -> Result<Option
 }
 
 pub fn stated_range(summary: &str, data: Option<&Value>) -> Value {
-    let field = |label| match coordinate(summary, data, label) {
+    let reported = reported_ranges(summary);
+    let field = |label| match coordinate(summary, data, &reported, label) {
         Ok(value) => serde_json::json!(value),
         Err(why) => Value::String(why),
     };
@@ -73,8 +117,9 @@ impl Verdict {
     /// Read the decision independently of the evidence of which diff it covered.
     pub fn explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
-        let reported_head = coordinate(summary, structured, "head");
-        let reported_base = coordinate(summary, structured, "base");
+        let reported = reported_ranges(summary);
+        let reported_head = coordinate(summary, structured, &reported, "head");
+        let reported_base = coordinate(summary, structured, &reported, "base");
         let mut coverage_error = reported_head
             .as_ref()
             .err()
@@ -90,7 +135,7 @@ impl Verdict {
             .into_iter()
             .flatten()
             .filter_map(|value| {
-                let flag = value.get("blocking").and_then(Value::as_bool);
+                let flag = blocking_flag(value);
                 if flag.is_none() && super::describe(value).is_none() {
                     return None;
                 }

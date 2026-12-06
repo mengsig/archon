@@ -331,6 +331,90 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
 }
 
 #[tokio::test]
+async fn a_reported_json_fix_range_cannot_supply_a_whole_read() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let earlier = record(shipped_by(&h, &lead, SUMMARY, json!({})).await);
+    let reader = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reader))).await;
+    let workspace = h.run(&item.id).await.workspace;
+    let earlier_commit = earlier["commit"].as_str().unwrap();
+    let mut meta = verdict_on(&built, "pass");
+    meta["base"] = git(&workspace, &["rev-parse", &format!("{earlier_commit}^")])
+        .trim()
+        .into();
+    let range = json!({"base":earlier_commit, "head":meta["head"]});
+    let summary = format!(
+        "I reviewed only this fix delta. My actual review range is below.\n{range}\nVERDICT: PASS"
+    );
+    h.backend.complete_delegated_with(
+        &reader,
+        StageOutcome::Completed {
+            summary,
+            structured: Some(meta),
+        },
+    );
+    let why = refusal(precheck(&h, &lead, record(built)).await);
+    assert!(why.contains("unverified coverage"), "{why}");
+    assert!(why.contains("two commits as `base`"), "{why}");
+}
+
+#[tokio::test]
+async fn a_live_clarification_only_allows_replacement_when_unanswered() {
+    for answered in [false, true] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let parent = lead.aether_agent.as_ref().unwrap();
+        let original = h.backend.delegate(parent, REVIEW_MODEL);
+        let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
+        let meta = verdict_on(&built, "pass");
+        let range = json!({"head":meta["head"]});
+        h.backend.settle_delegated_task(&original, range.clone());
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+        assert!(
+            h.backend
+                .notes()
+                .iter()
+                .any(|(to, text)| to == &original && text.contains("Restate your decision"))
+        );
+        let summary = if answered {
+            "I still cannot decide."
+        } else {
+            "reviewed"
+        };
+        h.backend.complete_delegated_with(
+            &original,
+            StageOutcome::Completed {
+                summary: summary.into(),
+                structured: Some(range),
+            },
+        );
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.backend
+                .notes()
+                .iter()
+                .any(|(to, text)| to == parent && text.contains("one fresh reviewer")),
+            !answered
+        );
+        let fresh = h.backend.delegate(parent, REVIEW_MODEL);
+        h.backend.complete_delegated(&fresh, meta);
+        let mut proposed = record(built);
+        proposed["review"] = pass_by(&[fresh])["review"].clone();
+        let result = precheck(&h, &lead, proposed).await;
+        assert_eq!(matches!(result, Ok(Reply::Ok)), !answered, "{result:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_unreadable_final_restatement_stands_at_settlement() {
     let h = Harness::new().await;
     adaptive_item(&h).await;

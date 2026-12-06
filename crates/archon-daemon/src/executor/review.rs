@@ -132,7 +132,7 @@ pub(super) async fn check_submission(
     if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|s| s.explicit_reviews)
     {
-        return adaptive::precheck(ctx, agent, sent).await;
+        return reask::precheck(ctx, agent, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
         return Err(ArchonError::Invalid(

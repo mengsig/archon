@@ -2,7 +2,7 @@
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
 mod explicit;
-pub use explicit::{explicit_verdict, stated_range};
+pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
 
 use std::collections::BTreeSet;
 

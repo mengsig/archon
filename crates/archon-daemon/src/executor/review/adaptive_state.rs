@@ -1,0 +1,157 @@
+//! Fold current reviewer results in creation order, retaining only resolutions on the delivered history.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use archon_core::error::ArchonError;
+use archon_pipeline::review::ReviewFinding;
+
+use super::Read;
+use crate::worktree;
+
+pub(super) struct Decision {
+    pub heads: usize,
+    pub passed: bool,
+    pub open: BTreeMap<String, ReviewFinding>,
+}
+
+pub(super) fn decide(
+    workspace: &Path,
+    head: &str,
+    reads: &[Read],
+) -> Result<Decision, ArchonError> {
+    let mut history = super::History::new(workspace);
+    let mut heads = BTreeSet::new();
+    let mut retained = Vec::new();
+    for (agent, verdict) in reads.iter().filter(|(_, r)| r.coverage_error.is_none()) {
+        if let Some(commit) = worktree::commit_id(workspace, &verdict.head)? {
+            heads.insert(commit.clone());
+            if history.holds(&commit, head)? {
+                retained.push((agent, verdict, commit));
+            }
+        }
+    }
+    let mut open = BTreeMap::new();
+    let mut listings: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for (agent, verdict, commit) in &retained {
+        for (i, listed) in verdict.listed_findings.iter().enumerate() {
+            let id = listed
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("{agent}:{}", i + 1));
+            let finding = open.entry(id.clone()).or_insert_with(|| listed.clone());
+            finding.blocking |= listed.blocking;
+            listings.entry(id).or_default().insert(commit);
+        }
+    }
+    let mut passed = false;
+    for (_, verdict, commit) in &retained {
+        if commit == head {
+            passed = verdict.pass;
+        }
+        if !verdict.pass {
+            continue;
+        }
+        for (id, origins) in &listings {
+            let Some(finding) = open.get(id) else {
+                continue;
+            };
+            if !finding.blocking && !verdict.resolved_findings.contains(id) {
+                continue;
+            }
+            if covers_listings(&mut history, origins, commit)? {
+                open.remove(id);
+            }
+        }
+    }
+    Ok(Decision {
+        heads: heads.len(),
+        passed: passed && !open.values().any(|f| f.blocking),
+        open,
+    })
+}
+
+fn covers_listings(
+    history: &mut super::History,
+    origins: &BTreeSet<&str>,
+    commit: &str,
+) -> Result<bool, ArchonError> {
+    assert!(!origins.is_empty());
+    for &origin in origins {
+        if origin == commit || !history.holds(origin, commit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_pipeline::review::Verdict;
+    use serde_json::{Value, json};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        crate::worktree::daemon_git::DaemonGit::sealed_in(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+            .args(args.iter().copied())
+            .text()
+            .unwrap()
+    }
+
+    fn read(agent: &str, head: &str, pass: bool, findings: Value, resolved: Value) -> Read {
+        let data = json!({"head":head,"findings":findings,"resolved_findings":resolved});
+        let line = if pass {
+            "VERDICT: PASS"
+        } else {
+            "VERDICT: FAIL"
+        };
+        (agent.into(), Verdict::explicit(line, Some(&data)).unwrap())
+    }
+
+    #[test]
+    fn sibling_resolutions_and_explicitly_open_ids_survive_until_a_descendant_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["commit", "-qm", "first", "--allow-empty"]);
+        let first = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["commit", "-qm", "discarded", "--allow-empty"]);
+        let sibling = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "--detach", &first]);
+        git(repo, &["commit", "-qm", "retained", "--allow-empty"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let mut reads = vec![
+            read(
+                "agt_a",
+                &first,
+                false,
+                json!([{"blocking":true,"title":"bug"},{"blocking":false,"title":"docs"}]),
+                json!([]),
+            ),
+            read(
+                "b",
+                &sibling,
+                true,
+                json!([]),
+                json!(["agt_a:1", "agt_a:2"]),
+            ),
+            read(
+                "c",
+                &head,
+                true,
+                json!([{"id":"agt_a:1","blocking":false,"title":"still open"}]),
+                json!(["agt_a:1"]),
+            ),
+        ];
+        let decision = decide(repo, &head, &reads).unwrap();
+        assert_eq!(decision.heads, 3);
+        assert!(!decision.passed);
+        assert_eq!(decision.open.len(), 2);
+        reads[2] = read("c", &head, true, json!([]), json!([]));
+        let corrected = decide(repo, &head, &reads).unwrap();
+        assert!(corrected.passed);
+        assert!(!corrected.open.contains_key("agt_a:1"));
+        assert!(corrected.open.contains_key("agt_a:2"));
+    }
+}

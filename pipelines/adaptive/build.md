@@ -96,13 +96,15 @@ read again.
    Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
-   addition. After three failed rounds, follow the contract's cap rule.
+   addition. After three reviewed heads, end the loop and submit the ship
+   record with any open findings listed in `pr.body`.
    Settle disputed findings with evidence.
 7. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the
    task. If the correction limit is reached, hand in the record so Archon
-   can check it at settlement. An unresolved blocking finding, a failed check,
-   or a required review you could not run fails via `fail_task`. Advice left open fails nothing.
+   can check it at settlement. Before the round cap, an unresolved blocking
+   finding fails via `fail_task`. A failed check or a required review you
+   could not run also fails via `fail_task`. Advice left open fails nothing.
    Reserve `BLOCKED:` for an action only the operator can take and
    `ESCALATE:` for work that needs another pipeline. Leave a clean working
    tree, with every child finished or cancelled.

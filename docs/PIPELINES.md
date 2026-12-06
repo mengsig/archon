@@ -547,7 +547,8 @@ when the pass reviewed a retained commit that carries the ID's `Review-Fix`
 trailer and changes the finding's recorded path. A re-raised finding needs
 evidence of a fix after its latest listing.
 
-A review loop is capped. A round is a commit a reviewer of the lead failed
+The adaptive loop ends after three distinct reviewed heads (see “Fixes” below).
+Other review loops count failures. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
 the third failed round in one stage attempt, Archon needs commits with a
 `Review-Fix` trailer for every open blocker and one confirmation of the
@@ -1500,13 +1501,10 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   model its contract names. If that fails too, or more than eight
   reviewers of the attempt could not run, the lead ends the stage with
   `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
-  review failure. At three failed rounds, finish committing fixes for every
-  open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
-  one final confirmation; Archon sends it, or ends the stage after 30 minutes
-  with no new commit and nothing the lead delegated running. While trailers are
-  missing it names the IDs and the head they must follow, and says so again when
-  either changes. Large finding lists are linked from the handoff.
-  Missing fixes, a failed confirmation, or early completion escalates. A
+  review failure. A round covers one distinct reviewed head. Three peers
+  reading the same head together spend one round. The third reviewed head
+  ends the adaptive review loop. The lead submits the ship record with any
+  remaining findings listed in the pull request body. A
   retry on the same branch keeps the earlier runs' reviews while the branch
   holds their heads, so its new lead owes only the whole reads they lack and
   a delta review of its own commits; a

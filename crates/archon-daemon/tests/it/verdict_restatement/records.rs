@@ -332,39 +332,56 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
 
 #[tokio::test]
 async fn a_reported_json_fix_range_cannot_supply_a_whole_read() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = only_running(&h, "build").await;
-    let earlier = record(shipped_by(&h, &lead, SUMMARY, json!({})).await);
-    let reader = h
-        .backend
-        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
-    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reader))).await;
-    let workspace = h.run(&item.id).await.workspace;
-    let earlier_commit = earlier["commit"].as_str().unwrap();
-    let mut meta = verdict_on(&built, "pass");
-    meta["base"] = git(&workspace, &["rev-parse", &format!("{earlier_commit}^")])
-        .trim()
-        .into();
-    let range = json!({"base":earlier_commit, "head":meta["head"]});
-    let summary = format!(
-        "I reviewed only this fix delta. My actual review range is below.\n{range}\nVERDICT: PASS"
-    );
-    h.backend.complete_delegated_with(
-        &reader,
-        StageOutcome::Completed {
-            summary,
-            structured: Some(meta),
-        },
-    );
-    let why = refusal(precheck(&h, &lead, record(built)).await);
-    assert!(why.contains("unverified coverage"), "{why}");
-    assert!(why.contains("two commits as `base`"), "{why}");
+    const CURRENT: &str = "I reviewed only this fix delta. My actual review range is below.";
+    const PRIOR: &str = "I reviewed the entire change. Prior reviewer range, reproduced here as evidence of the old bug:";
+    for (introduction, fenced) in [
+        (CURRENT, false),
+        (CURRENT, true),
+        ("Review range:", true),
+        (PRIOR, false),
+    ] {
+        let h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let earlier = record(shipped_by(&h, &lead, SUMMARY, json!({})).await);
+        let reader = h
+            .backend
+            .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+        let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reader))).await;
+        let workspace = h.run(&item.id).await.workspace;
+        let earlier_commit = earlier["commit"].as_str().unwrap();
+        let mut meta = verdict_on(&built, "pass");
+        meta["base"] = git(&workspace, &["rev-parse", &format!("{earlier_commit}^")])
+            .trim()
+            .into();
+        let range = json!({"base":earlier_commit, "head":meta["head"]});
+        let block = if fenced {
+            format!("```json\n{range}\n```")
+        } else {
+            range.to_string()
+        };
+        let summary = format!("{introduction}\n{block}\nVERDICT: PASS");
+        h.backend.complete_delegated_with(
+            &reader,
+            StageOutcome::Completed {
+                summary,
+                structured: Some(meta),
+            },
+        );
+        let result = precheck(&h, &lead, record(built)).await;
+        if introduction == PRIOR {
+            assert!(matches!(result, Ok(Reply::Ok)), "{result:?}");
+        } else {
+            let why = refusal(result);
+            assert!(why.contains("unverified coverage"), "{why}");
+            assert!(why.contains("two commits as `base`"), "{why}");
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_live_clarification_only_allows_replacement_when_unanswered() {
-    for answered in [false, true] {
+    for (answered, missing_result) in [(false, false), (true, false), (false, true)] {
         let h = Harness::new().await;
         adaptive_item(&h).await;
         let lead = only_running(&h, "build").await;
@@ -395,6 +412,10 @@ async fn a_live_clarification_only_allows_replacement_when_unanswered() {
                 structured: Some(range),
             },
         );
+        if missing_result {
+            h.backend
+                .unreadable_delegated(&original, "review result unavailable after disconnection");
+        }
         archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
             .await
             .unwrap();

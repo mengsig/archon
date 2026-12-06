@@ -2,12 +2,11 @@
 
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
-use archon_core::run::StageOutcome;
+use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::explicit_verdict;
 
 use super::{ReviewResult, reask};
 use crate::context::DaemonContext;
-use archon_core::run::StageRun;
 
 pub(super) async fn result(
     ctx: &DaemonContext,
@@ -18,9 +17,12 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
-    let raw = match ctx.backend.review_outcome(&reviewer.agent, task).await {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return Ok(None),
+    let (summary, structured) = match ctx.backend.review_outcome(&reviewer.agent, task).await {
+        Ok(Some(StageOutcome::Completed {
+            summary,
+            structured,
+        })) => (Some(summary), structured),
+        Ok(other) => return Ok(other.map(ReviewResult::Task)),
         Err(error)
             if error.is_store()
                 || matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. })
@@ -30,35 +32,10 @@ pub(super) async fn result(
         }
         Err(error) => {
             tracing::warn!(agent = %reviewer.agent, %error, "review result unreadable; asking reviewer once");
-            StageOutcome::Completed {
-                summary: String::new(),
-                structured: None,
-            }
+            (None, None)
         }
     };
-    let StageOutcome::Completed {
-        ref summary,
-        ref structured,
-    } = raw
-    else {
-        return Ok(Some(ReviewResult::Task(raw)));
-    };
-    let request = ctx
-        .store
-        .lock()
-        .await
-        .kv_get(&reask::precheck_key(&reviewer.agent))?;
-    let state = request.as_deref();
-    let result = if state != Some("failed") && explicit_verdict(summary).is_ok() {
-        ReviewResult::Adaptive(raw)
-    } else {
-        let range = archon_pipeline::review::stated_range(summary, structured.as_ref());
-        if matches!(state, Some("asked" | "failed")) || reask::answered_note(state, summary) {
-            ReviewResult::Adaptive(reask::failed(&range))
-        } else {
-            super::fresh::unreachable(ctx, stage, reviewer, range).await?
-        }
-    };
+    let result = classify(ctx, stage, reviewer, summary, structured).await?;
     if let ReviewResult::Adaptive(StageOutcome::Completed {
         summary,
         structured,
@@ -67,4 +44,37 @@ pub(super) async fn result(
         super::fresh::readable(ctx, stage, reviewer, summary, structured.as_ref()).await?;
     }
     Ok(Some(result))
+}
+
+async fn classify(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    summary: Option<String>,
+    structured: Option<serde_json::Value>,
+) -> Result<ReviewResult, ArchonError> {
+    let request = ctx
+        .store
+        .lock()
+        .await
+        .kv_get(&reask::precheck_key(&reviewer.agent))?;
+    let state = request.as_deref();
+    let text = match summary {
+        Some(summary) if state != Some("failed") && explicit_verdict(&summary).is_ok() => {
+            return Ok(ReviewResult::Adaptive(StageOutcome::Completed {
+                summary,
+                structured,
+            }));
+        }
+        unreadable => unreadable,
+    };
+    let text = text.as_deref();
+    let range =
+        archon_pipeline::review::stated_range(text.unwrap_or_default(), structured.as_ref());
+    if matches!(state, Some("asked" | "failed"))
+        || text.is_some_and(|s| reask::answered_note(state, s))
+    {
+        return Ok(ReviewResult::Adaptive(reask::failed(&range)));
+    }
+    super::fresh::unreachable(ctx, stage, reviewer, range).await
 }

@@ -52,9 +52,24 @@ struct ReportedRange {
 }
 
 fn reported_ranges(summary: &str) -> Vec<ReportedRange> {
+    let mut expects_range = true;
     markdown_lines(summary)
-        .filter(|(kind, line)| *kind == LineKind::Prose && line.starts_with('{'))
-        .filter_map(|(_, line)| {
+        .filter(|(_, line)| !line.trim().is_empty())
+        .filter_map(|(kind, line)| {
+            if expects_range && kind == LineKind::FenceOpen {
+                let tag = line.trim_start_matches(['`', '~']).trim();
+                expects_range = tag.is_empty() || tag.eq_ignore_ascii_case("json");
+                return None;
+            }
+            let payload = expects_range && matches!(kind, LineKind::Prose | LineKind::Fenced);
+            let introduction = line.rsplit(". ").next().unwrap_or(line).trim_end();
+            expects_range = kind == LineKind::Prose
+                && (introduction.eq_ignore_ascii_case("Review range:")
+                    || introduction.starts_with("My review range ")
+                    || introduction.starts_with("My actual review range "));
+            if !payload || !line.trim_start().starts_with('{') {
+                return None;
+            }
             let offset = line.as_ptr() as usize - summary.as_ptr() as usize;
             serde_json::Deserializer::from_str(&summary[offset..])
                 .into_iter::<ReportedRange>()

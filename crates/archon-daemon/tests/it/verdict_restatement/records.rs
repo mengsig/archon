@@ -5,7 +5,9 @@ use archon_core::run::{RecordRepair, RunState, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::{call, forwarded_reply, only_running, settle};
-use crate::capped_retry::{first_run_escalates, lead_agent, retried, strict_item};
+use crate::capped_retry::{
+    first_run_escalates, lead_agent, retried, strict_item, structured_strict_item,
+};
 use crate::common::delivery::record as unshipped;
 use crate::common::delivery::{change, pass_by, reviewed_by, shipped_by, verdict_on};
 use crate::common::{Harness, REVIEW_MODEL, git};
@@ -493,14 +495,11 @@ async fn handoff_replaces_a_stopped_id_with_the_verified_reviewer_on_resubmissio
         .stop_delegated(&stopped, StageOutcome::Cancelled { reason: None });
     let mut wrong = proposed.clone();
     wrong["review"]["reviewers"] = json!([stopped]);
-    let told = refusal(precheck(&h, &lead, wrong).await);
-    assert!(told.contains(&proposed["review"].to_string()), "{told}");
-    assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(
-        precheck(&h, &lead, proposed.clone()).await,
+        precheck(&h, &lead, wrong.clone()).await,
         Ok(Reply::Ok)
     ));
-    settle(&h, SUMMARY, proposed).await;
+    settle(&h, SUMMARY, wrong).await;
     assert!(matches!(
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
@@ -525,9 +524,7 @@ async fn repaired_handoff(error: &str, prechecked: bool) {
     let h = Harness::new().await;
     let (item, lead, proposed) = reviewed_lead(&h).await;
     if prechecked {
-        let mut wrong = proposed.clone();
-        wrong["review"]["reviewers"] = json!([]);
-        assert!(refusal(precheck(&h, &lead, wrong).await).contains("review.reviewers"));
+        assert!(refusal(precheck(&h, &lead, untitled(&proposed)).await).contains("pr.title"));
     }
     stop_handoff(&h, error).await;
     h.dispatch().await;
@@ -648,15 +645,10 @@ async fn a_corrected_record_is_accepted_on_the_reviewed_head() {
     let (item, lead, proposed) = reviewed_lead(&h).await;
     let mut unnamed = proposed.clone();
     unnamed["review"]["reviewers"] = json!([]);
-    let told = refusal(precheck(&h, &lead, unnamed).await);
-    assert!(
-        told.contains("`review.reviewers` names no reviewer agent. Expected: `\"review\""),
-        "{told}"
-    );
-    assert!(told.contains("2 correction(s) left"), "{told}");
+    assert!(matches!(precheck(&h, &lead, unnamed).await, Ok(Reply::Ok)));
     let told = refusal(precheck(&h, &lead, untitled(&proposed)).await);
     assert!(told.contains("`pr.title` must be one line"), "{told}");
-    assert!(told.contains("1 correction(s) left"), "{told}");
+    assert!(told.contains("2 correction(s) left"), "{told}");
 
     assert!(matches!(
         precheck(&h, &lead, proposed.clone()).await,
@@ -704,7 +696,7 @@ async fn the_correction_cap_leaves_the_record_to_the_gate_and_its_repair_turn() 
 async fn too_few_named_reviewers_are_corrected_within_the_cap() {
     for correct in [true, false] {
         let h = Harness::new().await;
-        let item = strict_item(&h).await;
+        let item = structured_strict_item(&h).await;
         let lead = only_running(&h, "build").await;
         let parent = lead.aether_agent.as_ref().unwrap();
         let reviewers: Vec<_> = (0..3)
@@ -740,7 +732,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
 #[tokio::test]
 async fn every_faulty_reviewer_list_counts_toward_the_cap() {
     let h = Harness::new().await;
-    strict_item(&h).await;
+    structured_strict_item(&h).await;
     let lead = only_running(&h, "build").await;
     let parent = lead.aether_agent.as_ref().unwrap();
     let reviewers: Vec<_> = (0..3)
@@ -766,7 +758,7 @@ async fn every_faulty_reviewer_list_counts_toward_the_cap() {
 #[tokio::test]
 async fn a_list_the_lead_cannot_fill_is_never_counted() {
     let h = Harness::new().await;
-    strict_item(&h).await;
+    structured_strict_item(&h).await;
     let lead = only_running(&h, "build").await;
     let parent = lead.aether_agent.as_ref().unwrap();
     let one = h.backend.delegate(parent, REVIEW_MODEL);
@@ -792,7 +784,7 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
 
 /// Where review is required no reason makes a skip acceptable, given or not.
 #[tokio::test]
-async fn a_required_review_skipped_is_never_counted() {
+async fn an_actual_review_counts_when_the_lead_claims_it_was_skipped() {
     let h = Harness::new().await;
     let (_, lead, mut proposed) = reviewed_lead(&h).await;
     for review in [
@@ -800,11 +792,10 @@ async fn a_required_review_skipped_is_never_counted() {
         json!({"verdict": "skipped", "reason": "a typo"}),
     ] {
         proposed["review"] = review;
-        for _ in 0..3 {
-            let told = refusal(precheck(&h, &lead, proposed.clone()).await);
-            assert!(told.contains("`review.verdict` is \"skipped\""), "{told}");
-            assert!(!told.contains("correction"), "{told}");
-        }
+        assert!(matches!(
+            precheck(&h, &lead, proposed.clone()).await,
+            Ok(Reply::Ok)
+        ));
     }
 }
 
@@ -895,7 +886,7 @@ async fn an_unlistable_lead_is_refused_after_one_lookup() {
 #[tokio::test]
 async fn carried_reads_leave_one_named_reviewer_enough() {
     let h = Harness::new().await;
-    let item = strict_item(&h).await;
+    let item = structured_strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
@@ -952,28 +943,27 @@ async fn a_new_head_gets_its_own_corrections_and_still_owes_its_review() {
 }
 
 #[tokio::test]
-async fn a_correction_never_turns_a_failed_review_into_a_pass() {
+async fn a_lead_cannot_turn_a_finished_pass_into_a_failure() {
     let h = Harness::new().await;
     let (item, lead, proposed) = reviewed_lead(&h).await;
     let mut failed = proposed.clone();
     failed["review"]["verdict"] = "fail".into();
-    let why = refusal(precheck(&h, &lead, failed).await);
-    assert!(why.contains("the reviewer's verdict is `fail`"), "{why}");
-    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(why.contains("never changes the verdict"), "{why}");
-
-    settle(&h, SUMMARY, proposed).await;
-    let RunState::Failed { error, .. } = h.run(&item.id).await.state else {
-        panic!("a rewritten verdict fails the run");
-    };
-    assert!(error.contains("never changes the verdict"), "{error}");
+    assert!(matches!(
+        precheck(&h, &lead, failed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, failed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
 }
 
 #[tokio::test]
 async fn a_correction_never_drops_a_failed_review_by_claiming_no_change() {
     for failed_first in [false, true] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = crate::executor::structured_review_item(&h).await;
         let lead = only_running(&h, "build").await;
         if failed_first {
             let failed = json!({"review": {"verdict": "fail", "reviewers": []}});
@@ -1095,4 +1085,118 @@ async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
     assert!(told.contains("the ship record names tree"), "{told}");
     assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}
+
+#[tokio::test]
+async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers() {
+    use crate::review_rounds::{handle, reporter};
+    let h = Harness::new().await;
+    let item = strict_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    for _ in 0..3 {
+        let peer = reporter(
+            &h,
+            &lead,
+            json!({"head":first["commit"], "verdict":"fail", "findings":[{"blocking":true,"title":"first blocker"}]}),
+        );
+        handle(&h, &peer).await;
+    }
+    let cap_notes = || {
+        h.backend
+            .notes()
+            .into_iter()
+            .filter(|(_, note)| note.contains("End the review loop"))
+            .collect::<Vec<_>>()
+    };
+    assert!(cap_notes().is_empty(), "three peers read only one head");
+    let second = change(&workspace);
+    let middle = reporter(
+        &h,
+        &lead,
+        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"second blocker"}]}),
+    );
+    handle(&h, &middle).await;
+    assert!(cap_notes().is_empty());
+    let third = change(&workspace);
+    let last = reporter(
+        &h,
+        &lead,
+        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"third blocker"}]}),
+    );
+    handle(&h, &last).await;
+    handle(&h, &last).await;
+    let notes = cap_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    for blocker in ["first blocker", "second blocker", "third blocker"] {
+        assert!(notes[0].1.contains(blocker), "{}", notes[0].1);
+    }
+    assert!(matches!(
+        precheck(&h, &lead, third.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, third).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(
+        saved.structured.unwrap()["review"]["archon_cap_note"]
+            .as_str()
+            .unwrap()
+            .contains("third blocker")
+    );
+}
+
+#[tokio::test]
+async fn a_corrected_saved_delta_passes_without_a_reviewer_list_or_fix_trailer() {
+    use crate::review_rounds::{handle, reporter};
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let fail = reporter(
+        &h,
+        &lead,
+        json!({"head":first["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"invalid input accepted"}]}),
+    );
+    handle(&h, &fail).await;
+    let id = format!("{}:1", fail.agent.unwrap());
+    let second = change(&workspace);
+    let middle = reporter(
+        &h,
+        &lead,
+        json!({"head":second["commit"],"base":first["commit"],"verdict":"fail","findings":[{"blocking":true,"title":"still open","id":id}]}),
+    );
+    handle(&h, &middle).await;
+    let third = change(&workspace);
+    let later = reporter(
+        &h,
+        &lead,
+        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"still open", "id":id}]}),
+    );
+    handle(&h, &later).await;
+    h.backend.complete_delegated(later.agent.as_ref().unwrap(), json!({"head":third["commit"],"base":second["commit"], "verdict":"pass","resolved_findings":[id]}));
+    let mut proposed = third;
+    proposed["review"] = json!({"reviewers":[later.task], "verdict":"fail"});
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    let saved = saved.structured.unwrap();
+    assert_eq!(saved["review"]["verdict"], "pass");
+    assert!(saved["review"].get("archon_cap_note").is_none());
+    assert_eq!(
+        saved["review_rounds"]["findings"][id]["resolved_in"]["number"],
+        3
+    );
 }

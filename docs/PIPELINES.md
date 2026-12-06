@@ -500,7 +500,13 @@ whose outcome was recorded before repair turns existed keeps the decision
 taken then. At `none` the contract tells the agent to delegate no
 reviewer and record no review.
 
-A pass is not taken on the agent's word. As the stage ends, Archon lists
+For adaptive builds, Archon reads the current results of completed reviewer
+children and records the reviewers that cover the delivered head. A delta
+PASS clears earlier blockers on its ancestry, except IDs the review still
+lists as open. Resolutions on discarded commits have no effect. Three
+first-round peers on one commit spend one round.
+
+For other pipelines, as the stage ends, Archon lists
 the agents it delegated to (one Aether call) and reads the task result of
 each one named. Every named agent must be a different direct child that
 completed with a verdict; a builder or researcher that returned none is not
@@ -542,7 +548,7 @@ Give the successor the open finding IDs and the fix delta. A reviewer checks
 its verdict before completing and reports open blockers with a fail. Every
 finding on a pass must explicitly set `"blocking": false`. Report paths
 relative to the repository, in `path`, and put line numbers in `line`. A pass
-can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
+can confirm a fix by ID. Outside adaptive builds, if it omits the ID, Archon resolves the blocker only
 when the pass reviewed a retained commit that carries the ID's `Review-Fix`
 trailer and changes the finding's recorded path. A re-raised finding needs
 evidence of a fix after its latest listing.

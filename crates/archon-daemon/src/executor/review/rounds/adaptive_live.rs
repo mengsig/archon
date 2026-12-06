@@ -1,0 +1,136 @@
+use super::super::{Read, adaptive_reads, adaptive_state, seen_when_settled};
+use super::record::{Report, prior_findings};
+use super::{
+    Tally, Trigger, handoff, lead_finished, lead_is_fresh, load, remember_named,
+    reports_in_creation_order, save, tell_note,
+};
+use crate::context::DaemonContext;
+use crate::executor::restatement::corrections::head_of;
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
+use archon_core::ports::Descendant;
+use archon_core::run::StageRun;
+use archon_pipeline::contract::REVIEW_ROUND_CAP;
+
+pub(super) async fn count(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    trigger: Trigger<'_>,
+) -> Result<(), ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    assert!(!stage.state.is_terminal());
+    let beneath = ctx.backend.descendants(lead).await?;
+    let mut tally = load(ctx, &stage.id).await?;
+    let fresh = lead_is_fresh(ctx, stage, lead).await?;
+    remember_named(ctx, stage, (fresh, trigger), &mut tally).await?;
+    let reads = adaptive_reads(ctx, stage, &beneath).await?;
+    let recovered = super::backfill_reports(ctx, stage, &beneath, &mut tally).await?;
+    let changed = refresh_reports(ctx, stage, (&beneath, fresh), &reads, &mut tally).await?;
+    if changed || recovered || trigger.reviewer().is_some() && tally.reports.is_empty() {
+        save(ctx, &stage.id, &tally).await?;
+    }
+    if !trigger.live() || stage.only_reviews == Some(true) || tally.untold.is_empty() {
+        return Ok(());
+    }
+    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+    let head = head_of(&workspace).await?;
+    let reads: Vec<_> = tally
+        .reports
+        .iter()
+        .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
+        .collect();
+    let state = adaptive_state::decide(&workspace, &head, &reads)?;
+    let Some(reviewer) = super::owed_note(&tally, trigger)? else {
+        return Ok(());
+    };
+    if !tally.untold.contains(reviewer.as_str()) {
+        return Ok(());
+    }
+    let capped = state.heads >= REVIEW_ROUND_CAP;
+    let findings: Vec<_> = state
+        .open
+        .iter()
+        .filter(|(_, f)| capped || f.blocking)
+        .map(|(id, f)| (id.as_str(), f.description.as_str()))
+        .collect();
+    if capped || !findings.is_empty() && !state.passed {
+        let list = if findings.is_empty() {
+            String::new()
+        } else {
+            handoff::findings(&workspace, &findings)?
+        };
+        let (purpose, instruction) = if capped {
+            (
+                "review-cap".to_owned(),
+                "Three distinct heads have been reviewed. End the review loop and submit the ship record with any remaining findings in `pr.body`.",
+            )
+        } else {
+            (
+                format!("review-findings:{reviewer}"),
+                "These blocking findings are open. Give each finding beside its fix to one fresh reviewer of the delta.",
+            )
+        };
+        let note = format!("{instruction}\n\n{list}");
+        if let Some(why) = tell_note(ctx, stage, lead, &purpose, &note).await?
+            && !lead_finished(ctx, stage, lead).await?
+        {
+            return Err(ArchonError::Unavailable(format!(
+                "could not notify {lead}: {why}"
+            )));
+        }
+    }
+    tally.untold.remove(reviewer.as_str());
+    save(ctx, &stage.id, &tally).await
+}
+
+async fn refresh_reports(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    (beneath, fresh): (&[Descendant], bool),
+    reads: &[Read],
+    tally: &mut Tally,
+) -> Result<bool, ArchonError> {
+    assert!(!stage.state.is_terminal());
+    let mut changed = false;
+    for (agent, verdict) in reads {
+        let Some(child) = beneath.iter().find(|child| child.agent.as_str() == agent) else {
+            continue;
+        };
+        if !tally.attempt_holds(&child.agent, fresh, None) {
+            continue;
+        }
+        assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+        let index = tally
+            .reports
+            .iter()
+            .position(|report| report.agent == *agent);
+        let saved = index.map(|index| &tally.reports[index]);
+        if saved.and_then(Report::verdict).as_ref() == Some(verdict) {
+            continue;
+        }
+        let seen = match saved.and_then(|report| report.seen) {
+            Some(seen) => seen,
+            None => seen_when_settled(ctx, child, beneath).await?,
+        };
+        if tally.reports.is_empty() {
+            tally.prior_findings = prior_findings(&*ctx.store.lock().await, stage)?;
+        }
+        let report = Report::new(child, verdict, seen);
+        match index {
+            Some(index) => tally.reports[index] = report,
+            None => tally.reports.push(report),
+        }
+        tally.read.retain(|read| read != agent);
+        tally.reread.retain(|read| read != agent);
+        tally.fails.retain(|fail| fail.agent != *agent);
+        tally.other_fails.retain(|(failed, _)| failed != agent);
+        tally.record(&child.agent, Some(verdict.clone()));
+        tally.untold.insert(agent.clone());
+        changed = true;
+    }
+    if changed {
+        reports_in_creation_order(&mut tally.reports, beneath);
+    }
+    Ok(changed)
+}

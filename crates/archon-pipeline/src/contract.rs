@@ -690,7 +690,10 @@ fn review_rules(duty: ReviewDuty) -> String {
         ),
     };
     let (cap, open) = if duty.explicit_verdict {
-        (ADAPTIVE_CAP_RULE, "at the cap, submit the open findings with the ship record.")
+        (
+            ADAPTIVE_CAP_RULE,
+            "at the cap, submit the open findings with the ship record.",
+        )
     } else if duty.records_verdict {
         ("", open)
     } else {

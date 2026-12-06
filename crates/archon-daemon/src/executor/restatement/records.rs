@@ -33,8 +33,16 @@ impl RecordCheck {
             ));
         }
         let kept = corrections::load(&store, &stage)?;
+        let explicit_review =
+            crate::executor::issuing_spawn(&store, &stage.id)?.is_some_and(|s| s.explicit_reviews);
         let claims = corrections::claimed(sent.structured);
-        if let Some(why) = kept.as_ref().and_then(|kept| kept.bars(&head, claims)) {
+        if let Some(why) = kept.as_ref().and_then(|kept| {
+            if explicit_review {
+                kept.spent_at(&head).map(str::to_owned)
+            } else {
+                kept.bars(&head, claims)
+            }
+        }) {
             return Err(ArchonError::Invalid(why));
         }
         if let Some(refusal) = refusal {
@@ -79,7 +87,7 @@ impl RecordCheck {
         }
         if let Some(duty) = owed
             .review
-            .filter(|duty| duty.reviewers > 0 && !duty.may_skip)
+            .filter(|duty| duty.reviewers > 0 && !duty.may_skip && !duty.explicit_verdict)
             && Claim::of(sent.structured).is_none()
             && archon_pipeline::ship::no_change_reason(sent.structured).is_none()
             && let Some(refusal) =

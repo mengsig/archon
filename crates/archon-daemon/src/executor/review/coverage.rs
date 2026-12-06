@@ -96,6 +96,7 @@ impl FindingClaims {
 
 /// Ancestry in the run's workspace, each pair asked of git once.
 pub(super) struct History<'a> {
+    pub(super) adaptive: bool,
     dir: &'a Path,
     known: BTreeMap<(String, String), bool>,
     fixes: BTreeMap<(String, String), fixes::FixPaths>,
@@ -105,6 +106,7 @@ impl<'a> History<'a> {
     pub(super) fn new(dir: &'a Path) -> Self {
         Self {
             dir,
+            adaptive: false,
             known: BTreeMap::new(),
             fixes: BTreeMap::new(),
         }
@@ -797,6 +799,10 @@ fn unnamed_whole(on_record: usize, owed: u32) -> String {
 
 /// What `holds` answers: ancestry, asked of git or of a test's history.
 pub(super) trait Ancestry {
+    fn adaptive(&self) -> bool {
+        false
+    }
+
     fn holds(&mut self, ancestor: &str, of: &str) -> Result<bool, ArchonError>;
 
     fn retains_fix(
@@ -811,6 +817,10 @@ pub(super) trait Ancestry {
 }
 
 impl Ancestry for History<'_> {
+    fn adaptive(&self) -> bool {
+        self.adaptive
+    }
+
     fn holds(&mut self, ancestor: &str, of: &str) -> Result<bool, ArchonError> {
         History::holds(self, ancestor, of)
     }
@@ -1163,10 +1173,15 @@ fn blocker_resolution<'a>(
             && !fail.superseded
             && reads_past(history, read, fail)?
             && reads_past_open_claims(history, reads, current, read, id)?
-            && let Some(path) = finding.path.as_deref()
-            && fixes_every_listing(history, reads, current, read, (id, path))?
         {
-            inferred = Some(Resolution::Inferred(&read.agent));
+            if history.adaptive() {
+                return Ok(Some(Resolution::Inferred(&read.agent)));
+            }
+            if let Some(path) = finding.path.as_deref()
+                && fixes_every_listing(history, reads, current, read, (id, path))?
+            {
+                inferred = Some(Resolution::Inferred(&read.agent));
+            }
         }
     }
     Ok(inferred)
@@ -1257,7 +1272,7 @@ fn reads_past(
         "a superseded head has no commits after it"
     );
     let later = by.head != earlier.head && history.holds(&earlier.head, &by.head)?;
-    Ok(later && covers(history, by, &earlier.head)?)
+    Ok(later && (history.adaptive() || covers(history, by, &earlier.head)?))
 }
 
 /// Why no named pass read the branch `head`, naming each read that does

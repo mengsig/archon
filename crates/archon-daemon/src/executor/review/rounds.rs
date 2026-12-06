@@ -1,5 +1,6 @@
-//! The cap counts distinct heads with a blocking fail. Committed fixes for
-//! all capped blockers admit one confirmation in the same attempt.
+//! Live review bookkeeping for adaptive and legacy review contracts.
+
+mod adaptive_live;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,6 +79,9 @@ pub(in crate::executor) async fn capped_on_failure(
     if rounds_of(&tally.fails) < REVIEW_ROUND_CAP && tally.stopped.is_none() {
         return Ok(None);
     }
+    if uses_adaptive_reviews(&store, stage)? {
+        return Ok(None);
+    }
     let stage = store.stage_run(stage)?;
     drop(store);
     if stage.state.is_terminal() {
@@ -104,7 +108,9 @@ pub(in crate::executor) async fn confirmation_reviewer_stopped(
     else {
         return Ok(None);
     };
-    if rounds_of(&load_from(&store, &stage.id)?.fails) < REVIEW_ROUND_CAP {
+    if rounds_of(&load_from(&store, &stage.id)?.fails) < REVIEW_ROUND_CAP
+        || uses_adaptive_reviews(&store, &stage.id)?
+    {
         return Ok(None);
     }
     drop(store);
@@ -128,7 +134,8 @@ pub(in crate::executor) fn review_fix_waiting(
     );
     // A tally saved before `lead_wait` existed may wait on a delivered confirmation alone.
     let confirming = tally.confirm.is_some() && !tally.confirmed && tally.stopped.is_none();
-    Ok(tally.fix_wait.is_some() || tally.lead_wait.is_some() || confirming)
+    let waiting = tally.fix_wait.is_some() || tally.lead_wait.is_some() || confirming;
+    Ok(waiting && !uses_adaptive_reviews(store, stage)?)
 }
 
 /// Count `stage`'s review again from the sweep: events alone can miss a
@@ -247,15 +254,15 @@ async fn count(
     trigger: Trigger<'_>,
 ) -> Result<Option<Capped>, ArchonError> {
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
-    if matches!(trigger, Trigger::Sweep)
-        && ctx
-            .store
-            .lock()
-            .await
-            .stage_run(&stage.id)?
-            .state
-            .is_terminal()
-    {
+    let adaptive = {
+        let store = ctx.store.lock().await;
+        if matches!(trigger, Trigger::Sweep) && store.stage_run(&stage.id)?.state.is_terminal() {
+            return Ok(None);
+        }
+        uses_adaptive_reviews(&store, &stage.id)?
+    };
+    if adaptive {
+        adaptive_live::count(ctx, stage, lead, trigger).await?;
         return Ok(None);
     }
     let counted = tally_children(ctx, stage, lead, trigger).await;
@@ -264,6 +271,13 @@ async fn count(
         return counted;
     }
     bound_failures(ctx, stage, lead, counted).await
+}
+
+fn uses_adaptive_reviews(
+    store: &archon_queue::Store,
+    stage: &StageRunId,
+) -> Result<bool, ArchonError> {
+    Ok(crate::executor::issuing_spawn(store, stage)?.is_some_and(|spawn| spawn.explicit_reviews))
 }
 
 /// A review that is or may be capped, and cannot be counted or handed to its
@@ -1333,7 +1347,7 @@ pub(super) struct Tally {
     read: Vec<String>,
     /// For an attempt that resumed its lead, the children the lead held then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier: Option<Vec<String>>,
+    pub(super) earlier: Option<Vec<String>>,
     /// Each fail read that names nothing blocking, as (agent, head): it adds
     /// no round, but stands for coverage once Aether no longer lists its agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

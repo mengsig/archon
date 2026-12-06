@@ -42,7 +42,9 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 13] = [
+const CAP_NOTE: &str = "archon_cap_note";
+const ARCHON_KEYS: [&str; 14] = [
+    CAP_NOTE,
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -798,6 +800,8 @@ fn commit_of(value: Option<&Value>) -> Option<String> {
 pub(crate) enum Evidence {
     /// Reviewers Archon found in Aether passed the change as it stands.
     Passed { reviewers: Vec<Reviewer> },
+    /// The adaptive review reached its last head with findings still open.
+    Capped { note: String },
     /// No review ran, for the stated reason.
     Skipped { reason: String },
     /// The run's review level is `none`: nothing was asked for.
@@ -814,6 +818,16 @@ impl Evidence {
         );
         if duty.reviewers == 0 {
             return Ok(Self::NotAsked);
+        }
+        if duty.explicit_verdict
+            && let Some(note) = structured
+                .and_then(|s| s.get("review"))
+                .and_then(|r| r.get(CAP_NOTE))
+                .and_then(Value::as_str)
+        {
+            return Ok(Self::Capped {
+                note: note.to_owned(),
+            });
         }
         let needed = duty.reviewers as usize;
         // Refused before its reason is asked for, which no reason would answer.
@@ -832,7 +846,7 @@ impl Evidence {
                 REVIEW_SHAPE,
             )
             .remedied_by(Remedy::Work)),
-            Self::Passed { .. } | Self::Skipped { .. } | Self::NotAsked => Ok(evidence),
+            _ => Ok(evidence),
         }
     }
 
@@ -875,6 +889,7 @@ impl Evidence {
                     .collect();
                 format!("REVIEW: pass, by {}", named.join(", "))
             }
+            Self::Capped { note } => format!("REVIEW: capped: {note}"),
             Self::Skipped { reason } => format!("REVIEW: skipped: {reason}"),
             Self::NotAsked => "REVIEW: none, as this item's review level asks".to_owned(),
         }
@@ -1047,6 +1062,13 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
     let named = review.get("reviewers").and_then(Value::as_array);
     let mut agents = named.into_iter().flatten().filter_map(Value::as_str);
     !agents.any(|agent| !one_line(agent).is_empty())
+}
+
+/// Record the daemon's cap decision for the normal ship-record gate.
+pub fn record_cap(structured: &mut Value, note: String) {
+    assert!(structured.is_object());
+    assert!(!note.is_empty());
+    structured["review"] = serde_json::json!({ "verdict": "fail", (CAP_NOTE): note });
 }
 
 /// Put Archon's finding on a result's review, replacing whatever its agent

@@ -7,6 +7,10 @@
 //! from the item's earlier runs on the branch count while it still holds their heads.
 
 mod adaptive;
+mod adaptive_gate;
+mod adaptive_state;
+use adaptive_gate::adaptive_reads;
+pub(crate) use adaptive_gate::adaptive_reviewer_slot;
 mod confirm;
 mod coverage;
 mod fresh;
@@ -215,21 +219,61 @@ pub(super) async fn verify(
         .then(|| ShipRecord::read(Some(&structured)));
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    let found = match review::claimed_reviewers(&structured) {
-        Some(named) if count > 0 => {
-            let source = recovery::source(ctx, stage, &named).await?;
-            let selection = Selection::Named(&named);
-            let checked = reviewers(
-                ctx,
-                run,
-                source.as_ref().unwrap_or(stage),
-                selection,
-                count,
-                shipped,
-            );
-            Some(checked.await?)
+    let explicit = super::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|spawn| spawn.explicit_reviews);
+    let named = review::claimed_reviewers(&structured);
+    let adaptive = explicit
+        && count > 0
+        && structured.is_object()
+        && archon_pipeline::ship::no_change_reason(Some(&structured)).is_none();
+    let found = if count > 0 && (adaptive || named.is_some()) {
+        let ids = named.as_deref().unwrap_or_default();
+        let source = recovery::source(ctx, stage, ids).await?;
+        let source = source.as_ref().unwrap_or(stage);
+        let selection = if adaptive {
+            Selection::Settled
+        } else {
+            Selection::Named(ids)
+        };
+        let listed = lead_descendants(ctx, lead_of(source)?).await?;
+        let found = match &listed {
+            Ok(beneath) => {
+                reviewers_beneath(
+                    ctx,
+                    (run, source),
+                    beneath,
+                    selection,
+                    count,
+                    shipped.clone(),
+                )
+                .await?
+            }
+            Err(refusal) => Err(refusal.clone()),
+        };
+        if adaptive {
+            if found.is_err()
+                && let Ok(beneath) = &listed
+                && let Some(note) =
+                    adaptive_gate::cap_note(ctx, run, source, beneath, shipped.as_deref()).await?
+            {
+                review::record_cap(&mut structured, note);
+                return Ok((
+                    StageOutcome::Completed {
+                        summary,
+                        structured: Some(structured),
+                    },
+                    None,
+                ));
+            }
+            let agents = match &found {
+                Ok(found) => found.reviewers.iter().map(|r| r.agent.clone()).collect(),
+                Err(_) => ids.to_vec(),
+            };
+            structured["review"] = serde_json::json!({"verdict":"pass","reviewers":agents});
         }
-        _ => None,
+        Some(found)
+    } else {
+        None
     };
     let (implicit, reads, corrections) = match &found {
         Some(Ok(found)) => (
@@ -317,25 +361,37 @@ async fn reviewers(
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    reviewers_beneath(ctx, (run, stage), &beneath, selection, owed, shipped).await
+}
+
+async fn reviewers_beneath(
+    ctx: &DaemonContext,
+    (run, stage): (&PipelineRun, &StageRun),
+    beneath: &[Descendant],
+    selection: Selection<'_>,
+    owed: u32,
+    shipped: Option<String>,
+) -> Result<Finding, ArchonError> {
+    let lead = lead_of(stage)?;
     let carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
-        && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
+        && let Some(refusal) = unrun_review(ctx, run, stage, beneath, owed).await?
     {
         return Ok(Err(refusal));
     }
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
-    let attempt = (stage, beneath.as_slice(), &recorded);
+    let attempt = (stage, beneath, &recorded);
     let (chosen, correction) = match selection {
         Selection::Settled => (
             settled_choice(ctx, (lead, attempt), owed_named).await?,
             None,
         ),
         Selection::Named(named) => {
-            match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
+            match choose(ctx, (lead, attempt), beneath, named, owed_named).await? {
                 Ok(chosen) => (Ok(chosen), None),
-                Err(refused) if needs_known_id_rewrite(lead, &beneath, named) => (
+                Err(refused) if needs_known_id_rewrite(lead, beneath, named) => (
                     settled_choice(ctx, (lead, attempt), owed_named).await?,
                     Some(refused),
                 ),
@@ -350,7 +406,7 @@ async fn reviewers(
     let found = verify_choice(
         ctx,
         (run, stage, &recorded),
-        &beneath,
+        beneath,
         (owed, &carried),
         chosen,
         shipped,
@@ -650,10 +706,12 @@ async fn check_chosen(
         Ok(left_out) => left_out,
         Err(why) => return Ok(Checked::Refused(why)),
     };
+    let adaptive = super::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|spawn| spawn.explicit_reviews);
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
         let read = (verdicts.clone(), left_out.clone(), earlier);
         let carried: &[Read] = if carrying { &carried.reads } else { &[] };
-        holding(ctx, run, read, carried, owed)
+        holding(ctx, run, read, carried, owed, adaptive)
     };
     // A run whose own whole reviews read the final head judges it afresh.
     if !carried.reads.is_empty() && picked.len() >= owed as usize {
@@ -1174,18 +1232,36 @@ async fn settled_choice<'a>(
             "wait for all delegated agents before recording the review",
         )));
     }
+    let store = ctx.store.lock().await;
+    let earlier = rounds::load_from(&store, &stage.id)?
+        .earlier
+        .unwrap_or_default();
+    let workspace = store.run(&stage.run)?.workspace;
+    drop(store);
     let completed: Vec<_> = confirm::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
+        .filter(|c| !earlier.iter().any(|id| id == c.agent.as_str()))
         .collect();
     let reads = earlier_verdicts(ctx, &completed, (stage, beneath, recorded)).await?;
-    let reads = match reads {
+    let mut reads = match reads {
         Ok(reads) => reads,
         Err(why) => return Ok(Err(Refusal::work(why))),
     };
-    if reads.len() < owed as usize || reads.len() > MAX_NAMED_REVIEWERS {
-        return Ok(Err(Refusal::work(
-            "no usable list of completed reviewers was found",
-        )));
+    if reads.len() > 1 {
+        let mut usable = Vec::new();
+        for (agent, verdict) in reads {
+            if !verdict.pass || crate::worktree::commit_id(&workspace, &verdict.head)?.is_some() {
+                usable.push((agent, verdict));
+            }
+        }
+        reads = usable;
+    }
+    if reads.len() < owed as usize {
+        return Ok(Err(Refusal::work(format!(
+            "only {} completed reviewer(s) returned a readable verdict and this item's review level needs {owed}. {}",
+            reads.len(),
+            lead_children(beneath, lead)
+        ))));
     }
     let picked: Vec<_> = completed
         .into_iter()
@@ -1777,6 +1853,7 @@ async fn holding(
     (verdicts, left_out, earlier): (Vec<Read>, Vec<Read>, Option<Vec<Read>>),
     carried: &[Read],
     owed: u32,
+    adaptive: bool,
 ) -> Result<Checked, ArchonError> {
     assert!(!verdicts.is_empty(), "a named reviewer was read");
     assert!(
@@ -1817,6 +1894,7 @@ async fn holding(
             reviewed_pr: resolved.reviewed_pr.as_ref(),
             owed,
             anchors_named: earlier.is_none(),
+            adaptive,
         };
         let checked = on_branch(&workspace, base, read, expect)?;
         Ok(match checked {
@@ -1974,6 +2052,7 @@ fn whole_review_step(
 
 /// What [`on_branch`] holds the placed verdicts to.
 struct Expected<'a> {
+    adaptive: bool,
     reviewed_pr: Option<&'a OntoPullRequest>,
     owed: u32,
     /// Whether a named delta nothing named anchors is refused as unanchored, to be
@@ -1991,6 +2070,7 @@ fn on_branch(
     assert!(!read.named.is_empty(), "a named reviewer was read");
     assert!(expect.owed >= 1, "only an owed review is checked");
     let mut history = History::new(workspace);
+    history.adaptive = expect.adaptive;
     let (head, placed) = match coverage::place(&mut history, base, read)? {
         Ok(placed) => placed,
         Err(why) => return Ok(Checked::Refused(why)),

@@ -6,7 +6,10 @@
 //! reviewer of the attempt that failed the change counts, named or not. Reads
 //! from the item's earlier runs on the branch count while it still holds their heads.
 
+mod adaptive;
 mod confirm;
+mod reask;
+pub(crate) use adaptive::capture_review_head;
 mod coverage;
 mod handoff;
 mod record;
@@ -126,6 +129,15 @@ pub(super) async fn check_submission(
             "only a live reviewer can submit its verdict".into(),
         ));
     }
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    if run.pipeline == "adaptive" {
+        return adaptive::precheck(ctx, &run, stage, agent, &beneath, sent).await;
+    }
+    if sent.structured.is_some_and(|data| !data.is_object()) {
+        return Err(ArchonError::Invalid(
+            "submit_verdict: `structured` must be an object, as `complete_task` takes it".into(),
+        ));
+    }
     if let Some(data) = sent.structured
         && review::pass_with_open_blockers(data)
     {
@@ -142,7 +154,7 @@ pub(super) async fn check_submission(
         summary: sent.summary.to_owned(),
         structured: sent.structured.cloned(),
     };
-    read_settling(outcome, (agent, &recorded), open)
+    read_settling(ReviewResult::Task(outcome), (agent, &recorded), open)
         .await?
         .map(|_| Reply::Ok)
         .map_err(ArchonError::Invalid)
@@ -1466,6 +1478,11 @@ fn pick_named<'a>(
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
             return Err(wrong_list(missing(&children, name)));
         };
+        if !child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+            return Err(wrong_list(format!(
+                "{name} was not delegated as a reviewer"
+            )));
+        }
         if !finished(child) {
             let action = match (&child.state, &child.task) {
                 (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),
@@ -1481,12 +1498,42 @@ fn pick_named<'a>(
 }
 
 /// What `reviewer`'s task returned, or why Aether could not show it.
+enum ReviewResult {
+    Task(StageOutcome),
+    Adaptive(StageOutcome, Option<String>),
+}
+
+impl ReviewResult {
+    fn raw(&self) -> &StageOutcome {
+        match self {
+            Self::Task(raw) | Self::Adaptive(raw, _) => raw,
+        }
+    }
+}
+
 async fn result_of(
     ctx: &DaemonContext,
     reviewer: &Descendant,
-) -> Result<Result<StageOutcome, String>, ArchonError> {
+) -> Result<Result<ReviewResult, String>, ArchonError> {
     let task = reviewer.task.as_ref().expect("picked with a task");
-    match ctx.backend.task_outcome(task).await {
+    let run = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+        let store = ctx.store.lock().await;
+        store
+            .agent_run(&reviewer.parent)?
+            .map(|id| store.run(&id))
+            .transpose()?
+    } else {
+        None
+    };
+    let result = if let Some(run) = run.filter(|run| run.pipeline == "adaptive") {
+        adaptive::result(ctx, reviewer, &run).await
+    } else {
+        ctx.backend
+            .task_outcome(task)
+            .await
+            .map(|raw| raw.map(ReviewResult::Task))
+    };
+    match result {
         Ok(Some(outcome)) => Ok(Ok(outcome)),
         // Aether shows the agent completed before its task settles.
         Ok(None) => Err(ArchonError::Unavailable(format!(
@@ -1546,18 +1593,26 @@ async fn seen_when_settled(
 /// being one; it re-reviews only by answering IDs `recorded` for others, and
 /// settles its prose's blocker mentions only by resolving every ID in `open`.
 fn verdict_in(
-    outcome: &StageOutcome,
+    outcome: &ReviewResult,
     reviewer: &AetherAgentId,
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
-    match outcome {
+    match outcome.raw() {
         StageOutcome::Completed {
             summary,
             structured,
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
+            if let ReviewResult::Adaptive(_, head) = outcome {
+                return Verdict::explicit(
+                    summary,
+                    structured.as_ref(),
+                    head.as_deref(),
+                    (&earlier, &rounds),
+                );
+            }
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
         _ => Err("did not complete its task".into()),
@@ -1567,16 +1622,16 @@ fn verdict_in(
 /// The verdict `reviewer`'s `outcome` returned. Only a pass that could settle blockers and is
 /// refused without them awaits `open`, the IDs it must resolve, and is read beside them.
 async fn read_settling(
-    outcome: StageOutcome,
+    outcome: ReviewResult,
     (reviewer, recorded): (&AetherAgentId, &RecordedIds),
     open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
 ) -> Result<Result<Verdict, String>, ArchonError> {
     let unsettled = verdict_in(&outcome, reviewer, recorded, &BTreeSet::new());
     let could = matches!(
-        &outcome,
+        outcome.raw(),
         StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
     );
-    if unsettled.is_ok() || !could {
+    if matches!(outcome, ReviewResult::Adaptive(..)) || unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
     Ok(verdict_in(

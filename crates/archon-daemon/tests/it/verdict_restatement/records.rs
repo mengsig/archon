@@ -177,24 +177,34 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
     });
     let submit = |verdict| {
-        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        let request = call(
+            Some(&reviewer),
+            "Only non-blocking findings remain.\nVERDICT: PASS",
+            verdict,
+            false,
+        );
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             forwarded_reply(&h, &reviewer, request),
         )
     };
+    for metadata in [
+        json!(["legacy"]),
+        json!({"status": "failed", "findings": null}),
+    ] {
+        assert!(matches!(submit(metadata).await.unwrap(), Ok(Reply::Ok)));
+    }
     let why = refusal(submit(verdict.clone()).await.unwrap());
-    assert!(
-        why.contains("pass and lists open blocking findings"),
-        "{why}"
-    );
+    assert!(why.contains("lists a blocking finding"), "{why}");
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     verdict["findings"][0]
         .as_object_mut()
         .unwrap()
         .remove("blocking");
-    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
-    assert_eq!(unclassified, why);
+    assert!(matches!(
+        submit(verdict.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
@@ -211,6 +221,38 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
     ));
+}
+
+#[tokio::test]
+async fn an_adaptive_reviewer_can_restate_once_without_a_structured_record() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut proposed = change(&workspace);
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let submit = |text, restating| {
+        forwarded_reply(
+            &h,
+            &reviewer,
+            call(Some(&reviewer), text, json!({"status":"failed"}), restating),
+        )
+    };
+    assert!(refusal(submit("VERDICT: PASS\nVERDICT FAIL", false).await).contains("Restate"));
+    assert!(matches!(submit("VERDICT: PASS", true).await, Ok(Reply::Ok)));
+    h.backend.complete_delegated_with(
+        &reviewer,
+        crate::common::completed("Only non-blocking findings remain.\nVERDICT: PASS"),
+    );
+    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
 }
 
 #[tokio::test]

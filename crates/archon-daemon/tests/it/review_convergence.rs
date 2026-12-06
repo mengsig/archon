@@ -267,7 +267,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         &h,
         &lead,
         json!({
-            "verdict": "fail", "head": third["commit"], "base": second["commit"],
+            "verdict": "pass", "head": third["commit"], "base": second["commit"],
             "resolved_findings": [defect_id],
             "findings": [
                 {"title": "no test for a poisoned lock", "blocking": true, "category": "Test-Gap"}
@@ -878,7 +878,7 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     let later = reporter(
         &h,
         &lead,
-        json!({"verdict": "fail", "head": second, "base": first,
+        json!({"verdict": "pass", "head": second, "base": first,
             "resolved_findings": [earlier_id],
             "findings": [{"title": "no test", "blocking": true, "category": "test-gap"}]}),
     );

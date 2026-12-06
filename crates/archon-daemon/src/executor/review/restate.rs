@@ -64,7 +64,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Ok(outcome) = result_of(ctx, child).await? else {
         return Ok(());
     };
-    if let Some(why) = task_failed(&outcome) {
+    if let Some(why) = task_failed(outcome.raw()) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
     // A reviewer stopped otherwise (cancelled, out of budget) was stopped on purpose.

@@ -458,21 +458,40 @@ impl Verdict {
             .flatten()
             .map(ReviewFinding::from_value)
             .collect();
+        let read = Self::from_findings(
+            pass,
+            head,
+            base,
+            listed_findings,
+            listed.is_some(),
+            resolved,
+        );
+        if pass && !read.pass {
+            return Err("its verdict passes but lists a blocking finding".to_owned());
+        }
+        Ok(read)
+    }
+
+    fn from_findings(
+        pass: bool,
+        head: String,
+        base: Option<String>,
+        listed_findings: Vec<ReviewFinding>,
+        has_list: bool,
+        resolved: Option<&Value>,
+    ) -> Self {
         let blocking_findings: Vec<_> = listed_findings
             .iter()
             .filter(|f| f.blocking)
             .map(|f| f.description.clone())
             .collect();
-        if pass && !blocking_findings.is_empty() {
-            return Err("its verdict passes but lists a blocking finding".to_owned());
-        }
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
-            pass,
+            pass: pass && blocking_findings.is_empty(),
             head,
             base,
-            findings: listed.map(Vec::len),
-            blocking: listed.map(|_| blocking_findings.len()),
+            findings: has_list.then_some(listed_findings.len()),
+            blocking: has_list.then_some(blocking_findings.len()),
             blocking_findings,
             listed_findings,
             resolved_findings,
@@ -486,7 +505,7 @@ impl Verdict {
             read.findings.unwrap_or(0),
             "one description per listed finding"
         );
-        Ok(read)
+        read
     }
 }
 

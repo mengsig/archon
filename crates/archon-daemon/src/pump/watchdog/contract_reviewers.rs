@@ -90,6 +90,10 @@ pub(super) async fn round_violation(
     {
         return Ok(None);
     }
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    if run.pipeline == "adaptive" {
+        executor::capture_review_head(ctx, &run, agent).await?;
+    }
     let owed = ctx
         .runs
         .lock()

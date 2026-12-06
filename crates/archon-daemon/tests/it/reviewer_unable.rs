@@ -9,7 +9,7 @@ use archon_daemon::executor;
 use serde_json::json;
 
 use crate::common::{Harness, MODEL, REVIEW_MODEL};
-use crate::executor::adaptive_item;
+use crate::executor::{adaptive_item, structured_review_item};
 use crate::review_rounds::handle;
 
 const BWRAP: &str = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
@@ -157,7 +157,8 @@ async fn an_earlier_archonds_record_still_stops_a_failed_replacement() {
 #[tokio::test]
 async fn a_readable_verdict_between_failures_keeps_the_replacement() {
     let h = Harness::new().await;
-    let (_, lead) = lead(&h).await;
+    structured_review_item(&h).await;
+    let lead = h.running().await.remove(0).aether_agent.unwrap();
     let unable = h.backend.delegate(&lead, REVIEW_MODEL);
     let said = json!({"verdict": "unable", "reason": BWRAP});
     h.backend.complete_delegated(&unable, said);

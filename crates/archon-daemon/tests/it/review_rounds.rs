@@ -747,20 +747,31 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &helper)
         .await
         .unwrap();
+    assert_eq!(
+        findings_notes(&h).len(),
+        1,
+        "no findings note for the helper"
+    );
     let unreadable = h.backend.delegate(&lead_id, REVIEW_MODEL);
     let outcome = StageOutcome::Completed {
         summary: "complete_task:\n  verdict: pass\n  findings: []".into(),
         structured: None,
     };
     h.backend.complete_delegated_with(&unreadable, outcome);
-    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
-        .await
-        .unwrap();
-    assert_eq!(findings_notes(&h).len(), 1, "no copy for another child");
-    let restated = format!("cannot count reviewer {unreadable}");
+    for _ in 0..2 {
+        archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+            .await
+            .unwrap();
+    }
+    let notes = h.backend.notes();
+    assert_eq!(notes.iter().filter(|(to, _)| to == &unreadable).count(), 1);
+    let tally = read_tally(&h, &lead).await;
     assert!(
-        h.backend.notes().iter().any(|(_, n)| n.contains(&restated)),
-        "the unreadable reviewer is restated instead"
+        tally["fails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["agent"] == unreadable.as_str())
     );
 }
 

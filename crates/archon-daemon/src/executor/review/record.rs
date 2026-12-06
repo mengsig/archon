@@ -1,6 +1,7 @@
 mod previous;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
@@ -19,9 +20,10 @@ use serde_json::Value;
 
 use super::admission::replacement::Replacement;
 use super::rounds::{load_from, same_commit};
+use crate::worktree;
 pub(in crate::executor) use previous::prior_handoff;
 use previous::{Prior, previous, update_previous};
-pub(super) use previous::{prior_findings, same_run_blockers};
+pub(super) use previous::{prior_findings, restore_resolution_heads, same_run_blockers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ReportVersion {
@@ -427,7 +429,12 @@ impl RecordedIds {
         } else {
             prior
         };
-        let mut recorded = Self::from_reports(stage, reports, handed_on);
+        let mut handed_on = handed_on.to_vec();
+        if handed_on.iter().any(|f| f.blocking && !f.is_open()) {
+            restore_resolution_heads(store, &stage.id, &mut handed_on)?;
+            reopen_unproven(&store.run(&stage.run)?.workspace, "HEAD", &mut handed_on)?;
+        }
+        let mut recorded = Self::from_reports(stage, reports, &handed_on);
         recorded.created = created;
         recorded.replacement = Replacement::load(store, stage)?;
         recorded.persistent = issued.as_deref().is_some_and(contract::persistent_review);
@@ -690,6 +697,8 @@ pub(super) struct Finding {
     /// The delivery gate credited this reviewer from an earlier stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_head: Option<String>,
 }
 
 impl Finding {
@@ -700,7 +709,49 @@ impl Finding {
     fn reopen(&mut self) {
         self.resolved_in = None;
         self.resolved_by = None;
+        self.resolved_head = None;
     }
+}
+
+fn reopen_unproven<'a>(
+    workspace: &Path,
+    head: &str,
+    findings: impl IntoIterator<Item = &'a mut Finding>,
+) -> Result<(), ArchonError> {
+    let mut closed = findings
+        .into_iter()
+        .filter(|finding| !finding.is_open())
+        .peekable();
+    if closed.peek().is_none() {
+        return Ok(());
+    }
+    assert!(!head.is_empty());
+    let tip = worktree::commit_id(workspace, head)?;
+    let mut ancestry = BTreeMap::new();
+    for finding in closed {
+        assert!(!finding.id.is_empty());
+        let present = match (finding.resolved_head.as_deref(), tip.as_deref()) {
+            (Some(fix), Some(tip)) => {
+                if let Some(present) = ancestry.get(fix) {
+                    *present
+                } else {
+                    let present = match worktree::commit_id(workspace, fix)? {
+                        Some(commit) if commit.starts_with(fix) => {
+                            worktree::is_ancestor(workspace, &commit, tip)?
+                        }
+                        _ => false,
+                    };
+                    ancestry.insert(fix.to_owned(), present);
+                    present
+                }
+            }
+            _ => false,
+        };
+        if !present {
+            finding.reopen();
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -748,55 +799,24 @@ impl<'a> Rounds<'a> {
     pub async fn open_at(
         self,
         stage: &StageRunId,
-        workspace: &std::path::Path,
+        workspace: &Path,
         head: &str,
     ) -> Result<Vec<Finding>, ArchonError> {
-        let commits: BTreeMap<_, _> = self
-            .rounds
-            .iter()
-            .filter_map(|round| Some((round.number, round.head?.to_owned())))
-            .collect();
         let workspace = workspace.to_owned();
         let head = head.to_owned();
-        let findings = self.findings;
-        let stage = stage.to_string();
+        let mut findings: Vec<_> = self.findings.into_values().filter(|f| f.blocking).collect();
         tokio::task::spawn_blocking(move || {
-            let mut ancestry = BTreeMap::new();
-            let mut open = Vec::new();
-            for mut finding in findings.into_values().filter(|f| f.blocking) {
-                if let Some(commit) = finding
-                    .resolved_in
-                    .as_ref()
-                    .filter(|round| round.stage == stage)
-                    .and_then(|r| commits.get(&r.number))
-                {
-                    let present = match ancestry.get(commit) {
-                        Some(present) => *present,
-                        None => {
-                            let fix = crate::worktree::commit_id(&workspace, commit)?;
-                            let tip = crate::worktree::commit_id(&workspace, &head)?;
-                            let present = match (fix, tip) {
-                                (Some(fix), Some(tip)) => {
-                                    crate::worktree::is_ancestor(&workspace, &fix, &tip)?
-                                }
-                                _ => false,
-                            };
-                            ancestry.insert(commit.clone(), present);
-                            present
-                        }
-                    };
-                    if !present {
-                        finding.reopen();
-                    }
-                }
-                if finding.is_open() {
-                    open.push(finding);
-                }
-            }
-            Ok(open)
+            reopen_unproven(&workspace, &head, &mut findings)?;
+            findings.retain(Finding::is_open);
+            Ok(findings)
         })
         .await
-        .map_err(|err| ArchonError::io("review resolution ancestry", std::io::Error::other(err)))?
+        .map_err(|err| {
+            ArchonError::io(
+                format!("review resolution ancestry for {stage}"),
+                std::io::Error::other(err),
+            )
+        })?
     }
 
     pub(super) fn assign_ids(
@@ -868,13 +888,15 @@ impl<'a> Rounds<'a> {
             };
             let reports = reads.into_iter().map(|index| &reports[index]);
             let (open, resolved) = round.record(&mut result.findings, reports, &at, decisions);
-            for id in resolved.difference(&open) {
+            for (id, head) in resolved.into_iter().filter(|(id, _)| !open.contains(id)) {
                 let finding = result
                     .findings
-                    .get_mut(id)
+                    .get_mut(&id)
                     .expect("only known findings resolve");
                 finding.resolved_in = Some(at.clone());
-                round.resolved.insert(id.clone());
+                finding.resolved_by = None;
+                finding.resolved_head = Some(head.to_owned());
+                round.resolved.insert(id);
             }
             round.open = result
                 .findings
@@ -913,6 +935,7 @@ impl<'a> Rounds<'a> {
                     },
                     resolved_in: None,
                     resolved_by: None,
+                    resolved_head: None,
                 });
             finding.blocking = true;
             clear_local_resolution(&mut self.rounds, stage, finding);
@@ -920,7 +943,7 @@ impl<'a> Rounds<'a> {
         }
         for (id, resolved) in &decisions.resolved {
             if let Some(finding) = self.findings.get_mut(id) {
-                record_resolution(&mut self.rounds, stage, finding, &resolved.agent);
+                record_resolution(&mut self.rounds, stage, finding, resolved);
             }
         }
     }
@@ -982,14 +1005,29 @@ fn clear_local_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut F
     }
 }
 
-fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Finding, agent: &str) {
+fn record_resolution(
+    rounds: &mut [Round<'_>],
+    stage: &str,
+    finding: &mut Finding,
+    resolution: &archon_pipeline::review::BlockerResolution,
+) {
+    let agent = resolution.agent.as_str();
     assert!(!agent.is_empty() && !stage.is_empty());
     assert!(!finding.id.is_empty());
+    let local = rounds.iter().rposition(|round| {
+        round.reviews.iter().any(|r| r.agent == agent)
+            && match &resolution.head {
+                Some(head) => round.head.is_some_and(|read| same_commit(head, read)),
+                None => round.resolved.contains(&finding.id),
+            }
+    });
     clear_local_resolution(rounds, stage, finding);
-    if let Some(round) = rounds
-        .iter_mut()
-        .find(|r| r.reviews.iter().any(|r| r.agent == agent))
-    {
+    if let Some(index) = local {
+        let round = &mut rounds[index];
+        finding.resolved_head = resolution
+            .head
+            .clone()
+            .or_else(|| round.head.map(str::to_owned));
         finding.resolved_in = Some(RoundId {
             stage: stage.to_owned(),
             number: round.number,
@@ -997,6 +1035,12 @@ fn record_resolution(rounds: &mut [Round<'_>], stage: &str, finding: &mut Findin
         finding.resolved_by = None;
         round.resolved.insert(finding.id.clone());
     } else {
+        if finding.resolved_by.as_deref() != Some(agent) {
+            finding.reopen();
+        }
+        if let Some(head) = &resolution.head {
+            finding.resolved_head = Some(head.clone());
+        }
         finding.resolved_by = Some(agent.to_owned());
     }
 }
@@ -1026,9 +1070,9 @@ impl<'a> Round<'a> {
         reports: impl Iterator<Item = &'a Report>,
         at: &RoundId,
         decisions: Option<&BlockerDecisions>,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
+    ) -> (BTreeSet<String>, BTreeMap<String, &'a str>) {
         let mut open = BTreeSet::new();
-        let mut resolved = BTreeSet::new();
+        let mut resolved = BTreeMap::new();
         for report in reports {
             assert!(
                 report
@@ -1038,15 +1082,14 @@ impl<'a> Round<'a> {
                     .is_none_or(|(a, b)| same_commit(a, b))
             );
             let implicit = inferred_for(report, findings, at, decisions);
-            resolved.extend(implicit.iter().cloned());
-            if report.pass.is_some() && report.scope_known() {
-                resolved.extend(
-                    report
-                        .resolved_findings
-                        .iter()
-                        .filter(|id| known_open(findings, at, id))
-                        .cloned(),
-                );
+            if let Some(head) = report.head.as_deref() {
+                resolved.extend(implicit.iter().map(|id| (id.clone(), head)));
+                if report.pass.is_some() && report.scope_known() {
+                    resolved.extend(report.resolved_findings.iter().filter_map(|id| {
+                        let finding = findings.get(id)?;
+                        (finding.found_in != *at).then(|| (id.clone(), head))
+                    }));
+                }
             }
             for id in report.open_findings.iter().flatten() {
                 if let Some(finding) = findings.get_mut(id) {
@@ -1095,7 +1138,18 @@ fn inferred_for(
     let inferred: Vec<_> = decisions
         .into_iter()
         .flat_map(|verified| &verified.resolved)
-        .filter(|(id, by)| by.inferred && by.agent == report.agent && known_open(findings, at, id))
+        .filter(|(id, by)| {
+            by.inferred
+                && by.agent == report.agent
+                && report.pass == Some(true)
+                && by.head.as_deref().is_none_or(|head| {
+                    report
+                        .head
+                        .as_deref()
+                        .is_some_and(|read| same_commit(head, read))
+                })
+                && known_open(findings, at, id)
+        })
         .map(|(id, _)| id.clone())
         .collect();
     assert!(inferred.is_empty() || report.pass == Some(true));
@@ -1191,6 +1245,7 @@ fn upsert_finding(
         found_in: at.clone(),
         resolved_in: None,
         resolved_by: None,
+        resolved_head: None,
     });
     entry.blocking |= finding.blocking;
     entry.reopen();
@@ -1231,7 +1286,8 @@ pub(in crate::executor) fn attach(
     let prior = previous(store, stage)?;
     let history = history_with(prior.as_ref(), reports);
     let findings = prior.as_ref().map_or_else(Vec::new, |p| p.findings.clone());
-    let rounds = Rounds::build(&stage.id, reports, findings, first, decisions);
+    let mut rounds = Rounds::build(&stage.id, reports, findings, first, decisions);
+    restore_resolution_heads(store, &stage.id, rounds.findings.values_mut())?;
     let previous = prior.and_then(|p| update_previous(p, stage, &rounds));
     let mut structured = match stage.structured.take() {
         Some(Value::Object(object)) => object,

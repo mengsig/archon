@@ -9,7 +9,7 @@ use archon_pipeline::review::DeltaHistory;
 use archon_queue::Store;
 use serde_json::Value;
 
-use super::{Finding, Rounds};
+use super::{Finding, Rounds, reopen_unproven};
 use crate::executor::review::handoff;
 
 pub(in crate::executor::review) fn prior_findings(
@@ -30,10 +30,17 @@ pub(in crate::executor::review) fn same_run_blockers(
         attempts.iter().any(|s| s.id == stage.id),
         "the run lists its stage"
     );
-    let findings = findings_before(&attempts, stage, true)?
+    let Some(mut prior) = findings_before(store, &attempts, stage, true)? else {
+        return Ok(BTreeSet::new());
+    };
+    reopen_unproven(
+        &store.run(&stage.run)?.workspace,
+        "HEAD",
+        &mut prior.findings,
+    )?;
+    Ok(prior
+        .findings
         .into_iter()
-        .flat_map(|prior| prior.findings);
-    Ok(findings
         .filter(|f| f.blocking && f.is_open())
         .map(|f| f.id)
         .collect())
@@ -84,7 +91,7 @@ impl Prior {
 pub(super) fn previous(store: &Store, stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
     let run = store.run(&stage.run)?;
     let current = store.stage_runs(&run.id)?;
-    if let Some(prior) = findings_before(&current, stage, true)? {
+    if let Some(prior) = findings_before(store, &current, stage, true)? {
         return Ok(Some(prior));
     }
     let runs = store.runs_for_item(&run.item)?;
@@ -95,7 +102,7 @@ pub(super) fn previous(store: &Store, stage: &StageRun) -> Result<Option<Prior>,
     let same_branch = |r: &&PipelineRun| r.branch == run.branch && r.workspace == run.workspace;
     for earlier in earlier.into_iter().rev().filter(same_branch) {
         let stages = store.stage_runs(&earlier.id)?;
-        if let Some(prior) = findings_before(&stages, stage, false)? {
+        if let Some(prior) = findings_before(store, &stages, stage, false)? {
             return Ok(Some(prior));
         }
     }
@@ -103,6 +110,7 @@ pub(super) fn previous(store: &Store, stage: &StageRun) -> Result<Option<Prior>,
 }
 
 fn findings_before(
+    store: &Store,
     stages: &[StageRun],
     stage: &StageRun,
     same_run: bool,
@@ -125,24 +133,28 @@ fn findings_before(
     for candidate in earlier {
         assert_ne!(stage.id, candidate.id);
         assert_eq!(stage.run == candidate.run, same_run);
-        if let Some(prior) = read_prior(candidate)? {
+        if let Some(prior) = read_prior(store, candidate)? {
             return Ok(Some(prior));
         }
     }
     Ok(None)
 }
 
-fn read_prior(stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
-    let Some(record) = stage
+fn review_record(stage: &StageRun) -> Option<&Value> {
+    stage
         .structured
         .as_ref()
         .and_then(|s| s.get("review_rounds"))
-        .filter(|r| r.get("findings").is_some())
-    else {
+}
+
+fn read_prior(store: &Store, stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
+    let Some(record) = review_record(stage).filter(|r| r.get("findings").is_some()) else {
         return Ok(None);
     };
     assert!(stage.state.is_terminal());
     let found: BTreeMap<String, Finding> = serde_json::from_value(record["findings"].clone())?;
+    let mut findings: Vec<_> = found.into_values().collect();
+    restore_resolution_heads(store, &stage.id, &mut findings)?;
     let head = record
         .get("rounds")
         .and_then(Value::as_array)
@@ -161,10 +173,87 @@ fn read_prior(stage: &StageRun) -> Result<Option<Prior>, ArchonError> {
     Ok(Some(Prior {
         stage: stage.id.clone(),
         head,
-        findings: found.into_values().collect(),
+        findings,
         record: record.clone(),
         delta_history,
     }))
+}
+
+pub(in crate::executor::review) fn restore_resolution_heads<'a>(
+    store: &Store,
+    stage: &StageRunId,
+    findings: impl IntoIterator<Item = &'a mut Finding>,
+) -> Result<(), ArchonError> {
+    let mut records = BTreeMap::new();
+    let mut item_stages = None;
+    for finding in findings
+        .into_iter()
+        .filter(|f| !f.is_open() && f.resolved_head.is_none())
+    {
+        assert!(!finding.id.is_empty());
+        if let Some(agent) = &finding.resolved_by {
+            if item_stages.is_none() {
+                let source = store.stage_run(stage)?;
+                let item = store.run(&source.run)?.item;
+                item_stages = Some(store.stage_runs_for_item(&item)?);
+            }
+            let stages = item_stages
+                .as_deref()
+                .expect("legacy carried resolutions need prior stages");
+            finding.resolved_head = carried_resolution_head(stages, agent);
+        } else if let Some(at) = &finding.resolved_in {
+            let record = match records.entry(&at.stage) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let id = StageRunId::parse(&at.stage)?;
+                    let record = match store.stage_run(&id) {
+                        Ok(source) => review_record(&source).cloned(),
+                        Err(ArchonError::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    entry.insert(record)
+                }
+            };
+            if at.number == 0 {
+                return Err(ArchonError::Corrupt(format!(
+                    "review finding {} names resolution round zero in stage {}",
+                    finding.id, at.stage
+                )));
+            }
+            finding.resolved_head = saved_rounds(record.as_ref())
+                .find(|round| round["number"].as_u64() == Some(at.number as u64))
+                .and_then(|round| round["head"].as_str())
+                .map(str::to_owned);
+        }
+    }
+    Ok(())
+}
+
+fn saved_rounds(record: Option<&Value>) -> impl Iterator<Item = &Value> {
+    record
+        .and_then(|r| r["rounds"].as_array())
+        .into_iter()
+        .flatten()
+}
+
+fn carried_resolution_head(stages: &[StageRun], agent: &str) -> Option<String> {
+    assert!(!agent.is_empty());
+    let mut heads = stages
+        .iter()
+        .flat_map(|stage| saved_rounds(review_record(stage)))
+        .filter(|round| {
+            round["reviews"].as_array().is_some_and(|reviews| {
+                reviews.iter().any(|review| {
+                    review["agent"].as_str() == Some(agent)
+                        && matches!(review["verdict"].as_str(), Some("pass" | "fail"))
+                })
+            })
+        })
+        .map(|round| round["head"].as_str());
+    let head = heads.next()?.filter(|head| !head.is_empty())?;
+    heads
+        .all(|other| other == Some(head))
+        .then(|| head.to_owned())
 }
 
 pub(in crate::executor) struct PriorHandoff {
@@ -185,14 +274,19 @@ pub(in crate::executor) fn prior_handoff(
     {
         return Ok(None);
     }
-    let prior = match replacing.map(read_prior).transpose()?.flatten() {
-        Some(prior) => Some(prior),
-        None => previous(store, stage)?,
+    let prior = if let Some(replaced) = replacing
+        && let Some(prior) = read_prior(store, replaced)?
+    {
+        Some(prior)
+    } else {
+        previous(store, stage)?
     };
-    let Some(prior) = prior else {
+    let Some(mut prior) = prior else {
         return Ok(None);
     };
     assert_ne!(stage.id, prior.stage);
+    let workspace = store.run(&stage.run)?.workspace;
+    reopen_unproven(&workspace, "HEAD", &mut prior.findings)?;
     let scoped = delegates_review && issued.is_some_and(contract::has_fix_review_order);
     let findings: Vec<_> = prior
         .findings
@@ -214,13 +308,12 @@ pub(in crate::executor) fn prior_handoff(
             "Use `{first}` as the first head for paired evidence.\n"
         ));
     }
-    let rule = handoff_rule(delegates_review, issued);
     if delegates_review {
         objective.push_str(
             "Give the next reviewer this list or its file path and the instructions below.\n",
         );
     }
-    objective.push_str(&rule);
+    objective.push_str(&handoff_rule(delegates_review, issued));
     let (list, file) = handoff::prepare(&findings);
     objective.push_str("\n\n");
     objective.push_str(&list);

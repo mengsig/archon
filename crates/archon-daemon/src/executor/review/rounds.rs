@@ -251,6 +251,8 @@ async fn journal_live_round(
     verdict: &Verdict,
     from_inbox: bool,
 ) -> Result<(), ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    assert_ne!(child.agent, child.parent);
     tally.restate_requested.remove(child.agent.as_str());
     tally.admit(&child.agent);
     if tally.reports.is_empty() {
@@ -258,7 +260,26 @@ async fn journal_live_round(
     }
     let seen = super::own_children(&child.parent, beneath).len().max(1);
     let report = Report::new(child, verdict, seen);
-    tally.push_report(stage, report);
+    let terminal = if from_inbox
+        && child.state != DescendantState::Live
+        && tally.has_read(&child.agent)
+        && !tally.was_unreadable(&child.agent)
+    {
+        tally
+            .reports
+            .iter()
+            .rposition(|saved| saved.agent == report.agent)
+    } else {
+        None
+    };
+    tally.insert_report(stage, report, terminal);
+    if terminal.is_some() {
+        // A received inbox verdict predates the saved terminal read, even if the task disappeared.
+        if !verdict.pass {
+            tally.record_fail(child.agent.to_string(), verdict.clone());
+        }
+        return Ok(());
+    }
     tally.record_round(&child.agent, verdict);
     if from_inbox
         && !verdict.pass
@@ -521,10 +542,7 @@ pub(super) async fn incomplete_delivery(
         format!("round cap ({REVIEW_ROUND_CAP} rounds)")
     } else if tally.unreadable_final.is_some() {
         "unreadable verdict after restate".to_owned()
-    } else if tally.reviewer_cap_hit
-        || legacy_full
-        || (strict && tally.spent_after_unreadable_owner())
-    {
+    } else if tally.reviewer_cap_hit || legacy_full || (strict && tally.reviewer_slots_spent()) {
         format!("reviewer cap (max {MAX_REVIEWERS_PER_ATTEMPT} reviewers)")
     } else {
         return Ok(None);
@@ -889,7 +907,7 @@ async fn read_child(
         tally.prior_findings = record::prior_findings(&*ctx.store.lock().await, stage)?;
     }
     tally.admit(&child.agent);
-    tally.push_report(stage, Report::new(child, &verdict, seen));
+    tally.insert_report(stage, Report::new(child, &verdict, seen), None);
     if let Some(req) = &verdict.escalate
         && check_escalation(ctx, stage, tally, child, &verdict)
             .await?
@@ -1256,12 +1274,12 @@ impl Tally {
         })
     }
 
-    fn spent_after_unreadable_owner(&self) -> bool {
-        self.terminal_unreadable_owner()
-            && self.admitted_reviewers.len() == MAX_REVIEWERS_PER_ATTEMPT
-            && self.admitted_reviewers.last().is_some_and(|second| {
-                self.read.contains(second) || self.ended_reviewers.contains(second)
-            })
+    fn reviewer_slots_spent(&self) -> bool {
+        self.admitted_reviewers.len() == MAX_REVIEWERS_PER_ATTEMPT
+            && self
+                .admitted_reviewers
+                .iter()
+                .all(|agent| self.read.contains(agent) || self.ended_reviewers.contains(agent))
     }
 
     fn terminal_objection(&self, agent: &AetherAgentId) -> bool {
@@ -1364,25 +1382,33 @@ impl Tally {
         set.len()
     }
 
-    fn push_report(&mut self, stage: &StageRun, mut report: Report) {
-        let duplicate = self
-            .reports
+    fn insert_report(&mut self, stage: &StageRun, mut report: Report, before: Option<usize>) {
+        let at = before.unwrap_or(self.reports.len());
+        assert!(at <= self.reports.len());
+        assert!(
+            self.reports
+                .get(at)
+                .is_none_or(|later| later.agent == report.agent)
+        );
+        let matches = |old: &Report| {
+            old.head == report.head
+                && old.base == report.base
+                && old.pass == report.pass
+                && old.findings == report.findings
+                && old.finding_count == report.finding_count
+                && old.resolved_findings == report.resolved_findings
+                && old.open_findings == report.open_findings
+        };
+        let duplicate = self.reports[..at]
             .iter()
             .rfind(|old| old.agent == report.agent)
-            .is_some_and(|old| {
-                old.head == report.head
-                    && old.base == report.base
-                    && old.pass == report.pass
-                    && old.findings == report.findings
-                    && old.finding_count == report.finding_count
-                    && old.resolved_findings == report.resolved_findings
-                    && old.open_findings == report.open_findings
-            });
+            .is_some_and(matches)
+            || self.reports.get(at).is_some_and(matches);
         if !duplicate {
             let mut rounds =
                 record::Rounds::new(stage, &self.reports, self.prior_findings.clone(), 1);
             report.finding_ids = rounds.assign_ids(stage, &report, self.replacement.as_ref());
-            self.reports.push(report);
+            self.reports.insert(at, report);
         }
     }
 
@@ -1522,6 +1548,7 @@ impl Tally {
             reports: self.reports,
             prior_findings: self.prior_findings,
             admitted_reviewers: self.admitted_reviewers,
+            ended_reviewers: self.ended_reviewers,
             replacement: self.replacement,
             escalations: self.escalations,
             restate_requested: self.restate_requested,
@@ -1619,6 +1646,7 @@ pub(super) fn load_from(
             )));
         }
     }
+    record::restore_resolution_heads(store, stage, &mut tally.prior_findings)?;
     record::fill_legacy_ids(stage, &mut tally.reports, &tally.prior_findings);
     Ok(tally)
 }

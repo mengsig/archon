@@ -208,6 +208,124 @@ async fn report_blocker(
 }
 
 #[tokio::test]
+async fn cold_incomplete_delivery_uses_the_original_confirmation() {
+    for (legacy, discarded) in [(false, true), (true, true), (true, false)] {
+        cold_incomplete_delivery(legacy, discarded).await;
+    }
+}
+
+async fn cold_incomplete_delivery(legacy: bool, discarded: bool) {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::capped_retry::strict_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let (initial, fixed, id) = verify_blocker_fix(&h, &stage, &workspace).await;
+    let next = retry_after_escalation(&h, &item).await;
+    assert_ne!(stage.run, next.run);
+    let run = h.ctx.store.lock().await.run(&next.run).unwrap();
+    assert_eq!(run.workspace, workspace);
+    check_saved_confirmation(&h, &stage, &id, &fixed["commit"], legacy).await;
+    let proposed = if discarded {
+        crate::common::git(
+            &workspace,
+            &["reset", "--hard", initial["commit"].as_str().unwrap()],
+        );
+        initial
+    } else {
+        change(&workspace)
+    };
+    let summary = settle_incomplete_after_two_stops(&h, &next, proposed).await;
+    for result in [summary, gh.created().1] {
+        assert!(result.contains("REVIEW: incomplete"), "{result}");
+        assert_eq!(result.contains(&id), discarded, "{result}");
+        assert_eq!(
+            result.contains("missing boundary check"),
+            discarded,
+            "{result}"
+        );
+    }
+}
+
+async fn verify_blocker_fix(
+    h: &Harness,
+    stage: &StageRun,
+    workspace: &std::path::Path,
+) -> (Value, Value, String) {
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let initial = change(workspace);
+    let (owner, refused) = admit_reviewer(h, stage, lead, REVIEW_MODEL).await;
+    assert_eq!(refused, None);
+    report_blocker(h, lead, &owner, &initial).await;
+    let id = format!("{owner}:1");
+    let fixed = change(workspace);
+    assert_ne!(initial["commit"], fixed["commit"]);
+    let verified = passing_verdict(
+        &fixed["commit"],
+        initial["commit"].as_str(),
+        vec![id.clone()],
+    );
+    submit_round(h, &owner, "verified", verified.clone()).await;
+    h.backend.complete_delegated(&owner, verified);
+    executor::reviewer_settled(&h.ctx, lead, &owner)
+        .await
+        .unwrap();
+    (initial, fixed, id)
+}
+
+async fn check_saved_confirmation(
+    h: &Harness,
+    stage: &StageRun,
+    id: &str,
+    fix: &Value,
+    legacy: bool,
+) {
+    let mut store = h.ctx.store.lock().await;
+    let mut settled = store.stage_run(&stage.id).unwrap();
+    let finding = &mut settled.structured.as_mut().unwrap()["review_rounds"]["findings"][id];
+    assert_eq!(finding["resolved_in"]["stage"], stage.id.as_str());
+    assert_eq!(finding["resolved_head"], *fix);
+    if legacy {
+        finding.as_object_mut().unwrap().remove("resolved_head");
+        store.upsert_stage_run(&settled).unwrap();
+    }
+}
+
+async fn settle_incomplete_after_two_stops(
+    h: &Harness,
+    next: &StageRun,
+    proposed: Value,
+) -> String {
+    let lead = next.aether_agent.as_ref().unwrap();
+    let mut reviewers = Vec::new();
+    for _ in 0..2 {
+        let (reviewer, refused) = admit_reviewer(h, next, lead, REVIEW_MODEL).await;
+        assert_eq!(refused, None);
+        h.backend.end_delegated(&reviewer, DescendantState::Stopped);
+        executor::on_reviewer_ended(&h.ctx, &reviewer)
+            .await
+            .unwrap();
+        reviewers.push(reviewer);
+    }
+    assert_ne!(reviewers[0], reviewers[1]);
+    let record = ship_with(
+        proposed,
+        json!({"review":{"verdict":"incomplete","reviewers":reviewers}}),
+    );
+    submit_round(h, lead, "ship", record.clone()).await;
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "committed".into(),
+        structured: Some(record.clone()),
+    })
+    .await;
+    let RunState::Succeeded { summary } = h.ctx.store.lock().await.run(&next.run).unwrap().state
+    else {
+        panic!("expected incomplete delivery to succeed");
+    };
+    summary
+}
+
+#[tokio::test]
 async fn retry_keeps_a_forgotten_owners_journaled_failure_in_the_review() {
     let (h, _, item, stage, workspace) = setup_shipping_adaptive().await;
     let lead = stage.aether_agent.as_ref().unwrap();

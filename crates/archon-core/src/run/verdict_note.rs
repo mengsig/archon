@@ -180,6 +180,35 @@ mod tests {
     }
 
     #[test]
+    fn a_list_verdict_reads_its_wrapped_qualification() {
+        let pass = json!({"verdict": "pass", "head": "aaaaaaa", "findings": []});
+        for summary in [
+            "- **Verdict:** PASS\n  only if the missing rows are restored.\nHead: aaaaaaa",
+            "Reviewed the import.\n\n1. **Verdict:**\n   PASS\n   only if the missing rows are restored.\nHead: aaaaaaa",
+        ] {
+            for structured in [None, Some(&pass)] {
+                assert_eq!(
+                    Verdict::read(summary, structured),
+                    (Verdict::Unknown, Some(VerdictNote::HedgedVerdict)),
+                    "{summary}"
+                );
+            }
+        }
+        for detail in [
+            "  All imported rows are accounted for.",
+            "  > Verdict: FAIL",
+            "  ```text\n  Verdict: FAIL\n  ```",
+            "  - Example output is FAIL for a missing row.",
+            "\n    Verdict: FAIL",
+        ] {
+            let summary = format!("- **Verdict:** PASS\n{detail}\n\nHead: aaaaaaa");
+            for structured in [None, Some(&pass)] {
+                assert_eq!(Verdict::read(&summary, structured), (Verdict::Pass, None));
+            }
+        }
+    }
+
+    #[test]
     fn a_pass_beside_a_blocking_finding_is_a_disputed_pass() {
         let high = json!({"verdict": "pass", "findings": [{"severity": "high"}]});
         assert_eq!(

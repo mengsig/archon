@@ -1260,15 +1260,16 @@ fn blocker_states(
                 }
                 continue;
             }
-            if let Some((agent, inferred)) =
+            if let Some((reader, inferred)) =
                 blocker_resolution(history, reads, (current, head), (fail, finding, id))?
             {
                 if !inferred || !state.resolved.contains_key(id) {
                     state.resolved.insert(
                         id.to_owned(),
                         BlockerResolution {
-                            agent: agent.to_owned(),
+                            agent: reader.agent.clone(),
                             inferred,
+                            head: Some(reader.head.clone()),
                         },
                     );
                 }
@@ -1378,7 +1379,7 @@ fn blocker_resolution<'a>(
     reads: &'a [Placed],
     (current, delivered): (&[bool], &str),
     (fail, finding, id): (&Placed, &FindingClaim, &str),
-) -> Result<Option<(&'a str, bool)>, ArchonError> {
+) -> Result<Option<(&'a Placed, bool)>, ArchonError> {
     assert!(!fail.pass && !id.is_empty());
     assert_eq!(reads.len(), current.len());
     let mut inferred = None;
@@ -1389,7 +1390,7 @@ fn blocker_resolution<'a>(
         if read.claims.resolved.contains(id)
             && unconfirmed::gap(history, (reads, current), (read, *held), (fail, id))?.is_none()
         {
-            return Ok(Some((&read.agent, false)));
+            return Ok(Some((read, false)));
         }
         if inferred.is_none()
             && *held
@@ -1400,7 +1401,7 @@ fn blocker_resolution<'a>(
             && let Some(path) = finding.path.as_deref()
             && fixes_every_listing(history, reads, (current, delivered), read, (fail, id, path))?
         {
-            inferred = Some((read.agent.as_str(), true));
+            inferred = Some((read, true));
         }
     }
     Ok(inferred)

@@ -921,7 +921,7 @@ fn round_verdict_title(line: &str) -> Option<&str> {
     numbered_round.then(|| title.trim_start())
 }
 
-/// A top-level label and its value, which may wrap onto the next nonblank line.
+/// A top-level label and its value, including indented prose in its paragraph.
 fn verdict_lines(text: &str) -> impl Iterator<Item = VerdictLine<'_>> {
     let mut lines = markdown_lines(text).peekable();
     std::iter::from_fn(move || {
@@ -943,11 +943,24 @@ fn verdict_lines(text: &str) -> impl Iterator<Item = VerdictLine<'_>> {
                     && strip_verdict_label(next).is_none()
                     && !next.trim().is_empty()
             });
-            let (value, last_line) = match wrapped {
+            let (mut value, mut last_line) = match wrapped {
                 Some((_, next)) => (next.trim(), next),
                 None => (value, label),
             };
             debug_assert!(last_line.trim_end().ends_with(value.trim_end()));
+            let marker = list_marker_len(label).unwrap_or(0);
+            let content = &label[marker..];
+            if !value.is_empty() && (wrapped.is_some() || !atx_heading(content.trim_start())) {
+                let start = line_end(text, value) - value.len();
+                debug_assert!(start >= line_end(text, last_line) - last_line.len());
+                let column = columns_after_whitespace(content, marker);
+                while let Some((_, next)) = lines.next_if(|(kind, next)| {
+                    *kind == LineKind::Indented && continues_verdict_paragraph(next, column)
+                }) {
+                    last_line = next;
+                    value = &text[start..line_end(text, next)];
+                }
+            }
             return Some(VerdictLine {
                 label,
                 value,
@@ -956,6 +969,19 @@ fn verdict_lines(text: &str) -> impl Iterator<Item = VerdictLine<'_>> {
         }
         None
     })
+}
+
+fn continues_verdict_paragraph(line: &str, column: usize) -> bool {
+    let start = line.trim_start();
+    !start.is_empty()
+        && indent_columns(line) < column + 4
+        && !start.starts_with('>')
+        && fence_marker(start).is_none()
+        && !atx_heading(start)
+        && !thematic_break(start)
+        && list_marker_len(start).is_none()
+        && !empty_list_item(start)
+        && strip_verdict_label(start).is_none()
 }
 
 /// What a markdown line is to a reader looking for a verdict in it. Only
@@ -1108,7 +1134,11 @@ fn thematic_break(line: &str) -> bool {
 /// The columns `line`'s leading spaces and tabs span, a tab reaching the next
 /// multiple of four as in markdown.
 fn indent_columns(line: &str) -> usize {
-    let mut columns = 0;
+    columns_after_whitespace(line, 0)
+}
+
+fn columns_after_whitespace(line: &str, start: usize) -> usize {
+    let mut columns = start;
     for c in line.chars() {
         columns = match c {
             ' ' => columns + 1,
@@ -1117,7 +1147,7 @@ fn indent_columns(line: &str) -> usize {
         };
     }
     debug_assert!(
-        columns <= 4 * line.len(),
+        columns - start <= 4 * line.len(),
         "a tab spans at most four columns"
     );
     columns
@@ -1722,6 +1752,12 @@ impl TryFrom<serde_json::Value> for TalliedFails {
         if !stored.is_object() {
             return Err(format!("{stored} is no tally: archond stores an object"));
         }
+        if let Some(replacement) = stored.get("replacement")
+            && !replacement.is_null()
+            && !replacement.is_object()
+        {
+            return Err("a saved reviewer replacement is an object".into());
+        }
         let tally: StoredTally = serde_json::from_value(stored).map_err(|e| e.to_string())?;
         Ok(Self {
             reviewers: tally.fails.len() + tally.other_fails.len(),
@@ -1856,6 +1892,10 @@ struct StoredTally {
     #[serde(default)]
     admitted_reviewers: Vec<TalliedAgent>,
     #[serde(default)]
+    ended_reviewers: std::collections::BTreeSet<TalliedAgent>,
+    #[serde(default)]
+    replacement: Option<StoredReplacement>,
+    #[serde(default)]
     escalations: Vec<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     restate_requested: std::collections::BTreeMap<String, u32>,
@@ -1871,6 +1911,15 @@ struct StoredTally {
     round_cap_notified: bool,
     #[serde(default)]
     migration_notified: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "decoding each field is the check")]
+struct StoredReplacement {
+    owner: TalliedAgent,
+    successor: TalliedAgent,
+    pending_note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3448,9 +3497,11 @@ mod tests {
 
     #[test]
     fn convergence_metadata_preserves_the_tallys_fail_count() {
-        let tally = serde_json::json!({
+        let owner = "agt_01JB000000000000000000000R";
+        let successor = "agt_01JB000000000000000000000S";
+        let tally = json!({
             "fails": [{
-                "agent": "agt_01JB000000000000000000000R",
+                "agent": owner,
                 "head": "abc1234",
                 "findings": ["a bug"]
             }],
@@ -3460,7 +3511,13 @@ mod tests {
                 },
                 "agt_01JB000000000000000000000Q": {"Unreadable": "no result"}
             },
-            "named": ["agt_01JB000000000000000000000S"],
+            "named": [successor],
+            "ended_reviewers": [owner],
+            "replacement": {
+                "owner": owner,
+                "successor": successor,
+                "pending_note": "Verify the earlier finding on the new head."
+            },
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
@@ -3469,12 +3526,24 @@ mod tests {
         let decoded = TalliedFails::try_from(tally.clone()).unwrap();
         assert_eq!(decoded.reviewers(), 1);
         for (key, invalid) in [
-            ("reports", serde_json::json!(true)),
-            ("prior_findings", serde_json::json!([0])),
-            ("confirm", serde_json::json!([])),
-            ("stopped", serde_json::json!(9)),
-            ("uncounted", serde_json::json!(["NoFail"])),
-            ("named", serde_json::json!(["agt_invalid"])),
+            ("reports", json!(true)),
+            ("prior_findings", json!([0])),
+            ("confirm", json!([])),
+            ("stopped", json!(9)),
+            ("uncounted", json!(["NoFail"])),
+            ("named", json!(["agt_invalid"])),
+            ("ended_reviewers", json!(["agt_invalid"])),
+            ("ended_reviewers", json!(true)),
+            ("replacement", json!({"owner": owner})),
+            (
+                "replacement",
+                json!({"owner": "agt_invalid", "successor": successor}),
+            ),
+            (
+                "replacement",
+                json!({"owner": owner, "successor": successor, "pending_note": []}),
+            ),
+            ("replacement", json!([owner, successor, null])),
         ] {
             let mut bad = tally.clone();
             bad[key] = invalid;

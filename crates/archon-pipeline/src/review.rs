@@ -125,6 +125,8 @@ pub struct OpenBlocker {
 pub struct BlockerResolution {
     pub agent: String,
     pub inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.

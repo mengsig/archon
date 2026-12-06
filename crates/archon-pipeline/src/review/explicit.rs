@@ -1,63 +1,14 @@
-//! The adaptive reviewer states its decision on one explicit line.
+//! The adaptive reviewer's final non-empty line states its decision.
 
-use archon_core::run::markdown_lines_with_list_fences;
+use super::{ReviewFinding, Value, Verdict, commit_of};
 
-use super::{LineKind, ReviewFinding, Value, Verdict, commit_of};
-
-const REQUIRED: &str = "end the review with VERDICT: PASS or VERDICT: FAIL on its own line";
+const REQUIRED: &str = "the final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL";
 
 pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
-    let line = markdown_lines_with_list_fences(summary)
-        .filter(|(kind, _)| *kind == LineKind::Prose)
-        .map(|(_, line)| line.trim_end())
-        .filter(|line| declaration(line))
-        .last();
-    match line {
+    match summary.trim_end().lines().next_back().map(str::trim) {
         Some("VERDICT: PASS") => Ok(true),
         Some("VERDICT: FAIL") => Ok(false),
         _ => Err(REQUIRED.to_owned()),
-    }
-}
-
-fn declaration(line: &str) -> bool {
-    let bare = line.trim_start_matches(['*', '_', '`']);
-    let markup = &line[..line.len() - bare.len()];
-    let (text, after_markup) = if markup.is_empty() {
-        (line, "")
-    } else {
-        let Some(wrapped) = bare.split_once(markup) else {
-            return false;
-        };
-        wrapped
-    };
-    let Some((label, rest)) = text.split_at_checked(7) else {
-        return false;
-    };
-    if !label.eq_ignore_ascii_case("verdict") || rest.starts_with(char::is_alphanumeric) {
-        return false;
-    }
-    let rest = rest.trim_start();
-    if !after_markup.is_empty() {
-        return !markup.starts_with('`')
-            && (matches!(rest, ":" | "=")
-                || (rest.is_empty() && after_markup.trim_start().starts_with([':', '='])));
-    }
-    if rest.is_empty() || rest.starts_with([':', '=']) {
-        return true;
-    }
-    let decision = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let (word, suffix) = decision.split_at(
-        decision
-            .find(|c: char| !c.is_alphanumeric())
-            .unwrap_or(decision.len()),
-    );
-    let decision = word.eq_ignore_ascii_case("PASS") || word.eq_ignore_ascii_case("FAIL");
-    let standalone =
-        !word.is_empty() && suffix.trim_start().trim_matches(['.', '!', '?']).is_empty();
-    if label == "VERDICT" {
-        standalone || decision
-    } else {
-        standalone && decision
     }
 }
 
@@ -141,52 +92,26 @@ mod tests {
     const HEAD: &str = "1234567890abcdef";
 
     #[test]
-    fn only_the_last_verdict_declaration_decides() {
-        for text in [
-            "thanks",
-            "VERDICT: PASS\nVERDICT FAIL",
-            "VERDICT: PASS\nVERDICT FAIL — parser.rs:42 panics",
-            "VERDICT: PASS\nVERDICT = FAIL",
-            "VERDICT: PASS\nVERDICT = UNDECIDED",
-            "VERDICT: PASS\nVERDICT =",
-            "VERDICT: PASS\nVERDICT PENDING",
-            "VERDICT: PASS\nVERDICT pending",
-            "VERDICT: PASS\nVERDICT FAIL because the build crashes.",
-            "VERDICT: PASS\n**VERDICT: FAIL**",
-            "VERDICT: PASS\n**VERDICT:** FAIL",
-            "VERDICT: PASS\nVERDICT: unclear",
-            "VERDICT: pass",
-            "> VERDICT: PASS",
-            "```\nVERDICT: PASS\n```",
-            "- ```text\n  VERDICT: PASS\n  ```",
-        ] {
-            assert!(explicit_verdict(text).is_err(), "{text}");
-        }
-        assert_eq!(
-            explicit_verdict("VERDICT: PASS\nVERDICT: FAIL\nVerdict acknowledged."),
-            Ok(false)
-        );
-        assert_eq!(explicit_verdict("VERDICT: FAIL\nVERDICT: PASS"), Ok(true));
-        for advice in [
-            "`VERDICT: FAIL` is the expected output in the negative test, which passed.",
-            "`VERDICT:` is the required prefix.",
-            "Verdict ID: review-123",
-        ] {
-            assert_eq!(
-                explicit_verdict(&format!("VERDICT: PASS\n\n{advice}")),
-                Ok(true)
-            );
-        }
-        assert_eq!(
-            explicit_verdict(
-                "VERDICT: PASS\n\nVerdict PASS and FAIL are the labels covered by the new test."
+    fn only_the_final_non_empty_line_decides() {
+        for (text, expected) in [
+            ("VERDICT: PASS", Some(true)),
+            ("VERDICT: FAIL", Some(false)),
+            ("Notes\r\n \tVERDICT: PASS \r\n\n", Some(true)),
+            ("VERDICT: PASS\nFollow-up noted.", None),
+            ("VERDICT: PASS\n**VERDICT: FAIL**", None),
+            ("VERDICT: PASS\nVERDICT: FAIL because tests failed", None),
+            ("VERDICT: PASS\nVERDICT FAIL", None),
+            ("```\nVERDICT: PASS\n```", None),
+            ("VERDICT: pass", None),
+            ("", None),
+            ("VERDICT: PASS\nVERDICT: FAIL", Some(false)),
+            (
+                "VERDICT FAIL and PASS are the labels under test.\nVERDICT: PASS",
+                Some(true),
             ),
-            Ok(true)
-        );
-        assert_eq!(
-            explicit_verdict("- ```text\n  clean\n  ```\n\nVERDICT: PASS"),
-            Ok(true)
-        );
+        ] {
+            assert_eq!(explicit_verdict(text).ok(), expected, "{text:?}");
+        }
     }
 
     #[test]

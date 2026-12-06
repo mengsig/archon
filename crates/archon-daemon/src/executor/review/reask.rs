@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
-const ASK: &str = "Restate your decision for the same review. End your final message with VERDICT: PASS or VERDICT: FAIL on its own line. List blockers in structured findings with blocking: true and write FAIL if any exist.";
+const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")

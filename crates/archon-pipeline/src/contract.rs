@@ -1011,7 +1011,7 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
 Put `Review head: <hash>` and `Review base: <hash>` on separate task objective lines. Precheck the summary with `submit_verdict`, using `restating: true` for clarification. \
-End the task summary or final message with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Ask once for an unreadable verdict. If unreachable, use one fresh reviewer on the same head in this round. Another unreadable verdict fails the round. \
+The final non-empty line of the summary or final message must be exactly `VERDICT: PASS` or `VERDICT: FAIL`. Ask once if unreadable. If unreachable, use one fresh reviewer on the same head this round. A second unreadable verdict fails the round. \
 List blockers in the structured `findings` array with `\"blocking\": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance. \
 Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups. \
 Re-review only the fixes and regressions they cause.\n\n";

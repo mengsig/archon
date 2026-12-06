@@ -708,25 +708,16 @@ pub enum LineKind {
 /// Where [`markdown_lines`] is: in an open fence, or after a quote line.
 #[derive(Default)]
 struct Scan {
-    fence: Option<((char, usize), usize)>,
+    fence: Option<(char, usize)>,
     quoted: bool,
 }
 
 /// Each line of `text` with its kind. A marker indented under four columns
 /// opens a fence, and only a bare run of its character, at least as long, closes it.
 pub fn markdown_lines(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
-    scan_markdown_lines(text, false)
-}
-
-/// Also recognizes fences that open directly after a list item marker.
-pub fn markdown_lines_with_list_fences(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
-    scan_markdown_lines(text, true)
-}
-
-fn scan_markdown_lines(text: &str, list_fences: bool) -> impl Iterator<Item = (LineKind, &str)> {
     use LineKind::{FenceOpen, Fenced, NestedFenceOpen, Quote};
-    text.lines().scan(Scan::default(), move |scan, line| {
-        let kind = line_kind(scan, line, list_fences);
+    text.lines().scan(Scan::default(), |scan, line| {
+        let kind = line_kind(scan, line);
         debug_assert_eq!(
             scan.fence.is_some(),
             matches!(kind, FenceOpen | NestedFenceOpen | Fenced)
@@ -736,51 +727,31 @@ fn scan_markdown_lines(text: &str, list_fences: bool) -> impl Iterator<Item = (L
     })
 }
 
-fn line_kind(scan: &mut Scan, line: &str, list_fences: bool) -> LineKind {
+fn line_kind(scan: &mut Scan, line: &str) -> LineKind {
     let start = line.trim_start();
     let columns = indent_columns(line);
-    if let Some((open, list_column)) = scan.fence {
-        if list_column > 0 && columns < list_column && !start.is_empty() {
-            scan.fence = None;
-        } else if columns >= list_column + 4 || !closes(start, open) {
+    if let Some(open) = scan.fence {
+        if columns >= 4 || !closes(start, open) {
             return LineKind::Fenced;
-        } else {
-            scan.fence = None;
-            return LineKind::FenceClose;
         }
+        scan.fence = None;
+        return LineKind::FenceClose;
     }
     if columns < 4 {
-        scan.fence = fence_marker(start).map(|open| (open, 0)).or_else(|| {
-            if !list_fences {
-                return None;
-            }
-            let marker = list_marker_len(start)?;
-            let body = &start[marker + 1..];
-            let padding = indent_columns(body);
-            if padding >= 4 {
-                return None;
-            }
-            let end = columns + marker;
-            let separator = if start.as_bytes()[marker] == b'\t' {
-                4 - end % 4
-            } else {
-                1
-            };
-            fence_marker(body.trim_start()).map(|open| (open, end + separator + padding))
-        });
+        scan.fence = fence_marker(start);
     }
     // A quote's open paragraph runs on through any line but a blank one or one that interrupts it.
     scan.quoted &= !start.is_empty() && scan.fence.is_none() && !interrupts_paragraph(line);
-    match (scan.fence, columns) {
-        (Some((_, 0)), 0) => LineKind::FenceOpen,
-        (Some(_), _) => LineKind::NestedFenceOpen,
-        (None, 0..4) if start.starts_with('>') => {
+    match (scan.fence.is_some(), columns) {
+        (true, 0) => LineKind::FenceOpen,
+        (true, _) => LineKind::NestedFenceOpen,
+        (false, 0..4) if start.starts_with('>') => {
             scan.quoted = quote_holds_paragraph(start);
             LineKind::Quote
         }
-        (None, 0) if scan.quoted => LineKind::Quote,
-        (None, 0) => LineKind::Prose,
-        (None, _) => LineKind::Indented,
+        (false, 0) if scan.quoted => LineKind::Quote,
+        (false, 0) => LineKind::Prose,
+        (false, _) => LineKind::Indented,
     }
 }
 

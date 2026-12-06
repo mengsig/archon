@@ -334,11 +334,15 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
 async fn a_reported_json_fix_range_cannot_supply_a_whole_read() {
     const CURRENT: &str = "I reviewed only this fix delta. My actual review range is below.";
     const PRIOR: &str = "I reviewed the entire change. Prior reviewer range, reproduced here as evidence of the old bug:";
-    for (introduction, fenced) in [
-        (CURRENT, false),
-        (CURRENT, true),
-        ("Review range:", true),
-        (PRIOR, false),
+    const PRIOR_FENCED: &str = "My review range covers the entire change, unlike the previous reviewer whose delta is reproduced below as historical evidence:";
+    let hard_break = format!("{CURRENT}  ");
+    for (introduction, fenced, historical) in [
+        (CURRENT, false, false),
+        (CURRENT, true, false),
+        (&hard_break, false, false),
+        ("Review range:", true, false),
+        (PRIOR, false, true),
+        (PRIOR_FENCED, true, true),
     ] {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
@@ -369,7 +373,7 @@ async fn a_reported_json_fix_range_cannot_supply_a_whole_read() {
             },
         );
         let result = precheck(&h, &lead, record(built)).await;
-        if introduction == PRIOR {
+        if historical {
             assert!(matches!(result, Ok(Reply::Ok)), "{result:?}");
         } else {
             let why = refusal(result);

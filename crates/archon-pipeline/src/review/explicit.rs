@@ -62,11 +62,18 @@ fn reported_ranges(summary: &str) -> Vec<ReportedRange> {
                 return None;
             }
             let payload = expects_range && matches!(kind, LineKind::Prose | LineKind::Fenced);
-            let introduction = line.rsplit(". ").next().unwrap_or(line).trim_end();
+            let introduction = line
+                .trim_end()
+                .rsplit(". ")
+                .next()
+                .unwrap_or_default()
+                .trim_start();
             expects_range = kind == LineKind::Prose
                 && (introduction.eq_ignore_ascii_case("Review range:")
-                    || introduction.starts_with("My review range ")
-                    || introduction.starts_with("My actual review range "));
+                    || matches!(
+                        introduction,
+                        "My review range is below." | "My actual review range is below."
+                    ));
             if !payload || !line.trim_start().starts_with('{') {
                 return None;
             }

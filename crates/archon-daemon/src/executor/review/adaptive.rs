@@ -6,7 +6,7 @@ use archon_core::ports::Descendant;
 use archon_core::run::StageOutcome;
 use archon_pipeline::review::explicit_verdict;
 
-use super::{RecordedIds, ReviewResult, Verdict, reask};
+use super::{ReviewResult, Verdict, reask};
 use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 use archon_core::protocol::Reply;
@@ -74,9 +74,7 @@ pub(super) async fn result(
 
 pub(super) async fn precheck(
     ctx: &DaemonContext,
-    stage: &StageRun,
     agent: &AetherAgentId,
-    beneath: &[Descendant],
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
     if ctx
@@ -89,15 +87,10 @@ pub(super) async fn precheck(
     {
         return reask::ask_at_precheck(ctx, agent, true).await;
     }
-    let Ok(stated) = explicit_verdict(sent.summary) else {
+    let Ok(decision) = Verdict::explicit(sent.summary, sent.structured) else {
         return reask::ask_at_precheck(ctx, agent, sent.restating).await;
     };
-    let ids = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
-    let earlier = ids.for_reviewer(agent.as_str());
-    let rounds = ids.rounds_before(agent.as_str());
-    let decision = Verdict::explicit(sent.summary, sent.structured, (&earlier, &rounds))
-        .map_err(ArchonError::Invalid)?;
-    if stated && !decision.pass {
+    if decision.blocking.unwrap_or(0) > 0 && explicit_verdict(sent.summary) == Ok(true) {
         return Err(ArchonError::Invalid("This pass lists a blocking finding and will count as FAIL. Call `submit_verdict` again with the corrected verdict.".into()));
     }
     Ok(Reply::Ok)

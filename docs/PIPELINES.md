@@ -409,7 +409,8 @@ delta:
 In the adaptive pipeline, end the task summary or final message with
 `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
 source, preferring the task result when it cannot establish the order. The last
-verdict declaration in that source decides. A listed blocker makes a pass fail.
+verdict declaration in that source decides. A pass fails when the task result’s structured `findings` array contains
+an entry with `"blocking": true`. Findings in prose or code examples are ignored.
 An unreadable verdict gets one request for clarification from the same reviewer.
 If the reviewer answers without a verdict, the round fails. If it cannot answer,
 the lead delegates one fresh reviewer on the same head within the same round.

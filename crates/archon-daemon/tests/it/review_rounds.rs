@@ -755,7 +755,7 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     let unreadable = h.backend.delegate(&lead_id, REVIEW_MODEL);
     let outcome = StageOutcome::Completed {
         summary: "complete_task:\n  verdict: pass\n  findings: []".into(),
-        structured: None,
+        structured: Some(json!({"base":42})),
     };
     h.backend.complete_delegated_with(&unreadable, outcome);
     for _ in 0..2 {
@@ -777,8 +777,10 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     let failures = read_tally(&h, &lead).await;
     assert_eq!(failures["fails"].as_array().unwrap().len(), 1);
     let fresh = h.backend.delegate(&lead_id, REVIEW_MODEL);
-    h.backend
-        .complete_delegated_with(&fresh, crate::common::completed("Still no verdict"));
+    h.backend.complete_delegated_with(
+        &fresh,
+        crate::common::completed("base: opaque\nStill no verdict"),
+    );
     archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &fresh)
         .await
         .unwrap();

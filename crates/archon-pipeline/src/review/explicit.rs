@@ -1,11 +1,6 @@
 //! The adaptive reviewer states its decision on one explicit line.
 
-use std::collections::BTreeSet;
-
-use super::{
-    LineKind, PriorRounds, ReviewFinding, Value, Verdict, answers_earlier, commit_of, finding_id,
-    is_new_test_gap, markdown_lines, states_failure,
-};
+use super::{LineKind, ReviewFinding, Value, Verdict, commit_of, markdown_lines};
 
 const REQUIRED: &str = "end the review with VERDICT: PASS or VERDICT: FAIL on its own line";
 
@@ -38,76 +33,36 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
     }
 }
 
-fn findings_records(summary: &str) -> Vec<Value> {
-    let mut records = Vec::new();
-    let mut json_fence = false;
-    let mut consumed = 0;
-    for (kind, line) in markdown_lines(summary) {
-        let offset = line.as_ptr() as usize - summary.as_ptr() as usize;
-        match kind {
-            LineKind::FenceOpen => {
-                let tag = line.trim_start_matches(['`', '~']).trim();
-                json_fence = tag.is_empty() || tag.eq_ignore_ascii_case("json");
-            }
-            LineKind::FenceClose | LineKind::NestedFenceOpen => json_fence = false,
-            _ => {}
-        }
-        if offset < consumed
-            || !(kind == LineKind::Prose || kind == LineKind::Fenced && json_fence)
-            || !line.trim_start().starts_with('{')
-        {
-            continue;
-        }
-        let mut stream =
-            serde_json::Deserializer::from_str(&summary[offset..]).into_iter::<Value>();
-        if let Some(Ok(record)) = stream.next() {
-            consumed = offset + stream.byte_offset();
-            let mut record = record;
-            if archon_core::run::is_wrapper(&record) {
-                record = record["structured"].take();
-            }
-            records.push(record);
-        }
-    }
-    records
-}
-
-fn coordinate(summary: &str, records: &[&Value], label: &str) -> Result<Option<String>, String> {
+fn coordinate(summary: &str, data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
     let lines = super::labelled_lines(summary, label).map(Value::String);
-    let fields = records
-        .iter()
-        .flat_map(|data| {
-            [
-                data.get(label),
-                data.get("assigned_range").and_then(|r| r.get(label)),
-            ]
-        })
+    let fields = data
+        .into_iter()
+        .flat_map(|data| [data.get(label), data["assigned_range"].get(label)])
         .flatten()
         .filter(|v| !v.is_null())
         .cloned();
     let mut agreed = None;
     for field in lines.chain(fields) {
-        let Some(commit) = commit_of(Some(&field)) else {
-            if label == "base" {
-                return Err(format!("review coverage has an unresolved base {field}"));
-            }
-            continue;
-        };
+        let commit = commit_of(Some(&field))
+            .ok_or_else(|| format!("review coverage has an unresolved {label} {field}"))?;
         super::same_commit(
             label,
             agreed.as_ref(),
             Some(commit.clone()),
             "reported range",
         )?;
-        agreed = Some(commit);
+        if agreed
+            .as_ref()
+            .is_none_or(|prior| commit.len() > prior.len())
+        {
+            agreed = Some(commit);
+        }
     }
     Ok(agreed)
 }
 
 pub fn stated_range(summary: &str, data: Option<&Value>) -> Value {
-    let records = findings_records(summary);
-    let records: Vec<_> = records.iter().chain(data).collect();
-    let field = |label| match coordinate(summary, &records, label) {
+    let field = |label| match coordinate(summary, data, label) {
         Ok(value) => serde_json::json!(value),
         Err(why) => Value::String(why),
     };
@@ -116,21 +71,10 @@ pub fn stated_range(summary: &str, data: Option<&Value>) -> Value {
 
 impl Verdict {
     /// Read the decision independently of the evidence of which diff it covered.
-    pub fn explicit(
-        summary: &str,
-        structured: Option<&Value>,
-        (earlier, rounds): (&BTreeSet<String>, &PriorRounds),
-    ) -> Result<Self, String> {
+    pub fn explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
-        let objects = findings_records(summary);
-        let mut sources: Vec<_> = objects.iter().collect();
-        if let Some(data) = structured
-            && !sources.contains(&data)
-        {
-            sources.insert(0, data);
-        }
-        let reported_head = coordinate(summary, &sources, "head");
-        let reported_base = coordinate(summary, &sources, "base");
+        let reported_head = coordinate(summary, structured, "head");
+        let reported_base = coordinate(summary, structured, "base");
         let mut coverage_error = reported_head
             .as_ref()
             .err()
@@ -141,30 +85,23 @@ impl Verdict {
             "unattributed".into()
         });
         let base = reported_base.ok().flatten();
-        let later = rounds.after_a_fail
-            || (coverage_error.is_none() && rounds.precede(&head))
-            || sources.iter().any(|data| answers_earlier(data, earlier));
-        let mut listed_findings = Vec::new();
-        let mut has_list = false;
-        for list in sources.iter().filter_map(|s| s.get("findings")?.as_array()) {
-            has_list = true;
-            for value in list {
-                if super::describe(value).is_none() && !super::Said::blocks(value) {
-                    continue;
+        let list = structured.and_then(|s| s.get("findings")?.as_array());
+        let findings = list
+            .into_iter()
+            .flatten()
+            .filter_map(|value| {
+                let flag = value.get("blocking").and_then(Value::as_bool);
+                if flag.is_none() && super::describe(value).is_none() {
+                    return None;
                 }
-                let mut finding = ReviewFinding::from_value(value);
-                if later && finding.blocking {
-                    let known = value
-                        .get("id")
-                        .and_then(finding_id)
-                        .is_some_and(|id| earlier.contains(id));
-                    finding.blocking = known || (!is_new_test_gap(value) && states_failure(value));
-                }
-                listed_findings.push(finding);
-            }
-        }
-        let resolved = sources.iter().find_map(|s| s.get("resolved_findings"));
-        let mut review = Self::from_findings(pass, head, base, listed_findings, has_list, resolved);
+                Some(ReviewFinding {
+                    blocking: flag == Some(true),
+                    ..ReviewFinding::from_value(value)
+                })
+            })
+            .collect();
+        let resolved = structured.and_then(|s| s.get("resolved_findings"));
+        let mut review = Self::from_findings(pass, head, base, findings, list.is_some(), resolved);
         review.coverage_error = coverage_error;
         Ok(review)
     }
@@ -182,7 +119,7 @@ mod tests {
             || summary.to_owned(),
             |head| format!("head: {head}\n{summary}"),
         );
-        Verdict::explicit(&summary, data, (&BTreeSet::new(), &PriorRounds::default()))
+        Verdict::explicit(&summary, data)
     }
 
     #[test]
@@ -216,6 +153,17 @@ mod tests {
                 .coverage_error
                 .is_some()
         );
+        for word in ["PASS", "FAIL"] {
+            for data in [
+                json!({"head":HEAD, "base":42}),
+                json!({"head":HEAD, "base":"1234567", "assigned_range":{"base":"abcdef0"}}),
+                json!({"head":"opaque", "assigned_range":{"head":HEAD}}),
+            ] {
+                let review = Verdict::explicit(&format!("VERDICT: {word}"), Some(&data)).unwrap();
+                assert_eq!(review.pass, word == "PASS");
+                assert!(review.coverage_error.is_some());
+            }
+        }
         assert_eq!(
             stated_range("base: abcdef0\nhead: abcdef1", None),
             json!({"base":"abcdef0","head":"abcdef1"})
@@ -223,54 +171,23 @@ mod tests {
     }
 
     #[test]
-    fn findings_in_unlabelled_fences_and_completion_wrappers_count_once() {
-        let blocker = json!({"findings":[{"blocking":true,"title":"truncates the file"}]});
-        let wrapper = json!({"summary":"Reviewed", "structured":blocker});
-        for text in [
-            format!("Findings\n```\n{blocker}\n```"),
-            wrapper.to_string(),
-        ] {
-            let verdict = read(&format!("{text}\nVERDICT: PASS"), None, Some(HEAD)).unwrap();
-            assert!(!verdict.pass);
-            assert_eq!(verdict.blocking, Some(1));
-        }
-        let nested = format!(
-            "```json\n{{\"findings\":[{{}}]}}\n```\n- old input\n  ```json\n  {blocker}\n  ```\nVERDICT: PASS"
-        );
-        let verdict = read(&nested, None, Some(HEAD)).unwrap();
-        assert!(verdict.pass);
-        assert_eq!(verdict.blocking, Some(0));
-    }
-
-    #[test]
-    fn later_suggestions_need_a_failure_scenario_to_block() {
-        let data = json!({"findings":[{"title":"consider the error case", "blocking":true}]});
-        let rounds = PriorRounds {
-            after_a_fail: true,
-            ..Default::default()
-        };
-        let review =
-            Verdict::explicit("VERDICT: FAIL", Some(&data), (&BTreeSet::new(), &rounds)).unwrap();
-        assert!(!review.pass);
-        assert_eq!(review.blocking, Some(0));
-        let unmarked = json!({"findings":[{"title":"file is truncated", "path":"file.rs"}]});
-        assert!(
-            !read("VERDICT: PASS", Some(&unmarked), Some(HEAD))
-                .unwrap()
-                .pass
-        );
-    }
-
-    #[test]
-    fn only_listed_blockers_change_the_stated_decision() {
+    fn only_structured_findings_with_a_true_flag_block() {
         let blocked = json!({"findings":[{"title":"crashes", "blocking":true}]});
         let summary = format!(
-            "Reviewed changes.\n```sh\ncargo test\n```\n```json\n{blocked:#}\n```\nVERDICT: PASS"
+            "Only non-blocking findings remain.\n```json\n{blocked}\n```\n{blocked}\nVERDICT: PASS"
         );
-        let meta = json!({"findings":[], "status":"pass"});
+        let meta =
+            json!({"findings":[{}, {"title":"follow up"}, {"blocking":"true"}], "status":"failed"});
         let parsed = read(&summary, Some(&meta), Some(HEAD)).unwrap();
+        assert!(parsed.pass);
+        assert_eq!(parsed.findings, Some(1));
+        let parsed = read(&summary, Some(&blocked), Some(HEAD)).unwrap();
         assert!(!parsed.pass);
         assert_eq!(parsed.blocking_findings, ["crashes"]);
+    }
+
+    #[test]
+    fn status_and_shape_do_not_decide_the_verdict() {
         let advisory = "Only non-blocking findings remain.\nVERDICT: PASS";
         for meta in [
             Value::Null,

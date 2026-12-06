@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::context::DaemonContext;
 
-const ASK: &str = "Restate your decision for the same review. End your final message with VERDICT: PASS or VERDICT: FAIL on its own line. Include any blocking findings.";
+const ASK: &str = "Restate your decision for the same review. End your final message with VERDICT: PASS or VERDICT: FAIL on its own line. List blockers in structured findings with blocking: true and write FAIL if any exist.";
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")

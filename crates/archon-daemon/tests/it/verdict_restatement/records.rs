@@ -201,7 +201,10 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         .as_object_mut()
         .unwrap()
         .remove("blocking");
-    assert!(refusal(submit(verdict.clone()).await.unwrap()).contains("lists a blocking finding"));
+    assert!(matches!(
+        submit(verdict.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),

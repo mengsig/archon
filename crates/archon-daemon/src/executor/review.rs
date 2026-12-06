@@ -132,7 +132,7 @@ pub(super) async fn check_submission(
     if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|s| s.explicit_reviews)
     {
-        return adaptive::precheck(ctx, stage, agent, &beneath, sent).await;
+        return adaptive::precheck(ctx, agent, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
         return Err(ArchonError::Invalid(
@@ -1620,11 +1620,11 @@ fn verdict_in(
             summary,
             structured,
         } => {
+            if let ReviewResult::Adaptive(_) = outcome {
+                return Verdict::explicit(summary, structured.as_ref());
+            }
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
-            if let ReviewResult::Adaptive(_) = outcome {
-                return Verdict::explicit(summary, structured.as_ref(), (&earlier, &rounds));
-            }
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
         _ => Err("did not complete its task".into()),

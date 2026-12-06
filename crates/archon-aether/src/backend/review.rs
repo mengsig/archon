@@ -131,18 +131,12 @@ fn select(
     let newer = timestamp(message)
         .zip(task_at)
         .is_some_and(|(message, result)| message > result);
-    let mut attribution = None;
-    if let Some(result) = completed {
-        let StageOutcome::Completed { ref structured, .. } = result else {
-            unreachable!("only a completed reviewer supplies a result");
-        };
-        if !newer {
-            return Ok(result);
-        }
-        attribution = structured
-            .as_ref()
-            .map(|data| json!({"head": data.get("head"), "base": data.get("base"), "assigned_range":data.get("assigned_range")}));
-    }
+    let structured = match completed {
+        Some(result) if !newer => return Ok(result),
+        Some(StageOutcome::Completed { structured, .. }) => structured,
+        Some(_) => unreachable!("only a completed reviewer supplies a result"),
+        None => None,
+    };
     let blocks = message["kind"]["content"]
         .as_array()
         .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
@@ -157,7 +151,7 @@ fn select(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(StageOutcome::Completed {
         summary: texts.join("\n"),
-        structured: attribution,
+        structured,
     })
 }
 
@@ -204,7 +198,7 @@ mod tests {
         let earlier = Some("2026-01-01T12:00:00Z".parse().unwrap());
         let latest = select(Some(result.clone()), earlier, &message).unwrap();
         assert!(
-            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none())
+            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data["findings"][0]["blocking"] == true)
         );
         assert!(
             matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")

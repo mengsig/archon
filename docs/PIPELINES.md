@@ -87,7 +87,6 @@ description = "Reproduce, fix, review twice, ship"   # required; shown to the or
 version = 1                  # required; the schema version, only 1 exists
 workspace = "worktree"       # worktree (default) | repo-readonly | scratch
 requires_repo = true         # default true; false lets items run without a repository
-alone = false                # default false; true: a delegating lead starts no worker, only its reviewers
 
 [pipeline.review]            # optional; see "A declared review"
 level = "standard"           # none | standard | strict: the level an item gets unless it asks
@@ -107,7 +106,7 @@ kind = "review"              # required; propose | work | team | review | test |
 prompt = "review.md"         # required; a file directly in this directory
 fan_out = 2                  # default 1; parallel agents, 1..=16 (a team's is its roles)
 gate = "all_pass"            # default none; none | all_pass | majority | any
-timeout_minutes = 60         # deprecated, stops nothing: default 120, 1..=43200 (30 days); the hang guard stops a stage
+timeout_minutes = 60         # default 120, 1..=43200 (30 days); Archon cancels the agent after this
 effort = "medium"            # default medium; what a model_plan gets without an effort, above it needs a model_reasons entry
 min_tier = "strong"          # default: the tier asked for; the lowest tier a weighted provider may offer here
 tier = "strong"              # default: the pipeline's default choice; this stage's tier when the plan names no model
@@ -123,7 +122,7 @@ prompt = "build.md"
 roles = ["api", "ui"]        # required on team stages; 2 to 8, [a-z0-9-]
 role_prompts = { ui = "Own the CSS; never touch src/api/." }   # optional, per role
 
-[[stage]]                    # a team whose roles a plan gives it (see "Team stages and swarm plans")
+[[stage]]                    # a team whose roles a plan gives it (see "Swarm plans")
 id = "workers"
 kind = "team"
 prompt = "workers.md"
@@ -198,17 +197,18 @@ once is set by `[limits]` instead.
 - `workspace = "worktree"` requires `requires_repo = true`.
 - `[pipeline.review]`, when present, names a `work` stage. Its `level` is
   `none`, `standard` or `strict`.
-- `timeout_minutes` is deprecated and stops nothing; it still parses, between
-  1 and 43200 (30 days), so older pipeline files load, as does an item's
-  `stage_timeouts` (`enqueue`, `update_item`, `steer_item`). A stage has no
-  wall-clock limit: Archon's hang guard (`[limits] hang_minutes`, 30 by
-  default, see configuration.md) stops it only when none of its agents has
-  shown progress for that long, and the contract says so in its "Hang
-  guard" section. An item `deadline` (its caller's wall limit, ARCHITECTURE
-  "Item deadline") still binds: the contract then names it, and reserves
-  the window's last fifth, at least 10 minutes and never over half of it,
-  for final verification, review and hand-off; the daemon's deadline
-  warning comes as that reserve begins.
+- `timeout_minutes` is between 1 and 43200 (30 days). The stage agent's
+  deadline is exactly that long after it starts: a larger value is refused,
+  never shortened. An item may override it per stage with `stage_timeouts`
+  (`enqueue`, `update_item`, `steer_item`) within `[limits] max_stage_timeout_minutes`.
+  The agent's contract names the deadline that applies, so give a stage
+  that builds and tests room for both. An item `deadline` (its caller's wall
+  limit, ARCHITECTURE "Item deadline") shortens a stage whose window would end
+  later: the contract then names the item's deadline and says it binds.
+  Either way it reserves the window's last fifth, at least 10 minutes and
+  never over half of it, for final verification, review and hand-off: no new
+  work starts then, and time running out never makes unverified work pass.
+  The daemon's deadline warning comes as that reserve begins.
 - Every `{{placeholder}}` in a prompt is a known variable (see below). The
   `team.*` variables are only allowed in a team stage's prompt.
 
@@ -263,23 +263,6 @@ by either route. It says to:
 A stage prompt that delegates should name any further constraint its
 children must be given, as `adaptive`'s `build.md` does.
 
-**Peer messaging.** The contract of a lead that may start workers states the
-lead's own model and tier beside the worker models allowed, and offers, as the
-lead's choice and never a requirement, to let its builders talk. The lead then
-puts the same Team coordination rules a team role gets into each builder's
-instructions and sends each builder a roster message (role, Aether agent id,
-worktree and branch, owned paths) with Aether's `send_message`. Aether lets a
-delegated agent message its parent's subtree, its peers included, and builders
-can also find peers with `list_peers`. The lead's `complete_task` structured
-data carries a `builders` record,
-`{"started": <n, 0 when alone>, "roster": <bool>, "peer_messages": <n reported by builders, or null when unknown>}`,
-and its summary says the same in one line. A lead whose plan permits no
-builder is still told its own model and tier and records `started: 0`.
-`[limits] peer_messaging = false` in Archon's global config omits the offer and
-the roster guidance (see [configuration](configuration.md#structural-limits));
-workers may still be started, and the `builders` record asks for what happened
-in the same words either way, so both arms report alike.
-
 **When the stage ends.** Aether does not stop an agent's children when
 the agent completes or fails its task. Archon does: once a stage agent
 that could delegate has settled and its own turn has ended (or 60 seconds
@@ -318,25 +301,15 @@ stage = "build"
 A `model_plan` (and `model_reasons`) may name the reviewers with the key
 `<stage>.review`, here `build.review`: up to three `{model, effort}` entries, the
 reviewers taking them in turn. Delegate with role exactly `reviewer`
-(case-insensitive): Archon cancels such a child on any other model and, under
-1.6.3's floor rule (`effort_sizing = false`), below the planned effort or with
-missing or unrecognised effort; under the rubric the planned effort is the
-reviewer's default. The model policy's `max_effort` is the only ceiling. Without the key the
+(case-insensitive): Archon cancels such a child on any other model, a higher
+effort, or missing or unrecognised effort. Without the key the
 lead is told to use a model the item's policy allows other than its own, or
 its own when the policy allows no other.
-Archon refuses the key at `enqueue` and `update_item` when the named stage
-does not hold the review or delegates no reviewers at the item's review level,
-and refuses a reviewer the model policy denies or puts over its `max_effort`
-there, at `steer_item` and again at dispatch.
 
 A delegating lead's workers (every child but a reviewer) are bounded too.
 The pipeline declares their default, and an item's `model_plan` may replace
 it with up to four `{model|tier, effort}` choices under `<stage>.workers`
-(and say why in `model_reasons`, an effort above the default needing it).
-A user pipeline whose `[pipeline]` sets `alone = true` takes no
-`[pipeline.workers]`: its leads start no worker whatever `<stage>.workers`
-names, and their contract offers them only the reviewers they owe. No
-built-in sets it.
+(and say why in `model_reasons`, an effort above the default needing it):
 
 ```toml
 [pipeline.workers]
@@ -385,42 +358,6 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
-A lead's brief to a child is its own summary of the request, so Archon also
-sends every child delegated beneath a running stage the item's request
-verbatim, as an Archon note the moment it sees the child created (Aether folds
-it into the child's running turn). The note puts the brief's exact bytes between
-`<<<ARCHON ITEM REQUEST: BEGIN>>>` and `<<<ARCHON ITEM REQUEST: END>>>` lines.
-Past 16 KiB it is cut on a character boundary, followed by one line giving the
-bytes omitted and the path of `.archon/reports/request-<item>.txt` in the run's
-worktree, which holds it whole. A child with role `reviewer` is also told to
-check each stated requirement against the change; children read the documents
-the brief names themselves. Archon records, per stage run, each child the note
-reached and sends a recorded child nothing more; it never reads a child's
-instructions to guess whether it holds the brief. A child created before
-Archon records its stage's spawn reply is noted as pending and briefed once
-the stage runs; a delivery that fails then is retried every dispatch pass. A note Aether refuses is
-skipped only for a child Aether reports ended or no longer knows; for any other,
-the stage's lead is warned to pass the request on itself (the operator, when the
-lead refuses that too). Each work stage's contract puts
-the request's explicit constraints (process, scope, "no sub-agents", file or
-tool limits) above the stage's default process.
-
-When Aether advertises the `child_preamble` feature, a lead that may delegate
-is created with that same text, framed alike, as its `config.child_preamble`.
-Aether prepends it, delimited, to the instructions of every child the lead
-delegates and of their descendants, so each starts with the request rather than
-receiving it later. Aether refuses a preamble over 16 KiB, so here the cut
-leaves room for the framing and keeps the whole within it, with the same
-omitted-bytes line; the whole text is the stage run's own snapshot,
-`.archon/reports/request-<item>.<stage run>.txt`, which nothing rewrites. Such a
-lead's children get no note with the request; a `reviewer` is sent only its
-order to check each requirement. A lead whose contract was issued before
-blockers needed a probe has its reviewers sent the order of then, so they mark
-blocking what its review is read by. Once the item's brief is amended, a child
-created after it gets the current request as the note above, since its
-preamble holds the earlier one. Against an Aether without the feature, every
-child gets the note as above.
-
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:
@@ -428,8 +365,8 @@ and the stage delegates that many independent reviewers:
 | Level | Reviewers the stage delegates to |
 | --- | --- |
 | `none` | 0 |
-| `standard` | One persistent reviewer, with one optional escalation |
-| `strict` | Two persistent reviewers. The second receives the first reviewer's findings. |
+| `standard` | 1 |
+| `strict` | 3, each working alone |
 
 Reviewers, delegated ones and a review stage's own, try mutants and repros
 in throwaway copies under `<data>/experiments/<item>`. Archon creates that
@@ -450,21 +387,45 @@ agent may delegate, whatever `allow_delegation` says, because its reviewers
 are agents it delegates to. At `none` it delegates only if the stage allows
 it otherwise.
 
-The lead chooses an allowed model and effort for the initial reviewer and gives a one-line rationale. An explicit `<stage>.review` pin takes precedence. The reviewer reports all findings from the first whole-change read, including evidence where possible. For risky work or uncertain coverage it can request one additional reviewer with a model, focus and reason. The second reviewer receives the first list. The lead fixes both lists, sends the fix commits to the same sessions, and each verifies its own findings and regressions. Only severe unrelated findings can block later rounds. Each round names its head and base.
+Archon holds the stage to the level. Its contract gains a
+`## Review on record` section. The lead must copy the completion requirement
+into each reviewer's instructions: call Aether's `complete_task` with a concise
+`summary` and the verdict object in the tool's `structured` argument. Each
+reviewer gives its own verdict on the commits it read, where `base` is the
+commit its diff starts from
+(the merge base for the whole change, or an earlier reviewer's head for a
+delta read). Only the first whole-change read takes as many reviewers as the
+level asks. After a fix the contract asks for one new reviewer that reads
+only the fix (`base` at the head the failed review read), given the fix
+commits and the open findings, and verifies each is fixed with no
+regression; no new whole-change read at the new head is owed. A reviewer
+still reading finishes before the lead edits, so its pass can anchor a
+delta:
 
 ```json
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-Each finding states whether it blocks. Block by impact in normal operation and give evidence where possible, such as a file and line, command output, a screenshot, or the relevant brief. Nits are follow-ups. The lead returns open findings and the reviewers' verified dispositions by ID.
-
+Each finding is marked `"blocking": true` or `false`. Blocking findings are
+correctness bugs, security or safety issues, failing or missing tests for
+changed behaviour, and broken documented behaviour; a brief may narrow or
+extend the class. The rest are follow-ups the lead lists in its summary and
+`pr.body`: a `pass` beside follow-ups passes, and a `pass` with a finding
+marked `"blocking": true` is refused. A `fail` always fails, whatever its
+findings, but only its blocking ones (a finding with no mark among them)
+count as a review round.
 A `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
 is not read.
 
-Archon asks the same reviewer once to restate an unreadable verdict. The required reviewers can pass together in any round. If a verdict remains unreadable, a third reviewer is needed, or the third round ends without a pass, Archon delivers committed shippable work with the incomplete reason, open blocking count and findings. A reviewer blocked by parallel capacity waits for a slot.
+When a reviewer the lead delegated with role `reviewer` completes with a
+result that is no verdict Archon reads, archond interrupts the lead's turn
+and sends it one note: why the result does not count, and the exact shape a
+new reviewer must return, for the lead to delegate in its place (a finished
+agent cannot be asked again). Each reviewer gets one note and a stage
+attempt at most two; the gate still judges the record as before.
 
 For providers that auto-complete a task from final text, Archon also accepts
 this object as the entire `summary` when `structured` states no verdict, or the
@@ -565,12 +526,8 @@ finding on a pass must explicitly set `"blocking": false`. Report paths
 relative to the repository, in `path`, and put line numbers in `line`. A pass
 can confirm a fix by ID. If it omits the ID, Archon resolves the blocker only
 when the pass reviewed a retained commit that carries the ID's `Review-Fix`
-trailer and changes the finding's recorded path. A later edit to the fixed
-area before delivery requires explicit confirmation, even if another edit
-restores the fix. When approval used a trailer, delivery requires the exact
-reviewed commit. An explicit `"status": "open"` prevents inference.
-A re-raised finding needs evidence of a fix after its latest listing. A
-same-branch retry gets the finding IDs the delivery gate held open.
+trailer and changes the finding's recorded path. A re-raised finding needs
+evidence of a fix after its latest listing.
 
 A review loop is capped. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
@@ -863,7 +820,7 @@ roles' branches onto the run branch. The run still ships one pull request.
   progress.
 - **Roles from a plan.** A team stage with `roles_from` has no roles in
   the file: the swarm plan its planner stage commits gives them, one per
-  task, each with its task as its role prompt (see "Team stages and swarm plans"), and
+  task, each with its task as its role prompt (see "Swarm plans"), and
   no hand-off from earlier stages.
   At enqueue it counts as two roles against the caps; the plan is held to
   them when it is checked.
@@ -875,10 +832,9 @@ roles' branches onto the run branch. The run still ships one pull request.
   still admitted partially. An item whose pipeline has a team stage with
   more roles than `max_parallel_agents`, the repository's `max_per_repo`
   or the pipeline's `max_per_pipeline` allow is refused at enqueue and at
-  retry, naming the stage, its role count and the cap. A pipeline with a
-  team stage needs `max_parallel_agents` (and `max_per_repo`,
-  `max_per_pipeline`) of at least 2, or it is refused at enqueue with that
-  setting named. If the caps are
+  retry, naming the stage, its role count and the cap. `swarm` needs
+  `max_parallel_agents` (and `max_per_repo`, `max_per_pipeline`) of at
+  least 2, or it is refused at enqueue with that setting named. If the caps are
   lowered below a team's size afterwards, it waits without holding back
   other work, and the operator gets one blocker naming the team stage (or
   the queued item whose first stage it is), its size and the cap.
@@ -1037,8 +993,7 @@ attempt reported. It is a digest of at most 1,200 characters per stage and
 4,000 in all, nearest stages first when that runs out. A stage your prompt
 already shows through `{{previous.<id>.summary}}` is not repeated there.
 A team stage with `roles_from` gets none: its workers see their own task
-and the item's request, never another task, so the plan's and their peers'
-reports stay out, and so does a
+only, so the plan's and their peers' reports stay out, and so does a
 proposal's direction, which the planner carries into the tasks. Workers
 that are sent back see the integrator's retry feedback. A failure without
 structured slots supplies feedback through the legacy `REDISPATCH:` header.
@@ -1202,11 +1157,9 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `## Review on record` (see "A declared review").
 - **Every agent of a worktree item queued after others** (`depends_on`)
   gets a `## Dependencies` section with each dependency's branch and PR.
-  An unmerged dependency in the same repository that delivered a branch of
-  its own becomes the real `{{base_branch}}`: Archon forks from the first
-  parent's branch, merges other parents, and targets the parent branch when
-  opening the PR. One that shipped nothing, or shipped `onto` another pull
-  request, is only waited for: the branch forks from the base.
+  An unmerged dependency in the same repository becomes the real
+  `{{base_branch}}`: Archon forks from the first parent's branch, merges
+  other parents, and targets the parent branch when opening the PR.
   Review and diff against this base. Dependencies in other repositories
   give context without contributing a Git branch.
 - **Initiative members** get the shared contract (2 KiB at most by default,
@@ -1334,12 +1287,14 @@ notes = "For bug reports with a clear symptom. A failing test is committed befor
 id = "reproduce"
 kind = "work"
 prompt = "reproduce.md"
+timeout_minutes = 60
 nudge = "A careful model at medium effort; it only writes a test."
 
 [[stage]]
 id = "fix"
 kind = "work"
 prompt = "fix.md"
+timeout_minutes = 120
 nudge = "A strong coding model at high effort."
 
 [[stage]]
@@ -1348,6 +1303,7 @@ kind = "review"
 prompt = "review.md"
 fan_out = 2
 gate = "all_pass"
+timeout_minutes = 60
 nudge = "Two reviewers on different models when the allowlist permits."
 on_fail = { goto = "fix", max_loops = 2 }
 ```
@@ -1427,7 +1383,8 @@ back to the built-in.
 | Name | Stages | Nudges |
 | --- | --- | --- |
 | `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
-| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead that builds alone or delegates independent parts, has it reviewed by as many independent reviewers as the item's review level asks for, and Archon ships it. |
+| `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead chooses workers at runtime and has the integrated change reviewed by as many independent reviewers as the item's review level asks for. |
+| `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. For a change that splits into 3 or more independent parts with disjoint files. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (2 exploratory testers) → report (HTML) | balanced tier, independent testers |
@@ -1440,7 +1397,7 @@ back to the built-in.
 | `errand` | errand (report) | balanced tier. A small job answered in text or as a Lavish page, with no repository changes or outward side effects. Scratch workspace, repository optional. Use `ask` for repository questions in text, and a shipping pipeline for changes. |
 | `design-doc` | research → critique (`all_pass`, back to research ×2) → report (HTML design/RFC) | strong tier, independent critic. Before a large or ambiguous change; no product-code changes or shipping. Use `proposal: lavish` for design and implementation in one item. |
 
-The first four change a repository, and archond ships each of them once
+The first five change a repository, and archond ships each of them once
 its last stage has passed (see "Shipping"); none has a ship agent. Their
 prompts, in [`pipelines/`](../pipelines/), are a good starting point for
 your own. Each pipeline directory stays self-contained.
@@ -1458,51 +1415,89 @@ stage contract and prompt are the shortest of any pipeline that ships.
 Review is the item's choice. `direct` declares
 `[pipeline.review] level = "none"`, so an item that says nothing runs with
 no reviewer and the agent is a leaf that cannot delegate. An item enqueued
-with `review = standard` or `strict` makes the agent delegate one persistent reviewer with optional escalation, or two
-reviewers at strict, and Archon verifies them
+with `review = standard` or `strict` makes the agent delegate one or three
+independent reviewers of its committed change, and Archon verifies them
 (see "A declared review"). Under an operator ceiling of `standard` or
 `strict`, every `direct` item is reviewed at least at that level.
 
-The agent escalates before committing if the change's potential impact
-calls for a lead who can coordinate fixes and verification, or if the
-change reaches beyond the request's scope.
+The agent does not stretch the pipeline. A task that turns out risky
+(security, concurrency, a data migration, a public API break) or reaches
+beyond the task into code it depends on fails with `ESCALATE:` and what it
+needs instead, before anything is committed. Size alone is no risk.
 
 ### `adaptive`
 
 Use `adaptive` for a repository change where one lead that keeps its
-context through the whole change and its fixes saves restarts. A
+context through fixes, or integrates parts that split, saves restarts. A
 change one author can make and check is cheaper in `direct`, with the
-review level its risk calls for. It is one build pipeline: the lead decides
-whether to build alone or split, implements, verifies and fixes the change,
-and has it reviewed:
+review level its risk calls for. The lead sizes, implements, integrates,
+verifies and fixes the change. Its prompt has it spend where spending pays:
 
-- **Split by how the work fits.** Independent work can run in parallel when
-  the lead can define ownership, interfaces and end-to-end acceptance. One
-  lead builds when shared context, integration or validation dominates. The
-  lead checks available capacity and capabilities and weighs time saved
-  against briefing and integration. The operational limit is 2 to 8 parts,
-  each with its own paths and interface contract. The lead passes on
-  cross-cutting requirements and sequences dependent parts after their
-  prerequisites. Archon sends each builder the request verbatim.
-- **Builders are bounded.** The pipeline declares `[pipeline.workers]`:
-  balanced tier, medium effort, at most 4 at once. An item's `build.workers`
-  plan key replaces that (see the model plan above). The lead's contract states its
-  own model and tier beside the worker models allowed, and offers to let its
-  builders message each other (see "Peer messaging"); the lead's result
-  records `builders` as `{"started", "roster", "peer_messages"}`.
-  `[limits] peer_messaging = false` in the global config drops the offer, so
-  talk on and off can be compared with one pipeline.
+- **Workers.** A leaf child in an isolated workspace gets an independent
+  deliverable with its own paths, and only when running it in parallel
+  saves more than briefing it, integrating it and the reading it repeats.
+  Often that is no worker at all, and a bounded local read is never
+  delegated.
 - **Commits first.** The lead commits the settled change under the
   repository's commit rules (Conventional Commits with a lowercase
   imperative subject where the repository states none), with the configured
   Git identity and no model or tool attribution. Archon delivers those
   commits as they are.
-- **Review alongside checks.** Use the declared review level and give the reviewers the brief, commits, changed paths, checks and risks. The initial reviewer covers the entire change and reports all findings together. A second reviewer receives those findings and the requested focus.
-- **Fixes.** Commit fixes for all blockers together, rerun affected checks, and send the commits to the same reviewers. Each confirms its own findings by ID. Keep advisory findings in the PR. A clean result records `REVIEW: pass`. At a cap or after one unsuccessful restatement, finish committed shippable work with `REVIEW: incomplete`, its reason, and the open findings. A failed lead, missing commit or unshippable change still fails.
+- **Review, beside the checks.** It delegates the reviewers the item's
+  review level asks for (none, one, or three working alone) on the
+  committed change: each a fresh read-only child, preferably on a different
+  allowed model. It runs the full build, lint and test suite once while
+  they read. A reviewer is handed the acceptance criteria, the exact base
+  and head commits, the changed paths, the checks with their results and
+  the known risks, not the conversation. Its effort is the lead's choice,
+  never below the effort its contract names: medium for ordinary risk,
+  high where the risk is medium or more, or security or an invariant is at
+  stake, when `[models] effort_sizing = false`. By default the contract's
+  effort is a default instead and its effort rubric decides, the lead stating the reason
+  for a move in one line in its result.
+- **Fixes.** Blocking findings are fixed in new commits and the affected
+  checks rerun; the full suite runs again only for a fix with broad impact
+  or where the project's policy demands it. A second look, by new children
+  at the new head, is owed after a failed verdict, and after a pass only
+  when a later commit changes production behaviour, security or an
+  invariant, or adds scope: one new child reads only the fix, given the
+  open findings, whatever the level; only the first whole-change read takes
+  three where the level asks for three. Follow-ups (non-blocking findings)
+  are listed in the `pr.body` and left. A re-review confirms the previous
+  round's open findings by ID and reviews the new delta. A delta reviewer
+  fails only on a defect in the commits it reads, or an open finding left
+  unfixed: a new finding in code a pass already read is `"blocking": false`.
+  A later read (a re-review, which answers an ID Archon recorded for an
+  earlier review, or any reviewer delegated after a fail was read) reads a
+  missing or weak test it finds anew, marked `"category": "test-gap"`,
+  as a follow-up, so fix rounds converge; defects still block, and a test gap
+  that states a `failure_scenario` is a defect. In a later
+  read (parallel reads delegated before a fail was read are one round), a
+  fail whose blockers are all new, none a test gap and
+  none with a `failure_scenario` (the input and the wrong result or
+  crash) is refused and counts for no round; one blocker that stands
+  keeps the whole fail. A reviewer whose tools cannot run returns
+  `"verdict": "unable"` with a `reason`: no verdict and no round, as is a
+  reviewer whose task failed. Its lead replaces it once, on another reviewer
+  model its contract names. If that fails too, or more than eight
+  reviewers of the attempt could not run, the lead ends the stage with
+  `REVIEWER INFRASTRUCTURE:`, an infrastructure failure that is not a
+  review failure. At three failed rounds, finish committing fixes for every
+  open blocker with `Review-Fix: <id>` trailers and wait for Archon to request
+  one final confirmation; Archon sends it, or ends the stage after 30 minutes
+  with no new commit and nothing the lead delegated running. While trailers are
+  missing it names the IDs and the head they must follow, and says so again when
+  either changes. Large finding lists are linked from the handoff.
+  Missing fixes, a failed confirmation, or early completion escalates. A
+  retry on the same branch keeps the earlier runs' reviews while the branch
+  holds their heads, so its new lead owes only the whole reads they lack and
+  a delta review of its own commits; a
+  fresh retry or a rewritten history owes the whole review again.
 
 That review is the pipeline's: `adaptive` declares
 `[pipeline.review] level = "standard"` on `build` (see "A declared
-review"), so Archon verifies the reviewer record before delivery. The lead ends with the
+review"), so Archon fails an item whose `build` put fewer verified
+reviewers on record than its review level asks for. The lead ends with the
 ship record, and archond ships it (see "Shipping"): an uncommitted change
 refuses the delivery, and so does a head tree other than the one the lead
 recorded. Both ship modes work.
@@ -1511,37 +1506,25 @@ Select it with `pipeline = "adaptive"` or as a repository's
 `default_pipeline`. The `review` knob alone never selects it: without a
 named pipeline, an item runs `direct` at the level it asks. With
 `adaptive` named, `review` sets how much review the lead owes: leave it out
-for one reviewer, say `strict` for two, or `none` for a change that needs
+for one reviewer, say `strict` for three, or `none` for a change that needs
 no second reader, where the operator's ceiling allows it. Proposal and
 report knobs work normally: `proposal = lavish` inserts `propose` before
 `build`, `report = with-pr` inserts `report` after it, and `report =
 before-pr` also requires operator approval before archond ships. A
 requested report revision returns to `build`.
 
-### Team stages and swarm plans
+### `swarm`
 
-`swarm` was a built-in until this release and is retired: `adaptive`'s lead
-now can delegate independent parts. Enqueueing `swarm` with no user or
-repository pipeline of that name is refused with: "swarm" was a built-in that
-Archon removed; use adaptive, whose lead can delegate independent parts,
-or docs/examples/pipelines/swarm as a user pipeline. An item queued on `swarm`
-before the upgrade fails at start with that reason and blocks nothing else.
-
-Its files live on as an example user pipeline,
-[`docs/examples/pipelines/swarm/`](examples/pipelines/swarm/), which shows the
-team-stage machinery that stays available to user pipelines: a team stage
-with `roles_from`, a plan file and roster messages. Copy it into
-`~/.config/archon/pipelines/` or a repository's `.archon/pipelines/` to use
-it. It suits only a large request that splits into three or more independent
-parts (such as a frontend, a backend and the API between them) built at the
-same time, each in files no other part touches. A strong planner settles the
-design and writes precise tasks; cheap workers build them in parallel; a
-strong lead integrates, has the change reviewed and hands it in for shipping.
-The example's stages:
+Use `swarm` for a change that splits into three or more parts that can be
+built at the same time, each in files no other part touches. A strong
+planner settles the design and writes precise tasks; cheap workers build
+them in parallel; a strong lead integrates, has the change reviewed and
+hands it in for shipping. For a change one author can make, or whose parts
+are coupled, `direct` or `adaptive` costs less.
 
 1. `plan` (work, tier `strong`) researches the change and writes a plan
    to `.archon/swarm-plan.json` in the run worktree and leaves it
-   uncommitted (see "Swarm plans" below). When it passes, archond reads the
+   uncommitted (see "Swarm plans"). When it passes, archond reads the
    file, hides it from git through `info/exclude`, refuses a plan the
    planner committed, checks it and gives
    `build` one role per task. A plan it refuses fails the stage with
@@ -1550,15 +1533,10 @@ The example's stages:
 2. `build` (team, `roles_from = "plan"`, tier `fast`) runs one worker per
    task, each in its own worktree and branch forked from the run branch. A worker's prompt holds its own task, the paths it owns, the
    interfaces it provides and consumes, every interface of the plan and
-   its acceptance commands, never another task's objective. Just before
-   that role section comes the item's whole request, marked as reference:
-   the worker builds only its task and follows a rule of the request that
-   touches its part.
+   its acceptance commands, never the brief or another task's objective.
    Archon sends each worker the team roster so that peers can settle an
-   interface question with Aether's `send_message`, and a worker that sees
-   a requirement of the request a peer's part must meet tells that peer
-   once, without waiting; an Aether without messaging leaves workers to
-   work alone from the plan. Archon merges
+   interface question with Aether's `send_message`; an Aether without
+   messaging leaves workers to work alone from the plan. Archon merges
    the workers' branches in plan order.
 3. `integrate` (work, tier `strong`) runs every task's acceptance
    commands, the plan's checks and the repository's fast checks on the
@@ -1583,8 +1561,7 @@ integrator: an Aether workspace does not narrow what a worker may write.
 
 #### Try it
 
-Once the example is installed as a user pipeline named `swarm`, name it from
-the command line and, to vary engines, give a
+From the command line, name the pipeline and, to vary engines, give a
 model plan (a `build` list of up to 8 choices is taken one per worker in
 task order, so a `codex` worker can sit beside Aether ones):
 
@@ -1599,9 +1576,11 @@ archon queue add --title 'Add the export command' --pipeline swarm \
  "integrate": [{"tier": "strong"}]}
 ```
 
-In chat, the orchestrator routes `direct` for one author and `adaptive`
-for one lead that decides whether to split; it names a user `swarm` pipeline
-only when you ask for it. Watch the run with `archon queue show <id>`:
+In chat, say it in words: "Queue this as a swarm: split it into
+independent parts, have cheap workers build them in parallel, and
+integrate and review it." The orchestrator picks `swarm` when a change
+splits into three or more independent parts in disjoint files, and
+`direct` or `adaptive` otherwise. Watch the run with `archon queue show <id>`:
 `plan` first, then one `build` worker per task, then `integrate`.
 
 #### Swarm plans
@@ -1766,6 +1745,7 @@ kind = "team"
 prompt = "build.md"
 roles = ["api", "web", "mobile"]
 role_prompts = { mobile = "Own apps/mobile/ only; call the API as the plan specifies." }
+timeout_minutes = 150
 ```
 
 `archon pipelines check` in the repository then lists it. Keep

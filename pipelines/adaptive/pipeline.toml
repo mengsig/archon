@@ -1,6 +1,6 @@
 [pipeline]
 name = "adaptive"
-description = "One lead builds alone or delegates independent parts, verifies the whole change, and has it reviewed before Archon ships it"
+description = "One lead sizes, builds, integrates and reviews the change before shipping"
 version = 1
 workspace = "worktree"
 requires_repo = true
@@ -14,21 +14,22 @@ stage = "build"
 [pipeline.ship]
 stage = "build"
 
-# What the lead's builders run on unless the item's plan names `build.workers`;
-# Aether refuses a builder outside it. Reviewers follow the review contract.
+# What the lead's workers run on unless the item's plan names `<stage>.workers`;
+# Aether refuses a worker outside it. Reviewers follow the review contract.
 [pipeline.workers]
 tier = "balanced"
 effort = "medium"
-max_parallel = 4
+max_parallel = 2
 
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one persistent reviewer, optional escalation to a second) or strict (two, second mandatory)."
+notes = "For a repository change where one lead that keeps its context through fixes, or integrates parts that split, saves restarts. A change one author can make and check belongs in direct, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
 
 [[stage]]
 id = "build"
 kind = "work"
 prompt = "build.md"
 allow_delegation = true
-nudge = "The strong tier at medium effort (the default); raise effort when the impact or difficulty warrants it. Use x_high only for a reasoning problem inspection leaves unresolved. The lead decides at runtime whether to split and chooses its reviewer within model policy. Its builders run on the balanced tier at medium, at most 4 at once ([pipeline.workers]): give `build.workers` only when the parts need another model or effort."
+timeout_minutes = 180
+nudge = "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead chooses its reviewer at runtime within model policy. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]), not on the lead's model: give `build.workers` only when the parts need another model or effort."

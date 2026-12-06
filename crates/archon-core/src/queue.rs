@@ -280,19 +280,6 @@ pub struct QueueItem {
 }
 
 impl QueueItem {
-    /// Which earlier item enqueue linked this one to as a near-duplicate, and
-    /// why, so whoever queued it can tell a wrong match; `None` without a link.
-    pub fn supersession_note(&self) -> Option<String> {
-        let prior = self.supersedes.as_ref()?;
-        assert_ne!(prior, &self.id, "an item never supersedes itself");
-        Some(format!(
-            "supersedes {prior}: enqueue took it for a near-duplicate, which takes the same \
-             repository and pipeline, a near-identical title and a brief sharing most of its \
-             words (a link replayed from before that rule matched the title alone). The link is \
-             advice only and nothing was cancelled; if the work differs, keep both and ignore it"
-        ))
-    }
-
     /// Whether whoever queued it asked to be told when it finishes.
     pub fn wants_notice(&self) -> bool {
         self.tags.iter().any(|tag| tag == NOTIFY_TAG)

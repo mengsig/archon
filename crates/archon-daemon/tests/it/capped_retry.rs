@@ -16,11 +16,6 @@ use serde_json::{Value, json};
 
 /// A strict `adaptive` item, dispatched, in a repository with an `origin`.
 pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
-    reviewed_item(h, ReviewLevel::Strict).await
-}
-
-/// An `adaptive` item reviewed at `level`, dispatched, in a repository with an `origin`.
-pub(crate) async fn reviewed_item(h: &Harness, level: ReviewLevel) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
         intent: None,
@@ -29,8 +24,8 @@ pub(crate) async fn reviewed_item(h: &Harness, level: ReviewLevel) -> QueueItem 
         deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
         pipeline: Some("adaptive".into()),
-        title: "a reviewed change".into(),
-        brief: "brief for a reviewed change".into(),
+        title: "a strict change".into(),
+        brief: "brief for a strict change".into(),
         priority: Default::default(),
         depends_on: Vec::new(),
         tags: Vec::new(),
@@ -39,7 +34,7 @@ pub(crate) async fn reviewed_item(h: &Harness, level: ReviewLevel) -> QueueItem 
         budget_usd: None,
         idempotency_key: None,
         autonomy: AutonomyPatch {
-            review: Some(level),
+            review: Some(ReviewLevel::Strict),
             ..Default::default()
         },
         origin: None,
@@ -94,7 +89,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
     h.backend
         .complete_delegated(&worker, verdict_on(&read, "pass"));
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] = json!([{"title": "drops the tail", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    failing["findings"] = json!([{"title": "drops the tail", "blocking": true}]);
     h.backend.complete_delegated(&reviewers[0], failing);
     for passing in &reviewers[1..] {
         h.backend
@@ -109,14 +104,6 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 
 /// Retry `item`, `fresh` or not, and return the new run's lead.
 pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
-    let prior = h
-        .ctx
-        .store
-        .lock()
-        .await
-        .runs_for_item(&item.id)
-        .unwrap()
-        .len();
     let retry = Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,
@@ -129,7 +116,7 @@ pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> Stage
     h.dispatch().await;
     let lead = h.running().await.remove(0);
     let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
-    assert_eq!(runs.len(), prior + 1, "the retry is a new run");
+    assert_eq!(runs.len(), 2, "the retry is a new run");
     lead
 }
 
@@ -169,14 +156,11 @@ async fn refused(h: &Harness, item: &QueueItem) -> String {
 /// delegated one delta reviewer of its fix: the record names all four, and not
 /// the worker, whose pass is no review.
 #[tokio::test]
-async fn an_issued_successor_review_on_retry_ships_on_one_delta_pass_of_the_new_commits() {
+async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
-    let issued = h.running().await.remove(0);
-    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
-    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     assert_ne!(first.lead, lead_agent(&lead), "a new lead");
     let delta = one_delta_pass(&h, &lead, &first.head, Some(&first.reviewers[0])).await;
     assert!(
@@ -199,22 +183,6 @@ async fn an_issued_successor_review_on_retry_ships_on_one_delta_pass_of_the_new_
     assert_eq!(
         found, expected,
         "the carried whole reads and the delta pass"
-    );
-}
-
-#[tokio::test]
-async fn a_persistent_reviewer_on_retry_cannot_resolve_another_sessions_finding() {
-    let h = Harness::new().await;
-    let item = strict_item(&h).await;
-    let first = first_run_escalates(&h, &item).await;
-    let lead = retried(&h, &item, false).await;
-    let owner = &first.reviewers[0];
-    let reviewer = one_delta_pass(&h, &lead, &first.head, Some(owner)).await;
-    assert_ne!(&reviewer, owner);
-    let error = refused(&h, &item).await;
-    assert!(
-        error.contains(&format!("Reviewer {owner} must verify its own findings")),
-        "{error}"
     );
 }
 
@@ -266,13 +234,7 @@ async fn a_rewritten_history_drops_the_earlier_runs_reviews() {
     );
     assert_ne!(fork, first.head, "the reviewed commit is gone");
     one_delta_pass(&h, &lead, &fork, None).await;
-    let branch = h.ctx.store.lock().await.run(&lead.run).unwrap().branch;
-    assert_eq!(
-        pushed(&origin_of(&h), &branch),
-        None,
-        "nothing is delivered"
-    );
-    let error = crate::review_final_read::owed_final_read(&h, &item.id).await;
+    let error = refused(&h, &item).await;
     assert!(error.contains("1 of the reviewers"), "{error}");
 }
 
@@ -289,7 +251,7 @@ async fn amending_only_the_failed_fix_drops_the_earlier_runs_reviews() {
     let fix = shipped_by(&h, &lead, "a fix", json!({})).await;
     let mut failing = verdict_on(&fix, "fail");
     failing["base"] = first.head.clone();
-    failing["findings"] = json!([{"title": "still drops the tail", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    failing["findings"] = json!([{"title": "still drops the tail", "blocking": true}]);
     h.backend.complete_delegated(&delta, failing);
     escalate(&h, &item).await;
     let lead = retried(&h, &item, false).await;
@@ -384,7 +346,7 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
     let worker = h.backend.delegate_as(&agent, REVIEW_MODEL, "worker");
     let read = shipped_by(&h, &lead, "the first head", json!({})).await;
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] = json!([{"title": "its own check failed", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    failing["findings"] = json!([{"title": "its own check failed", "blocking": true}]);
     h.backend.complete_delegated(&worker, failing);
     archon_daemon::executor::reviewer_settled(&h.ctx, &agent, &worker)
         .await
@@ -404,15 +366,11 @@ async fn a_listed_workers_recorded_fail_keeps_the_carry() {
 /// The orchestrator accepts the escalated head: its retry moves the open findings
 /// to follow-ups, and the new lead's own whole review of that head stands alone.
 #[tokio::test]
-async fn issued_successor_contract_accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own()
- {
+async fn accepting_the_escalated_head_ships_it_on_a_whole_review_of_its_own() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
-    let issued = h.running().await.remove(0);
-    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
-    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let agent = lead_agent(&lead);
     let again: Vec<AetherAgentId> = (0..3)

@@ -44,12 +44,8 @@ is preserved and the measured gain justifies the readability cost.
    meeting the original target with no other measured regression beyond
    noise. Check that complexity and readability costs are justified by this
    demonstrated benefit; request a simpler approach when they are not.
-5. Round 1 is exhaustive: report all critiques at once with evidence where
-   possible (`file:line`, command and output, benchmark numbers, brief/doc
-   quote). Block by impact only; nits are non-blocking. On later rounds,
-   verify prior findings and anything the fixes broke; raise no new unrelated
-   findings unless severe. Check `git status` is clean; uncommitted changes
-   are a finding.
+5. Verify every earlier finding was addressed on retries. Check `git status`
+   is clean; uncommitted changes are a finding.
 
 ## Severity, verdict and report
 

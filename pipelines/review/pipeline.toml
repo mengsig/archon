@@ -21,11 +21,12 @@ max_parallel = 2
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one persistent reviewer, optional escalation to a second) by default, strict (two, second mandatory) for risky changes; none records no review and so allows no merge."
+notes = "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one) by default, strict (three) for risky changes; none records no review and so allows no merge."
 
 [[stage]]
 id = "review"
 kind = "work"
 prompt = "review.md"
 allow_delegation = true
+timeout_minutes = 90
 nudge = "The balanced tier at medium effort leads; the reviewers carry the depth. The lead chooses its reviewers' models and efforts within model policy; any other worker runs on the balanced tier at medium, at most 2 at once, unless `review.workers` names others."

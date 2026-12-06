@@ -19,7 +19,7 @@ use archon_pipeline::contract::SHIP_RECORD_JSON;
 use archon_pipeline::{ShipRecord, SpawnPlan};
 use archon_queue::Store;
 
-use super::spawn::{self, KeptAgent, ParkedNote, StoredSpawn};
+use super::spawn::{self, KeptAgent, ParkedNote};
 use super::{FollowUp, load_spawn, run_node, settle, ship, stall, steer, sweep};
 use crate::context::DaemonContext;
 
@@ -62,7 +62,7 @@ pub(super) enum Takeover {
 pub(super) fn takeover(
     store: &Store,
     run: &PipelineRunId,
-    (plan, issuing): (&SpawnPlan, &spawn::StoredSpawn),
+    plan: &SpawnPlan,
     lost: bool,
 ) -> Result<Takeover, ArchonError> {
     assert!(plan.attempt >= 1, "attempts are 1-based");
@@ -80,7 +80,7 @@ pub(super) fn takeover(
     let (Some(message), Some(parked_at)) = (&plan.resume, last.finished_at) else {
         return Ok(Takeover::Replace(agent));
     };
-    if lost || !same_model || delegates_otherwise(store, &last, issuing)? {
+    if lost || !same_model {
         return Ok(Takeover::Replace(agent));
     }
     // Notes steered in while it was parked reached the reviewers, not it.
@@ -98,25 +98,6 @@ pub(super) fn takeover(
         asked_record: None,
         notes,
     }))
-}
-
-/// Whether the spawn `issuing` now gives the slot other reviewers or worker
-/// policy than the kept agent of `last` was created with: a steer changed its
-/// `<stage>.review` or `<stage>.workers`, which a resumed agent would not see.
-fn delegates_otherwise(
-    store: &Store,
-    last: &StageRun,
-    issuing: &spawn::StoredSpawn,
-) -> Result<bool, ArchonError> {
-    assert!(last.aether_agent.is_some(), "a kept attempt has its agent");
-    let Some(created) = spawn::issuing_spawn(store, &last.id)? else {
-        return Ok(false);
-    };
-    assert!(created.resume.is_none(), "the spawn that created the agent");
-    // A policy added where there was none counts: the kept agent runs unbounded.
-    let workers = created.request.delegation_policy != issuing.request.delegation_policy;
-    let reviewers = created.issued_reviewers != issuing.issued_reviewers;
-    Ok(workers || reviewers)
 }
 
 /// The earlier attempt of `plan`'s slot whose kept agent still waits for it,
@@ -372,12 +353,12 @@ async fn bind_spend_window(
 
 /// Give the kept agent its deadline, new grant, the choice a woken one is
 /// `retune`d to, and its findings, keyed by the stage run; `false` when it
-/// cannot go on and a fresh agent takes the attempt.
+/// cannot go on and a fresh agent takes the attempt (`request` is never spawned).
 pub(super) async fn hand_over(
     ctx: &DaemonContext,
     stage: &StageRun,
     kept: &KeptAgent,
-    (stored, retune): (&StoredSpawn, Option<ModelChoice>),
+    (request, retune): (&SpawnRequest, Option<ModelChoice>),
 ) -> Result<bool, ArchonError> {
     assert!(
         retune.as_ref().is_none_or(|choice| *choice == stage.choice),
@@ -392,8 +373,16 @@ pub(super) async fn hand_over(
         tracing::info!(stage = %stage.id, %agent, "slot agent cannot go on; spawning a fresh one");
         return Ok(false);
     }
-    let handed = update_kept(ctx, stage, agent, stored, retune).await;
-    let handed = match handed {
+    let cost_budget_usd = {
+        let store = ctx.store.lock().await;
+        regranted_cap(&store, stage, agent, request.cost_budget_usd)?
+    };
+    let update = AgentUpdate {
+        choice: retune,
+        deadline: request.deadline,
+        cost_budget_usd,
+    };
+    let handed = match ctx.backend.update_agent(agent, update).await {
         Ok(()) => {
             bind_spend_window(ctx, stage, agent).await?;
             tell_kept(ctx, stage, kept).await
@@ -402,57 +391,12 @@ pub(super) async fn hand_over(
     };
     let refusal = match handed {
         Ok(()) => return Ok(true),
-        Err(error) if unanswered(&error) || error.is_store() => return Err(error),
+        Err(error) if unanswered(&error) => return Err(error),
         Err(refusal) => refusal,
     };
     tracing::info!(stage = %stage.id, %agent, %refusal, "kept agent cannot be resumed; spawning a fresh one");
     replace(ctx, agent).await?;
     Ok(false)
-}
-
-async fn update_kept(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    agent: &AetherAgentId,
-    stored: &StoredSpawn,
-    choice: Option<ModelChoice>,
-) -> Result<(), ArchonError> {
-    assert_eq!(stage.state, StageState::Spawning);
-    let cost_budget_usd = {
-        let store = ctx.store.lock().await;
-        regranted_cap(&store, stage, agent, stored.request.cost_budget_usd)?
-    };
-    let park = stored
-        .item_deadline
-        .is_none()
-        .then(|| parked_until(archon_core::now()));
-    let deadline = park.or(stored.request.deadline);
-    assert!(
-        stored
-            .item_deadline
-            .is_none_or(|item| deadline.is_some_and(|at| at <= item))
-    );
-    ctx.backend
-        .update_agent(
-            agent,
-            AgentUpdate {
-                choice,
-                deadline,
-                cost_budget_usd,
-            },
-        )
-        .await?;
-    if let Some(until) = park {
-        let mut store = ctx.store.lock().await;
-        let mut current = load_spawn(&store, &stage.id)?;
-        assert!(
-            current.item_deadline.is_none(),
-            "a park is not bound by an item"
-        );
-        current.request.deadline = Some(until);
-        spawn::save_spawn(&mut store, &stage.id, &current)?;
-    }
-    Ok(())
 }
 
 /// Tell the kept agent its findings as Archon's note keyed by the stage run, then
@@ -580,7 +524,6 @@ pub(super) async fn resumed_ok(
         "a resume continues an earlier attempt"
     );
     current.host_context = previous.host_context;
-    ctx.activity.saw(&agent, archon_core::now());
     current.aether_agent = Some(agent);
     current.state = StageState::Running;
     // Running and the note it settles on commit together, so a crash keeps both or neither.
@@ -699,9 +642,7 @@ async fn recorded(
     };
     // The repair turn's broken record fails the run: it is not asked again.
     let repair_spent = stage.record_repair == Some(RecordRepair::Spent);
-    // A warm resume after an early end was the slot's one: it is not asked again.
-    let resumed_warm = super::premature::is_resume(&*ctx.store.lock().await, &stage.id)?;
-    if repair_spent || resumed_warm || !records_ship(ctx, stage).await {
+    if repair_spent || !records_ship(ctx, stage).await {
         return Ok(Some(outcome));
     }
     let why = if structured.is_none() {
@@ -796,7 +737,7 @@ pub(super) async fn stop(
 /// already pruned says no, which only costs its run a turn-end wait.
 fn is_kept(store: &Store, stage: &StageRunId) -> Result<bool, ArchonError> {
     match load_spawn(store, stage) {
-        Ok(spawn) => Ok(spawn.keeps_agent()),
+        Ok(spawn) => Ok(spawn.request.keep),
         Err(ArchonError::NotFound(_)) => Ok(false),
         Err(error) => Err(error),
     }
@@ -830,10 +771,8 @@ pub(super) fn wakes(store: &Store, slot: &[&StageRun]) -> Result<(bool, usize), 
             Err(ArchonError::NotFound(_)) => continue,
             Err(error) => return Err(error),
         };
-        // A wake after a failed engine login or a timeout is not the slot's one
-        // infrastructure wake; an older archond marked a timeout's as a deadline wake.
-        let after_timeout = spawn.timeout_wake || spawn.deadline_wake;
-        let woken = spawn.woken && !spawn.login_wake && !after_timeout;
+        // A wake after a failed engine login is not the slot's one infrastructure wake.
+        let woken = spawn.woken && !spawn.login_wake;
         tried |= woken;
         took += usize::from(woken && spawn.resume.is_some());
     }
@@ -879,24 +818,6 @@ pub(super) fn wake_at_deadline(failed: &StageRun) -> Option<KeptAgent> {
         asked_record: None,
         notes: Vec::new(),
     })
-}
-
-/// `kept`, woken at its stage deadline, told instead to go on: the limit
-/// that stopped it was an older archond's, and stages now have none.
-pub(super) fn past_an_obsolete_limit(mut kept: KeptAgent) -> KeptAgent {
-    assert_eq!(kept.message, deadline_note(), "only a deadline wake");
-    kept.message = "An older Archon stopped you at a stage time limit that no longer exists: \
-         stages now have none, and Archon stops one only when none of its agents shows progress \
-         for a while. Archon woke you to continue. Your worktree and history stand: pick up \
-         where you left off. That stop ended your task, so do not call `complete_task`; end \
-         your turn with the final message your instructions ask for, its fenced `json` block \
-         included."
-        .to_owned();
-    assert!(
-        !kept.message.contains("commit what works now"),
-        "no wrap-up asked"
-    );
-    kept
 }
 
 /// What an agent woken at its stage deadline is told; [`with_deadline`] adds
@@ -960,34 +881,25 @@ pub(super) fn parked(
 
 /// What becomes of the agent of `settled`: `None` for one that ends with its
 /// task, as every agent not kept or woken does. A woken one has no task to end
-/// with, and one that outlived its task only for a warm resume outlives it no
-/// further: either ends with its attempt.
+/// with, so it ends with its attempt.
 pub(super) fn after_settle(store: &Store, settled: &StageRun) -> Result<Option<Kept>, ArchonError> {
     assert!(settled.state.is_terminal(), "only a settled attempt");
     let Some(agent) = settled.aether_agent.clone() else {
         return Ok(None);
     };
-    let (kept, woken, outlives) = match load_spawn(store, &settled.id) {
-        Ok(spawn) => (
-            spawn.keeps_agent(),
-            spawn.woken && spawn.resume.is_some(),
-            spawn.outlives_task,
-        ),
-        Err(ArchonError::NotFound(_)) => (false, false, false),
+    let (kept, woken) = match load_spawn(store, &settled.id) {
+        Ok(spawn) => (spawn.request.keep, spawn.woken && spawn.resume.is_some()),
+        Err(ArchonError::NotFound(_)) => (false, false),
         Err(error) => return Err(error),
     };
     assert!(
         !woken || settled.aether_task.is_none(),
         "a woken agent took its attempt without a task"
     );
-    assert!(
-        !(kept && outlives),
-        "a kept agent is resumed by its slot already"
-    );
     Ok(match (kept, &settled.state) {
         (true, StageState::Completed) => Some(Kept::Park(agent)),
         (true, _) => Some(Kept::End(agent)),
-        (false, _) => (woken || outlives).then_some(Kept::End(agent)),
+        (false, _) => woken.then_some(Kept::End(agent)),
     })
 }
 
@@ -1000,18 +912,12 @@ pub(super) async fn settle_kept(ctx: &DaemonContext, kept: Kept) -> Result<Follo
     Ok(FollowUp::default())
 }
 
-/// The deadline a parked agent, or one resumed with no item deadline, is
-/// given: far enough ahead never to stop work that still progresses.
-pub(super) fn parked_until(now: Timestamp) -> Timestamp {
-    now.checked_add_signed(chrono::Duration::days(PARKED_DAYS))
-        .unwrap_or(Timestamp::MAX_UTC)
-}
-
 /// Move the agent's deadline past the reviews it now waits for. One that
 /// cannot be parked ends at its stage deadline and is replaced: slower only.
 async fn park(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), ArchonError> {
+    let until = archon_core::now() + chrono::Duration::days(PARKED_DAYS);
     let update = AgentUpdate {
-        deadline: Some(parked_until(archon_core::now())),
+        deadline: Some(until),
         ..AgentUpdate::default()
     };
     if let Err(error) = ctx.backend.update_agent(agent, update).await {

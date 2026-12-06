@@ -230,7 +230,11 @@ pub(crate) async fn reapply(config: &Config, live: &RemoteView) -> anyhow::Resul
             live.error.as_deref().unwrap_or("no reason given")
         )
     })?;
-    check_loaded_mount(config, live)?;
+    anyhow::ensure!(
+        live.mounted_at == config.remote.mounted_at
+            && live.trusted_origins == config.remote.trusted_origins,
+        "archond did not load the configured remote mount and origins"
+    );
     let Some(prefix) = &live.mounted_at else {
         return Ok(format!("Remote listener restored on {listening}."));
     };
@@ -261,29 +265,6 @@ pub(crate) async fn reapply(config: &Config, live: &RemoteView) -> anyhow::Resul
     }
     aether.ensure_listening(&mut steps).await?;
     Ok(format!("Remote access restored at {prefix}."))
-}
-
-/// Whether archond serves the configured mount and origins. archond holds
-/// them normalized, so `https://Box.ts.net` in the config is the same origin.
-fn check_loaded_mount(config: &Config, live: &RemoteView) -> anyhow::Result<()> {
-    let expected = config
-        .remote
-        .clone()
-        .normalized()
-        .context("reading the configured remote mount and origins")?;
-    assert!(
-        expected.trusted_origins.len() <= MAX_TRUSTED_ORIGINS,
-        "a normalized configuration is within its limits"
-    );
-    anyhow::ensure!(
-        live.mounted_at == expected.mounted_at && live.trusted_origins == expected.trusted_origins,
-        "archond did not load the configured remote mount and origins: it serves {:?} for {:?}, the config names {:?} for {:?}",
-        live.mounted_at,
-        live.trusted_origins,
-        expected.mounted_at,
-        expected.trusted_origins
-    );
-    Ok(())
 }
 
 /// Switch archond's listener on and return the loopback address Aether
@@ -638,30 +619,6 @@ mod tests {
         assert_eq!(trusted, ["https://box.ts.net", "https://box.ts.net:8443"]);
         assert!(trusted_origins(&public, "https://other.ts.net").is_err());
         assert!(trusted_origins(&["ftp://x".to_owned()], "ftp://x").is_err());
-    }
-
-    #[test]
-    fn a_mixed_case_configured_origin_matches_the_normalized_one_archond_serves() {
-        let mut config = Config::default();
-        config.remote.mounted_at = Some(PREFIX.to_owned());
-        config.remote.trusted_origins = vec!["https://Box.ts.net:443".into()];
-        let mut live = RemoteView {
-            enabled: true,
-            address: "127.0.0.1:8378".into(),
-            listening: Some("127.0.0.1:8378".into()),
-            error: None,
-            public_origins: vec![],
-            mounted_at: Some(PREFIX.to_owned()),
-            trusted_origins: vec!["https://box.ts.net".into()],
-            devices: vec![],
-            pairing_expires_at: None,
-        };
-        check_loaded_mount(&config, &live).unwrap();
-        live.trusted_origins = vec!["https://other.ts.net".into()];
-        let refused = check_loaded_mount(&config, &live).unwrap_err().to_string();
-        assert!(refused.contains("did not load"), "{refused}");
-        config.remote.trusted_origins = vec!["ftp://box".into()];
-        assert!(check_loaded_mount(&config, &live).is_err());
     }
 
     #[test]

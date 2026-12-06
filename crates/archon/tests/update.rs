@@ -11,8 +11,6 @@ mod legacy;
 mod release;
 #[path = "common/terminal.rs"]
 mod terminal;
-#[path = "common/update_aether.rs"]
-mod update_aether;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -20,8 +18,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,7 +29,6 @@ use archon_core::testing::write_script;
 use archon_core::update_progress::{self, Phase, Snapshot};
 use release::{ARCHIVE_MEMBERS, Server, aether_script, archive_members, archon_script, publish};
 use terminal::{Session, Terminal};
-use update_aether::UpdateAether;
 
 const BUILT: &str = env!("CARGO_BIN_EXE_archon");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -53,7 +48,6 @@ fn target() -> String {
 /// An installed archon, a release server, and an `aether` on PATH. Under
 /// the build's tmp directory, so installing the binary is a hard link.
 struct Installed {
-    aether: Option<UpdateAether>,
     home: tempfile::TempDir,
     /// In the system's temporary directory: a socket path has to be short.
     runtime: tempfile::TempDir,
@@ -68,7 +62,6 @@ impl Installed {
         }
         let server = Server::serve(&home.path().join("releases"));
         let installed = Self {
-            aether: None,
             home,
             runtime: tempfile::tempdir().unwrap(),
             server,
@@ -99,10 +92,6 @@ impl Installed {
         self.runtime.path().join("archond.sock")
     }
 
-    fn shared_aether_socket(&self) -> PathBuf {
-        self.runtime.path().join("shared-aether.sock")
-    }
-
     fn command(&self, program: &Path, args: &[&str]) -> Command {
         let path = std::env::var("PATH").unwrap();
         let mut command = Command::new(program);
@@ -113,7 +102,6 @@ impl Installed {
             .env("ARCHON_DATA_DIR", self.path("data"))
             .env("ARCHON_CONFIG_DIR", self.path("config"))
             .env("ARCHON_SOCKET", self.socket())
-            .env("AETHER_SOCKET", self.shared_aether_socket())
             .env("CARGO_HOME", self.path("cargo"))
             .env("HOME", self.home.path())
             // Never a default location of the operator's, even if a test's
@@ -229,47 +217,12 @@ fn launch_offering_an_update(installed: &Installed, terminal: &Terminal) -> Sess
 
 /// Send `signal` to a running update and return how it ended.
 fn end_with(update: Child, signal: &str) -> Output {
-    send(&update, signal);
-    update.wait_with_output().unwrap()
-}
-
-fn send(child: &Child, signal: &str) {
-    let sent = signal_pid(child.id(), signal).unwrap();
-    assert!(sent.success(), "kill -{signal} failed: {sent}");
-}
-
-fn signal_pid(pid: u32, signal: &str) -> std::io::Result<std::process::ExitStatus> {
-    Command::new("kill")
-        .args([format!("-{signal}"), pid.to_string()])
+    let sent = Command::new("kill")
+        .args([format!("-{signal}"), update.id().to_string()])
         .status()
-}
-
-/// A command this test stopped, continued however the test ends.
-struct Stopped(Option<u32>);
-
-impl Stopped {
-    fn new(child: &Child) -> Self {
-        send(child, "STOP");
-        Self(Some(child.id()))
-    }
-
-    fn resume(mut self) {
-        let pid = self.0.take().expect("a stopped command");
-        let sent = signal_pid(pid, "CONT").unwrap();
-        assert!(sent.success(), "kill -CONT {pid} failed: {sent}");
-    }
-}
-
-impl Drop for Stopped {
-    fn drop(&mut self) {
-        let Some(pid) = self.0.take() else {
-            return;
-        };
-        let sent = signal_pid(pid, "CONT");
-        if !sent.as_ref().is_ok_and(|status| status.success()) {
-            eprintln!("could not continue the stopped command {pid}: {sent:?}");
-        }
-    }
+        .unwrap();
+    assert!(sent.success(), "kill -{signal} failed: {sent}");
+    update.wait_with_output().unwrap()
 }
 
 /// The output of `child`, which must exit within `limit`; killed otherwise.
@@ -284,15 +237,6 @@ fn exit_within(mut child: Child, limit: Duration) -> Output {
         std::thread::sleep(Duration::from_millis(20));
     }
     child.wait_with_output().unwrap()
-}
-
-fn checked_handover(mut command: Command) -> Output {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    exit_within(child, Duration::from_secs(20))
 }
 
 /// A stand-in `aether` that creates `asked` and then never answers.
@@ -453,13 +397,14 @@ fn yes_updates_aether_and_restarts_nothing_when_archond_is_not_running() {
         &archon_script("9.9.9").replace("0.9.0", "1.5.1"),
         true,
     );
-    let updating = aether_script(16, 17).replace(
-        "--version) echo 'aether 0.9.0' ;;",
-        r#"--version)
+    let updating = r#"#!/bin/sh
+case "$1" in
+--version)
     if [ -f "$0.updated" ]; then echo "aether 1.5.1"; else echo "aether 1.5.0"; fi ;;
-update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;"#,
-    );
-    write_script(&installed.path("tools/aether"), &updating);
+update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;
+*) exit 64 ;;
+esac"#;
+    write_script(&installed.path("tools/aether"), updating);
     let out = installed.update(&["--yes"]);
     let stdout = text(&out.stderr);
     assert!(out.status.success(), "{out:?}");
@@ -563,36 +508,6 @@ fn wait_until(condition: impl Fn() -> bool, problem: &str) {
     }
 }
 
-/// Wait until the command writing its errors to `log` follows the running update.
-fn wait_until_attached(log: &Path) {
-    wait_until(
-        || {
-            std::fs::read_to_string(log)
-                .unwrap()
-                .contains("following its progress")
-        },
-        "the second command did not attach",
-    );
-}
-
-/// The built release as the latest, and 0.9.0, an older one a pin may ask for.
-fn publish_latest_and_older(installed: &Installed) {
-    publish(
-        &installed.releases(),
-        &format!("v{CURRENT}"),
-        &target(),
-        &archon_script(CURRENT),
-        true,
-    );
-    publish(
-        &installed.releases(),
-        "v0.9.0",
-        &target(),
-        &archon_script("0.9.0"),
-        false,
-    );
-}
-
 fn blocking_aether(installed: &Installed) {
     let script = aether_script(16, 17)
         .replace("aether 0.9.0", "aether 1.5.1")
@@ -600,7 +515,6 @@ fn blocking_aether(installed: &Installed) {
             "*) exit 64",
             r#"update)
     [ -z "${AETHER_BACKGROUND_JOB:-}" ] || exit 65
-    printf '%s\n' "$PPID" > "$ARCHON_DATA_DIR/updater-pid"
     printf 'update\n' >> "$ARCHON_DATA_DIR/aether-calls"
     for n in $(seq 100); do
         [ ! -f "$ARCHON_DATA_DIR/release-aether" ] || exit 0
@@ -649,65 +563,20 @@ fn ctrl_c_detaches_the_waiter_and_a_second_update_follows_the_same_job() {
     assert_status_during_update(&installed);
     let log_path = installed.path("attached.log");
     let second = update(true, std::fs::File::create(&log_path).unwrap().into());
-    wait_until_attached(&log_path);
+    wait_until(
+        || {
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains("following its progress")
+        },
+        "the second command did not attach",
+    );
     std::fs::write(installed.path("data/release-aether"), "").unwrap();
     let out = exit_within(second, Duration::from_secs(8));
     assert!(out.status.success(), "{out:?}");
     assert_eq!(std::fs::read_to_string(calls).unwrap(), "update\n");
     let version_requests = installed.server.requests();
     assert_eq!(version_requests, ["/latest/download/VERSION"]);
-}
-
-#[test]
-fn a_caller_pinning_another_release_never_attaches_to_the_running_update() {
-    let installed = Installed::new();
-    publish_latest_and_older(&installed);
-    blocking_aether(&installed);
-    let pinned = |version: &str, stderr: Stdio| {
-        installed
-            .command(
-                &installed.archon(),
-                &["update", "--yes", "--version", version],
-            )
-            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .unwrap()
-    };
-    let first = pinned(&format!("v{CURRENT}"), Stdio::piped());
-    let calls = installed.path("data/aether-calls");
-    wait_until(|| calls.is_file(), "the update never reached Aether");
-    let other = exit_within(pinned("v0.9.0", Stdio::piped()), Duration::from_secs(20));
-    assert!(!other.status.success(), "{other:?}");
-    let refused = text(&other.stderr);
-    assert!(
-        refused.contains(&format!("another update, to {CURRENT}, is running"))
-            && refused.contains("it does not install 0.9.0"),
-        "{refused}"
-    );
-    assert!(
-        archon_core::update_progress::active(&installed.path("data")).unwrap(),
-        "the refused caller left the running update alone"
-    );
-    let log_path = installed.path("attached.log");
-    let same = pinned(
-        &format!("v{CURRENT}"),
-        std::fs::File::create(&log_path).unwrap().into(),
-    );
-    wait_until_attached(&log_path);
-    std::fs::write(installed.path("data/release-aether"), "").unwrap();
-    for update in [first, same] {
-        let out = exit_within(update, Duration::from_secs(20));
-        assert!(out.status.success(), "{out:?}");
-    }
-    assert_eq!(std::fs::read_to_string(calls).unwrap(), "update\n");
-    assert_eq!(installed.version(), format!("archon {CURRENT}"));
-    let requests = installed.server.requests();
-    assert!(
-        requests.iter().all(|path| !path.contains("v0.9.0")),
-        "nothing fetched the other release: {requests:?}"
-    );
 }
 
 fn assert_status_during_update(installed: &Installed) {
@@ -734,7 +603,7 @@ fn shared_handover_fixture() -> Installed {
 /// The shared-mode handover fixture, its release's archon running `prelude`
 /// (given the install's paths) before it answers.
 fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Installed {
-    let mut installed = Installed::new();
+    let installed = Installed::new();
     let first = format!("#!/bin/sh\n{}", prelude(&installed));
     let switching = archon_script("9.9.9").replacen("#!/bin/sh\n", &first, 1).replace(
         "*) echo",
@@ -745,7 +614,8 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
 *) echo"#,
     );
     publish(&installed.releases(), "v9.9.9", &target(), &switching, true);
-    let updating = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    let updating =
+        aether_script(16, 17).replace("*) exit 64", "update|mcp) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &updating);
     std::fs::create_dir(installed.path("config")).unwrap();
     std::fs::write(
@@ -753,271 +623,7 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
         "[aether]\nmode = \"shared\"\n",
     )
     .unwrap();
-    installed.aether = Some(UpdateAether::unix(&installed.shared_aether_socket(), false));
     installed
-}
-
-#[test]
-fn a_protocol_27_cli_sends_a_wait_that_the_earlier_daemon_accepts() {
-    let installed = Installed::new();
-    let listener = UnixListener::bind(installed.socket()).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let daemon = std::thread::spawn(move || {
-        let (mut reader, mut writer) = welcome_update_client(&listener, false);
-        let frame = read_frame(&mut reader);
-        let Request::Upgrade(request) = frame.request else {
-            panic!("the earlier daemon only understands upgrade");
-        };
-        assert_eq!(request.drain_secs, 30);
-        assert!(
-            (1..=86_400).contains(&request.drain_secs),
-            "the old daemon's range"
-        );
-        assert!(!request.requeue && request.keep_aether);
-        reply(
-            &mut writer,
-            frame.id,
-            Ok(Reply::UpgradeStarted {
-                text: "Old daemon accepted.".into(),
-            }),
-        );
-    });
-    let output = installed
-        .command(&installed.archon(), &["daemon", "restart", "--keep-aether"])
-        .output()
-        .unwrap();
-    daemon.join().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(text(&output.stdout).contains("Old daemon accepted."));
-}
-
-#[test]
-fn an_earlier_daemon_cannot_advance_a_handover_that_may_restart_aether() {
-    let installed = Installed::new();
-    let listener = UnixListener::bind(installed.socket()).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let daemon = std::thread::spawn(move || {
-        let released = [feature::UPDATE_HANDOVER, feature::RESTART_CONTROL];
-        let (mut reader, mut writer) = welcome_update_client_with_features(&listener, &released);
-        let frame = read_frame(&mut reader);
-        assert!(
-            matches!(&frame.request, Request::Upgrade(request) if request.keep_aether && request.requeue && request.drain_secs == 1),
-            "a released daemon would advance its updater's drain on a steer: {frame:?}"
-        );
-        reply(
-            &mut writer,
-            frame.id,
-            Err(ErrorReply {
-                code: ErrorCode::Unavailable,
-                message: "a local update owns the restart".into(),
-            }),
-        );
-    });
-    let output = checked_handover(installed.command(
-        &installed.archon(),
-        &["daemon", "restart", "--now", "--keep-aether"],
-    ));
-    daemon.join().unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        text(&output.stderr).contains("a local update owns the restart"),
-        "{output:?}"
-    );
-    assert!(output.stdout.is_empty(), "the CLI made no keep promise");
-}
-
-#[test]
-fn update_refreshes_aether_that_survives_the_archon_swap() {
-    for (shared, planning_link_lost) in [(true, false), (false, false), (false, true)] {
-        let installed = shared_handover_fixture();
-        let config = installed.path("config/config.toml");
-        let aether = if shared {
-            let (server, address) = UpdateAether::tcp();
-            std::fs::write(&config, format!(
-                "[aether]\nmode = 'shared'\naddress = '{address}'\ntoken_env = 'ARCHON_TEST_AETHER_TOKEN'\n"
-            )).unwrap();
-            server
-        } else {
-            std::fs::write(&config, "[aether]\nmode = 'dedicated'\n").unwrap();
-            UpdateAether::unix(
-                &installed.socket().with_file_name("aetherd.sock"),
-                planning_link_lost,
-            )
-        };
-        let daemon = old_compatible_archond(&installed, true);
-        let mut command = installed.command(
-            &installed.archon(),
-            &["update", "--yes", "--wait", "1", "--requeue"],
-        );
-        command.env("ARCHON_TEST_AETHER_TOKEN", update_aether::TOKEN);
-        let output = checked_handover(command);
-        daemon.join().unwrap();
-        assert!(output.status.success(), "shared={shared}: {output:?}");
-        assert_eq!(
-            installed.aether.as_ref().unwrap().refresh_count(),
-            0,
-            "the decoy socket was untouched"
-        );
-        assert_eq!(
-            aether.refresh_count(),
-            1,
-            "the configured endpoint was refreshed"
-        );
-        if !shared {
-            assert!(text(&output.stderr).contains("Archon's aetherd 0.9.0 is listening."));
-            let bytes = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
-            let checkpoint: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                checkpoint["handover"]["restart_aetherd"],
-                planning_link_lost
-            );
-            assert_eq!(checkpoint["aether_started"], false, "Aether kept serving");
-        }
-    }
-}
-
-#[test]
-fn the_update_checks_live_status_after_an_unknown_replacement_reply() {
-    let installed = shared_handover_fixture_with(unknown_orchestrator_script);
-    let daemon = old_compatible_archond(&installed, true);
-    let output = checked_handover(installed.command(
-        &installed.archon(),
-        &["update", "--yes", "--wait", "1", "--requeue"],
-    ));
-    daemon.join().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        installed.path("observed-replacement-live").exists(),
-        "the update verified the replacement after an unknown response"
-    );
-    let progress = text(&output.stderr);
-    assert!(
-        progress.contains("Restarted and briefed orchestrator generation 2"),
-        "{progress}"
-    );
-}
-
-fn unknown_orchestrator_script(installed: &Installed) -> String {
-    format!(
-        r#"print_info() {{
-  printf '%s\n' "{{\"agent\":\"agt_TEST\",\"model\":\"openai/test\",\"effort\":\"low\",\"status\":\"$1\",\"restarts\":0,\"generation\":$2,\"freshness\":{{\"created_by\":\"9.9.9\",\"prompt_outdated\":false,\"tools_outdated\":false,\"new_lessons\":0}}}}"
-}}
-case "$*" in
-  '--json orchestrator restart')
-    [ -f '{verified}' ] || exit 65
-    [ ! -f '{requested}' ] || exit 64
-    touch '{requested}'
-    print_info 'unknown (aether disconnected)' 2
-    exit 0 ;;
-  '--json orchestrator status')
-    if [ -f '{requested}' ]; then
-      touch '{observed}'
-      print_info ready 2
-      exit 0
-    fi
-    if [ ! -f '{initial}' ]; then
-      touch '{initial}'
-      print_info 'unknown (aether disconnected)' 1
-      exit 0
-    fi
-    touch '{verified}'
-    print_info ready 1
-    exit 0 ;;
-esac
-"#,
-        requested = installed.path("requested-replacement").display(),
-        observed = installed.path("observed-replacement-live").display(),
-        initial = installed.path("initial-unknown").display(),
-        verified = installed.path("verified-original-live").display(),
-    )
-}
-
-#[test]
-fn a_released_drain_allows_another_pin_while_the_original_daemon_serves() {
-    let installed = shared_handover_fixture();
-    let aether = installed.path("tools/aether");
-    let script = std::fs::read_to_string(&aether).unwrap();
-    write_script(&aether, &script.replace("aether 0.9.0", "aether 1.5.1"));
-    let current = format!("v{CURRENT}");
-    publish(
-        &installed.releases(),
-        &current,
-        &target(),
-        &archon_script(CURRENT),
-        false,
-    );
-    let daemon = release_first_drain(&installed);
-
-    let update = |version| {
-        checked_handover(installed.command(
-            &installed.archon(),
-            &[
-                "update",
-                "--yes",
-                "--version",
-                version,
-                "--wait",
-                "1",
-                "--requeue",
-            ],
-        ))
-    };
-    let first = update(&current);
-    assert!(!first.status.success(), "{first:?}");
-    assert!(
-        text(&first.stderr).contains("archond released the drain without stopping"),
-        "{first:?}"
-    );
-    let state = || {
-        let bytes = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-    };
-    let released = state();
-    assert_eq!(released["progress"]["phase"], "stop_archond");
-    assert_eq!(released["shutdown"], "released");
-
-    let switched = update("v9.9.9");
-    assert!(switched.status.success(), "{switched:?}");
-    daemon.join().unwrap();
-    let replacement = state();
-    assert_ne!(replacement["progress"]["id"], released["progress"]["id"]);
-    assert_eq!(replacement["shutdown"], "committed");
-    assert_eq!(replacement["progress"]["phase"], "done");
-}
-
-fn release_first_drain(installed: &Installed) -> JoinHandle<()> {
-    let data = installed.path("data");
-    let listener = UnixListener::bind(installed.socket()).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let first = accept_update_handover(&listener, &data);
-        let (mut reader, mut writer) = welcome_update_client(&listener, true);
-        let status = read_frame(&mut reader);
-        assert!(matches!(status.request, Request::Status(_)));
-        reply(
-            &mut writer,
-            status.id,
-            Ok(Reply::Status(Box::new(quiet_status()))),
-        );
-        drop((reader, writer));
-        // The first updater takes inventory of the same still-running daemon.
-        drop(welcome_update_client(&listener, true));
-        let (mut reader, mut writer) = welcome_update_client(&listener, true);
-        let status = read_frame(&mut reader);
-        assert!(matches!(status.request, Request::OrchestratorStatus));
-        reply(
-            &mut writer,
-            status.id,
-            Err(ErrorReply {
-                code: ErrorCode::NotFound,
-                message: "no orchestrator has been created".into(),
-            }),
-        );
-        drop((reader, writer));
-        let second = accept_update_handover(&listener, &data);
-        assert_ne!(first, second, "the new pin owns a separate handover");
-        finish_update_handover(listener);
-    })
 }
 
 #[test]
@@ -1306,791 +912,82 @@ fi
     assert_eq!(status["update"]["running"], false, "{status}");
 }
 
-/// An archond that accepts every connection and never answers its hello,
-/// until `stop` is set; then its socket is gone.
-fn silent_archond(installed: &Installed, stop: Arc<AtomicBool>) -> JoinHandle<usize> {
-    let socket = installed.socket();
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        while !stop.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => held.push(stream),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("accepting the updater: {error}"),
-            }
-        }
-        drop(listener);
-        std::fs::remove_file(&socket).unwrap();
-        held.len()
-    })
-}
-
-#[test]
-fn an_archond_that_misses_its_hello_stops_the_update_resumably_before_any_plan() {
-    let installed = shared_handover_fixture_with(|installed| {
-        format!(
-            "[ \"$*\" != '--json daemon start' ] || : > '{}'\n",
-            installed.path("archond-started").display()
-        )
-    });
-    let stop = Arc::new(AtomicBool::new(false));
-    let silent = silent_archond(&installed, stop.clone());
-    let update = installed
-        .command(
-            &installed.archon(),
-            &["update", "--yes", "--wait", "1", "--requeue"],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let output = exit_within(update, Duration::from_secs(40));
-    stop.store(true, Ordering::SeqCst);
-    assert!(silent.join().unwrap() > 0, "the updater never connected");
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        !installed.path("archond-started").exists(),
-        "a silent archond was taken for a stopped one: {output:?}"
-    );
-    let checkpoint = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
-    let checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
-    assert_eq!(
-        checkpoint["progress"]["phase"], "stop_archond",
-        "{checkpoint}"
-    );
-    assert!(
-        checkpoint["handover"].is_null(),
-        "a silent archond is not recorded as down: {checkpoint}"
-    );
-    let error = checkpoint["progress"]["error"].as_str().unwrap();
-    assert!(error.contains("did not complete its handshake"), "{error}");
-    // The release's archon is a stand-in; this build reads the record as it would.
-    let status = installed
-        .command(Path::new(BUILT), &["--json", "status"])
-        .output()
-        .unwrap();
-    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["update"]["phase"], "stop_archond", "{status}");
-    assert_eq!(status["update"]["running"], false, "{status}");
-}
-
-/// A compatible archond that welcomes every client and refuses every
-/// request, returning the requests it was sent once `stop` is set.
-fn refusing_archond(installed: &Installed, stop: Arc<AtomicBool>) -> JoinHandle<Vec<String>> {
-    let socket = installed.socket();
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let mut sent = Vec::new();
-        while !stop.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => sent.extend(serve_refusing(stream)),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("accepting a client: {error}"),
-            }
-        }
-        drop(listener);
-        std::fs::remove_file(&socket).unwrap();
-        sent
-    })
-}
-
-fn serve_refusing(stream: UnixStream) -> Vec<String> {
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-    let (mut sent, mut line) = (Vec::new(), String::new());
-    while read_request(&mut reader, &mut line) {
-        let frame: ClientFrame = serde_json::from_str(&line).unwrap();
-        line.clear();
-        let answer = match frame.request {
-            Request::Hello { .. } => Ok(Reply::Welcome(Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_version: "1.4.12".into(),
-                pid: 4243,
-                min_protocol_version: PROTOCOL_VERSION,
-                features: vec![feature::UPDATE_HANDOVER.to_owned()],
-                device: None,
-            })),
-            request => {
-                let name = format!("{request:?}");
-                let name = name.split(|c: char| !c.is_alphanumeric()).next().unwrap();
-                sent.push(name.to_owned());
-                Err(ErrorReply {
-                    code: ErrorCode::Unavailable,
-                    message: "refused by the test".into(),
-                })
-            }
-        };
-        let frame = ServerFrame::Reply {
-            id: frame.id,
-            result: answer,
-        };
-        match writeln!(writer, "{}", serde_json::to_string(&frame).unwrap()) {
-            Ok(()) => {}
-            Err(error) if hung_up(&error) => break,
-            Err(error) => panic!("answering the updater: {error}"),
-        }
-    }
-    sent
-}
-
-/// Whether another request arrived in `line`; `false` once the client hung
-/// up, or sent nothing for the stream's read timeout.
-fn read_request(reader: &mut BufReader<UnixStream>, line: &mut String) -> bool {
-    match reader.read_line(line) {
-        Ok(read) => read > 0,
-        Err(error) if hung_up(&error) => false,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            false
-        }
-        Err(error) => panic!("reading the updater's request: {error}"),
-    }
-}
-
-/// A client that hung up after its request is gone, not a failure.
-fn hung_up(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-    )
-}
-
-#[test]
-fn a_resume_after_another_install_replaced_archon_stops_no_daemon() {
-    let installed = shared_handover_fixture();
-    let stop = Arc::new(AtomicBool::new(false));
-    let silent = silent_archond(&installed, stop.clone());
-    let first = installed
-        .command(&installed.archon(), &["update", "--yes", "--wait", "1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let first = exit_within(first, Duration::from_secs(40));
-    stop.store(true, Ordering::SeqCst);
-    assert!(silent.join().unwrap() > 0, "the updater never connected");
-    assert!(!first.status.success(), "{first:?}");
-    assert_eq!(installed.version(), "archon 9.9.9");
-    // As `archon update --no-restart` would: this build is installed over the release.
-    std::fs::remove_file(installed.archon()).unwrap();
-    std::fs::hard_link(BUILT, installed.archon()).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let working = refusing_archond(&installed, stop.clone());
-    let resumed = installed
-        .command(&installed.archon(), &["update", "--yes", "--wait", "1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let resumed = exit_within(resumed, Duration::from_secs(40));
-    stop.store(true, Ordering::SeqCst);
-    let sent = working.join().unwrap();
-    assert!(!resumed.status.success(), "{resumed:?}");
-    assert!(
-        !sent
-            .iter()
-            .any(|request| request == "PrepareUpdate" || request == "Shutdown"),
-        "the resume stopped a working archond: {sent:?}"
-    );
-    let checkpoint = std::fs::read(update_progress::path(&installed.path("data"))).unwrap();
-    let checkpoint: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
-    assert_eq!(
-        checkpoint["progress"]["phase"], "stop_archond",
-        "{checkpoint}"
-    );
-    assert!(
-        checkpoint["handover"].is_null(),
-        "nothing was planned: {checkpoint}"
-    );
-    let error = checkpoint["progress"]["error"].as_str().unwrap();
-    assert!(
-        error.contains(&format!(
-            "is now archon {CURRENT}, not the 9.9.9 this update installed"
-        )) && error.contains("`archon update --no-restart --version v9.9.9`"),
-        "{error}"
-    );
-}
-
-/// Reopen the finished update as one an interrupted worker left at
-/// `phase`; its job id.
-fn reopen_at(installed: &Installed, phase: &str) -> String {
-    let path = update_progress::path(&installed.path("data"));
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(record["progress"]["phase"], "done", "{record}");
-    record["progress"]["phase"] = phase.into();
-    record["progress"]["error"] = "the updater was stopped".into();
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    record["progress"]["id"].as_str().unwrap().to_owned()
-}
-
-#[test]
-fn a_resume_at_the_last_step_after_another_install_replaced_archon_never_records_done() {
-    let installed = shared_handover_fixture();
-    let first = installed.update(&["--yes"]);
-    assert!(first.status.success(), "{first:?}");
-    assert_eq!(installed.version(), "archon 9.9.9");
-    let job = reopen_at(&installed, "remote");
-    // As `archon update --no-restart` would: this build is installed over the release.
-    std::fs::remove_file(installed.archon()).unwrap();
-    std::fs::hard_link(BUILT, installed.archon()).unwrap();
-
-    let resumed = installed.update(&["--yes"]);
-    assert!(!resumed.status.success(), "{resumed:?}");
-    let record = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (record.phase, &record.id),
-        (Phase::Remote, &job),
-        "{record:?}"
-    );
-    let error = record.error.unwrap();
-    assert!(
-        error.contains(&format!(
-            "is now archon {CURRENT}, not the 9.9.9 this update installed"
-        )),
-        "{error}"
-    );
-}
-
-/// A pinned downgrade to 0.9.0 that stops after the swap, the latest
-/// release being this build's; the kept updater and the stopped record.
-fn stopped_downgrade(installed: &Installed) -> (PathBuf, Snapshot) {
-    publish_latest_and_older(installed);
-    // Too old for the release, and its update fails: the job stops after the swap.
-    write_script(&installed.path("tools/aether"), &aether_script(12, 13));
-    let first = installed.update(&["--yes", "--version", "v0.9.0"]);
-    assert_eq!(first.status.code(), Some(1), "{first:?}");
-    assert_eq!(installed.version(), "archon 0.9.0");
-    let kept = installed.path(&format!("data/update-worker/{CURRENT}/archon"));
-    let kept = kept.canonicalize().unwrap();
-    let resume = format!("Resume with `{} update --yes`", kept.display());
-    let stopped = text(&first.stderr);
-    assert!(stopped.contains(&resume), "{stopped}");
-    let record = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
-    (kept, record)
-}
-
-/// The kept updater refuses all but resuming its job: an install of its
-/// own, another release, and another instance's data.
-fn assert_kept_refuses_other_work(installed: &Installed, kept: &Path) {
-    let elsewhere = installed.path("other-data");
-    let refusals = [
-        (
-            vec!["update", "--no-restart"],
-            "was kept only to finish a pending update",
-        ),
-        (
-            vec!["update", "--yes", "--version", "v9.9.9"],
-            "only finishes the pending update to 0.9.0",
-        ),
-        (
-            vec!["update", "--yes"],
-            "was kept to finish the update of the Archon whose data is in",
-        ),
-    ];
-    for (run, (args, refusal)) in refusals.into_iter().enumerate() {
-        let mut command = installed.command(kept, &args);
-        if run == 2 {
-            command.env("ARCHON_DATA_DIR", &elsewhere);
-        }
-        let refused = command.output().unwrap();
-        assert!(!refused.status.success(), "{args:?}: {refused:?}");
-        assert!(text(&refused.stderr).contains(refusal), "{refused:?}");
-    }
-    assert!(
-        !update_progress::path(&elsewhere).exists(),
-        "no job was opened for the other instance"
-    );
-}
-
-#[test]
-fn a_pinned_downgrade_finishes_with_the_kept_updater_and_never_asks_for_the_latest() {
-    let installed = Installed::new();
-    let (kept, record) = stopped_downgrade(&installed);
-    assert_kept_refuses_other_work(&installed, &kept);
-
-    let ready = aether_script(16, 17).replace("*) exit 64", "update) echo done ;;\n*) exit 64");
-    write_script(&installed.path("tools/aether"), &ready);
-    let finished = installed
-        .command(&kept, &["update", "--yes"])
-        .output()
-        .unwrap();
-    assert!(finished.status.success(), "{finished:?}");
-    assert!(
-        text(&finished.stderr).contains("Resuming update. Updating Aether."),
-        "{finished:?}"
-    );
-    let done = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (done.phase, &done.id, &done.resume),
-        (Phase::Done, &record.id, &None),
-        "{done:?}"
-    );
-    assert!(
-        !installed.path("data/update-worker").exists(),
-        "the kept updater is removed once the job is done"
-    );
-    assert_eq!(installed.version(), "archon 0.9.0");
-    let requests = installed.server.requests();
-    assert!(
-        requests
-            .iter()
-            .all(|path| path.starts_with("/download/v0.9.0/")),
-        "the pinned job never asked for the latest release: {requests:?}"
-    );
-}
-
-#[test]
-fn the_follower_of_a_killed_downgrade_names_the_kept_updater_to_resume_with() {
-    let installed = Installed::new();
-    publish_latest_and_older(&installed);
-    blocking_aether(&installed);
-    let data = installed.path("data");
-    let owner = installed
-        .command(
-            &installed.archon(),
-            &["update", "--yes", "--version", "v0.9.0"],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_until(
-        || data.join("aether-calls").is_file(),
-        "the downgrade never reached Aether",
-    );
-    assert_eq!(installed.version(), "archon 0.9.0", "the swap is done");
-    let kept = installed.path(&format!("data/update-worker/{CURRENT}/archon"));
-    let kept = kept.canonicalize().unwrap();
-    let log_path = installed.path("follower.log");
-    let follower = installed
-        .command(&kept, &["update", "--yes"])
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&log_path).unwrap())
-        .spawn()
-        .unwrap();
-    wait_until_attached(&log_path);
-
-    let updater = std::fs::read_to_string(data.join("updater-pid")).unwrap();
-    let killed = signal_pid(updater.trim().parse().unwrap(), "KILL").unwrap();
-    assert!(killed.success(), "kill -KILL {updater} failed: {killed}");
-    let out = exit_within(follower, Duration::from_secs(20));
-    // Ends the stand-in `aether update` the killed updater left running.
-    std::fs::write(data.join("release-aether"), "").unwrap();
-    let said = std::fs::read_to_string(&log_path).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}: {said}");
-    // The job's own resume, quoted as its record has it.
-    let record = update_progress::read(&data).unwrap().unwrap();
-    let resume = record
-        .resume
-        .expect("the downgrade recorded its kept updater");
-    let named = format!("update-worker/{CURRENT}/archon");
-    assert!(
-        resume.contains(&named) && resume.contains(" update --yes"),
-        "{resume}"
-    );
-    assert!(
-        said.contains("stopped before it reported how the job ended")
-            && said.contains(&format!("resume with `{resume}` if it is unfinished")),
-        "{said}"
-    );
-    assert!(
-        !said.contains("`archon update --yes`"),
-        "the installed 0.9.0 may not read the record: {said}"
-    );
-    let owned = exit_within(owner, Duration::from_secs(20));
-    let owned = text(&owned.stderr);
-    assert!(
-        owned.contains(&format!("Resume with `{resume}`")),
-        "{owned}"
-    );
-}
-
-#[test]
-fn a_follower_resumed_after_a_pin_switch_never_offers_the_new_jobs_resume_as_its_own() {
-    let installed = Installed::new();
-    publish_latest_and_older(&installed);
-    blocking_aether(&installed);
-    let data = installed.path("data");
-    let pin = format!("v{CURRENT}");
-    let update = |stderr: Stdio| {
-        installed
-            .command(&installed.archon(), &["update", "--yes", "--version", &pin])
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .unwrap()
-    };
-    let owner = update(Stdio::piped());
-    wait_until(
-        || data.join("aether-calls").is_file(),
-        "the update never reached Aether",
-    );
-    let log_path = installed.path("follower.log");
-    let follower = update(std::fs::File::create(&log_path).unwrap().into());
-    wait_until_attached(&log_path);
-    let followed = update_progress::read(&data).unwrap().unwrap();
-
-    // The follower sleeps through the kill and the pin that replaces the job.
-    let stopped = Stopped::new(&follower);
-    let updater = std::fs::read_to_string(data.join("updater-pid")).unwrap();
-    let killed = signal_pid(updater.trim().parse().unwrap(), "KILL").unwrap();
-    assert!(killed.success(), "kill -KILL {updater} failed: {killed}");
-    let owned = exit_within(owner, Duration::from_secs(20));
-    assert!(!owned.status.success(), "{owned:?}");
-    // Ends the stand-in `aether update` the killed updater left running.
-    std::fs::write(data.join("release-aether"), "").unwrap();
-    let switched = installed.update(&["--yes", "--version", "v0.9.0"]);
-    assert!(switched.status.success(), "{switched:?}");
-    let replaced = update_progress::read(&data).unwrap().unwrap();
-    assert_ne!(replaced.id, followed.id, "the pin opened a job of its own");
-    assert_eq!(installed.version(), "archon 0.9.0");
-
-    stopped.resume();
-    let out = exit_within(follower, Duration::from_secs(20));
-    let said = std::fs::read_to_string(&log_path).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}: {said}");
-    let named = format!(
-        "job {}, an update to 0.9.0, has replaced it since",
-        replaced.id
-    );
-    assert!(
-        said.contains(&format!("(job {})", followed.id)) && said.contains(&named),
-        "{said}"
-    );
-    assert!(
-        !said.contains("resume with"),
-        "the new job's resume is not the followed one's: {said}"
-    );
-}
-
-/// An `aether` this build accepts, whose `update` succeeds.
-fn ready_aether(installed: &Installed) {
-    let ready = aether_script(16, 17)
-        .replace("aether 0.9.0", "aether 1.5.1")
-        .replace("*) exit 64", "update) echo done ;;\n*) exit 64");
-    write_script(&installed.path("tools/aether"), &ready);
-}
-
-#[test]
-fn a_pin_never_resumes_an_unpinned_update_that_keeps_a_newer_release() {
-    let installed = Installed::new();
-    publish(
-        &installed.releases(),
-        "v0.9.0",
-        &target(),
-        &archon_script("0.9.0"),
-        true,
-    );
-    ready_aether(&installed);
-    let first = installed.update(&["--yes"]);
-    assert!(first.status.success(), "{first:?}");
-    // The latest release is 0.9.0, so the unpinned update kept this build.
-    let job = reopen_at(&installed, "remote");
-
-    let pinned = installed.update(&["--yes", "--version", "v0.9.0"]);
-    assert!(!pinned.status.success(), "{pinned:?}");
-    assert!(
-        text(&pinned.stderr).contains(&format!("the pending update to {CURRENT} already reached")),
-        "{pinned:?}"
-    );
-    let record = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (record.phase, &record.id),
-        (Phase::Remote, &job),
-        "{record:?}"
-    );
-    assert_eq!(installed.version(), format!("archon {CURRENT}"));
-}
-
-/// Leave the finished record as an earlier job's: done, or interrupted
-/// unfinished on 0.9.0 and naming a process that still answers.
-fn leave_earlier_record(data: &Path, interrupted: bool) -> String {
-    let path = update_progress::path(data);
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(record["progress"]["phase"], "done", "{record}");
-    if interrupted {
-        record["progress"]["phase"] = "release".into();
-        record["requested"] = "v0.9.0".into();
-        record["release"] = serde_json::Value::Null;
-        record["target"] = serde_json::Value::Null;
-    }
-    // As an unreaped worker or a reused pid does: no proof of the running updater.
-    record["worker"] = std::process::id().into();
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    record["progress"]["id"].as_str().unwrap().to_owned()
-}
-
-#[test]
-fn a_command_follows_only_the_job_the_running_updater_published() {
-    let installed = Installed::new();
-    publish_latest_and_older(&installed);
-    ready_aether(&installed);
-    let pin = format!("v{CURRENT}");
-    let data = installed.path("data");
-    for interrupted in [true, false] {
-        let first = installed.update(&["--yes"]);
-        assert!(first.status.success(), "{first:?}");
-        let earlier = leave_earlier_record(&data, interrupted);
-        // An updater that claimed the lock and ends before it publishes a job.
-        let claim = update_progress::claim(&data)
-            .unwrap()
-            .expect("no updater runs");
-        let log_path = installed.path("follower.log");
-        let follower = installed
-            .command(&installed.archon(), &["update", "--yes", "--version", &pin])
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap();
-        let said = || std::fs::read_to_string(&log_path).unwrap();
-        wait_until(
-            || {
-                ["waiting for it", "another update", "following"]
-                    .iter()
-                    .any(|line| said().contains(line))
-            },
-            "the command never looked for the running job",
-        );
-        drop(claim);
-        let out = exit_within(follower, Duration::from_secs(30));
-        let log = said();
-        assert!(
-            log.contains("waiting for it to record its job")
-                && !log.contains("following its progress")
-                && !log.contains("another update"),
-            "interrupted {interrupted}: {log}"
-        );
-        assert!(out.status.success(), "{out:?}: {log}");
-        let record = update_progress::read(&data).unwrap().unwrap();
-        assert_ne!(record.id, earlier, "the command ran a job of its own");
-        assert_eq!(record.phase, Phase::Done, "{record:?}");
-    }
-}
-
-#[test]
-fn a_command_resumed_after_another_job_replaced_the_record_reports_its_own() {
-    let installed = Installed::new();
-    publish(
-        &installed.releases(),
-        &format!("v{CURRENT}"),
-        &target(),
-        &archon_script(CURRENT),
-        true,
-    );
-    blocking_aether(&installed);
-    let update = || {
-        installed
-            .command(&installed.archon(), &["update", "--yes", "--json"])
-            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let first = update();
-    let data = installed.path("data");
-    wait_until(
-        || installed.path("data/aether-calls").is_file(),
-        "the update never reached Aether",
-    );
-    // The command stops; the updater it started finishes on its own.
-    let stopped = Stopped::new(&first);
-    std::fs::write(installed.path("data/release-aether"), "").unwrap();
-    wait_until(
-        || !update_progress::active(&data).unwrap(),
-        "the first updater never finished",
-    );
-    let own = update_progress::read(&data).unwrap().unwrap();
-    assert_eq!(own.phase, Phase::Done, "{own:?}");
-    let second = exit_within(update(), Duration::from_secs(20));
-    assert!(second.status.success(), "{second:?}");
-    let replaced = update_progress::read(&data).unwrap().unwrap();
-    assert_ne!(
-        replaced.id, own.id,
-        "the second command ran a job of its own"
-    );
-
-    stopped.resume();
-    let out = exit_within(first, Duration::from_secs(20));
-    assert!(out.status.success(), "{out:?}");
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["update"]["id"], own.id.as_str(), "{report}");
-    assert_eq!(report["update"]["phase"], "done", "{report}");
-    let said = text(&out.stderr);
-    assert_eq!(
-        said.matches("Update complete.").count(),
-        1,
-        "the command told only its own job: {said}"
-    );
-}
-
-#[test]
-fn a_follower_resumed_after_another_job_replaced_the_record_reports_the_one_it_followed() {
-    let installed = Installed::new();
-    publish_latest_and_older(&installed);
-    blocking_aether(&installed);
-    let update = |stderr: Stdio| {
-        installed
-            .command(&installed.archon(), &["update", "--yes", "--json"])
-            .env("AETHER_BACKGROUND_JOB", "proc_TEST")
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .unwrap()
-    };
-    let owner = update(Stdio::piped());
-    let data = installed.path("data");
-    wait_until(
-        || installed.path("data/aether-calls").is_file(),
-        "the update never reached Aether",
-    );
-    let log_path = installed.path("follower.log");
-    let follower = update(std::fs::File::create(&log_path).unwrap().into());
-    wait_until_attached(&log_path);
-    let followed = update_progress::read(&data).unwrap().unwrap();
-    let stopped = Stopped::new(&follower);
-    std::fs::write(installed.path("data/release-aether"), "").unwrap();
-    let owned = exit_within(owner, Duration::from_secs(20));
-    assert!(owned.status.success(), "{owned:?}");
-    let later = exit_within(update(Stdio::piped()), Duration::from_secs(20));
-    assert!(later.status.success(), "{later:?}");
-    let replaced = update_progress::read(&data).unwrap().unwrap();
-    assert_ne!(replaced.id, followed.id, "a later job replaced the record");
-
-    stopped.resume();
-    let out = exit_within(follower, Duration::from_secs(20));
-    let said = std::fs::read_to_string(&log_path).unwrap();
-    assert!(out.status.success(), "{out:?}: {said}");
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["update"]["id"], followed.id.as_str(), "{report}");
-    assert_eq!(report["update"]["phase"], "done", "{report}");
-}
-
 fn old_compatible_archond(installed: &Installed, supports_handover: bool) -> JoinHandle<()> {
     let listener = UnixListener::bind(installed.socket()).unwrap();
     listener.set_nonblocking(true).unwrap();
     let data = installed.path("data");
     std::thread::spawn(move || {
-        if supports_handover {
-            accept_update_handover(&listener, &data);
-            return finish_update_handover(listener);
-        }
         let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
         let mut frame = read_frame(&mut reader);
-        // A failed probe does not end the grace; it asks until no work is reported.
-        assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-        reply(
-            &mut writer,
-            frame.id,
-            Err(ErrorReply {
-                code: ErrorCode::Internal,
-                message: "status is busy".into(),
-            }),
-        );
-        frame = read_frame(&mut reader);
-        for (active_runs, running_agents) in [(2, 1), (1, 1)] {
-            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-            let status = DaemonStatus {
-                active_runs,
-                running_agents,
-                ..quiet_status()
+        if supports_handover {
+            let Request::PrepareUpdate {
+                id,
+                drain_secs: 1,
+                requeue: true,
+            } = frame.request
+            else {
+                panic!(
+                    "missing prepare with requested drain policy: {:?}",
+                    frame.request
+                );
             };
-            reply(&mut writer, frame.id, Ok(Reply::Status(Box::new(status))));
+            let progress = update_progress::read(&data).unwrap().unwrap();
+            assert_eq!(
+                progress.id, id,
+                "the live checkpoint identifies the handoff"
+            );
+            assert_eq!(progress.phase, Phase::StopArchond);
+            reply(
+                &mut writer,
+                frame.id,
+                Ok(Reply::UpgradeStarted {
+                    text: "Test drain accepted".into(),
+                }),
+            );
+            let (mut reader, mut writer) = welcome_update_client(&listener, supports_handover);
+            drop(listener);
+            let frame = read_frame(&mut reader);
+            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            reply(
+                &mut writer,
+                frame.id,
+                Err(ErrorReply {
+                    code: ErrorCode::Unavailable,
+                    message: "shutting down".into(),
+                }),
+            );
+        } else {
+            // A failed probe does not end the grace; it asks until no work is reported.
+            assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+            reply(
+                &mut writer,
+                frame.id,
+                Err(ErrorReply {
+                    code: ErrorCode::Internal,
+                    message: "status is busy".into(),
+                }),
+            );
             frame = read_frame(&mut reader);
+            for (active_runs, running_agents) in [(2, 1), (1, 1)] {
+                assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
+                let status = DaemonStatus {
+                    active_runs,
+                    running_agents,
+                    ..quiet_status()
+                };
+                reply(&mut writer, frame.id, Ok(Reply::Status(Box::new(status))));
+                frame = read_frame(&mut reader);
+            }
+            assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
+            drop(listener);
+            reply(&mut writer, frame.id, Ok(Reply::Ok));
         }
-        assert!(matches!(frame.request, Request::Shutdown), "{frame:?}");
-        drop(listener);
-        reply(&mut writer, frame.id, Ok(Reply::Ok));
     })
-}
-
-fn accept_update_handover(listener: &UnixListener, data: &Path) -> String {
-    let (mut reader, mut writer) = welcome_update_client(listener, true);
-    let frame = read_frame(&mut reader);
-    let Request::PrepareUpdate {
-        id,
-        drain_secs: 1,
-        requeue: true,
-    } = frame.request
-    else {
-        panic!(
-            "missing prepare with requested drain policy: {:?}",
-            frame.request
-        );
-    };
-    let progress = update_progress::read(data).unwrap().unwrap();
-    assert_eq!(
-        progress.id, id,
-        "the live checkpoint identifies the handoff"
-    );
-    assert_eq!(progress.phase, Phase::StopArchond);
-    reply(
-        &mut writer,
-        frame.id,
-        Ok(Reply::UpgradeStarted {
-            text: "Test drain accepted".into(),
-        }),
-    );
-    id
-}
-
-fn finish_update_handover(listener: UnixListener) {
-    let (mut reader, mut writer) = welcome_update_client(&listener, true);
-    drop(listener);
-    let frame = read_frame(&mut reader);
-    assert!(matches!(frame.request, Request::Status(_)), "{frame:?}");
-    assert!(frame.id > 0);
-    reply(
-        &mut writer,
-        frame.id,
-        Err(ErrorReply {
-            code: ErrorCode::Unavailable,
-            message: "shutting down".into(),
-        }),
-    );
 }
 
 fn welcome_update_client(
     listener: &UnixListener,
     supports_handover: bool,
-) -> (BufReader<UnixStream>, UnixStream) {
-    if supports_handover {
-        welcome_update_client_with_features(listener, &[feature::UPDATE_HANDOVER])
-    } else {
-        welcome_update_client_with_features(listener, &[])
-    }
-}
-
-fn welcome_update_client_with_features(
-    listener: &UnixListener,
-    features: &[&str],
 ) -> (BufReader<UnixStream>, UnixStream) {
     let mut accepted = None;
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -2117,6 +1014,11 @@ fn welcome_update_client_with_features(
             ..
         }
     ));
+    let features = if supports_handover {
+        vec![feature::UPDATE_HANDOVER.to_owned()]
+    } else {
+        Vec::new()
+    };
     reply(
         &mut stream,
         hello.id,
@@ -2125,10 +1027,7 @@ fn welcome_update_client_with_features(
             daemon_version: "1.4.12".into(),
             pid: 4243,
             min_protocol_version: PROTOCOL_VERSION,
-            features: features
-                .iter()
-                .map(|feature| (*feature).to_owned())
-                .collect(),
+            features,
             device: None,
         })),
     );
@@ -2242,8 +1141,7 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
         &archon_script(CURRENT),
         true,
     );
-    // The installed Aether cannot serve this archon, so its failed update stops the handover.
-    let old = aether_script(12, 13).replace("aether 0.9.0", "aether 1.5.1");
+    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.1");
     write_script(&installed.path("tools/aether"), &old);
     let out = installed.update(&["--yes"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -2251,10 +1149,6 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     assert!(
         first.contains("Update stopped at ‘Updating Aether’")
             && first.contains("archond is not listening."),
-        "{first}"
-    );
-    assert!(
-        first.contains("speaks protocol 12 to 13, too old"),
         "{first}"
     );
     assert!(
@@ -2272,9 +1166,7 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     );
     let version_requests = installed.server.requests();
     assert_eq!(version_requests, ["/latest/download/VERSION"]);
-    let ready = aether_script(16, 17)
-        .replace("aether 0.9.0", "aether 1.5.1")
-        .replace("*) exit 64", "update) echo done ;;\n*) exit 64");
+    let ready = old.replace("*) exit 64", "update) echo done ;;\n*) exit 64");
     write_script(&installed.path("tools/aether"), &ready);
     let out = installed.update(&["--yes"]);
     assert!(out.status.success(), "{out:?}");
@@ -2287,105 +1179,6 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
     let state = archon_core::update_progress::read(&data).unwrap().unwrap();
     assert_eq!(state.phase, archon_core::update_progress::Phase::Done);
     assert!(state.error.is_none());
-}
-
-/// The handover fixture with an `aether` that serves `min` to `max` and
-/// answers `update` with `update`, and an archon that marks `daemon start`.
-fn handover_with_aether(min: u32, max: u32, update: &str) -> Installed {
-    let installed = shared_handover_fixture_with(|installed| {
-        format!(
-            "[ \"$*\" != '--json daemon start' ] || : > '{}'\n",
-            installed.path("archond-started").display()
-        )
-    });
-    let aether = aether_script(min, max).replace(
-        "*) exit 64",
-        &format!("update) {update} ;;\nmcp) echo done ;;\n*) exit 64"),
-    );
-    write_script(&installed.path("tools/aether"), &aether);
-    installed
-}
-
-#[test]
-fn a_failed_aether_update_keeps_its_error_and_hands_over_onto_a_compatible_install() {
-    let installed = handover_with_aether(16, 17, "echo 'download failed: 502' >&2; exit 1");
-    let daemon = old_compatible_archond(&installed, true);
-    let update = installed
-        .command(
-            &installed.archon(),
-            &["update", "--yes", "--wait", "1", "--requeue"],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let output = exit_within(update, Duration::from_secs(20));
-    let served = daemon.join();
-    assert!(output.status.success(), "{output:?}");
-    served.unwrap();
-    let record = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, Phase::Done, "{record:?}");
-    let kept = record
-        .lines
-        .iter()
-        .find(|line| line.contains("`aether update` failed"))
-        .unwrap_or_else(|| panic!("the failure was not kept: {record:?}"));
-    assert!(kept.contains("download failed: 502"), "{kept}");
-    assert!(kept.contains("serves archon 9.9.9"), "{kept}");
-    let progress = text(&output.stderr);
-    assert!(progress.contains("Restarted archond 9.9.9"), "{progress}");
-}
-
-#[test]
-fn a_failed_aether_update_and_a_failed_check_after_it_keep_both_causes() {
-    let installed = handover_with_aether(
-        16,
-        17,
-        "touch \"$0.updated\"; echo 'download failed: 502' >&2; exit 1",
-    );
-    let aether = installed.path("tools/aether");
-    let script = std::fs::read_to_string(&aether).unwrap().replace(
-        "schema) cat",
-        "schema) [ ! -f \"$0.updated\" ] || { echo 'schema failed: 500' >&2; exit 2; }\ncat",
-    );
-    write_script(&aether, &script);
-    let output = installed.update(&["--yes"]);
-    assert!(!output.status.success(), "{output:?}");
-    let record = update_progress::read(&installed.path("data"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
-    let error = record.error.unwrap();
-    assert!(
-        error.contains("download failed: 502") && error.contains("schema failed: 500"),
-        "{error}"
-    );
-    assert!(!installed.path("archond-started").exists());
-}
-
-#[test]
-fn an_aether_outside_the_release_protocols_stops_the_update_before_any_daemon() {
-    for (min, max, update, problem) in [
-        (18, 19, "echo done", "newer than archon 9.9.9 supports"),
-        (12, 13, "exit 1", "too old"),
-    ] {
-        let installed = handover_with_aether(min, max, update);
-        let output = installed.update(&["--yes"]);
-        assert!(!output.status.success(), "{min}..{max}: {output:?}");
-        let record = update_progress::read(&installed.path("data"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(record.phase, Phase::UpdateAether, "{record:?}");
-        let error = record.error.unwrap();
-        assert!(error.contains(problem), "{min}..{max}: {error}");
-        assert!(
-            error.contains("archon 9.9.9 needs protocol 14 to 17"),
-            "{error}"
-        );
-        assert!(!installed.path("archond-started").exists());
-    }
 }
 
 #[test]

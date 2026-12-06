@@ -21,9 +21,7 @@ pub(crate) fn repair_item(
     let whole = RepairScope {
         spec,
         when: TierMove::Dispatch,
-        in_scope: &|key, _| {
-            key != archon_pipeline::acceptance::STAGE && !spec.ignores_plan_key(key)
-        },
+        in_scope: &|key, _| key != archon_pipeline::acceptance::STAGE,
     };
     repair_item_in(ctx, store, item, catalog, env, whole)
 }
@@ -172,7 +170,6 @@ pub(crate) fn repair_pending(
     let workers: std::collections::BTreeSet<String> = delegating
         .iter()
         .map(|plan| archon_core::model::workers_key(&plan.stage_id))
-        .filter(|key| !spec.ignores_plan_key(key))
         .collect();
     // The review key is repaired only while a pending stage names reviewers.
     let reviews = delegating.iter().any(|plan| names_reviewers(plan));
@@ -516,7 +513,6 @@ mod tests {
             workspace: WorkspaceMode::Scratch,
             team: None,
             keep: false,
-            outlives_task: false,
             resume: None,
             reviewers: Some(vec![old.clone()]),
             workers: Some(
@@ -524,7 +520,6 @@ mod tests {
                     .unwrap()
                     .with_reviewers(vec![old.model.clone()]),
             ),
-            offers_builders: false,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,
             only_reviews: false,
@@ -555,11 +550,9 @@ mod tests {
             workspace: WorkspaceMode::Scratch,
             team: None,
             keep: false,
-            outlives_task: false,
             resume: None,
             reviewers: None,
             workers: None,
-            offers_builders: false,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,
             only_reviews: false,

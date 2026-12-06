@@ -84,8 +84,10 @@ pub fn plan(
                 binary.display()
             )));
         }
-        (false, UpgradeTarget::Latest) => installer_args(program, None),
-        (false, UpgradeTarget::Version(version)) => installer_args(program, Some(version)),
+        (false, UpgradeTarget::Latest) => vec!["update".into()],
+        (false, UpgradeTarget::Version(version)) => {
+            vec!["update".into(), "--version".into(), format!("v{version}")]
+        }
     };
     let command = match by_cargo(binary, cargo_bin) {
         true => PathBuf::from("cargo"),
@@ -96,20 +98,6 @@ pub fn plan(
         command,
         args,
     })
-}
-
-/// `<program> update` for the installer's binary. archond owns the restart, so
-/// archon only installs: a bare `archon update` may start a handover of its own.
-fn installer_args(program: Program, version: Option<&str>) -> Vec<String> {
-    let mut args = vec!["update".to_owned()];
-    if program == Program::Archon {
-        args.push("--no-restart".to_owned());
-    }
-    if let Some(version) = version {
-        assert!(!version.is_empty(), "a named release has a version");
-        args.extend(["--version".to_owned(), format!("v{version}")]);
-    }
-    args
 }
 
 fn cargo_args(program: Program, revision: [&str; 2]) -> Vec<String> {
@@ -169,16 +157,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(release.command, Path::new("/home/op/.local/bin/archon"));
-        assert_eq!(
-            release.args,
-            ["update", "--no-restart", "--version", "v1.2.3"]
-        );
+        assert_eq!(release.args, ["update", "--version", "v1.2.3"]);
         let latest = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Latest).unwrap();
-        assert_eq!(
-            latest.args,
-            ["update", "--no-restart"],
-            "archond owns the restart; archon must not start a handover of its own"
-        );
+        assert_eq!(latest.args, ["update"]);
         let main = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Main);
         assert!(main.unwrap_err().to_string().contains("built by cargo"));
     }
@@ -188,7 +169,6 @@ mod tests {
         let binary = Path::new("/home/op/.cargo/bin/aether");
         let step = plan(Program::Aether, &UpgradeTarget::Latest, binary, None).unwrap();
         assert_eq!(step.command, binary);
-        assert_eq!(step.args, ["update"], "aether takes no --no-restart");
         assert!(!by_cargo(binary, None));
         assert!(!by_cargo(binary, Some(Path::new("/home/op/.cargo"))));
     }

@@ -80,18 +80,12 @@ impl Store {
         Ok(stored)
     }
 
-    /// Apply a retry's item changes and queue it without changing its route,
-    /// deleting the `dropped` kv keys in the same transaction. An immutable
-    /// key among them refuses the retry whole, as [`Store::kv_delete`] would.
+    /// Apply a retry's item changes and queue it without changing its route.
     pub fn requeue_item(
         &mut self,
         item: &QueueItem,
         at: Timestamp,
-        dropped: &[String],
     ) -> Result<QueueItem, ArchonError> {
-        for key in dropped {
-            super::intent::check_public_key(key)?;
-        }
         let min_uses = self.learning_config()?.retire_min_uses;
         let tx = write_tx(&mut self.conn)?;
         items::update_in(&tx, item)?;
@@ -99,9 +93,6 @@ impl Store {
         let queued = items::requeue_in(&tx, &item.id, at, min_uses)?;
         assert_eq!(queued.id, item.id);
         assert_eq!(queued.state, QueueState::Queued);
-        for key in dropped {
-            settings::kv_delete(&tx, key)?;
-        }
         tx.commit().ctx("commit item retry")?;
         Ok(queued)
     }

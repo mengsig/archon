@@ -1,5 +1,6 @@
 //! `steer_item`: change an item without cancelling it.
 
+use archon_core::steer::MAX_EXTEND_MINUTES;
 use serde_json::json;
 
 use super::{ToolDefinition, autonomy_change, define, item_id, model_ref, object};
@@ -26,7 +27,7 @@ pub(super) fn steer_item() -> ToolDefinition {
                 "effort": super::effort(),
                 "budget_usd": {"type": "number", "exclusiveMinimum": 0, "description": "The item's new dollar cap."},
                 "stage_timeouts": super::stage_timeouts(),
-                "extend_minutes": {"type": "integer", "description": "Retired: stages have no time limit to extend, so it is refused with why."},
+                "extend_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_EXTEND_MINUTES, "description": "Minutes added to the running stage's deadline."},
                 "abort_stage": {"type": "boolean", "description": "Stop the stage's agents now, then do `then`. With `then: skip` on a stage that has not started, removes it."},
                 "then": {"type": "string", "enum": ["retry", "skip", "goto"], "description": "After abort_stage; retry when omitted."},
                 "goto": {"type": "string", "minLength": 1, "description": "Stage `then: goto` continues at."},

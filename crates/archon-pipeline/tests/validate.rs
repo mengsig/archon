@@ -555,9 +555,10 @@ fn every_builtin_validates_and_keeps_its_promises() {
         for stage in stages {
             let text = &spec.prompts[&stage.prompt];
             let names = template::placeholders(text).expect("parses");
-            // Every stage, a swarm worker's included, gets the request.
-            assert!(
+            // A swarm worker gets its task and the shared interfaces only.
+            assert_eq!(
                 names.iter().any(|n| n == "task.brief"),
+                stage.roles_from.is_none(),
                 "{}/{}: brief",
                 builtin.name,
                 stage.id
@@ -669,7 +670,10 @@ fn every_pipeline_that_ships_forbids_attribution_in_the_pr_body() {
         }
     }
     shipping.sort();
-    assert_eq!(shipping, ["adaptive", "direct", "performance", "refactor"]);
+    assert_eq!(
+        shipping,
+        ["adaptive", "direct", "performance", "refactor", "swarm"]
+    );
 }
 
 #[test]
@@ -752,7 +756,7 @@ fn adaptive_declares_the_review_its_lead_holds_and_round_trips() {
         .collect();
     assert_eq!(
         holders,
-        ["adaptive", "direct", "review"],
+        ["adaptive", "direct", "review", "swarm"],
         "the rest gate their review"
     );
 }
@@ -766,7 +770,7 @@ fn review_holds_a_review_and_delivers_nothing() {
     assert!(spec.reviews_only(), "no ship, so a fork's head is allowed");
     assert!(!spec.delivers());
     assert_eq!(spec.ship_record_stage(), None);
-    for delivering in ["adaptive", "direct", "refactor"] {
+    for delivering in ["adaptive", "direct", "swarm", "refactor"] {
         let spec = catalog.get(delivering).unwrap();
         assert!(spec.delivers(), "{delivering}");
         assert!(!spec.reviews_only(), "{delivering}");
@@ -788,7 +792,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
         .review_duty(unreviewed.stage("review").unwrap())
         .unwrap();
     assert!(!duty.records_verdict, "at level none nothing is reviewed");
-    for building in ["adaptive", "direct"] {
+    for building in ["adaptive", "direct", "swarm"] {
         let spec = catalog.get(building).unwrap();
         let holder = spec
             .file
@@ -811,37 +815,35 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
 }
 
 /// What `adaptive` tells its lead decides what a run costs and what is
-/// delivered: the lead builds alone unless independent work pays to
-/// split, delegates its reviewers and records what archond ships.
+/// delivered: the lead prices each child and records what archond ships.
 #[test]
-fn adaptive_builds_alone_by_default_and_records_what_ships() {
+fn adaptive_prices_what_it_delegates_and_records_what_ships() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("adaptive").unwrap();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let build = flat(&spec.prompts["build.md"]);
     for said in [
-        "Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance",
-        "Prefer one lead when shared context, integration or validation dominates",
-        "Check capacity and the capabilities of the agents available for this request",
-        "copy every cross-cutting requirement into the brief of each part it affects",
+        "saves more than briefing it, integrating it and the reading it repeats",
+        "Do a bounded local read yourself",
         "no `Co-Authored-By` or \"Generated with\" line",
-        "choose the initial reviewer's model and effort from the allowed models",
-        "state one line of why",
-        "Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on the committed change with `wait: false`",
+        "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
+        "never see each other's findings",
         "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
-        "With no reviewer owed, checks are the whole step",
+        "With no reviewer asked for, that run is the whole of this step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
-        "Require an exhaustive Round 1",
-        "Block by impact only; nits are non-blocking",
-        "request ONE additional reviewer (`model`, `focus`, `reason`)",
-        "reread the request or spec text it cites",
-        "Reuse the SAME persistent reviewer agent(s) across rounds",
-        "never spawn a fresh reviewer per round",
-        "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
-        "REVIEW: incomplete: <reason>; open blocking findings: <count>",
+        "never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more",
+        "never because a tree that passed was committed",
+        "for any commit after a pass: Archon delivers only commits a passing reviewer read",
+        "Only the first whole-change read takes as many reviewers as your contract asks",
+        "(`base` the head the earlier reviews read), given the open findings",
+        "Pass on your contract's bounds for reviewers and its blocking class",
+        "Use leaf workers unless a bounded subproblem benefits from another level allowed by the contract",
+        "Settle disputed findings with evidence",
+        "An unresolved blocking finding, a failed check",
+        "Advice left open fails nothing",
         "Archon delivers your commits as they are. Do not push.",
-        "the ship record, the builders record your Builders section names and, where reviewers were asked for, the review record",
+        "the ship record and, where reviewers were asked for, the review record",
     ] {
         assert!(build.contains(said), "build.md lacks {said:?}");
     }
@@ -852,8 +854,8 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
     );
     assert!(!build.contains("edit nothing until all are back"));
     assert!(
-        !build.to_lowercase().contains("worker"),
-        "the prompt names builders, as the contract does"
+        !build.contains("Each worker is a leaf"),
+        "another level may pay"
     );
     assert!(
         !build.contains("at most two"),
@@ -861,19 +863,17 @@ fn adaptive_builds_alone_by_default_and_records_what_ships() {
     );
     assert!(!spec.prompts.contains_key("ship.md"), "no agent ships");
     let nudge = spec.stage("build").unwrap().nudge.as_deref().unwrap();
-    assert!(nudge.contains(
-        "at medium effort (the default); raise effort when the impact or difficulty warrants it"
-    ));
-    assert!(nudge.contains("x_high only for a reasoning problem inspection leaves unresolved"));
+    assert!(nudge.contains("at medium effort (the default); high for hard multi-file work"));
+    assert!(nudge.contains("x_high only for a reasoning problem you can name"));
 }
 
 /// The four levels a review may take, as every reviewer-delegating prompt
 /// and contract words them, and the one-line reason a move off the default owes.
 const REVIEW_LEVELS: [&str; 4] = [
-    "`medium` for an ordinary, small or trivial diff",
+    "`low` for a trivial or small low-risk diff",
+    "`medium` for an ordinary diff",
     "`high` for a risky diff",
     "`x_high` for concurrency or security analysis",
-    "never below `medium`",
 ];
 const OLD_EFFORT_RULES: [&str; 6] = [
     "lower only for a trivial diff",
@@ -913,25 +913,18 @@ fn assert_sizes_reviews_by_the_rubric(name: &str, text: &str) {
     }
 }
 
-/// The templates refer to their contract's reviewer effort policy.
+/// Both reviewer-delegating templates keep 1.4.12's reviewer efforts, the
+/// contract's floor, as the default reviewer rules do.
 #[test]
 fn reviewer_delegating_templates_keep_the_contract_s_effort_floor() {
     let catalog = Catalog::builtin();
     let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for (pipeline, prompt, guidance) in [
-        (
-            "adaptive",
-            "build.md",
-            "choose the initial reviewer's model and effort from the allowed models",
-        ),
-        (
-            "review",
-            "review.md",
-            "Choose the initial reviewer's model and effort from the allowed models",
-        ),
-    ] {
+    for (pipeline, prompt) in [("adaptive", "build.md"), ("review", "review.md")] {
         let text = flat(&catalog.get(pipeline).unwrap().prompts[prompt]);
-        assert!(text.contains(guidance), "{prompt}: {text}");
+        assert!(
+            text.contains("never below one your contract names: medium for ordinary risk"),
+            "{prompt}: {text}"
+        );
         assert!(!text.contains("rubric"), "{prompt}: {text}");
     }
     let rule = profile_reviewers(&"codex/m".parse().unwrap(), &Default::default(), false);
@@ -981,34 +974,28 @@ fn direct_escalates_on_risk_not_size() {
     let prompt = &catalog.get("direct").unwrap().prompts["implement.md"];
     let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
-    assert!(prompt.contains("change's potential impact"), "{prompt}");
-    assert!(prompt.contains("your contract's verdict form"), "{prompt}");
+    assert!(prompt.contains("Size alone is no risk"), "{prompt}");
     assert!(
-        prompt.contains("Require exhaustive Round 1 with evidence; block by impact only"),
+        prompt.contains("the verdict your contract shows"),
         "{prompt}"
     );
-    assert!(prompt.contains("reuse the SAME reviewer(s)"));
-    assert!(prompt.contains("REVIEW: incomplete"));
-    let swarm = support::example("swarm");
-    let integrate = &swarm.prompts["integrate.md"];
+    assert!(
+        prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
+        "{prompt}"
+    );
+    let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
     let integrate = integrate.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        integrate.contains(
-            "message the same reviewers. Each verifies its own findings plus regressions"
-        ),
+        integrate.contains("one new reviewer reads only the fix, given the open findings"),
         "{integrate}"
-    );
-    assert!(integrate.contains("Record a pass when the required reviewers pass."));
-    assert!(
-        integrate.contains("If the third round ends without a pass, a third reviewer is refused")
     );
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "Reuse the SAME persistent reviewer agent(s) across rounds",
-        "never spawn a fresh reviewer per round",
-        "Hard caps: at most 2 reviewers and 3 review rounds per stage attempt",
-        "Block by impact only; nits are non-blocking",
+        "each re-review is ONE new agent that reads only the fix",
+        "No new whole-change read is owed",
+        "After three failed rounds, follow the contract's cap rule",
+        "only blocking findings fail; the rest are follow-ups",
     ] {
         assert!(build.contains(said), "missing {said:?} in {build}");
     }
@@ -1236,11 +1223,15 @@ fn direct_routes_risky_work_to_adaptive() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("direct").expect("direct loads");
     let notes = spec.file.nudges.notes.as_deref().expect("direct has notes");
-    assert!(notes.contains("Use adaptive"), "{notes}");
-    assert!(notes.contains("how serious or reversible its impact is"));
+    assert!(notes.contains("use adaptive"), "{notes}");
+    assert!(notes.contains("concurrency, locking, security or a migration"));
     let nudge = spec.stage("implement").unwrap().nudge.as_deref().unwrap();
     assert!(nudge.contains("re-queue that on adaptive"), "{nudge}");
     let prompt = &spec.prompts["implement.md"];
-    assert!(nudge.contains("resolving and verifying fixes"));
+    for risk in ["concurrency", "locking", "security", "a migration"] {
+        assert!(nudge.contains(risk), "nudge lacks {risk}");
+        assert!(prompt.contains(risk), "prompt lacks {risk}");
+    }
+    let prompt = &spec.prompts["implement.md"];
     assert!(prompt.contains("re-queue on adaptive"), "{prompt}");
 }

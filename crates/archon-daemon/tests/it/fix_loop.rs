@@ -168,10 +168,8 @@ async fn the_implementer_is_resumed_through_every_fix_and_reviewers_stay_fresh()
         let told = h.backend.resumed_with(&fix);
         assert!(told.contains(FINDINGS), "{told}");
         assert!(told.contains(&format!("attempt {attempt}")), "{told}");
-        assert!(
-            !told.contains("Archon now stops you"),
-            "no deadline: {told}"
-        );
+        assert!(told.contains("Archon now stops you"), "{told}");
+        assert!(told.contains("If your task has you commit"), "{told}");
         answers(&h, &fix, "added tests/greet.rs; cargo test passes").await;
         let fixed = &h.stages(&item.id).await;
         let fixed = fixed.iter().find(|s| s.id == fix.id).expect("the fix");
@@ -239,7 +237,7 @@ async fn a_review_stage_records_its_verdict_and_the_next_attempts_resolution() {
         summary: FINDINGS.into(),
         structured: Some(serde_json::json!({
             "verdict": "fail", "head": head,
-            "findings": [{"title": FINDINGS, "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
+            "findings": [{"title": FINDINGS, "blocking": true}]
         })),
     };
     h.settle_running(|_| failed.clone()).await;
@@ -294,11 +292,11 @@ async fn reopening_a_resolved_id_across_attempts_preserves_its_origin_and_severi
     let workspace = h.run(&item.id).await.workspace;
     let first = running(&h, "review").await;
     let id = format!("{}:1", agent(&first));
-    let original = json!([{"title": FINDINGS, "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let original = json!([{"title": FINDINGS, "blocking": true}]);
     record_review_attempt(&h, &workspace, original, json!([]), false).await;
     let other = running(&h, "review").await;
     let other_id = format!("{}:1", agent(&other));
-    let different = json!([{"title": "another defect", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let different = json!([{"title": "another defect", "blocking": true}]);
     let resolved = record_review_attempt(&h, &workspace, different, json!([id]), false).await;
     assert_eq!(resolved["findings"][&id]["resolved_in"]["number"], 2);
     let prompt = h.backend.requests().last().unwrap().objective.clone();
@@ -393,10 +391,8 @@ async fn evidence_counts_each_turn_of_the_kept_implementer_once() {
     );
 }
 
-/// A stage has no deadline: resumed without an item deadline, the kept
-/// agent keeps the park's distant limit rather than a stage window.
 #[tokio::test]
-async fn a_kept_agent_waits_parked_and_is_resumed_without_a_stage_deadline() {
+async fn a_kept_agent_waits_parked_and_gets_its_stage_deadline_back() {
     let h = harness().await;
     let (_, first) = implemented(&h, "park").await;
     let implementer = agent(&first);
@@ -409,8 +405,8 @@ async fn a_kept_agent_waits_parked_and_is_resumed_without_a_stage_deadline() {
     let fix = sent_back(&h).await;
     let updates = h.backend.updates();
     assert_eq!(updates.len(), 2, "{updates:?}");
-    let deadline = updates[1].1.deadline.expect("the park's limit, lifted");
-    assert!(deadline > archon_core::now() + chrono::Duration::days(6));
+    let deadline = updates[1].1.deadline.expect("the attempt's deadline");
+    assert!(deadline < archon_core::now() + chrono::Duration::hours(3));
     assert_eq!(agent(&fix), implementer);
 }
 
@@ -843,7 +839,6 @@ fn fails_unheard(h: &Harness, lead: &AetherAgentId, n: usize) -> AetherAgentId {
         "severity": "high",
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
-        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     let verdict = serde_json::json!({"verdict": "fail", "head": format!("{n:07}abcdef"), "findings": [finding]});
     h.backend.complete_delegated(&reviewer, verdict);
@@ -887,24 +882,13 @@ async fn a_resumed_attempt_counts_its_own_missed_rounds_and_no_earlier_ones() {
         .await
         .unwrap();
     let capped = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
-    assert_eq!(
-        capped.state,
-        StageState::Running,
-        "round cap notifies the lead instead of killing the stage"
-    );
-    let notes = h.backend.notes();
+    let StageState::Failed { error } = capped.state else {
+        panic!("its own three rounds cap it: {:?}", capped.state);
+    };
+    assert!(error.contains("failed 3 rounds"), "{error}");
     assert!(
-        notes
-            .iter()
-            .any(|(to, text)| to == &lead && text.contains("Review round cap (3 rounds)")),
-        "lead notified of round cap: {notes:?}"
-    );
-    assert!(
-        !notes
-            .iter()
-            .any(|(to, text)| to == &lead
-                && (text.contains("finding 1") || text.contains("finding 2"))),
-        "earlier attempt findings must not bleed into resumed attempt: {notes:?}"
+        !error.contains("finding 1") && !error.contains("finding 2"),
+        "{error}"
     );
 }
 
@@ -1382,128 +1366,4 @@ async fn a_kept_agent_recorded_by_an_alias_is_replaced_for_its_findings() {
     let fix = sent_back(&h).await;
     assert_ne!(agent(&fix), implementer, "a new agent fixes the work");
     assert!(fix.aether_task.is_some(), "spawned, not resumed by message");
-}
-
-/// [`DELEGATING`] with workers declared, so an item's plan may name them.
-const STAFFED_LOOP: &str = r#"[pipeline]
-name = "fix-staffed"
-description = "an implementer with workers, sent back by its review"
-version = 1
-workspace = "worktree"
-requires_repo = true
-
-[pipeline.ship]
-stage = "implement"
-
-[pipeline.workers]
-tier = "balanced"
-effort = "medium"
-max_parallel = 2
-
-[[stage]]
-id = "implement"
-kind = "work"
-prompt = "implement.md"
-allow_delegation = true
-timeout_minutes = 30
-
-[[stage]]
-id = "review"
-kind = "review"
-prompt = "review.md"
-gate = "all_pass"
-timeout_minutes = 30
-on_fail = { goto = "implement", max_loops = 1 }
-"#;
-
-/// A kept agent was created with its workers' policy; a plan that names other
-/// workers since has a fresh agent take the next attempt, as the reply says.
-#[tokio::test]
-async fn a_kept_agent_whose_workers_changed_is_replaced_for_the_next_attempt() {
-    let h = harness().await;
-    h.add_pipeline("fix-staffed", STAFFED_LOOP);
-    let mut planned = plan();
-    let workers = vec![choice(MODEL, Effort::Medium)];
-    planned.0.insert("implement.workers".into(), workers);
-    let item = h
-        .enqueue_in("fix-staffed", "restaffed", planned.clone())
-        .await;
-    let item = item.expect("enqueue");
-    h.dispatch().await;
-    let first = settle_recorded(&h, "implemented").await;
-    h.dispatch().await;
-    running(&h, "review").await;
-
-    let other = vec![choice(REVIEW_MODEL, Effort::Medium)];
-    planned.0.insert("implement.workers".into(), other);
-    let update = Request::UpdateItem {
-        item: item.id.clone(),
-        patch: archon_core::protocol::ItemPatch {
-            model_plan: Some(planned.into()),
-            ..Default::default()
-        },
-    };
-    let reply = h.cli(update).await.expect("updated");
-    let Reply::ItemSteered { adoption, .. } = reply else {
-        panic!("the update says when its keys apply: {reply:?}");
-    };
-    assert_eq!(adoption.len(), 1, "{adoption:?}");
-    assert_eq!(adoption[0].key, "implement.workers");
-
-    let fix = sent_back(&h).await;
-    assert_ne!(agent(&fix), agent(&first), "a fresh implementer");
-    assert!(
-        h.backend.cancelled().contains(&agent(&first)),
-        "the kept one stopped"
-    );
-    let fresh = h.backend.requests().pop().expect("the fresh implementer");
-    let policy = fresh.delegation_policy.expect("a delegating lead's policy");
-    let named = policy.workers.iter().filter_map(|w| w.model.as_ref());
-    assert!(
-        named.map(ToString::to_string).any(|m| m == REVIEW_MODEL),
-        "{policy:?}"
-    );
-}
-
-/// A kept agent created with no workers' policy ran unbounded; a plan that
-/// names workers since has a fresh agent, bound by them, take the next attempt.
-#[tokio::test]
-async fn a_kept_agent_given_workers_where_it_had_none_is_replaced() {
-    let h = harness().await;
-    let unstaffed = STAFFED_LOOP.replace(
-        "[pipeline.workers]\ntier = \"balanced\"\neffort = \"medium\"\nmax_parallel = 2\n",
-        "",
-    );
-    assert!(
-        !unstaffed.contains("[pipeline.workers]"),
-        "no workers declared"
-    );
-    h.add_pipeline("fix-staffed", &unstaffed);
-    let mut planned = plan();
-    let item = h
-        .enqueue_in("fix-staffed", "staffed later", planned.clone())
-        .await;
-    let item = item.expect("enqueue");
-    h.dispatch().await;
-    let first = settle_recorded(&h, "implemented").await;
-    let created = h.backend.requests().pop().expect("the first implementer");
-    assert!(created.delegation_policy.is_none(), "created unbounded");
-    h.dispatch().await;
-    running(&h, "review").await;
-
-    let workers = vec![choice(REVIEW_MODEL, Effort::Medium)];
-    planned.0.insert("implement.workers".into(), workers);
-    let update = Request::UpdateItem {
-        item: item.id.clone(),
-        patch: archon_core::protocol::ItemPatch {
-            model_plan: Some(planned.into()),
-            ..Default::default()
-        },
-    };
-    h.cli(update).await.expect("updated");
-
-    let fix = sent_back(&h).await;
-    assert_ne!(agent(&fix), agent(&first), "a fresh implementer");
-    let fresh = h.backend.requests().pop().expect("the fresh implementer");
-    assert!(fresh.delegation_policy.is_some(), "bound by its workers");
 }

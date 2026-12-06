@@ -1,10 +1,6 @@
-# An example user pipeline with a planner-driven team stage. Copy this directory to
-# ~/.config/archon/pipelines/swarm/ (or <repo>/.archon/pipelines/swarm/) to use it.
-# See docs/PIPELINES.md.
-
 [pipeline]
 name = "swarm"
-description = "For a large request whose parts are independent (such as a frontend and a backend): a strong planner splits it into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it"
+description = "A strong planner splits the change into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it"
 version = 1
 workspace = "worktree"
 requires_repo = true
@@ -27,13 +23,14 @@ effort = "medium"
 [nudges]
 tier = "balanced"
 independent_reviewers = true
-notes = "Only for a large request that splits into 3 or more independent parts (such as a frontend, a backend and their API) with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel with the whole request as reference and may message its peers, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. Never for a small or ordinary request: a change one author can make, or parts too coupled to split, belongs in direct or adaptive, whose lead can delegate independent parts."
+notes = "For a change that splits into 3 or more independent parts with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. A change one author can make, or parts too coupled to split, belongs in direct or adaptive."
 
 [[stage]]
 id = "plan"
 kind = "work"
 prompt = "plan.md"
 tier = "strong"
+timeout_minutes = 120
 nudge = "The strong tier at medium effort (the default): it researches the change and writes the plan the workers build from, no product code."
 
 [[stage]]
@@ -42,6 +39,7 @@ kind = "team"
 prompt = "build.md"
 roles_from = "plan"
 tier = "fast"
+timeout_minutes = 90
 nudge = "The fast tier at medium effort (the default): one worker per task of the plan, each in its own worktree and branch. List up to 8 choices to vary engines; tasks take them in turn."
 
 [[stage]]
@@ -49,5 +47,6 @@ id = "integrate"
 kind = "work"
 prompt = "integrate.md"
 tier = "strong"
+timeout_minutes = 150
 on_fail = { goto = "build", max_loops = 2 }
 nudge = "The strong tier at medium effort (the default): it checks the merged tasks, sends failed ones back to the workers at most twice, fixes the glue no task owns and owes the item's review."

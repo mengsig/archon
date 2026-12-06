@@ -100,29 +100,16 @@ pub(crate) fn merge(
     shadow: &Shadow,
     repo: &Path,
     branch: &str,
-    over: (&str, &[String], &Landing),
-    identity: &Identity,
-) -> Result<Merge, ArchonError> {
-    let ours = stack::sha(repo, branch)?;
-    merge_at(shadow, repo, (branch, &ours), over, identity)
-}
-
-/// [`merge`] of the commit `ours` of `branch`, whatever the branch names by
-/// now: every outcome, [`Merge::Contained`] too, is of `ours` alone.
-pub(crate) fn merge_at(
-    shadow: &Shadow,
-    repo: &Path,
-    (branch, ours): (&str, &str),
     (dep, merged, landing): (&str, &[String], &Landing),
     identity: &Identity,
 ) -> Result<Merge, ArchonError> {
     assert!(is_commit_id(dep), "a dependency head");
-    assert!(is_commit_id(ours), "the commit that is merged");
+    let ours = stack::sha(repo, branch)?;
     let theirs = landing.commit();
-    if contains(repo, theirs, ours)? {
+    if contains(repo, theirs, &ours)? {
         return Ok(Merge::Contained);
     }
-    if !contains(repo, dep, ours)? {
+    if !contains(repo, dep, &ours)? {
         return Err(ArchonError::Invalid(format!(
             "`{branch}` does not hold {dep}, so it cannot be merged over that commit's landing"
         )));
@@ -135,14 +122,14 @@ pub(crate) fn merge_at(
                 )));
             }
             let why = "has the tree of";
-            (tree_of(shadow, ours)?, why)
+            (tree_of(shadow, &ours)?, why)
         }
         Landing::SamePatches(_) => {
-            let base = match virtual_base(shadow, repo, (dep, merged), (ours, theirs))? {
+            let base = match virtual_base(shadow, repo, (dep, merged), (&ours, theirs))? {
                 Ok(base) => base,
                 Err(files) => return Ok(Merge::Conflict(files)),
             };
-            match stack::merge_tree(shadow, Some(&base), ours, theirs)? {
+            match stack::merge_tree(shadow, Some(&base), &ours, theirs)? {
                 Ok(tree) => (tree, "carries the changes of"),
                 Err(files) => return Ok(Merge::Conflict(files)),
             }
@@ -152,11 +139,8 @@ pub(crate) fn merge_at(
         "Merge commit '{theirs}' into {branch}\n\n{theirs} {why} {dep}, which this branch \
          holds: the dependency landed as a squash or rebase, so it is merged over {dep}."
     );
-    let to = stack::commit_merge(shadow, &tree, (ours, theirs), &message, identity)?;
-    Ok(Merge::Merged {
-        from: ours.to_owned(),
-        to,
-    })
+    let to = stack::commit_merge(shadow, &tree, (&ours, theirs), &message, identity)?;
+    Ok(Merge::Merged { from: ours, to })
 }
 
 /// The merge base `ours` and the landing `theirs` would have without squash or

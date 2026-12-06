@@ -28,112 +28,117 @@ fn sized(base: Effort, risk: &ItemRisk, cap: Effort, model: &str) -> SizedEffort
 const CLAUDE: &str = "claude-code/claude-opus-5-5";
 
 #[test]
-fn the_class_follows_the_recorded_effort_policy() {
+fn the_class_follows_the_design_s_rules() {
     use ReviewLevel::{Standard, Strict};
-    for (title, tags, review, size, expected) in [
-        ("Add a button", &[][..], Standard, None, RiskClass::Ordinary),
-        (
-            "docs: fix a typo",
-            &[],
-            Standard,
-            None,
-            RiskClass::Mechanical,
-        ),
-        (
-            "Tidy",
-            &["changelog"],
-            Standard,
-            None,
-            RiskClass::Mechanical,
-        ),
-        ("Add a button", &[], Strict, None, RiskClass::Elevated),
-        (
-            "Fix the checkout",
-            &[],
-            Standard,
-            Some(DiffSize::Large),
-            RiskClass::Ordinary,
-        ),
-        (
-            "Prevent reads across accounts",
-            &[ELEVATED_TAG],
-            Standard,
-            None,
-            RiskClass::Elevated,
-        ),
-        (
-            "Prevent reads across accounts",
-            &[ELEVATED_TAG, "RISK:CRITICAL"],
-            Strict,
-            None,
-            RiskClass::Critical,
-        ),
-    ] {
-        assert_eq!(class(title, tags, review, size), expected, "{title}");
-    }
-}
-
-#[test]
-fn risk_words_are_inspection_cues_even_for_large_or_strict_items() {
-    let classify_change = |title, brief, tags, review, size| {
-        classify(RiskInput {
-            title,
-            brief,
-            tags,
-            review,
-            size,
-        })
-    };
-    let title = "Update the security banner";
-    let brief = "Update the text displayed after the migration.";
     let large = Some(DiffSize::Large);
-    let harmless = classify_change(title, brief, &[], ReviewLevel::Standard, large);
-    assert_eq!(harmless.class, RiskClass::Ordinary);
     assert_eq!(
-        harmless.signals,
-        ["domain:migration", "domain:security", "size:large"]
+        class("Add a button", &[], Standard, None),
+        RiskClass::Ordinary
     );
     assert_eq!(
-        sized(Effort::Medium, &harmless, Effort::XHigh, CLAUDE).effort,
-        Effort::Medium
+        class("docs: fix a typo", &[], Standard, None),
+        RiskClass::Mechanical
     );
-    let strict = classify_change(title, brief, &[], ReviewLevel::Strict, large);
-    assert_eq!(strict.class, RiskClass::Elevated);
     assert_eq!(
-        sized(Effort::Medium, &strict, Effort::XHigh, CLAUDE).effort,
-        Effort::High
+        class("Tidy", &["changelog"], Standard, None),
+        RiskClass::Mechanical
     );
-    let critical = tags(&[CRITICAL_TAG]);
-    let loss = classify_change(
-        "Backfill account owners",
-        "A wrong mapping could expose one customer's records to another.",
-        &critical,
-        ReviewLevel::Standard,
-        None,
-    );
-    assert_eq!(loss.class, RiskClass::Critical);
-    assert_eq!(loss.signals, [CRITICAL_TAG]);
     assert_eq!(
-        sized(Effort::Medium, &loss, Effort::XHigh, CLAUDE).effort,
-        Effort::XHigh
+        class("Add a button", &[], Strict, None),
+        RiskClass::Elevated
+    );
+    assert_eq!(
+        class("Add a button", &[], Standard, large),
+        RiskClass::Elevated
+    );
+    assert_eq!(
+        class("Add a button", &[], Strict, large),
+        RiskClass::Elevated
+    );
+    assert_eq!(
+        class("Fix the release workflow", &[], Standard, None),
+        RiskClass::Elevated
+    );
+    assert_eq!(
+        class("Harden the security check", &[], Standard, None),
+        RiskClass::Elevated
+    );
+    assert_eq!(
+        class("Harden the security check", &[], Strict, None),
+        RiskClass::Critical
+    );
+    assert_eq!(
+        class("Fix a deadlock", &[], Standard, large),
+        RiskClass::Critical
+    );
+    assert_eq!(
+        class("Add a button", &["risk:critical"], Standard, None),
+        RiskClass::Critical
     );
 }
 
+/// A mechanical tag or title does not hide a risk word: the work is risky.
 #[test]
-fn scope_words_and_tags_keep_mechanical_work_at_low_effort() {
-    let label = risk(
-        "docs: describe the public API",
-        &["release"],
+fn a_mechanical_tag_with_a_security_word_is_not_mechanical() {
+    let found = risk(
+        "docs: rotate the credentials",
+        &["docs"],
         ReviewLevel::Standard,
         None,
     );
-    assert_eq!(label.class, RiskClass::Mechanical);
-    assert_eq!(label.signals, ["scope:release", "mechanical"]);
+    assert_eq!(found.class, RiskClass::Elevated);
+    assert_eq!(found.signals, ["domain:security"]);
+}
+
+#[test]
+fn risk_words_are_read_from_the_brief_and_only_as_whole_words() {
+    let none = tags(&[]);
+    let input = |brief| RiskInput {
+        title: "Change the cache",
+        brief,
+        tags: &none,
+        review: ReviewLevel::Standard,
+        size: None,
+    };
+    let migrated = classify(input("It needs a data migration of the old rows."));
+    assert_eq!(migrated.signals, ["domain:migration"]);
     assert_eq!(
-        sized(Effort::High, &label, Effort::XHigh, CLAUDE).effort,
-        Effort::Low
+        classify(input("Fix the race in the pump.")).class,
+        RiskClass::Elevated
     );
-    let notes = risk("docs: release notes", &[], ReviewLevel::Standard, None);
+    let traced = classify(input(
+        "Add a trace line and an insecure-looking name: obsecure.",
+    ));
+    assert_eq!(traced.class, RiskClass::Ordinary, "{:?}", traced.signals);
+}
+
+#[test]
+fn a_version_bump_s_title_does_not_make_it_release_work_but_a_tag_does() {
+    use ReviewLevel::Standard;
+    let bump = "chore(release): version bump to 1.6.4";
+    assert_eq!(class(bump, &[], Standard, None), RiskClass::Mechanical);
+    assert_eq!(
+        class(bump, &["release"], Standard, None),
+        RiskClass::Elevated
+    );
+}
+
+/// A mechanical title hides the word "release" alone: CI, workflow and API
+/// words in it are scope signals as in any other title.
+#[test]
+fn a_mechanical_title_still_names_ci_workflow_and_api_work() {
+    use ReviewLevel::Standard;
+    for title in [
+        "chore(deps): change the CI workflow",
+        "docs: describe the public API",
+        "chore(release): fix the release workflow",
+    ] {
+        let found = risk(title, &[], Standard, None);
+        assert_eq!(found.class, RiskClass::Elevated, "{title}");
+        assert!(found.signals.iter().any(|s| s.starts_with("scope:")));
+        assert!(!found.signals.iter().any(|s| s == "scope:release"));
+    }
+    let notes = risk("docs: release notes for 1.6.4", &[], Standard, None);
     assert_eq!(notes.class, RiskClass::Mechanical);
     assert_eq!(notes.signals, ["mechanical"]);
 }
@@ -167,18 +172,21 @@ fn the_effort_follows_the_class_table_for_each_stage_default() {
         risk("Add a button", &[], Standard, None),
         risk("Add a button", &[], Strict, None),
         risk("Add a button", &[], Standard, large),
-        risk("Fix the mutex", &[ELEVATED_TAG], Standard, None),
+        risk("Fix the mutex", &[], Standard, None),
         risk("Fix the mutex", &[], Strict, None),
         risk("Fix the mutex", &[], Standard, large),
-        risk("Fix the mutex", &[CRITICAL_TAG], Standard, None),
+        risk("Add a button", &["risk:critical"], Standard, None),
     ];
     use Effort::{High, Low, Medium, XHigh};
     let rows = [
         (
             Medium,
-            [Low, Medium, Medium, High, Medium, High, High, Medium, XHigh],
+            [Low, Medium, Medium, High, High, High, XHigh, XHigh, XHigh],
         ),
-        (High, [Low, High, High, High, High, High, High, High, XHigh]),
+        (
+            High,
+            [Low, High, High, High, High, High, XHigh, XHigh, XHigh],
+        ),
     ];
     for (base, efforts) in rows {
         for (risk, effort) in columns.iter().zip(efforts) {
@@ -238,12 +246,7 @@ fn an_engine_that_does_not_honour_x_high_gets_high_with_the_reason() {
     assert_eq!(other.effort, Effort::High);
     let why = "sizer: critical -> x_high; openrouter runs no more than high, so high";
     assert_eq!(other.reason, why);
-    let elevated = risk(
-        "Fix the mutex",
-        &[ELEVATED_TAG],
-        ReviewLevel::Standard,
-        None,
-    );
+    let elevated = risk("Fix the mutex", &[], ReviewLevel::Standard, None);
     let unchanged = sized(
         Effort::Medium,
         &elevated,
@@ -293,7 +296,7 @@ fn without_the_opt_in_no_class_goes_above_the_stage_default() {
         risk("docs: tidy", &[], ReviewLevel::Standard, None),
         risk("Add a button", &[], ReviewLevel::Standard, None),
         risk("Add a button", &[], ReviewLevel::Strict, None),
-        risk("Fix the mutex", &[CRITICAL_TAG], ReviewLevel::Strict, None),
+        risk("Fix the mutex", &[], ReviewLevel::Strict, None),
     ];
     for base in [Effort::Low, Effort::Medium, Effort::High] {
         for risk in &classes {
@@ -317,7 +320,7 @@ fn without_the_opt_in_no_class_goes_above_the_stage_default() {
 
 #[test]
 fn a_critical_item_keeps_a_max_default_and_the_opt_in_reaches_the_cap() {
-    let critical = risk("Fix the mutex", &[CRITICAL_TAG], ReviewLevel::Strict, None);
+    let critical = risk("Fix the mutex", &[], ReviewLevel::Strict, None);
     let kept = key_cap(Effort::Max, false, Effort::Max);
     assert_eq!(
         sized(Effort::Max, &critical, kept, CLAUDE).effort,
@@ -327,7 +330,7 @@ fn a_critical_item_keeps_a_max_default_and_the_opt_in_reaches_the_cap() {
 
 #[test]
 fn the_opt_in_lets_a_critical_default_reach_the_cap() {
-    let critical = risk("Fix the mutex", &[CRITICAL_TAG], ReviewLevel::Strict, None);
+    let critical = risk("Fix the mutex", &[], ReviewLevel::Strict, None);
     let off = key_cap(Effort::XHigh, false, Effort::Medium);
     let on = key_cap(Effort::XHigh, true, Effort::Medium);
     assert_eq!(

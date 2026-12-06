@@ -101,36 +101,20 @@ pub(super) async fn agent_created(
         run.is_some()
     };
     if belongs_to_run {
-        // First, so the request reaches the child early in its first turn.
-        executor::brief_new_child(ctx, agent, parent).await?;
         record_effort(ctx, agent, parent, model).await?;
-    }
-    check_creation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?;
-    if belongs_to_run {
         executor::lift_new_child(ctx, agent, parent).await?;
     }
-    Ok(())
-}
-
-async fn check_creation(
-    ctx: &DaemonContext,
-    (agent, parent): (&AetherAgentId, &AetherAgentId),
-    (model, aliases): (&ModelRef, &Aliases),
-    item: Option<&QueueItemId>,
-) -> Result<(), ArchonError> {
-    assert_ne!(agent, parent, "an agent is not its own parent");
     if already_checked(ctx, agent).await? {
         return Ok(());
     }
-    let depth = adopt(ctx, agent, parent, item).await?;
-    assert!(depth > 0, "a delegated child is below its parent");
+    let depth = adopt(ctx, agent, parent, item.as_ref()).await?;
     let most = ctx.config.limits.max_delegation_depth;
     let refusal = match depth_refusal(depth, most, item.is_none()) {
         Some(refusal) => Some(refusal),
-        None => violation(ctx, (agent, parent), (model, aliases), item).await?,
+        None => violation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?,
     };
     match refusal {
-        Some(refusal) => cancel_child(ctx, agent, model, item.cloned(), &refusal).await,
+        Some(refusal) => cancel_child(ctx, agent, model, item, &refusal).await,
         None => ctx.store.lock().await.kv_delete(&unchecked_key(agent)),
     }
 }
@@ -314,7 +298,7 @@ async fn violation(
             return Ok(Some(refusal));
         }
         if let Some(refusal) =
-            contract_reviewers::round_violation(ctx, parent, agent, model, &held).await?
+            contract_reviewers::round_violation(ctx, parent, agent, &held).await?
         {
             return Ok(Some(refusal));
         }
@@ -336,9 +320,7 @@ async fn violation(
     if let Some(refusal) = reviewer_refusal(&named, model, &held, issued) {
         return Ok(Some(refusal));
     }
-    if let Some(refusal) =
-        contract_reviewers::round_violation(ctx, parent, agent, model, &held).await?
-    {
+    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
         return Ok(Some(refusal));
     }
     contract_reviewers::alone_violation(ctx, parent, &held).await

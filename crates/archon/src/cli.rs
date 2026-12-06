@@ -362,24 +362,7 @@ pub enum Command {
     Update(UpdateArgs),
     /// Run a confirmed update in the detached updater session.
     #[command(name = "_update-worker", hide = true)]
-    UpdateWorker(WorkerArgs),
-}
-
-/// What the detached updater is told by the command that starts it.
-#[derive(Debug, Args)]
-pub struct WorkerArgs {
-    #[command(flatten)]
-    pub update: UpdateArgs,
-    /// The empty file in the data directory where this updater reports its
-    /// job, as it ended, to the command that started it.
-    #[arg(long, value_name = "PATH")]
-    pub receipt: std::path::PathBuf,
-    /// The device of that file: the updater writes no other in its place.
-    #[arg(long, value_name = "DEV")]
-    pub receipt_dev: u64,
-    /// The inode of that file: the updater writes no other in its place.
-    #[arg(long, value_name = "INO")]
-    pub receipt_ino: u64,
+    UpdateWorker(UpdateArgs),
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -933,8 +916,8 @@ pub struct QueueSteerArgs {
     /// The item's new budget in USD.
     #[arg(long, value_name = "USD", allow_negative_numbers = true)]
     pub budget_usd: Option<f64>,
-    /// Retired: stages have no deadline to extend (see `[limits] hang_minutes`).
-    #[arg(long, hide = true, value_name = "MINUTES", value_parser = parse_extend_minutes)]
+    /// Minutes added to the deadline of the stage running now.
+    #[arg(long, value_name = "MINUTES", value_parser = parse_extend_minutes)]
     pub extend: Option<u32>,
     /// A stage's timeout in minutes, as STAGE=MINUTES; repeat for several.
     #[arg(long, value_name = "STAGE=MINUTES", value_parser = parse_stage_timeout)]
@@ -965,9 +948,15 @@ pub struct QueueSteerArgs {
     pub switch: Option<String>,
 }
 
-/// `--extend`, retired: refused with why, whatever its value.
-fn parse_extend_minutes(_text: &str) -> Result<u32, String> {
-    Err(archon_core::steer::EXTEND_RETIRED.to_owned())
+/// `--extend` as whole minutes, with one message for every bad value.
+fn parse_extend_minutes(text: &str) -> Result<u32, String> {
+    let max = archon_core::steer::MAX_EXTEND_MINUTES;
+    match text.trim().parse::<u32>() {
+        Ok(minutes) if (1..=max).contains(&minutes) => Ok(minutes),
+        _ => Err(format!(
+            "{text:?} is not an extension of 1 to {max} minutes"
+        )),
+    }
 }
 
 /// `STAGE=MINUTES`; the stage and the limit are checked by archond.

@@ -98,9 +98,8 @@ impl LocalUpdate {
     fn describe(&self) -> String {
         if !self.running && self.snapshot.phase != Phase::Done && self.snapshot.error.is_none() {
             return format!(
-                "Update interrupted during ‘{}’. Resume with `{}`.",
-                self.snapshot.phase.describe(),
-                self.snapshot.resume_command()
+                "Update interrupted during ‘{}’. Resume with `archon update --yes`.",
+                self.snapshot.phase.describe()
             );
         }
         self.snapshot.describe()

@@ -19,13 +19,11 @@ const POLICY: &str = "any model the policy allows";
 
 /// Byte budgets, a little above what the built-ins weigh today. A work
 /// stage's carries the tree-check rule and the foreground-check rule. Both
-/// grew 100 B when the contract said the Aether parent never replies; 3,750
-/// before a work stage put the request's constraints above its process.
-const PLAIN_BUDGET: usize = 3_900;
+/// grew 100 B when the contract said the Aether parent never replies.
+const PLAIN_BUDGET: usize = 3_750;
 /// 3,550 before the verdict section asked for each finding's `blocking` mark,
-/// 3,800 before it asked for `submit_verdict` ahead of `complete_task`, 4,150 before
-/// blocking findings gave a `citation` or `evidence`.
-const REVIEW_BUDGET: usize = 4_300;
+/// 3,800 before it asked for `submit_verdict` ahead of `complete_task`.
+const REVIEW_BUDGET: usize = 4_150;
 const RECORD_BUDGET: usize = 1_550;
 /// What asking a record holder to submit its result for precheck adds; 275
 /// before it said how many corrections a malformed record gets, 325 before it
@@ -36,10 +34,8 @@ const RECORD_PRECHECK_BUDGET: usize = 425;
 /// before it capped the reviewers a lead delegates at those its review names,
 /// 2,300 before the cap's 30-minute end sat beside the delta-reviewer rule,
 /// 2,400 before later rounds' blockers named a failure and the last pass read the final head,
-/// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario,
-/// 2,850 before blockers cited the request and leads disputed the ones it refutes,
-/// 3,050 before blockers gave a rerunnable probe and reviewers probed the request.
-const REVIEW_HOLDER_BUDGET: usize = 3_500;
+/// 2,650 before a reviewer that could not run said `unable` and a later blocker its scenario.
+const REVIEW_HOLDER_BUDGET: usize = 2_850;
 /// What a work stage of a team pipeline adds: committing where the roles fork.
 const RUN_TREE_BUDGET: usize = 550;
 /// What judging the change's risk adds: the rubric, to the record stage and
@@ -59,11 +55,8 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// 159,400 before the run-node rule, 162,100 before the cap's 30-minute end sat
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
-/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
-/// 164,500 before cited blockers and disputed findings, 166,400 before the
-/// request outranked the stage's process and every child was sent it, 170,800
-/// before reviewers ran at medium effort or higher and blockers gave a probe.
-const TOTAL_BUDGET: usize = 172_500;
+/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal.
+const TOTAL_BUDGET: usize = 164_500;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -211,15 +204,13 @@ fn direct_is_the_cheapest_shipping_pipeline() {
     // before it said to run the full check in the foreground, 1,800 before it
     // asked for before and after evidence, 2,000 before it named the
     // re-queue hint for risky work, 2,100 before it deferred to fast checks,
-    // 2,150 before the confirming review read the whole change when none had,
-    // 2,250 before it disputed blockers their cited text refutes, 2,400 before
-    // its reviewers ran at medium effort or higher and probed the request.
-    assert!(direct.prompt <= 2_500, "prompt is {} B", direct.prompt);
+    // 2,150 before the confirming review read the whole change when none had.
+    assert!(direct.prompt <= 2_250, "prompt is {} B", direct.prompt);
     let fixed = |pipeline: &str| -> usize {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()
     };
-    let shipping = ["adaptive", "refactor", "performance"];
+    let shipping = ["adaptive", "refactor", "performance", "swarm"];
     for other in shipping {
         assert!(
             fixed("direct") < fixed(other),
@@ -256,5 +247,5 @@ fn no_built_in_declares_a_ship_stage() {
             record.id
         );
     }
-    assert_eq!(shipping, 4, "every repository-changing built-in ships");
+    assert_eq!(shipping, 5, "every repository-changing built-in ships");
 }

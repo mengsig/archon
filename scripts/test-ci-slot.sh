@@ -9,8 +9,6 @@ if ! command -v flock >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; t
     exit 0
 fi
 if [ "${CI_SLOT_TEST_SHELL:-}" = '' ]; then
-    # Exercise the fixtures with the same slot count a shared CI run exports.
-    export CI_HOST_SLOTS=2
     tested=
     for test_shell in bash dash; do
         if ! command -v "$test_shell" >/dev/null 2>&1; then
@@ -42,8 +40,6 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_RUNTIME_DIR="$testdir"
-unset CI_SLOT_MEMINFO CI_SLOT_MEM_POLL_SECS CI_SLOT_MEM_PROGRESS_SECS CI_SLOT_MEM_WAIT_MAX_SECS
-unset CI_MEMORY_HIGH CI_MEM_WAIT_MAX_MIN CI_TEST_THREADS AETHER_CI_SLOT_HELD
 CARGO_BUILD_JOBS=2; export CARGO_BUILD_JOBS
 CI_LOW_PRIORITY=0 CI_MIN_FREE_GIB=0; export CI_LOW_PRIORITY CI_MIN_FREE_GIB
 
@@ -70,31 +66,6 @@ await_waiting() {
     done
 }
 
-if [ "$(id -u)" -ne 0 ]; then
-    blocked_runtime="$testdir/blocked"
-    mkdir -p "$blocked_runtime/heavy-ci"
-    blocked_policy="$blocked_runtime/heavy-ci/slots"
-    printf '2\n' > "$blocked_policy"
-    chmod 000 "$blocked_runtime/heavy-ci"
-    status=0
-    XDG_RUNTIME_DIR="$blocked_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
-        touch "$testdir/blocked-ran" 2>"$testdir/blocked.err" || status=$?
-    chmod 700 "$blocked_runtime/heavy-ci"
-    [ "$status" -eq 2 ] || fail "inaccessible host policy returned $status"
-    grep -Fq "$blocked_policy" "$testdir/blocked.err" || fail "inaccessible host policy error did not name $blocked_policy"
-    [ ! -e "$testdir/blocked-ran" ] || fail "command ran with an inaccessible host policy"
-
-    searchable_runtime="$testdir/searchable"
-    mkdir -p "$searchable_runtime/heavy-ci"
-    chmod 300 "$searchable_runtime/heavy-ci"
-    status=0
-    XDG_RUNTIME_DIR="$searchable_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
-        touch "$testdir/searchable-ran" 2>"$testdir/searchable.err" || status=$?
-    chmod 700 "$searchable_runtime/heavy-ci"
-    [ "$status" -eq 0 ] || fail "absent policy in a searchable slot directory returned $status"
-    [ -e "$testdir/searchable-ran" ] || fail "command did not run without host policy"
-fi
-
 status=0
 CI_HOST_SLOTS=1 "$shell" "$slot" "$shell" -c 'exit 3' || status=$?
 [ "$status" -eq 3 ] || fail "the command's exit status $status is not passed on"
@@ -109,32 +80,10 @@ fi
 CI_HOST_SLOTS=1 "$shell" "$slot" timeout 30 "$shell" -c "touch '$testdir/held'; until [ -e '$testdir/release' ]; do sleep 0.1; done" &
 holder=$!
 await_file "$testdir/held"
-CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/second.err" || fail "CI_HOST_SLOTS did not supply the free second slot"
+CI_HOST_SLOTS=2 "$shell" "$slot" true 2>"$testdir/second.err"
 [ ! -s "$testdir/second.err" ] || fail "a free second slot waited: $(cat "$testdir/second.err")"
 CI_HOST_SLOTS=0 "$shell" "$slot" true
 
-policy="$testdir/heavy-ci/slots"
-printf '2\n' > "$policy"
-CI_HOST_SLOTS=1 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "host policy did not supply the free second slot"
-printf '%s\n' 'ci-slot: host policy is 2 slots; ignoring CI_HOST_SLOTS=1' > "$testdir/policy.expected"
-cmp -s "$testdir/policy.expected" "$testdir/policy.err" || fail "unexpected policy warning: $(cat "$testdir/policy.err")"
-
-printf '2' > "$policy"
-env -u CI_HOST_SLOTS timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "host policy without a final newline did not supply the free second slot"
-[ ! -s "$testdir/policy.err" ] || fail "host policy warned with no environment override"
-CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || fail "matching host policy failed"
-[ ! -s "$testdir/policy.err" ] || fail "host policy warned with a matching environment value"
-
-for invalid in '' two 0 02 9223372036854775808 '2\n\n' '2\n3' '2\000'; do
-    printf '%b' "$invalid" > "$policy"
-    status=0
-    CI_HOST_SLOTS=2 timeout 5 "$shell" "$slot" true 2>"$testdir/policy.err" || status=$?
-    [ "$status" -eq 2 ] || fail "invalid host policy '$invalid' returned $status"
-    grep -Fq "$policy" "$testdir/policy.err" || fail "invalid host policy error did not name $policy"
-done
-rm "$policy"
-
-# The first waiter exercises the wrapper's default of one slot.
 # shellcheck disable=SC2016
 env -u CI_HOST_SLOTS "$shell" "$slot" "$shell" -c 'echo first >> "$1"' sh "$testdir/order" 2>"$testdir/waiter1.err" &
 waiter1=$!
@@ -228,7 +177,7 @@ marker=$AETHER_CI_SLOT_HELD
 owner=${marker%%:*}; rest=${marker#*:}; ticks=${rest%%:*}; lock=${rest#*:}
 reject() {
     result=0
-    CI_HOST_SLOTS=1 AETHER_CI_SLOT_HELD=$1 timeout 1 "$CI_SLOT_TEST_SHELL" "$slot" true >/dev/null 2>&1 || result=$?
+    AETHER_CI_SLOT_HELD=$1 timeout 1 "$CI_SLOT_TEST_SHELL" "$slot" true >/dev/null 2>&1 || result=$?
     [ "$result" -eq 124 ] || { echo "invalid marker bypassed the slot: $result" >&2; exit 1; }
 }
 reject "999999999:1:$lock"
@@ -243,7 +192,7 @@ CI_HOST_SLOTS=1 "$shell" "$slot" timeout 15 "$shell" "$testdir/check-marker.sh" 
 holder=$!
 await_file "$testdir/marker"
 result=0
-CI_HOST_SLOTS=1 AETHER_CI_SLOT_HELD=$(cat "$testdir/marker") timeout 1 "$CI_SLOT_TEST_SHELL" "$slot" true >/dev/null 2>&1 || result=$?
+AETHER_CI_SLOT_HELD=$(cat "$testdir/marker") timeout 1 "$CI_SLOT_TEST_SHELL" "$slot" true >/dev/null 2>&1 || result=$?
 [ "$result" -eq 124 ] || fail "non-descendant reused another holder's marker"
 touch "$testdir/marker-release"
 wait "$holder"
@@ -308,9 +257,9 @@ grep -q '^nice -n 19 ionice' "$LP_LOG" || grep -q '^nice -n 19' "$LP_LOG" || fai
 grep -q '^ionice -c 3' "$LP_LOG" || fail "fallback skipped ionice"
 if grep -q '^systemd-run' "$LP_LOG"; then fail "systemd-run ran after a failed probe"; fi
 : > "$LP_LOG"
-CI_HOST_SLOTS=1 MOCK_SD_HANG=1 PATH="$lpbin:$PATH" CI_LOW_PRIORITY=1 timeout 8 "$shell" "$slot" true 2>"$testdir/hang.err" || fail "hanging probe blocked the slot"
+MOCK_SD_HANG=1 PATH="$lpbin:$PATH" CI_LOW_PRIORITY=1 timeout 8 "$shell" "$slot" true 2>"$testdir/hang.err" || fail "hanging probe blocked the slot"
 grep -q 'probe timed out' "$testdir/hang.err" || fail "hanging probe was not reported"
-CI_HOST_SLOTS=1 CI_LOW_PRIORITY=0 timeout 5 "$shell" "$slot" true || fail "slot remained locked after hanging probe"
+CI_LOW_PRIORITY=0 timeout 5 "$shell" "$slot" true || fail "slot remained locked after hanging probe"
 : > "$LP_LOG"
 CI_LOW_PRIORITY=0 PATH="$lpbin:$PATH" run_slot true 2>"$testdir/lp.err"
 [ ! -s "$LP_LOG" ] || fail "CI_LOW_PRIORITY=0 still wrapped"
@@ -319,13 +268,13 @@ CI_LOW_PRIORITY=0 PATH="$lpbin:$PATH" run_slot true 2>"$testdir/lp.err"
 # Test threads.
 # shellcheck disable=SC2016
 show_threads='echo $NEXTEST_TEST_THREADS $RUST_TEST_THREADS'
-threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS CI_HOST_SLOTS=1 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
+threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
 [ "$threads" = "4 4" ] || fail "default test threads '$threads'"
-threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS CI_HOST_SLOTS=1 CI_TEST_THREADS=2 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
+threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS CI_TEST_THREADS=2 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
 [ "$threads" = "2 2" ] || fail "CI_TEST_THREADS override gave '$threads'"
-threads=$(env -u RUST_TEST_THREADS CI_HOST_SLOTS=1 NEXTEST_TEST_THREADS=9 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
+threads=$(env -u RUST_TEST_THREADS NEXTEST_TEST_THREADS=9 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
 [ "$threads" = "9 4" ] || fail "caller NEXTEST_TEST_THREADS not kept: '$threads'"
-threads=$(env -u NEXTEST_TEST_THREADS CI_HOST_SLOTS=1 RUST_TEST_THREADS=7 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
+threads=$(env -u NEXTEST_TEST_THREADS RUST_TEST_THREADS=7 "$shell" "$slot" sh -c "$show_threads" 2>/dev/null)
 [ "$threads" = "4 7" ] || fail "caller RUST_TEST_THREADS not kept: '$threads'"
 
 # Without a slot (none asked for, or no flock) the command keeps the priority and thread policy.
@@ -347,7 +296,7 @@ printf '#!/bin/sh\nexit 0\n' > "$noflock/true"
 chmod +x "$noflock/true"
 shell_path=$(command -v "$shell")
 : > "$LP_LOG"
-CI_HOST_SLOTS=1 PATH="$noflock" CI_LOW_PRIORITY=1 "$shell_path" "$slot" true 2>"$testdir/noflock.err" || fail "no-flock run failed: $(cat "$testdir/noflock.err")"
+PATH="$noflock" CI_LOW_PRIORITY=1 "$shell_path" "$slot" true 2>"$testdir/noflock.err" || fail "no-flock run failed: $(cat "$testdir/noflock.err")"
 grep -q 'no flock on PATH' "$testdir/noflock.err" || fail "no-flock run was not announced"
 grep -q -- "$wrapped" "$LP_LOG" || fail "no-flock run skipped low priority: $(cat "$LP_LOG")"
 no_timeout="$testdir/no-timeout-bin"
@@ -360,7 +309,7 @@ PATH="$no_timeout" CI_HOST_SLOTS=0 CI_LOW_PRIORITY=1 "$shell_path" "$slot" touch
 [ -e "$testdir/no-timeout-ran" ] || fail "command did not run without timeout"
 grep -q 'timeout missing' "$testdir/no-timeout.err" || fail "missing timeout was not reported"
 if grep -q '^systemd-run' "$LP_LOG"; then fail "systemd-run ran without timeout"; fi
-threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS CI_HOST_SLOTS=1 PATH="$noflock" "$shell_path" "$slot" sh -c "$show_threads" 2>/dev/null)
+threads=$(env -u NEXTEST_TEST_THREADS -u RUST_TEST_THREADS PATH="$noflock" "$shell_path" "$slot" sh -c "$show_threads" 2>/dev/null)
 [ "$threads" = "4 4" ] || fail "no-flock run left test threads '$threads'"
 
 # Job sizing against a fake meminfo, with a fixed CPU count.
@@ -414,16 +363,16 @@ CI_MIN_FREE_GIB=010 CI_MEM_WAIT_MAX_MIN=0 run_slot true 2>"$testdir/mem.err"
 grep -q 'waiting for 10 GiB' "$testdir/mem.err" || fail "010 was not interpreted as decimal 10"
 for bad in CI_MIN_FREE_GIB CI_MEM_WAIT_MAX_MIN; do
     status=0
-    env CI_HOST_SLOTS=1 "$bad=999999999999999999999999999999" "$shell" "$slot" true 2>"$testdir/bad.err" || status=$?
+    env "$bad=999999999999999999999999999999" "$shell" "$slot" true 2>"$testdir/bad.err" || status=$?
     [ "$status" -eq 2 ] || fail "overflowing $bad exit status $status"
     grep -q "$bad must be at most" "$testdir/bad.err" || fail "no clear bound for $bad"
 done
 unset CI_SLOT_MEMINFO CI_SLOT_MEM_POLL_SECS
 for bad in CI_MIN_FREE_GIB CI_MEM_WAIT_MAX_MIN CI_TEST_THREADS; do
-    if env CI_HOST_SLOTS=1 "$bad=x1" "$shell" "$slot" true 2>/dev/null; then fail "malformed $bad accepted"; fi
+    if env "$bad=x1" "$shell" "$slot" true 2>/dev/null; then fail "malformed $bad accepted"; fi
 done
 status=0
-CI_HOST_SLOTS=1 CI_MIN_FREE_GIB=-1 "$shell" "$slot" true 2>/dev/null || status=$?
+CI_MIN_FREE_GIB=-1 "$shell" "$slot" true 2>/dev/null || status=$?
 [ "$status" -eq 2 ] || fail "malformed CI_MIN_FREE_GIB exit status $status, not 2"
 
 CI_HOST_SLOTS=1 timeout 5 "$shell" "$slot" --status >"$testdir/empty-status" || fail "--status failed with no holders"

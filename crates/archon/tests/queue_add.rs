@@ -56,16 +56,12 @@ fn enqueue_advice_uses_stderr_and_stdout_keeps_the_item_json() {
     assert!(item["id"].is_string(), "{item}");
     assert!(item.get("notices").is_none(), "{item}");
     let notes = String::from_utf8(out.stderr).unwrap();
-    assert!(!notes.contains("Consider"), "{notes}");
+    assert!(notes.contains("Consider one item per fix."), "{notes}");
 
     let repo = env.path("demo");
     git_repo(&repo);
     env.run(&["repo", "add", repo.to_str().unwrap(), "--ship", "local"]);
-    std::fs::write(
-        env.path("brief.md"),
-        "Simultaneous requests can discard a saved update.",
-    )
-    .unwrap();
+    std::fs::write(env.path("brief.md"), "Fix a concurrency bug.").unwrap();
     let brief_path = env.path("brief.md");
     let out = env
         .command(&[
@@ -78,8 +74,6 @@ fn enqueue_advice_uses_stderr_and_stdout_keeps_the_item_json() {
             "direct",
             "--repo",
             "demo",
-            "--tag",
-            "risk:elevated",
             "--brief-file",
             brief_path.to_str().unwrap(),
         ])

@@ -7,8 +7,7 @@ use archon_core::repo::Attribution;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::record::{RecordError, Remedy};
-use crate::review::Evidence;
+use crate::record::RecordError;
 
 pub use archon_core::run::SHIP_STEP;
 /// GitHub refuses a longer pull request title.
@@ -47,9 +46,6 @@ impl ShipRecord {
                  `pr` with `title` and `body`",
             ));
         };
-        if says_unfinished(Some(data)) {
-            return Err(unfinished_refusal());
-        }
         let commit = object_id(data, "commit")?;
         let tree = object_id(data, "tree")?;
         let (title, body) = pr_text_of(data)?;
@@ -66,23 +62,6 @@ impl ShipRecord {
     }
 }
 
-/// Whether a stage's `structured` result says its work is not done, by
-/// `"unfinished": true`: such a result never passes a gate nor ships.
-pub fn says_unfinished(structured: Option<&Value>) -> bool {
-    structured.and_then(|data| data.get("unfinished")) == Some(&Value::Bool(true))
-}
-
-/// The refusal of a record that says its work is unfinished: only more work answers it.
-fn unfinished_refusal() -> RecordError {
-    RecordError::new(
-        "unfinished",
-        "`unfinished` is true: the result says its work is not done, and unfinished work \
-         never ships",
-        "finish the work, then hand in the record without `unfinished`",
-    )
-    .remedied_by(Remedy::Work)
-}
-
 /// The high-level summary of a result's `pr.summary`, cut to
 /// [`MAX_SUMMARY_CHARS`]; `None` when it gives none.
 pub fn pr_summary(structured: Option<&Value>) -> Option<String> {
@@ -97,11 +76,10 @@ pub fn pr_summary(structured: Option<&Value>) -> Option<String> {
 
 /// The reason a record stage gives for leaving nothing to ship, from
 /// `structured.no_change.reason`; `None` when it claims no such thing.
-/// A ship record beside it wins: a claim never stands in for a change, and
-/// a result that says it is `unfinished` claims nothing.
+/// A ship record beside it wins: a claim never stands in for a change.
 pub fn no_change_reason(structured: Option<&Value>) -> Option<String> {
     let data = structured?;
-    if says_unfinished(Some(data)) || ShipRecord::read(Some(data)).is_ok() {
+    if ShipRecord::read(Some(data)).is_ok() {
         return None;
     }
     let reason = data.get("no_change")?.get("reason")?.as_str()?;
@@ -277,8 +255,8 @@ impl ShipOutcome {
 /// What Archon adds to a pull request body below the record's own text.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BodyAdditions<'a> {
-    /// The verified review and the item whose stage summary holds its full list.
-    pub review: Option<(&'a Evidence, &'a str, &'a str)>,
+    /// The line Archon wrote for the review the record stage holds.
+    pub review: Option<&'a str>,
     /// The stages that passed after the record stage, with their summaries.
     pub later: &'a [(&'a str, &'a str)],
     /// The change report's summary.
@@ -289,154 +267,30 @@ pub(crate) struct BodyAdditions<'a> {
 /// headings of its own, each part cut to leave room below GitHub's limit.
 pub(crate) fn pr_text(record: &ShipRecord, added: BodyAdditions<'_>) -> String {
     use crate::gate::clip;
-    use crate::layout::defused;
-
-    let mut body = String::from("## Technical detail\n\n");
-    if let Some((
-        Evidence::Incomplete {
-            reason,
-            open_blockers,
-        },
-        item,
-        stage,
-    )) = added.review
-    {
-        let available = MAX_BODY_CHARS / 2 - body.len() - 2;
-        body.push_str(&incomplete_for_pr(
-            reason,
-            open_blockers,
-            (item, stage),
-            available,
-        ));
-        body.push_str("\n\n");
-    }
-    let technical_budget = MAX_BODY_CHARS / 2 - body.chars().count();
-    body.push_str(&clip(&defused(&record.body), technical_budget));
-    if let Some((review, _, _)) = added.review
-        && !matches!(review, Evidence::Incomplete { .. })
-    {
-        body.push_str(&format!(
-            "\n\n{}",
-            clip(&defused(&review.line()), MAX_BODY_CHARS / 12)
-        ));
+    assert!(
+        added.review.is_none_or(|line| !line.contains('\n')),
+        "one line"
+    );
+    let mut body = format!(
+        "## Technical detail\n\n{}",
+        clip(&record.body, MAX_BODY_CHARS / 2)
+    );
+    if let Some(review) = added.review {
+        body.push_str(&format!("\n\n{review}"));
     }
     if !added.later.is_empty() {
         let stages: String = added.later.iter().map(stage_section).collect();
-        let stages = clip(&defused(stages.trim_end()), MAX_BODY_CHARS / 5);
+        let stages = clip(stages.trim_end(), MAX_BODY_CHARS / 5);
         body.push_str(&format!("\n\n## Review and verification\n{stages}"));
     }
     if let Some(report) = added.report.map(str::trim).filter(|r| !r.is_empty()) {
-        let report = clip(&defused(report), MAX_BODY_CHARS / 5);
+        let report = clip(report, MAX_BODY_CHARS / 5);
         body.push_str(&format!("\n\n## Change report\n\n{report}"));
     }
+    // An agent's text never passes for one of the markers Archon rewrites by.
+    let body = crate::layout::defused(&body);
     debug_assert!(body.chars().count() < MAX_BODY_CHARS);
     body
-}
-
-fn incomplete_for_pr(
-    reason: &str,
-    open_blockers: &[String],
-    (item, stage): (&str, &str),
-    budget: usize,
-) -> String {
-    let header = format!(
-        "REVIEW: incomplete: {reason}; open blocking findings: {}",
-        open_blockers.len()
-    );
-    let mut full = header.clone();
-    let mut size = full.chars().count();
-    for finding in open_blockers {
-        let line = crate::layout::defused(&finding.replace(['\r', '\n'], " "));
-        size += 3 + line.chars().count();
-        if size > budget {
-            break;
-        }
-        full.push_str("\n- ");
-        full.push_str(&line);
-    }
-    if size <= budget {
-        return full;
-    }
-    let mut text = format!("{header}\nFull findings: `archon queue show {item} --full`.");
-    let findings: Vec<_> = open_blockers
-        .iter()
-        .map(|finding| finding.split_once(": ").unwrap_or((finding, "")))
-        .collect();
-    let room = budget.saturating_sub(text.chars().count());
-    let ids_size: usize = findings.iter().map(|(id, _)| id.chars().count() + 3).sum();
-    if ids_size > room {
-        if let Some(grouped) = grouped_ids(&findings, room) {
-            text.push_str(&grouped);
-        } else {
-            text.push_str(&format!("\nAll open IDs and descriptions: `archon --json queue show {item} | jq -r '.stages[] | select(.id == \"{stage}\") | .structured.review.open_blockers[]'`."));
-        }
-        return text;
-    }
-    let width = (room - ids_size) / findings.len().max(1);
-    for (id, description) in findings {
-        text.push_str(&format!("\n- {id}"));
-        if width > 2 {
-            text.push_str(": ");
-            text.extend(
-                crate::layout::defused(description)
-                    .chars()
-                    .take(width - 2)
-                    .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c }),
-            );
-        }
-    }
-    text
-}
-
-fn grouped_ids(findings: &[(&str, &str)], room: usize) -> Option<String> {
-    use std::collections::BTreeMap;
-    use std::fmt::Write;
-
-    let mut owners = BTreeMap::<&str, Vec<usize>>::new();
-    for &(id, _) in findings {
-        let (owner, number) = id.rsplit_once(':')?;
-        owners.entry(owner).or_default().push(number.parse().ok()?);
-    }
-    let mut text = String::new();
-    for (owner, numbers) in &mut owners {
-        numbers.sort_unstable();
-        let mut ranges = numbers.iter().copied().peekable();
-        write!(text, "\n- {owner}:").expect("writing to a String");
-        while let Some(start) = ranges.next() {
-            let mut end = start;
-            while ranges.next_if(|n| end.checked_add(1) == Some(*n)).is_some() {
-                end += 1;
-            }
-            write!(text, "{start}").expect("writing to a String");
-            if end != start {
-                write!(text, "–{end}").expect("writing to a String");
-            }
-            if ranges.peek().is_some() {
-                text.push_str(", ");
-            }
-        }
-    }
-    if text.chars().count() <= room {
-        return Some(text);
-    }
-    // Each hex digit encodes four consecutive ordinals, least significant bit first.
-    text = "\nOpen ID masks (hex, bit 0 of digit 1 is ID 1):".to_owned();
-    for (owner, numbers) in owners {
-        let digits = numbers.last()?.div_ceil(4);
-        if digits > room || numbers.first() == Some(&0) {
-            return None;
-        }
-        let mut mask = vec![0u8; digits];
-        for n in numbers {
-            mask[(n - 1) / 4] |= 1 << ((n - 1) % 4);
-        }
-        write!(text, "\n- {owner}: ").expect("writing to a String");
-        text.extend(
-            mask.into_iter()
-                .map(|bits| char::from_digit(bits.into(), 16).unwrap()),
-        );
-    }
-    (text.chars().count() <= room).then_some(text)
 }
 
 /// The pull request body archond sends: `text` from [`ShipPlan::body`], then
@@ -565,29 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_says_it_is_unfinished_never_ships_nor_claims_no_change() {
-        let mut unfinished = record();
-        unfinished["unfinished"] = json!(true);
-        let refused = ShipRecord::read(Some(&unfinished)).unwrap_err();
-        assert_eq!(refused.field, "unfinished");
-        assert_eq!(refused.remedy, Remedy::Work, "only more work answers it");
-        assert!(says_unfinished(Some(&unfinished)));
-        unfinished["no_change"] = json!({"reason": "nothing left to do"});
-        assert_eq!(no_change_reason(Some(&unfinished)), None);
-
-        let mut finished = record();
-        finished["unfinished"] = json!(false);
-        assert!(
-            ShipRecord::read(Some(&finished)).is_ok(),
-            "false is finished"
-        );
-        assert!(!says_unfinished(Some(&finished)));
-        finished["unfinished"] = json!("true");
-        assert!(!says_unfinished(Some(&finished)), "only the boolean counts");
-        assert!(!says_unfinished(None));
-    }
-
-    #[test]
     fn an_abbreviated_id_is_seven_to_sixty_three_hex_digits_but_not_forty() {
         for short in ["a1b2c3d", "A1B2C3D4", &COMMIT[..39], &"f".repeat(63)] {
             assert!(is_abbreviated_id(short), "{short}");
@@ -604,55 +435,6 @@ mod tests {
         }
         for not in ["a1b2c3", &"f".repeat(64), "a1b2c3g", ""] {
             assert!(!may_abbreviate(not), "{not}");
-        }
-    }
-
-    #[test]
-    fn oversized_review_ids_preserve_each_owners_ranges_and_gaps() {
-        let findings: Vec<_> = (1..=99)
-            .chain([101])
-            .map(|n| format!("agt_primary:{n}: multiline finding\n- consequence: details"))
-            .collect();
-        let compressed = incomplete_for_pr("round cap", &findings, ("qi_test", "st_test"), 220);
-        assert!(
-            compressed.starts_with("REVIEW: incomplete: round cap; open blocking findings: 100")
-        );
-        assert!(compressed.contains("agt_primary:1–99, 101"), "{compressed}");
-        assert!(compressed.contains("archon queue show"));
-        assert!(compressed.len() <= 220);
-    }
-
-    #[test]
-    fn sparse_ids_fit_as_a_lossless_mask_when_ranges_overflow() {
-        let findings: Vec<_> = (1..=4000)
-            .step_by(2)
-            .map(|n| format!("agt_primary:{n}"))
-            .collect();
-        let ids: Vec<_> = findings.iter().map(|id| (id.as_str(), "")).collect();
-        let grouped = grouped_ids(&ids, 1100).unwrap();
-        let (_, mask) = grouped.split_once("- agt_primary: ").unwrap();
-        assert_eq!(mask, "5".repeat(1000));
-        assert!(grouped.chars().count() <= 1100);
-    }
-
-    #[test]
-    fn ids_too_sparse_for_an_inline_mask_reference_the_exact_stage_result() {
-        let findings: Vec<_> = (1..=6000)
-            .map(|n| format!("agt_primary:{}: issue", n * 25))
-            .collect();
-        let text = incomplete_for_pr("round cap", &findings, ("qi_case", "sr_case"), 30_000);
-        assert!(text.contains("open blocking findings: 6000"));
-        assert!(text.contains("queue show qi_case | jq"));
-        assert!(text.contains(r#"select(.id == "sr_case") | .structured.review.open_blockers[]"#));
-        assert!(text.chars().count() <= 30_000);
-    }
-
-    fn pass() -> Evidence {
-        Evidence::Passed {
-            reviewers: vec![crate::review::Reviewer {
-                model: "a/1".into(),
-                agent: "agt_r".into(),
-            }],
         }
     }
 
@@ -676,9 +458,8 @@ mod tests {
             !defused.contains("<!--"),
             "no marker of the agent's: {defused}"
         );
-        let pass = pass();
         let added = BodyAdditions {
-            review: Some((&pass, "qi_1", "st_test")),
+            review: Some("REVIEW: pass, by a/1 (agent agt_r)"),
             later: &[
                 ("review", "No findings.\nVERDICT: PASS\n"),
                 ("test", "All green."),
@@ -714,9 +495,8 @@ mod tests {
             Attribution::None,
         );
         assert_eq!(plain, "## Technical detail\n\nWhy and how.\n");
-        let pass = pass();
         let added = BodyAdditions {
-            review: Some((&pass, "qi_1", "st_test")),
+            review: Some("REVIEW: pass, by a/1 (agent agt_r)"),
             later: &[("test", "All green.")],
             report: Some("The report."),
         };

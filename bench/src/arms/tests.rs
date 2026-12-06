@@ -306,7 +306,6 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         finished_at: Some(item.updated_at),
     };
     ItemDetail {
-        dependencies: Vec::new(),
         acceptance: Default::default(),
         clarifications: Vec::new(),
         plan_origins: Default::default(),
@@ -798,7 +797,6 @@ fn result_branches_follow_completion_order_per_repo() {
     ]
     .into();
     let failed = ItemDetail {
-        dependencies: Vec::new(),
         acceptance: Default::default(),
         clarifications: Vec::new(),
         plan_origins: Default::default(),

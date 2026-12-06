@@ -46,23 +46,14 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
     let Some(agent) = &event.agent else {
         return Ok(());
     };
-    let kind = event.kind.label();
-    let progress = match &event.kind {
-        EventKind::AgentMessage { assistant, text } => *assistant && !text.trim().is_empty(),
-        EventKind::InboxDelivered { .. } => false,
-        _ => super::FLEET_EVENT_TYPES.contains(&kind),
-    };
-    if progress {
-        ctx.activity
-            .saw_event(agent, kind, event.at.min(archon_core::now()));
+    // Mail arriving proves nothing about a turn stuck before it reads it.
+    if !matches!(event.kind, EventKind::InboxDelivered { .. }) {
+        ctx.activity.saw(agent, archon_core::now());
     }
     match &event.kind {
         EventKind::InboxDelivered { seq, message, .. } => {
             if let Some(message) = message {
                 crate::agent_messages::inbox(ctx, agent, *seq, message).await?;
-                if let archon_core::agent_message::MessageSender::Agent { id } = &message.sender {
-                    executor::reviewer_message(ctx, agent, id, *seq, &message.text).await?;
-                }
             }
             inbox_delivered(ctx, event, agent, *seq).await
         }
@@ -75,27 +66,17 @@ pub(super) async fn handle(ctx: &DaemonContext, event: &AetherEvent) -> Result<(
         | EventKind::TaskCancelled { .. } => task_settled(ctx, event, agent).await,
         EventKind::AgentFailed { .. } | EventKind::AgentCancelled { .. } => {
             inbox_health::ended(ctx, agent).await?;
-            executor::on_reviewer_ended(ctx, agent).await?;
             agent_died(ctx, event, agent).await?;
             turn_ended(ctx);
             Ok(())
         }
         EventKind::AgentCompleted => {
             inbox_health::ended(ctx, agent).await?;
-            executor::on_reviewer_ended(ctx, agent).await?;
             child_completed(ctx, event, agent).await?;
             turn_ended(ctx);
             Ok(())
         }
         EventKind::AgentTurnCompleted { .. } => executor::turn_ended(ctx, agent).await,
-        EventKind::AgentStarted { .. } => executor::reviewer_wakes(ctx, agent).await,
-        EventKind::AgentWaiting { idle } => {
-            executor::reviewer_waits(ctx, agent).await?;
-            if *idle {
-                executor::lead_idle(ctx, agent, event.seq).await?;
-            }
-            Ok(())
-        }
         EventKind::AgentBlocked { reason } => auth_suspended(ctx, agent, reason).await,
         EventKind::AgentUsageUpdated { usage } => record_usage(ctx, event, agent, usage).await,
         EventKind::QuestionAsked { question } => question_asked(ctx, event, agent, question).await,
@@ -219,7 +200,6 @@ async fn child_settled(
     event: &AetherEvent,
     agent: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    executor::on_reviewer_ended(ctx, agent).await?;
     match (&event.kind, &event.parent) {
         (EventKind::TaskCompleted { .. }, Some(lead)) => {
             executor::reviewer_settled(ctx, lead, agent).await

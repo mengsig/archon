@@ -86,9 +86,6 @@ pub struct SpawnPlan {
     /// A later stage may loop back here: the agent is kept after its task
     /// settles so that the next attempt can resume it.
     pub keep: bool,
-    /// The lead hands in the ship record and is not kept: its agent outlives a
-    /// task it ends early, so Archon can resume it once in place of a cold retry.
-    pub outlives_task: bool,
     /// What the kept agent of the slot's previous attempt is told instead of
     /// spawning anew; `None` when only a fresh agent will do.
     pub resume: Option<String>,
@@ -98,9 +95,6 @@ pub struct SpawnPlan {
     /// What the agent's workers may run on, should it delegate; `None` leaves
     /// them to Aether's rule for a lead without a policy.
     pub workers: Option<archon_core::delegation::WorkerPolicy>,
-    /// The pipeline declares builders (`[pipeline.workers]`) for this work
-    /// stage, so its lead is offered to split ([`crate::contract::builder_rules`]).
-    pub offers_builders: bool,
     /// The stage finishes the build: an item bound to approved intent owes
     /// `requirement_results` in its result ([`crate::acceptance::reports_requirements`]).
     pub reports_requirements: bool,
@@ -215,7 +209,7 @@ struct Position {
     /// Stages given their record repair turn: at most one each per run.
     repaired: BTreeSet<usize>,
     /// What the record stage's latest pass left for the delivery.
-    record: Option<Box<Recorded>>,
+    record: Option<Recorded>,
     /// Why the record stage's latest pass left nothing to deliver.
     no_change: Option<String>,
 }
@@ -224,7 +218,8 @@ struct Position {
 #[derive(Debug, Clone)]
 struct Recorded {
     record: ShipRecord,
-    review: Option<(review::Evidence, StageRunId)>,
+    /// The line Archon wrote for the review the record stage holds.
+    review: Option<String>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -1037,10 +1032,8 @@ impl RunDriver {
                 Some(RecordRepair::Open) => {
                     at.repaired.insert(at.stage);
                     let handoff = members[0].stopped_review_handoff();
-                    let unfinished = ship::says_unfinished(members[0].structured.as_ref());
-                    let feedback = sections::record_repair(
-                        stage, at.attempt, owed, &report, handoff, unfinished,
-                    );
+                    let feedback =
+                        sections::record_repair(stage, at.attempt, owed, &report, handoff);
                     at.enter(at.stage, &mut counts.entries, feedback);
                     return None;
                 }
@@ -1368,7 +1361,7 @@ impl RunDriver {
             risk,
             evidence,
             reviewed,
-        } = *at
+        } = at
             .record
             .clone()
             .expect("the caller checked that the record stage passed");
@@ -1389,9 +1382,7 @@ impl RunDriver {
             .filter_map(|stage| Some((stage.id.as_str(), passed(stage)?)))
             .collect();
         let added = BodyAdditions {
-            review: review.as_ref().map(|(review, stage)| {
-                (review, self.base_vars["item.id"].as_str(), stage.as_str())
-            }),
+            review: review.as_deref(),
             later: &later,
             report: report_stage.and_then(passed),
         };
@@ -1408,7 +1399,7 @@ impl RunDriver {
             summary,
             risk,
             evidence,
-            review: review.map(|(evidence, _)| evidence.line()),
+            review,
         }
     }
 
@@ -1513,8 +1504,6 @@ impl RunDriver {
             sections::context(&self.spec, stage, &at.feedback, &at.previous, &at.approved);
         let keep = self.keeps_agent(&stage.id);
         let owed = self.spec.owed(stage);
-        let outlives_task =
-            !keep && owed.ship_record && stage.kind == StageKind::Work && stage.fan_out == 1;
         let resume = (keep && at.attempt > 1 && !at.feedback.trim().is_empty())
             .then(|| sections::resume_message(stage, at.attempt, &at.feedback, owed));
         // The daemon advises within the policy current when it spawns.
@@ -1523,8 +1512,6 @@ impl RunDriver {
             .is_some_and(|duty| duty.reviewers > 0)
             .then(|| self.plan.reviewer_choices().unwrap_or_default().to_vec());
         let workers = self.spec.worker_policy(stage, &self.plan);
-        let offers_builders =
-            stage.kind == StageKind::Work && self.spec.file.pipeline.workers.is_some();
         let reports_requirements = crate::acceptance::reports_requirements(&self.spec, &stage.id);
         let record_repair = match at.repaired.contains(&at.stage) {
             true => RecordRepair::Spent,
@@ -1560,11 +1547,9 @@ impl RunDriver {
                     workspace: mode,
                     team,
                     keep,
-                    outlives_task,
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
                     workers: workers.clone(),
-                    offers_builders,
                     reports_requirements,
                     record_repair,
                 })
@@ -1859,7 +1844,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
     at.no_change = ship::no_change_reason(member.structured.as_ref());
     at.record = match at.no_change {
         Some(_) => None,
-        None => Some(Box::new(passed_record(members, duty))),
+        None => Some(passed_record(members, duty)),
     };
     assert!(
         at.record.is_some() != at.no_change.is_some(),
@@ -1877,10 +1862,7 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let record = ShipRecord::read(structured).expect("the gate passed only with the record");
     let review = duty.map(|duty| {
         let held = review::Evidence::read(structured, duty);
-        (
-            held.expect("the gate passed only with the review"),
-            member.id.clone(),
-        )
+        held.expect("the gate passed only with the review").line()
     });
     Recorded {
         record,

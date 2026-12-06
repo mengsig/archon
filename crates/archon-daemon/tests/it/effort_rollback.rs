@@ -8,18 +8,10 @@
 //! for verification and hand-off, and for the orchestrator withdrawing its stale
 //! questions, and for `unable` reviewers, later blockers' `failure_scenario`
 //! and finished work kept over a refused record, including the handoff instructions
-//! for a passed review, and for the request outranking the stage's process with
-//! every child sent it, and for the hang guard that replaced the stage deadline
-//! (its contract section, and the shipped pipelines' `timeout_minutes` left to
-//! their default), and for the adaptive lead that builds alone (its catalog
-//! text and its reviewer-only Delegation section, with no worker line), and for
-//! the adaptive lead that decides whether to split (its catalog text, worker line
-//! and Builders section) with `swarm` retired as a built-in, and for reviewers
-//! held to medium effort or higher, with separate whole-change and fix review
-//! orders, and for the current guidance on risk, splitting and blocker evidence.
-//! These changes apply with and without effort sizing. One input differs since:
-//! dispatch holds an item while the catalog lists no model, so the harness
-//! lists some.
+//! for a passed review. These changes apply with and without effort sizing.
+//! One input differs since: dispatch holds an item while the catalog lists no
+//! model, so the harness lists some, and the contracts' worker line reads as
+//! 1.6.3 worded it for such a catalog ("places none of", not "is empty").
 use std::path::{Path, PathBuf};
 
 use crate::common::{self, Harness, MODEL, REVIEW_MODEL, choice};
@@ -245,7 +237,7 @@ async fn filled_plans_are_1_6_3_s_with_sizing_off() {
     }
     let h = Harness::with_config(rolled_back()).await;
     let mut plans = String::new();
-    for pipeline in ["adaptive", "direct", "refactor", "review"] {
+    for pipeline in ["adaptive", "direct", "swarm", "refactor", "review"] {
         let item = enqueue(&h, pipeline, ModelPlan::default(), None).await;
         let plan = serde_json::to_string_pretty(item.model_plan.plan()).unwrap();
         plans.push_str(&format!("{pipeline}: {plan}\n"));

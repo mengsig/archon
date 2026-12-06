@@ -9,10 +9,7 @@ use crate::error::ArchonError;
 use crate::model::{Effort, ModelRef};
 use crate::queue::check_item_budget;
 
-/// Why a steer's `extend_minutes` is refused.
-pub const EXTEND_RETIRED: &str = "extend_minutes is retired: stages have no time limit to \
-    extend. Archon stops a stage only when none of its agents shows progress for \
-    `[limits] hang_minutes` (30 by default); a stage still working is never stopped for time";
+pub const MAX_EXTEND_MINUTES: u32 = 24 * 60;
 /// How many steers an item's history keeps; the oldest go first.
 pub const MAX_STEER_RECORDS: usize = 100;
 
@@ -82,12 +79,9 @@ pub struct Steer {
     /// The item's new dollar cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
-    /// Retired: stages have no deadline to extend; still parsed so an old
-    /// client hears why ([`EXTEND_RETIRED`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extend_minutes: Option<u32>,
-    /// Deprecated: expected minutes for stages spawned after this steer;
-    /// they stop nothing (the hang guard does).
+    /// Timeout overrides for stages spawned after this steer.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stage_timeouts: std::collections::BTreeMap<String, u32>,
     /// Abort the stage, then do this.
@@ -118,8 +112,13 @@ impl Steer {
         if self.autonomy.is_some_and(|a| a.is_empty()) {
             return Err(ArchonError::Invalid("autonomy names no knob".into()));
         }
-        if self.extend_minutes.is_some() {
-            return Err(ArchonError::Invalid(EXTEND_RETIRED.into()));
+        if self
+            .extend_minutes
+            .is_some_and(|m| m == 0 || m > MAX_EXTEND_MINUTES)
+        {
+            return Err(ArchonError::Invalid(format!(
+                "an extension is 1 to {MAX_EXTEND_MINUTES} minutes"
+            )));
         }
         if self.insert_stage.is_some() && self.switch_pipeline.is_some() {
             return Err(ArchonError::Invalid(
@@ -223,10 +222,9 @@ mod tests {
             extend_minutes: Some(minutes),
             ..Steer::default()
         };
-        for minutes in [0, 30, 24 * 60] {
-            let refused = extend(minutes).check().unwrap_err().to_string();
-            assert!(refused.contains("extend_minutes is retired"), "{refused}");
-        }
+        assert!(extend(0).check().is_err());
+        assert!(extend(MAX_EXTEND_MINUTES).check().is_ok());
+        assert!(extend(MAX_EXTEND_MINUTES + 1).check().is_err());
         let budget = Steer {
             budget_usd: Some(-1.0),
             ..Steer::default()

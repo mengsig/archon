@@ -31,10 +31,6 @@ pub(crate) struct Mismatch {
 }
 
 impl Mismatch {
-    pub(crate) fn error(&self) -> &ArchonError {
-        &self.error
-    }
-
     pub(crate) fn pid(&self) -> anyhow::Result<u32> {
         self.peer.with_context(|| {
             format!(
@@ -45,29 +41,20 @@ impl Mismatch {
     }
 }
 
-/// `Down` only when nothing accepts the connection. A daemon that accepts it
-/// but misses or fails the handshake is up, so that is an error, never `Down`.
 pub(crate) async fn connect() -> anyhow::Result<Connection> {
-    let socket = archon_client::default_socket();
-    let accepted = match ArchonClient::connect_with_peer_pid(&socket, ClientKind::ArchonCli).await {
-        Ok(accepted) => accepted,
-        Err(ArchonError::Unavailable(_)) => return Ok(Connection::Down),
-        Err(error) => return Err(error.into()),
-    };
-    let peer = accepted.peer;
-    match accepted.handshake {
-        Ok(client) => Ok(Connection::Ready(client.acting_for(principal()))),
+    let (result, peer) = ArchonClient::connect_with_peer_pid(
+        &archon_client::default_socket(),
+        ClientKind::ArchonCli,
+    )
+    .await;
+    Ok(match result {
+        Ok(client) => Connection::Ready(client.acting_for(principal())),
+        Err(ArchonError::Unavailable(_)) => Connection::Down,
         Err(error) if archon_client::is_incompatible(&error) => {
-            Ok(Connection::Mismatch(Mismatch { error, peer }))
+            Connection::Mismatch(Mismatch { error, peer })
         }
-        Err(error) => {
-            let pid = peer.map_or_else(String::new, |pid| format!(" (pid {pid})"));
-            Err(anyhow::Error::new(error).context(format!(
-                "archond{pid} accepted the connection at {} but did not complete its handshake",
-                socket.display()
-            )))
-        }
-    }
+        Err(error) => return Err(error.into()),
+    })
 }
 
 pub(crate) async fn stop(mismatch: Mismatch) -> anyhow::Result<u32> {

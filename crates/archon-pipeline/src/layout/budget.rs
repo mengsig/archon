@@ -18,15 +18,6 @@ pub fn compose_pr(body: &str, top: &[&str], risk: &str) -> String {
     let (heading, detail) = own
         .strip_prefix("## Technical detail\n\n")
         .map_or(("", own), |detail| ("## Technical detail\n\n", detail));
-    // The first paragraph of an incomplete delivery holds its count and all open IDs.
-    let (heading, detail) = if detail.starts_with("REVIEW: incomplete:") {
-        let after_review = detail
-            .find("\n\n")
-            .map_or(own.len(), |end| heading.len() + end + 2);
-        own.split_at(after_review)
-    } else {
-        (heading, detail)
-    };
     let shortened = shorten(detail, detail.chars().count().saturating_sub(excess));
     let technical = format!("{heading}{shortened}");
     let text = compose(&technical, top, &[risk]);
@@ -152,19 +143,6 @@ mod tests {
         assert_eq!(fitted.matches("(truncated:").count(), 2);
         assert!(fitted.ends_with(&format!("\n</details>\n{RISK_END}\n")));
         assert!(fitted.contains(&evidence));
-    }
-
-    #[test]
-    fn shortening_preserves_the_incomplete_review_before_technical_and_risk_details() {
-        let (summary, evidence, risk) = sections(MAX_BODY_CHARS);
-        let review = "REVIEW: incomplete: round cap; open blocking findings: 2\n- agt_a:1: first\n- agt_b:1: second";
-        let body = format!(
-            "## Technical detail\n\n{review}\n\n{}",
-            "x".repeat(MAX_BODY_CHARS)
-        );
-        let fitted = compose_pr(&body, &[&summary, &evidence], &risk);
-        assert!(fitted.contains(review));
-        assert!(fitted.chars().count() <= MAX_BODY_CHARS);
     }
 
     #[test]

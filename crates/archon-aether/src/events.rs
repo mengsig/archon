@@ -199,10 +199,10 @@ fn parse_kind(kind: Value) -> Result<EventKind, serde_json::Error> {
             next: serde_json::from_value(field("next"))?,
         },
         "agent.waiting" => agent_waiting(field("condition"))?,
-        "agent.message" => {
-            let (assistant, text) = agent_message(&kind)?;
-            EventKind::AgentMessage { assistant, text }
-        }
+        "agent.message" => EventKind::AgentMessage {
+            assistant: field("role") == "assistant",
+            text: text_of(serde_json::from_value(field("content"))?),
+        },
         "agent.completed" => EventKind::AgentCompleted,
         "agent.failed" => EventKind::AgentFailed {
             error: serde_json::from_value(field("error"))?,
@@ -397,16 +397,6 @@ fn image_digests(blocks: &[TextBlock]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn agent_message(kind: &Value) -> Result<(bool, String), serde_json::Error> {
-    assert_eq!(
-        kind.get("type").and_then(Value::as_str),
-        Some("agent.message")
-    );
-    let assistant = kind.get("role").and_then(Value::as_str) == Some("assistant");
-    let content = kind.get("content").cloned().unwrap_or(Value::Null);
-    Ok((assistant, text_of(serde_json::from_value(content)?)))
-}
-
 fn text_of(blocks: Vec<TextBlock>) -> String {
     blocks
         .into_iter()
@@ -416,32 +406,6 @@ fn text_of(blocks: Vec<TextBlock>) -> String {
 }
 
 impl EventKind {
-    /// Aether's name of the event, as its wire `type` gives it: what the
-    /// stage hang guard names as an agent's last activity.
-    pub fn label(&self) -> &str {
-        match self {
-            Self::AgentCreated { .. } => "agent.created",
-            Self::AgentStarted { .. } => "agent.started",
-            Self::AgentTurnCompleted { .. } => "agent.turn_completed",
-            Self::AgentWaiting { .. } => "agent.waiting",
-            Self::AgentMessage { .. } => "agent.message",
-            Self::AgentCompleted => "agent.completed",
-            Self::AgentFailed { .. } => "agent.failed",
-            Self::AgentCancelled { .. } => "agent.cancelled",
-            Self::AgentBlocked { .. } => "agent.blocked",
-            Self::AgentRestarted { .. } => "agent.restarted",
-            Self::AgentUsageUpdated { .. } => "agent.usage_updated",
-            Self::TaskCompleted { .. } => "task.completed",
-            Self::TaskFailed { .. } => "task.failed",
-            Self::TaskCancelled { .. } => "task.cancelled",
-            Self::QuestionAsked { .. } => "question.asked",
-            Self::InboxDelivered { .. } => "inbox.delivered",
-            Self::InboxConsumed { .. } => "inbox.consumed",
-            Self::Custom { name, .. } => name,
-            Self::Other { type_name } => type_name,
-        }
-    }
-
     /// The stage outcome a task event settles, if it settles one.
     /// `infra` is decided by the caller, which knows whether the agent
     /// failed before its task did.
@@ -489,22 +453,6 @@ mod tests {
             panic!("expected a completed outcome");
         };
         assert_eq!(structured.unwrap()["verdict"], "pass");
-    }
-
-    #[test]
-    fn an_event_is_labelled_with_its_wire_type() {
-        for wire in [
-            "task.completed",
-            "agent.turn_completed",
-            "tool.call_requested",
-        ] {
-            let mut kind = serde_json::json!({"type": wire, "turn": 1});
-            if wire == "task.completed" {
-                kind["result"] = serde_json::json!({"summary": "ok", "artifacts": []});
-            }
-            let parsed = parse_event(event(kind)).unwrap();
-            assert_eq!(parsed.kind.label(), wire, "{:?}", parsed.kind);
-        }
     }
 
     #[test]

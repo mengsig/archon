@@ -2,7 +2,7 @@
   "pipelines": [
     {
       "name": "adaptive",
-      "description": "One lead builds alone or delegates independent parts, verifies the whole change, and has it reviewed before Archon ships it",
+      "description": "One lead sizes, builds, integrates and reviews the change before shipping",
       "source": "builtin",
       "path": null,
       "workspace": "worktree",
@@ -10,7 +10,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Use when one lead should keep its context through implementation, fixes and verification. Split when independent work can run in parallel with clear ownership, interfaces and end-to-end acceptance. The item's review level sets how many independent reviewers the lead owes: none, standard (one persistent reviewer, optional escalation to a second) or strict (two, second mandatory)."
+        "notes": "For a repository change where one lead that keeps its context through fixes, or integrates parts that split, saves restarts. A change one author can make and check belongs in direct, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
       },
       "stages": [
         {
@@ -18,9 +18,9 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 180,
           "effort": "medium",
-          "nudge": "The strong tier at medium effort (the default); raise effort when the impact or difficulty warrants it. Use x_high only for a reasoning problem inspection leaves unresolved. The lead decides at runtime whether to split and chooses its reviewer within model policy. Its builders run on the balanced tier at medium, at most 4 at once ([pipeline.workers]): give `build.workers` only when the parts need another model or effort.",
+          "nudge": "The strong tier at medium effort (the default); high for hard multi-file work. x_high only for a reasoning problem you can name that inspecting the code left unresolved: that the operator prefers strong models is not one. The lead chooses its reviewer at runtime within model policy. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]), not on the lead's model: give `build.workers` only when the parts need another model or effort.",
           "loops_to": null,
           "max_loops": 0,
           "delegates_reviewers": true
@@ -45,7 +45,7 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -67,7 +67,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -93,7 +93,7 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -119,7 +119,7 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -141,7 +141,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -178,7 +178,7 @@
           "kind": "review",
           "fan_out": 1,
           "gate": "all_pass",
-          "timeout_minutes": 120,
+          "timeout_minutes": 60,
           "effort": "medium",
           "nudge": "Use an independent critic that discovers on its own; another provider at the same tier counts.",
           "loops_to": "research",
@@ -189,7 +189,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -207,7 +207,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": false,
-        "notes": "The cheapest path to a shipped change one author can make and check. The item's review level follows what the change can break and how serious or reversible its impact is. Use adaptive when resolving and verifying fixes calls for a lead who can coordinate them."
+        "notes": "The cheapest path to a shipped change: one agent, and no review unless the item's review level asks for one. For any change one author can make and check, whatever its size: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Raise the review level by risk; use adaptive when parts must be integrated, and for work that names concurrency, locking, security or a migration."
       },
       "stages": [
         {
@@ -215,9 +215,9 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 180,
           "effort": "medium",
-          "nudge": "The balanced tier at medium effort, high for a subtle change or serious impact; low only for docs, config or another trivial edit. If resolving and verifying fixes calls for a lead who can coordinate them, re-queue that on adaptive.",
+          "nudge": "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. The agent escalates a change that turns out risky: concurrency, locking, security or a migration; re-queue that on adaptive.",
           "loops_to": null,
           "max_loops": 0,
           "delegates_reviewers": true
@@ -264,7 +264,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": "Write HTML plus screenshots under .archon/reports/ and list them in structured.reports.",
           "loops_to": null,
@@ -312,7 +312,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": "Write HTML plus screenshots under .archon/reports/ and list them in structured.reports.",
           "loops_to": null,
@@ -338,7 +338,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": null,
           "loops_to": null,
@@ -375,7 +375,7 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 180,
           "effort": "high",
           "nudge": "Strong tier, high effort; preserve behavior while changing only the measured hotspot.",
           "loops_to": null,
@@ -397,7 +397,7 @@
           "kind": "review",
           "fan_out": 1,
           "gate": "all_pass",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "medium",
           "nudge": "Strong tier; a reviewer that discovers independently of the optimizer, on another provider where the allowlist permits.",
           "loops_to": "optimize",
@@ -445,7 +445,7 @@
           "kind": "test",
           "fan_out": 1,
           "gate": "all_pass",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "high",
           "nudge": "The balanced tier at high effort; independently check behaviour and public-surface preservation.",
           "loops_to": "refactor",
@@ -456,7 +456,7 @@
           "kind": "review",
           "fan_out": 1,
           "gate": "all_pass",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "medium",
           "nudge": "Prefer a strong-tier reviewer that discovers independently of the refactorer.",
           "loops_to": "refactor",
@@ -493,7 +493,7 @@
           "kind": "test",
           "fan_out": 1,
           "gate": "all_pass",
-          "timeout_minutes": 120,
+          "timeout_minutes": 180,
           "effort": "medium",
           "nudge": null,
           "loops_to": "setup",
@@ -504,7 +504,7 @@
           "kind": "report",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 45,
           "effort": "medium",
           "nudge": "Write HTML plus screenshots under .archon/reports/ and list them in structured.reports.",
           "loops_to": null,
@@ -522,7 +522,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one persistent reviewer, optional escalation to a second) by default, strict (two, second mandatory) for risky changes; none records no review and so allows no merge."
+        "notes": "Queue it `onto` the pull request (`onto: {pr: <n>}`), a fork's included: it pushes nothing. A pass records the head its reviewers passed; `request_merge` of this item then merges that pull request only while its head is still there. An item that `depends_on` it starts from that head and ships those commits unchanged beneath its own. The item's review level sets the reviewers: standard (one) by default, strict (three) for risky changes; none records no review and so allows no merge."
       },
       "stages": [
         {
@@ -530,11 +530,64 @@
           "kind": "work",
           "fan_out": 1,
           "gate": "none",
-          "timeout_minutes": 120,
+          "timeout_minutes": 90,
           "effort": "medium",
           "nudge": "The balanced tier at medium effort leads; the reviewers carry the depth. The lead chooses its reviewers' models and efforts within model policy; any other worker runs on the balanced tier at medium, at most 2 at once, unless `review.workers` names others.",
           "loops_to": null,
           "max_loops": 0,
+          "delegates_reviewers": true
+        }
+      ]
+    },
+    {
+      "name": "swarm",
+      "description": "A strong planner splits the change into 2 to 8 tasks, cheap workers build them in parallel, one lead integrates, has it reviewed and Archon ships it",
+      "source": "builtin",
+      "path": null,
+      "workspace": "worktree",
+      "requires_repo": true,
+      "nudges": {
+        "tier": "balanced",
+        "independent_reviewers": true,
+        "notes": "For a change that splits into 3 or more independent parts with disjoint files and interfaces a planner can state exactly: a strong planner writes the plan, one cheap worker per task builds it in parallel, and a strong lead integrates, re-dispatches failed tasks at most twice and owes the item's review. A change one author can make, or parts too coupled to split, belongs in direct or adaptive."
+      },
+      "stages": [
+        {
+          "id": "plan",
+          "kind": "work",
+          "fan_out": 1,
+          "gate": "none",
+          "timeout_minutes": 120,
+          "effort": "medium",
+          "nudge": "The strong tier at medium effort (the default): it researches the change and writes the plan the workers build from, no product code.",
+          "loops_to": null,
+          "max_loops": 0,
+          "tier": "strong"
+        },
+        {
+          "id": "build",
+          "kind": "team",
+          "fan_out": 8,
+          "gate": "none",
+          "timeout_minutes": 90,
+          "effort": "medium",
+          "nudge": "The fast tier at medium effort (the default): one worker per task of the plan, each in its own worktree and branch. List up to 8 choices to vary engines; tasks take them in turn.",
+          "loops_to": null,
+          "max_loops": 0,
+          "roles_from": "plan",
+          "tier": "fast"
+        },
+        {
+          "id": "integrate",
+          "kind": "work",
+          "fan_out": 1,
+          "gate": "none",
+          "timeout_minutes": 150,
+          "effort": "medium",
+          "nudge": "The strong tier at medium effort (the default): it checks the merged tasks, sends failed ones back to the workers at most twice, fixes the glue no task owns and owes the item's review.",
+          "loops_to": "build",
+          "max_loops": 2,
+          "tier": "strong",
           "delegates_reviewers": true
         }
       ]

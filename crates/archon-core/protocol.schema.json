@@ -97,21 +97,6 @@
       ],
       "type": "string"
     },
-    "Adoption": {
-      "description": "When a steer or update of a running item's model plan reaches one key.",
-      "oneOf": [
-        {
-          "const": "now",
-          "description": "The stage's running attempt is retuned to it now.",
-          "type": "string"
-        },
-        {
-          "const": "next_attempt",
-          "description": "The running attempt keeps what it was started with; the stage's next\nattempt (its first, when it has not started) runs the change.",
-          "type": "string"
-        }
-      ]
-    },
     "AetherAgentId": {
       "type": "string"
     },
@@ -1991,23 +1976,6 @@
           "properties": {
             "cmd": {
               "const": "get_item",
-              "type": "string"
-            },
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            }
-          },
-          "required": [
-            "cmd",
-            "item"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Observe an item for queue wait without marking it viewed.",
-          "properties": {
-            "cmd": {
-              "const": "get_item_status",
               "type": "string"
             },
             "item": {
@@ -5829,102 +5797,6 @@
       ],
       "type": "object"
     },
-    "DependencyLink": {
-      "description": "One dependency of an item, as `queue show` and `get_item` show it.",
-      "oneOf": [
-        {
-          "description": "The item builds on its code: its branch stacked on `branch`, the\ndependency's, and on its pull request in `pr` mode.",
-          "properties": {
-            "branch": {
-              "type": "string"
-            },
-            "closed": {
-              "default": false,
-              "type": "boolean"
-            },
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            },
-            "kind": {
-              "const": "stacks",
-              "type": "string"
-            },
-            "merged": {
-              "default": false,
-              "description": "Merged or closed unmerged since: a parent open no more.",
-              "type": "boolean"
-            },
-            "pull_request": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/PullRequestRef"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "item",
-            "branch"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The item only waits for its result and builds on none of its code: it\ndelivered no branch of its own, is in another repository, had merged\nby the time the item started, or the item checks no branch out.",
-          "properties": {
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            },
-            "kind": {
-              "const": "waits",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "item"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Decided when the item starts, from what the dependency delivered.",
-          "properties": {
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            },
-            "kind": {
-              "const": "undecided",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "item"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Not known: the item's branch forked before Archon recorded what a\nbranch builds on. A fresh retry forks a new branch and decides it.",
-          "properties": {
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            },
-            "kind": {
-              "const": "unrecorded",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "item"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "DesignAssetId": {
       "type": "string"
     },
@@ -9525,13 +9397,6 @@
           },
           "description": "How the cost of each stage run that delegated splits.",
           "type": "object"
-        },
-        "dependencies": {
-          "description": "Each of `item.dependencies`, in order: stacked on or only waited for.",
-          "items": {
-            "$ref": "#/$defs/DependencyLink"
-          },
-          "type": "array"
         },
         "gates": {
           "default": [],
@@ -13254,23 +13119,6 @@
       ],
       "type": "object"
     },
-    "PlanAdoption": {
-      "additionalProperties": false,
-      "description": "How one changed plan key (`<stage>`, `<stage>.review`, `<stage>.workers`)\nof a running item takes effect.",
-      "properties": {
-        "adoption": {
-          "$ref": "#/$defs/Adoption"
-        },
-        "key": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "key",
-        "adoption"
-      ],
-      "type": "object"
-    },
     "PlanOrigins": {
       "description": "The origins of a plan, written for one item.",
       "properties": {
@@ -15060,266 +14908,6 @@
           "type": "object"
         },
         {
-          "description": "A steer or update that changed a running item's model plan, with\nwhen each changed key takes effect.",
-          "properties": {
-            "data": {
-              "description": "An item's model plan with where each field came from and how its efforts\nwere sized. Serialized as the item's `model_plan`, `model_origins` and\n`effort_sizing` keys, so stored items and older readers see the plan as before.",
-              "properties": {
-                "adoption": {
-                  "items": {
-                    "$ref": "#/$defs/PlanAdoption"
-                  },
-                  "type": "array"
-                },
-                "autonomy": {
-                  "$ref": "#/$defs/Autonomy",
-                  "default": {
-                    "merge": "manual",
-                    "proposal": "off",
-                    "report": "off",
-                    "review": "standard",
-                    "tools": "guarded"
-                  },
-                  "description": "Resolved at enqueue, within the ceiling (ARCHITECTURE §18)."
-                },
-                "brief": {
-                  "description": "The full brief handed to stage prompts as `{{task.brief}}`.",
-                  "type": "string"
-                },
-                "budget_usd": {
-                  "description": "Dollar cap for this item's whole run; `None` falls back to config.",
-                  "format": "double",
-                  "type": [
-                    "number",
-                    "null"
-                  ]
-                },
-                "budgets_off": {
-                  "type": "boolean"
-                },
-                "catalog_check": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/CatalogCheck"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "created_at": {
-                  "format": "date-time",
-                  "type": "string"
-                },
-                "deadline": {
-                  "description": "The caller's wall limit for the whole item: no stage agent's deadline\nlies past it, and no stage starts once it passed.",
-                  "format": "date-time",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "dependencies": {
-                  "description": "Items that must have succeeded before this one dispatches.",
-                  "items": {
-                    "$ref": "#/$defs/QueueItemId"
-                  },
-                  "type": "array"
-                },
-                "effort_sizing": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/PlanSizing"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The sizing decisions frozen into this plan; absent on a plan no key\nof which was ever sized, which is every plan of 1.6.3."
-                },
-                "fresh_retries": {
-                  "default": 0,
-                  "description": "Fresh retries so far; each started the item again from the base\nbranch, on a branch of its own (ARCHITECTURE §13).",
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "id": {
-                  "$ref": "#/$defs/QueueItemId"
-                },
-                "initiative": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/InitiativeId"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The initiative it is a member of."
-                },
-                "intent": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/IntentBinding"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "model_origins": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/PlanOrigins"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "model_plan": {
-                  "$ref": "#/$defs/ModelPlan"
-                },
-                "model_reasons": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "type": [
-                    "object",
-                    "null"
-                  ]
-                },
-                "onto": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/OntoPullRequest"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The existing pull request it delivers into, frozen at enqueue."
-                },
-                "origin": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/GithubThread"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The GitHub thread that asked for it; its outcome is reported there."
-                },
-                "pipeline": {
-                  "type": "string"
-                },
-                "priority": {
-                  "$ref": "#/$defs/Priority"
-                },
-                "provider_switch": {
-                  "description": "Why its tier-only choices last moved off the provider it held, and\nwhen: its quota ran out. `None` while it never moved.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "repo": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/RepoId"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "`None` only for pipelines with `requires_repo = false` (e.g. `ask`)."
-                },
-                "risk": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/RiskLevel"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "The risk level its last delivery labelled its pull request with."
-                },
-                "routed_provider": {
-                  "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "stage_timeouts": {
-                  "additionalProperties": {
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  "description": "Stage id to the minutes that stage may run, instead of the pipeline's.",
-                  "type": "object"
-                },
-                "state": {
-                  "$ref": "#/$defs/QueueState"
-                },
-                "supersedes": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/$defs/QueueItemId"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ],
-                  "description": "Earlier work this item supersedes."
-                },
-                "tags": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "title": {
-                  "description": "One line, shown in listings and used for the branch name.",
-                  "type": "string"
-                },
-                "updated_at": {
-                  "format": "date-time",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "pipeline",
-                "title",
-                "brief",
-                "priority",
-                "dependencies",
-                "tags",
-                "model_plan",
-                "state",
-                "created_at",
-                "updated_at",
-                "adoption"
-              ],
-              "type": "object"
-            },
-            "reply": {
-              "const": "item_steered",
-              "type": "string"
-            }
-          },
-          "required": [
-            "reply",
-            "data"
-          ],
-          "type": "object"
-        },
-        {
           "properties": {
             "data": {
               "items": {
@@ -15398,37 +14986,6 @@
             },
             "reply": {
               "const": "item_detail",
-              "type": "string"
-            }
-          },
-          "required": [
-            "reply",
-            "data"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "data": {
-              "properties": {
-                "failed_dependency": {
-                  "description": "The failed or cancelled dependency that prevents the item from finishing.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "item": {
-                  "$ref": "#/$defs/QueueItem"
-                }
-              },
-              "required": [
-                "item"
-              ],
-              "type": "object"
-            },
-            "reply": {
-              "const": "item_status",
               "type": "string"
             }
           },
@@ -17471,23 +17028,6 @@
           "properties": {
             "cmd": {
               "const": "get_item",
-              "type": "string"
-            },
-            "item": {
-              "$ref": "#/$defs/QueueItemId"
-            }
-          },
-          "required": [
-            "cmd",
-            "item"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Observe an item for queue wait without marking it viewed.",
-          "properties": {
-            "cmd": {
-              "const": "get_item_status",
               "type": "string"
             },
             "item": {
@@ -22126,7 +21666,6 @@
           ]
         },
         "extend_minutes": {
-          "description": "Retired: stages have no deadline to extend; still parsed so an old\nclient hears why ([`EXTEND_RETIRED`]).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -22174,7 +21713,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "description": "Deprecated: expected minutes for stages spawned after this steer;\nthey stop nothing (the hang guard does).",
+          "description": "Timeout overrides for stages spawned after this steer.",
           "type": "object"
         },
         "switch_pipeline": {
@@ -24138,13 +23677,11 @@
     "github_import",
     "device_roles",
     "enqueue_advice",
-    "steer_adoption",
     "design_sessions",
     "design_iterations",
     "design_unsubscribe",
     "update_handover",
-    "restart_control",
-    "restart_aether_plan"
+    "restart_control"
   ],
   "min_web_protocol_version": 23,
   "protocol_version": 27,

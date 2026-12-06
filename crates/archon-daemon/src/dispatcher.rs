@@ -10,7 +10,7 @@ mod engine_hold;
 mod snapshot;
 
 pub(crate) use disk_hold::{check as check_disk, read as read_disk};
-pub(crate) use snapshot::{invalid_pin, item_spec};
+pub(crate) use snapshot::invalid_pin;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,7 +175,6 @@ async fn dispatch_with_catalog(
         return Ok(DispatchPlan::default());
     }
     let mut first_error = None;
-    // A failed delivery remains a wait when the stage watchdog runs below.
     keep_error(
         &mut first_error,
         crate::clarifications::expire(ctx, archon_core::now()).await,
@@ -191,14 +190,6 @@ async fn dispatch_with_catalog(
     }
     engine_hold::check(ctx).await?;
     keep_error(&mut first_error, executor::sweep_live_stages(ctx).await)?;
-    keep_error(
-        &mut first_error,
-        executor::admit_waiting_reviewers(ctx).await,
-    )?;
-    keep_error(
-        &mut first_error,
-        executor::brief_deferred_children(ctx).await,
-    )?;
     let mut merged = DispatchPlan::default();
     let mut last = None;
     for _ in 0..MAX_PASSES {
@@ -361,8 +352,7 @@ async fn block_invalid_models(
                 continue;
             }
             let when = archon_core::plan_origin::TierMove::Dispatch;
-            let spec = snapshot::item_spec(&store, &item)?;
-            let Some(reason) = snapshot::invalid_pin(&item, catalog, when, spec.as_ref()) else {
+            let Some(reason) = snapshot::invalid_pin(&item, catalog, when) else {
                 continue;
             };
             let reason = format!("{reason}; re-plan this item and retry");

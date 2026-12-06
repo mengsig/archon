@@ -202,9 +202,17 @@ pub(crate) fn advance(
     );
     let reference = format!("refs/heads/{branch}");
     let update = ["update-ref", "-m", "archon: restack", &reference, to, from];
-    let Some(tree) = owned_worktree(repo, owned, branch)? else {
+    let Some(tree) = checked_out(repo, &reference)? else {
         return DaemonGit::sealed_in(repo).args(update).text().map(drop);
     };
+    let owned = std::fs::canonicalize(owned)
+        .map_err(|e| ArchonError::io(format!("resolving {}", owned.display()), e))?;
+    if !tree.starts_with(&owned) {
+        return Err(ArchonError::Invalid(format!(
+            "`{branch}` is checked out in {}, which is no worktree of archond's",
+            tree.display()
+        )));
+    }
     let index = clean::index_of(&tree)?;
     if !clean::is_clean(shadow, &tree, &index, from)? {
         return Err(ArchonError::Invalid(format!(
@@ -223,52 +231,6 @@ pub(crate) fn advance(
             Err(error.with_detail(&format!("restoring {} also failed: {undo}", tree.display())))
         }
     }
-}
-
-/// Finish an [`advance`] of `branch` from `from` to `to` that stopped once
-/// its worktree, one under `owned`, held `to` in both index and files: only
-/// the branch is moved. `false`, with nothing done, in any other state.
-pub(crate) fn finish_advance(
-    shadow: &Shadow,
-    repo: &Path,
-    owned: &Path,
-    (branch, from, to): (&str, &str, &str),
-) -> Result<bool, ArchonError> {
-    assert!(is_commit_id(from) && is_commit_id(to), "commit ids");
-    assert!(
-        contains(repo, from, to)?,
-        "a merge moves its branch forward"
-    );
-    let Some(tree) = owned_worktree(repo, owned, branch)? else {
-        return Ok(false);
-    };
-    let index = clean::index_of(&tree)?;
-    if !clean::is_clean(shadow, &tree, &index, to)? {
-        return Ok(false);
-    }
-    let reference = format!("refs/heads/{branch}");
-    let update = ["update-ref", "-m", "archon: reroute", &reference, to, from];
-    DaemonGit::sealed_in(repo).args(update).text()?;
-    Ok(true)
-}
-
-/// The worktree of `repo` with `branch` checked out, if one has; `Err` when
-/// it is not under `owned`, where archond keeps every worktree it may move.
-fn owned_worktree(repo: &Path, owned: &Path, branch: &str) -> Result<Option<PathBuf>, ArchonError> {
-    let Some(tree) = checked_out(repo, &format!("refs/heads/{branch}"))? else {
-        return Ok(None);
-    };
-    assert!(tree.is_absolute(), "git lists absolute worktree paths");
-    let owned = std::fs::canonicalize(owned)
-        .map_err(|e| ArchonError::io(format!("resolving {}", owned.display()), e))?;
-    assert!(owned.is_absolute(), "a canonical path");
-    if !tree.starts_with(&owned) {
-        return Err(ArchonError::Invalid(format!(
-            "`{branch}` is checked out in {}, which is no worktree of archond's",
-            tree.display()
-        )));
-    }
-    Ok(Some(tree))
 }
 
 /// The canonical worktree of `repo` with `reference` checked out, if one has.
@@ -323,7 +285,7 @@ pub(crate) fn origin_url(repo: &Path) -> Result<Option<String>, ArchonError> {
             .output()?;
         // `git config --get` exits 1 exactly when the key is unset.
         match ran.status.code() {
-            Some(0) => return one_url(&ran.stdout_text_untrimmed()?).map(Some),
+            Some(0) => return check_url(&ran.stdout_text()?).map(Some),
             Some(1) => continue,
             _ => return Err(ran.failure()),
         }
@@ -338,9 +300,10 @@ fn check_url(url: &str) -> Result<String, ArchonError> {
         .split_once("::")
         .is_some_and(|(transport, _)| !transport.contains('/'));
     if url.is_empty() || url.starts_with('-') || helper || url.contains('\n') {
-        return Err(ArchonError::Invalid(
-            "Git remote URL is unsupported; use an SSH URL, HTTPS URL or local path".into(),
-        ));
+        return Err(ArchonError::Invalid(format!(
+            "`origin` is {url:?}, which archond does not push to or fetch from; use an ssh or \
+             https URL"
+        )));
     }
     Ok(url.to_owned())
 }
@@ -366,9 +329,9 @@ fn local_path(url: &str, base: &Path) -> Result<PathBuf, ArchonError> {
     );
     let path = url.strip_prefix("file://").unwrap_or(url);
     if path.contains('%') || (url.starts_with("file://") && !path.starts_with('/')) {
-        return Err(ArchonError::Invalid(
-            "the local remote must name a plain repository path".into(),
-        ));
+        return Err(ArchonError::Invalid(format!(
+            "the local remote {url:?} is not a plain path archond can read the config of"
+        )));
     }
     let path = base.join(path);
     if is_receiver(&path) {
@@ -411,16 +374,10 @@ fn receiver_git_dir(path: &Path, base: &Path) -> Result<PathBuf, ArchonError> {
     let candidate = candidate.to_str().ok_or_else(|| {
         ArchonError::Invalid(format!("local receiver {} is not UTF-8", path.display()))
     })?;
-    let ran = DaemonGit::configured_in(base)
+    let resolved = DaemonGit::configured_in(base)
         .args(["rev-parse", "--resolve-git-dir", candidate])
-        .output()?;
-    if !ran.status.success() {
-        return Err(ran.failure());
-    }
-    let output = ran.stdout_text_untrimmed()?;
-    let resolved = PathBuf::from(git_line(&output).ok_or_else(|| {
-        ArchonError::Invalid("Git did not print one local receiver directory".into())
-    })?);
+        .text()?;
+    let resolved = PathBuf::from(resolved);
     if !resolved.is_absolute() {
         return Err(ArchonError::Invalid(format!(
             "invalid local receiver {}",
@@ -448,29 +405,7 @@ pub(crate) fn push(
     commit: &str,
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
-    push_with(shadow, PushUrl::Origin(url), (branch, commit), None, token)
-}
-
-/// A push URL, optionally pinned to the effective URL already checked.
-#[derive(Clone, Copy)]
-pub(crate) enum PushUrl<'a> {
-    Origin(&'a str),
-    Resolved { origin: &'a str, effective: &'a str },
-}
-
-/// [`push`] unless `check` refuses.
-/// The check's guard is held through the start of `git push`.
-pub(crate) fn push_unless<G>(
-    shadow: &Shadow,
-    url: PushUrl<'_>,
-    (branch, commit): (&str, &str),
-    token: Option<&Token>,
-    check: impl FnOnce() -> Result<Result<G, String>, ArchonError>,
-) -> Result<Result<Ran, String>, ArchonError> {
-    super::check_branch(branch)?;
-    assert!(is_commit_id(commit), "the checked commit is pushed");
-    let refspec = format!("{commit}:refs/heads/{branch}");
-    push_command(shadow, url, &refspec, None, token)?.output_unless(check)
+    push_with(shadow, url, (branch, commit), (None, false), token)
 }
 
 /// Where the screenshots a delivery shows are pushed, one ref per upload.
@@ -481,8 +416,9 @@ pub(crate) const EVIDENCE_REFS: &str = "refs/archon/evidence/";
 /// `url` already has is a success.
 pub(crate) fn push_evidence(
     shadow: &Shadow,
-    url: PushUrl<'_>,
-    (commit, target): (&str, &str),
+    url: &str,
+    commit: &str,
+    target: &str,
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
     assert!(is_commit_id(commit), "an evidence commit is pushed");
@@ -494,44 +430,46 @@ pub(crate) fn push_evidence(
         name.split('/').count() == 2 && name.split('/').all(plain) && name.ends_with(commit),
         "an evidence ref: {target}"
     );
-    push_refspec(shadow, url, &format!("{commit}:{target}"), None, token)
+    push_refspec(
+        shadow,
+        url,
+        &format!("{commit}:{target}"),
+        (None, false),
+        token,
+    )
 }
 
-/// A temporary remote with an explicit push URL to bypass `pushInsteadOf`.
+/// A remote [`push_from`] pushes through: `url` as its only URL and push URL,
+/// so git applies no `pushInsteadOf`, only the `insteadOf` [`pinned_url`] reports.
 struct Pinned {
     /// New for each command, so no config file can set anything for it.
     name: String,
-    settings: Vec<(String, String)>,
+    /// `-c` arguments defining it. No empty value resets the list first: git
+    /// before 2.46 keeps it as an entry, and the name is new so none is set.
+    args: Vec<String>,
 }
 
 impl Pinned {
-    fn new(origin: &str, effective: Option<&str>) -> Self {
+    fn new(url: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        assert!(
-            !origin.is_empty() && !origin.contains('\n'),
-            "a checked origin"
-        );
-        assert!(
-            effective.is_none_or(|url| !url.is_empty() && !url.contains('\n')),
-            "a checked effective URL"
-        );
+        assert!(!url.is_empty() && !url.contains('\n'), "a checked URL");
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let name = format!("archon-pinned-{}-{n}-{nanos}", std::process::id());
-        // The unique alias rewrites once to the validated URL, even if another
-        // insteadOf rule is added for the original or resolved URL.
-        let (target, mut settings) = match effective {
-            Some(url) => (
-                name.as_str(),
-                vec![(format!("url.{url}.insteadOf"), name.clone())],
-            ),
-            None => (origin, Vec::new()),
-        };
-        settings.push((format!("remote.{name}.url"), origin.to_owned()));
-        settings.push((format!("remote.{name}.pushurl"), target.to_owned()));
-        Self { name, settings }
+        let mut args = Vec::new();
+        for key in ["url", "pushurl"] {
+            args.extend(["-c".to_owned(), format!("remote.{name}.{key}={url}")]);
+        }
+        Self { name, args }
+    }
+
+    /// Its `-c` arguments, then `command`.
+    fn before<'a>(&'a self, command: &[&'a str]) -> Vec<&'a str> {
+        let mut args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        args.extend(command);
+        args
     }
 }
 
@@ -564,30 +502,20 @@ fn push_instead_of(shadow: &Shadow, url: &str) -> Result<Option<String>, ArchonE
 /// the operator's config in the same shadow: `url` after their `insteadOf`.
 pub(crate) fn pinned_url(shadow: &Shadow, url: &str) -> Result<String, ArchonError> {
     let url = check_url(url)?;
-    let pinned = Pinned::new(&url, None);
-    let ran = shadow
-        .git(None, Config::Operator)?
-        .secret_config(&pinned.settings)
-        .args(["ls-remote", "--get-url", &pinned.name])
-        .output()?;
-    if !ran.status.success() {
-        return Err(ran.failure());
+    let pinned = Pinned::new(&url);
+    let args = pinned.before(&["ls-remote", "--get-url", &pinned.name]);
+    let resolved = shadow.git(None, Config::Operator)?.args(args).text()?;
+    one_url(resolved)
+}
+
+/// `resolved`, if it is the one URL `git ls-remote --get-url` prints.
+fn one_url(resolved: String) -> Result<String, ArchonError> {
+    match resolved.is_empty() || resolved.contains('\n') {
+        true => Err(ArchonError::Invalid(format!(
+            "git resolved the push remote to {resolved:?}, not one URL"
+        ))),
+        false => Ok(resolved),
     }
-    one_url(&ran.stdout_text_untrimmed()?)
-}
-
-/// A single Git URL line. Spaces can be part of a local destination.
-fn one_url(output: &str) -> Result<String, ArchonError> {
-    let url = git_line(output).ok_or_else(|| {
-        ArchonError::Invalid("Git did not print one complete remote URL line".into())
-    })?;
-    check_url(url)
-}
-
-fn git_line(output: &str) -> Option<&str> {
-    output
-        .strip_suffix('\n')
-        .filter(|line| !line.is_empty() && !line.contains('\n'))
 }
 
 /// [`push`] of `commit` to `branch` only while `url` holds `expected` there,
@@ -603,24 +531,17 @@ pub(crate) fn push_from(
 ) -> Result<Ran, ArchonError> {
     assert!(is_commit_id(expected), "a lease names a commit");
     assert_ne!(expected, commit, "an update moves the branch");
-    let effective = match token {
-        Some(_) => check_url(url)?,
-        None => pinned_url(shadow, url)?,
-    };
-    let route = PushUrl::Resolved {
-        origin: url,
-        effective: &effective,
-    };
     let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
-    push_with(shadow, route, (branch, commit), Some(&lease), token)
+    push_with(shadow, url, (branch, commit), (Some(&lease), true), token)
 }
 
-/// [`push`], with `lease` the extra `--force-with-lease` argument, if any.
+/// [`push`], with `lease` the extra `--force-with-lease` argument, if any,
+/// through a [`Pinned`] remote when `pin`.
 fn push_with(
     shadow: &Shadow,
-    url: PushUrl<'_>,
+    url: &str,
     (branch, commit): (&str, &str),
-    lease: Option<&str>,
+    (lease, pin): (Option<&str>, bool),
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
     super::check_branch(branch)?;
@@ -630,98 +551,68 @@ fn push_with(
     );
     assert!(is_commit_id(commit), "the checked commit is pushed");
     let refspec = format!("{commit}:refs/heads/{branch}");
-    push_refspec(shadow, url, &refspec, lease, token)
+    push_refspec(shadow, url, &refspec, (lease, pin), token)
 }
 
 /// [`push_with`] of `refspec`, which names no `+`: nothing is forced.
 fn push_refspec(
     shadow: &Shadow,
-    url: PushUrl<'_>,
+    url: &str,
     refspec: &str,
-    lease: Option<&str>,
+    (lease, pin): (Option<&str>, bool),
     token: Option<&Token>,
 ) -> Result<Ran, ArchonError> {
-    push_command(shadow, url, refspec, lease, token)?.output()
-}
-
-/// The `git push` that [`push_refspec`] runs, ready to start: where it goes,
-/// its receiver and its credentials are read, so running it looks up no more.
-fn push_command(
-    shadow: &Shadow,
-    url: PushUrl<'_>,
-    refspec: &str,
-    lease: Option<&str>,
-    token: Option<&Token>,
-) -> Result<DaemonGit, ArchonError> {
     assert!(
         !refspec.starts_with(['+', '-']) && refspec.contains(":refs/"),
         "an unforced refspec"
     );
-    let (origin, effective) = match url {
-        PushUrl::Origin(origin) => (origin, None),
-        PushUrl::Resolved { origin, effective } => (origin, Some(effective)),
-    };
-    let origin = check_url(origin)?;
+    let url = check_url(url)?;
     // The operator's `insteadOf` and `pushInsteadOf` may send the push to this machine.
-    let pushed_to = match (token, effective) {
-        (_, Some(effective)) => check_url(effective)?,
-        (Some(_), None) => origin.clone(),
-        (None, None) => match push_instead_of(shadow, &origin)? {
-            Some(rewritten) => check_url(&rewritten)?,
-            None => pinned_url(shadow, &origin)?,
+    let pushed_to = match token {
+        Some(_) => url.clone(),
+        // A pinned remote has an explicit push URL, which only `insteadOf`
+        // rewrites; a raw URL takes `pushInsteadOf` if one matches.
+        None => match (pin, push_instead_of(shadow, &url)?) {
+            (false, Some(rewritten)) => rewritten,
+            _ => pinned_url(shadow, &url)?,
         },
     };
-    let receive_pack = format!("--receive-pack={}", receive_pack(shadow, &pushed_to)?);
-    let pinned = effective
-        .filter(|_| token.is_none())
-        .map(|url| Pinned::new(&origin, Some(url)));
-    let remote = match (&pinned, token) {
-        (Some(pinned), _) => pinned.name.as_str(),
-        (None, Some(_)) => pushed_to.as_str(),
-        (None, None) => origin.as_str(),
+    // The push goes where `pushed_to` says, which an `insteadOf` may have
+    // moved off a local-looking URL, or onto one.
+    let receive_pack = match is_local(&pushed_to) {
+        true => {
+            // Its hooks and config-defined hooks are the receiver's, not the shadow's.
+            let target = pushed_to;
+            let place = shadow.git(None, Config::Operator)?.place().to_owned();
+            let hooks = config_hook_options(&local_path(&target, &place)?, Config::Operator)?;
+            let words = ["git".to_owned()]
+                .into_iter()
+                .chain(no_programs())
+                .chain(hooks);
+            let words: Vec<String> = words.map(|word| shell_quote(&word)).collect();
+            format!("{} receive-pack", words.join(" "))
+        }
+        false => "git-receive-pack".to_owned(),
     };
+    let receive_pack = format!("--receive-pack={receive_pack}");
+    let pinned = Pinned::new(&url);
     let mut command = vec!["push", "--porcelain", "--no-verify", &receive_pack];
     command.extend(lease);
-    command.extend([remote, refspec]);
+    command.extend([if pin { &pinned.name } else { url.as_str() }, refspec]);
+    let args = match pin {
+        true => pinned.before(&command),
+        false => command,
+    };
     let Some(token) = token else {
         let git = shadow.git(None, Config::Operator)?.network();
-        let git = match &pinned {
-            Some(pinned) => git.secret_config(&pinned.settings),
-            None => git,
-        };
-        return Ok(git.args(command));
+        return git.args(args).output();
     };
     // No operator config: no credential helper, URL rewrite or proxy of theirs.
-    assert!(
-        pushed_to.starts_with("https://github.com/"),
-        "only github.com"
-    );
+    assert!(url.starts_with("https://github.com/"), "only github.com");
     let git = shadow.git(None, Config::Sealed)?.network();
-    Ok(git.secret_config(&token.push_settings()).args(command))
-}
-
-/// Disable hooks in a local receiver, whose config is separate from the shadow.
-fn receive_pack(shadow: &Shadow, destination: &str) -> Result<String, ArchonError> {
-    assert!(
-        !destination.is_empty() && !destination.contains('\n'),
-        "a checked URL"
-    );
-    if !is_local(destination) {
-        return Ok("git-receive-pack".into());
-    }
-    let git = shadow.git(None, Config::Operator)?;
-    let receiver = local_path(destination, git.place())?;
-    assert!(
-        receiver.is_absolute(),
-        "the receiver is resolved from the shadow"
-    );
-    let hooks = config_hook_options(&receiver, Config::Operator)?;
-    let words = ["git".to_owned()]
-        .into_iter()
-        .chain(no_programs())
-        .chain(hooks);
-    let words: Vec<String> = words.map(|word| shell_quote(&word)).collect();
-    Ok(format!("{} receive-pack", words.join(" ")))
+    git.secret_config(&token.push_settings())
+        .args(args)
+        .output()
 }
 
 /// Make `sha`, the head of `branch` on `origin`, readable in `repo`. No ref
@@ -917,9 +808,9 @@ fn create_remote_branch(
     let lease = format!("--force-with-lease=refs/heads/{branch}:");
     let pushed = push_with(
         shadow,
-        PushUrl::Origin(push_to),
+        push_to,
         (branch, commit),
-        Some(&lease),
+        (Some(&lease), false),
         token,
     )?;
     if pushed.status.success() {
@@ -963,10 +854,6 @@ fn path_str(path: &Path) -> Result<&str, ArchonError> {
 }
 
 #[cfg(test)]
-#[path = "stack_advance_tests.rs"]
-mod advance_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -991,45 +878,24 @@ mod tests {
     /// would otherwise keep an empty one first and resolve it to nothing.
     #[test]
     fn a_pinned_remote_defines_each_url_once_and_never_empty() {
+        let pinned = Pinned::new("https://github.com/o/r.git");
         let url = "https://github.com/o/r.git";
-        let pinned = Pinned::new(url, None);
         assert_eq!(
-            pinned.settings,
+            pinned.args,
             [
-                (format!("remote.{}.url", pinned.name), url.to_owned()),
-                (format!("remote.{}.pushurl", pinned.name), url.to_owned()),
-            ]
-        );
-        let destination = "/srv/r.git ";
-        let resolved = Pinned::new(url, Some(destination));
-        assert_eq!(
-            resolved.settings,
-            [
-                (
-                    format!("url.{destination}.insteadOf"),
-                    resolved.name.clone()
-                ),
-                (format!("remote.{}.url", resolved.name), url.to_owned()),
-                (
-                    format!("remote.{}.pushurl", resolved.name),
-                    resolved.name.clone()
-                ),
+                "-c".to_owned(),
+                format!("remote.{}.url={url}", pinned.name),
+                "-c".to_owned(),
+                format!("remote.{}.pushurl={url}", pinned.name),
             ]
         );
     }
 
     #[test]
-    fn remote_url_lines_keep_spaces_and_hide_invalid_destinations() {
-        assert_eq!(one_url("/srv/r.git \n").unwrap(), "/srv/r.git ");
-        for bad in [
-            "",
-            "a\nb\n",
-            "hg::https://demo:example-secret@mirror.invalid/r\n",
-            "https://demo:example-secret@mirror.invalid/r\nother\n",
-        ] {
-            let error = one_url(bad).unwrap_err();
-            assert!(matches!(error, ArchonError::Invalid(_)));
-            assert!(!error.to_string().contains("example-secret"));
+    fn an_unexpected_resolution_is_an_error_not_a_panic() {
+        assert_eq!(one_url("/srv/r.git".to_owned()).unwrap(), "/srv/r.git");
+        for bad in ["", "a\nb"] {
+            assert!(one_url(bad.to_owned()).is_err(), "{bad:?}");
         }
     }
 
@@ -1186,53 +1052,6 @@ mod tests {
         assert!(!marker.exists(), "the outer receiver hook must not run");
     }
 
-    /// A push is refused by what it asks once it is prepared, and never asks
-    /// when preparing it failed: the answer is the last thing before `git push`.
-    #[test]
-    fn a_push_refused_as_it_would_start_reaches_no_receiver() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
-        run_git(&home, &["init", "--quiet", "-b", "main", "source"]);
-        let source = home.join("source");
-        run_git(
-            &source,
-            &["commit", "--quiet", "--allow-empty", "-m", "one"],
-        );
-        let commit = run_git(&source, &["rev-parse", "HEAD"]);
-        run_git(&home, &["init", "--quiet", "--bare", "receiver"]);
-        let receiver = home.join("receiver");
-        let url = receiver.to_str().unwrap();
-        let shadow = Shadow::of(&home.join("data"), &source).unwrap();
-        let landed = || remote_head(&shadow, url, "proof").unwrap().is_some();
-
-        let unprepared = push_unless::<()>(
-            &shadow,
-            PushUrl::Origin(""),
-            ("proof", &commit),
-            None,
-            || panic!("asked before the push was prepared"),
-        );
-        assert!(matches!(unprepared, Err(ArchonError::Invalid(_))));
-        let route = PushUrl::Origin(url);
-        let refused = push_unless::<()>(&shadow, route, ("proof", &commit), None, || {
-            Ok(Err("the pass was lost".to_owned()))
-        });
-        assert_eq!(refused.unwrap().err().as_deref(), Some("the pass was lost"));
-        assert!(!landed(), "a refused push starts no git");
-
-        let mut asked = false;
-        let pushed = push_unless(&shadow, route, ("proof", &commit), None, || {
-            asked = !landed();
-            Ok(Ok(()))
-        });
-        let pushed = pushed.unwrap().expect("nothing refused it");
-        assert!(pushed.status.success(), "{pushed:?}");
-        assert!(
-            asked && landed(),
-            "asked before the push, which then landed"
-        );
-    }
-
     /// An operator `insteadOf` sending the GitHub URL to a repository on this
     /// machine still runs none of its hooks; run under that global config.
     #[test]
@@ -1349,76 +1168,5 @@ mod tests {
             "a receiver hook ran"
         );
         assert!(!injected.exists(), "a hook name ran as shell code");
-        assert_resolved_push_ignores_later_rewrites(&shadow, &home, github, (&other, ours));
-    }
-
-    fn assert_resolved_push_ignores_later_rewrites(
-        shadow: &Shadow,
-        home: &Path,
-        url: &str,
-        (other, commit): (&Path, &str),
-    ) {
-        let other_url = other.to_str().unwrap();
-        let spaced_name = "other.git ";
-        run_git(home, &["init", "--quiet", "--bare", spaced_name]);
-        let checked = home.join(spaced_name);
-        let config = home.join("git/config");
-        let rewrite = format!("[url \"{}\"]\n\tinsteadOf = {url}\n", checked.display());
-        std::fs::write(&config, rewrite).unwrap();
-        let resolved = pinned_url(shadow, url).unwrap();
-        assert_eq!(Path::new(&resolved), checked);
-        assert_eq!(local_path(&resolved, home).unwrap(), checked);
-        let route = PushUrl::Resolved {
-            origin: url,
-            effective: &resolved,
-        };
-        let rewrite =
-            format!("[url \"{other_url}\"]\n\tinsteadOf = {url}\n\tinsteadOf = \"{resolved}\"\n");
-        let pushed = push_unless(shadow, route, ("fixed-target", commit), None, || {
-            // The last check runs after the command is built, before it starts.
-            std::fs::write(&config, rewrite).unwrap();
-            assert_eq!(pinned_url(shadow, url).unwrap(), other_url);
-            Ok(Ok(()))
-        })
-        .unwrap()
-        .unwrap();
-        assert!(pushed.status.success(), "{pushed:?}");
-        let reference = "refs/heads/fixed-target";
-        assert_eq!(run_git(&checked, &["rev-parse", reference]), commit);
-        assert!(run_git(other, &["for-each-ref", reference]).is_empty());
-
-        assert_pinned_remote_selects_credentials(shadow, home, url, &resolved);
-    }
-
-    fn assert_pinned_remote_selects_credentials(
-        shadow: &Shadow,
-        home: &Path,
-        origin: &str,
-        resolved: &str,
-    ) {
-        let credentials = home.join("credentials.config");
-        std::fs::write(
-            &credentials,
-            "[credential]\n\thelper = selected-for-origin\n",
-        )
-        .unwrap();
-        let condition = format!(
-            "[includeIf \"hasconfig:remote.*.url:{origin}\"]\n\tpath = {}\n",
-            credentials.display()
-        );
-        std::fs::write(home.join("git/config"), condition).unwrap();
-        let pinned = Pinned::new(origin, Some(resolved));
-        let selected = shadow
-            .git(None, Config::Operator)
-            .unwrap()
-            .secret_config(&pinned.settings)
-            .args(["config", "--get", "credential.helper"])
-            .text()
-            .unwrap();
-        assert_eq!(selected, "selected-for-origin");
-        assert_ne!(
-            origin, resolved,
-            "the credential rule matches the original URL"
-        );
     }
 }

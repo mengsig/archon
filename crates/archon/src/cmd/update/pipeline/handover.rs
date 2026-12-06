@@ -3,15 +3,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use archon_aether::backend::LIVE_STATES;
 use archon_client::ArchonClient;
 use archon_core::config::Config;
 use archon_core::ops::bare_version;
-use archon_core::protocol::{
-    ErrorCode, McpHealth, OrchestratorInfo, Reply, Request, Welcome, feature,
-};
+use archon_core::protocol::{ErrorCode, OrchestratorInfo, Reply, Request, Welcome, feature};
 use archon_core::remote::RemoteView;
-use archon_core::update_progress::Handover;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -20,7 +16,7 @@ use crate::cmd::daemon::transition::{self, Connection};
 use crate::instance::{AETHER_PROGRAM, Instance, effective_aether, lifecycle};
 
 use super::super::{aether, tools};
-use super::state::{AetherBuild, Shutdown, State};
+use super::state::{AetherBuild, Handover, State};
 use super::{checked_program, handover_plan};
 
 const RPC: Duration = Duration::from_secs(10);
@@ -31,97 +27,47 @@ const POLL: Duration = Duration::from_millis(500);
 const LINK_RETRY: Duration = Duration::from_secs(120);
 const LINK_RETRY_EVERY: Duration = Duration::from_secs(3);
 
-/// Update Aether, then check, before either daemon stops, that the installed
-/// binary serves the installed Archon; a failed update is noted when it does.
 pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> anyhow::Result<()> {
     let program = super::super::super::doctor::find_program(Path::new(AETHER_PROGRAM))
         .context("no `aether` was found on PATH to update")?;
     let program = checked_program(&std::path::absolute(program)?)?;
-    let needed = requirement(state).await?;
-    let minimum: super::super::Version = needed
-        .minimum_version
+    let before = aether::version_line(&program, RPC).await?;
+    let installed = aether::release_from_version_line(&before)?;
+    let minimum: super::super::Version = state
+        .minimum_aether
         .as_deref()
         .context("the Archon release has no Aether requirement")?
         .parse()?;
-    let before = aether::version_line(&program, RPC).await?;
-    let pin = aether::release_from_version_line(&before)? < minimum;
-    let ran = run_aether_update(state, instance, &program, pin.then(|| minimum.tag())).await;
-    let served = match (aether::served_by(&program).await, ran.as_ref()) {
-        (Ok(served), _) => served,
-        (Err(probe), Ok(())) => return Err(probe),
-        // Both causes are kept: the update's is the one that explains the stop.
-        (Err(probe), Err(update)) => {
-            return Err(probe.context(format!(
-                "{update:#}; then checking the installed Aether failed too"
-            )));
-        }
-    };
-    let archon = format!("archon {}", state.target()?);
-    let (compatible, verdict) = aether::verdict(&archon, needed, Some(&served));
-    let after = served.version.clone();
-    let line = match (ran, compatible) {
-        (Ok(()), true) if before == after => {
-            format!("Aether is {after}; `aether update` changed nothing.")
-        }
-        (Ok(()), true) => format!("Updated Aether from {before} to {after}."),
-        (Err(error), true) => format!(
-            "`aether update` failed ({error:#}); the installed {after} serves {archon}, so the handover restarts onto it."
-        ),
-        (Ok(()), false) => anyhow::bail!("`aether update` left {after}. {verdict}"),
-        (Err(error), false) => return Err(error.context(verdict)),
-    };
-    state.aether = Some(AetherBuild {
-        program,
-        version: aether::release_from_version_line(&after)?.to_string(),
-    });
-    state.note(line);
-    Ok(())
-}
-
-/// The installed release's Aether protocols, asked of it for a checkpoint
-/// an older updater wrote without them.
-pub(super) async fn requirement(state: &mut State) -> anyhow::Result<aether::Requirement> {
-    if state.requirement.is_none() {
-        let asked = aether::Requirement::of(&state.archon).await?;
-        state.minimum_aether = asked.minimum_version.clone();
-        state.requirement = Some(asked);
+    let pin = minimum.tag();
+    let mut args = vec!["update", "--yes"];
+    if installed < minimum {
+        args.extend(["--version", &pin]);
     }
-    let requirement = state
-        .requirement
-        .clone()
-        .context("the requirement was read")?;
-    assert!(
-        requirement.min <= requirement.max,
-        "a requirement is a protocol range"
-    );
-    Ok(requirement)
-}
-
-/// `aether update`, pinned to `pin` when the installed release is below it.
-async fn run_aether_update(
-    state: &State,
-    instance: &Instance,
-    program: &Path,
-    pin: Option<String>,
-) -> anyhow::Result<()> {
-    assert!(program.is_absolute(), "the Aether to update is located");
-    let mut args = vec!["update".to_owned(), "--yes".to_owned()];
-    args.extend(
-        pin.into_iter()
-            .flat_map(|pin| ["--version".to_owned(), pin]),
-    );
     let mut command = if state.dedicated {
-        instance.aether_command(program, &args)
+        instance.aether_command(&program, args)
     } else {
-        let mut command = std::process::Command::new(program);
-        command.args(&args);
+        let mut command = std::process::Command::new(&program);
+        command.args(args);
         command
     };
     command.env_remove("AETHER_REMOTE");
-    let output = tools::run_command(command.into(), Duration::from_secs(600))
-        .await
-        .context("`aether update` failed")?;
+    let output = tools::run_command(command.into(), Duration::from_secs(600)).await?;
     tracing::debug!(output = %String::from_utf8_lossy(&output.stdout), "aether update");
+    let after = aether::version_line(&program, RPC).await?;
+    let version = aether::release_from_version_line(&after)?;
+    anyhow::ensure!(
+        version >= minimum,
+        "`aether update` left {after}; this Archon needs Aether {minimum}"
+    );
+    state.aether = Some(AetherBuild {
+        program,
+        version: version.to_string(),
+    });
+    state.note(if before == after {
+        format!("Aether is {after}; `aether update` changed nothing.")
+    } else {
+        format!("Updated Aether from {before} to {after}.")
+    });
     Ok(())
 }
 
@@ -144,37 +90,6 @@ pub(super) async fn stop_archond(
         }
         return Ok(());
     }
-    if state.shutdown != Some(Shutdown::Committed) {
-        if state.shutdown.take().is_some() {
-            state.save(data)?;
-        }
-        let shutdown = stop_original(old, state, details).await?;
-        state.shutdown = Some(shutdown);
-        state.save(data)?;
-        anyhow::ensure!(
-            shutdown == Shutdown::Committed,
-            "archond released the drain without stopping; its feed has the reason"
-        );
-    }
-    transition::wait_for_update_shutdown().await?;
-    state.note("Stopped archond. Aether can recover its running stage agents.");
-    Ok(())
-}
-
-async fn stop_original(
-    old: Connection,
-    state: &mut State,
-    details: watch::Sender<Option<String>>,
-) -> anyhow::Result<Shutdown> {
-    assert!(
-        handover_plan(state)?.restart_archond,
-        "the plan stops archond"
-    );
-    assert_ne!(
-        state.shutdown,
-        Some(Shutdown::Released),
-        "a new attempt was saved"
-    );
     match old {
         Connection::Down => {}
         Connection::Ready(client)
@@ -184,7 +99,7 @@ async fn stop_original(
                 .iter()
                 .any(|f| f == feature::UPDATE_HANDOVER) =>
         {
-            return drain_and_stop(&client, state, details).await;
+            drain_and_stop(&client, state, details).await?;
         }
         Connection::Ready(client) => {
             let note = grace(&client, state.wait, &details).await;
@@ -200,7 +115,9 @@ async fn stop_original(
             ));
         }
     }
-    Ok(Shutdown::Committed)
+    transition::wait_for_update_shutdown().await?;
+    state.note("Stopped archond. Aether can recover its running stage agents.");
+    Ok(())
 }
 
 async fn plan(
@@ -235,7 +152,7 @@ async fn drain_and_stop(
     client: &ArchonClient,
     state: &State,
     details: watch::Sender<Option<String>>,
-) -> anyhow::Result<Shutdown> {
+) -> anyhow::Result<()> {
     let request = Request::PrepareUpdate {
         id: state.progress.id.clone(),
         drain_secs: state.wait,
@@ -249,73 +166,36 @@ async fn drain_and_stop(
         Err(archon_core::ArchonError::Unavailable(_))
             if matches!(connection().await?, Connection::Down) =>
         {
-            return Ok(Shutdown::Committed);
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     }
     let deadline = Instant::now() + Duration::from_secs(state.wait) + START;
-    await_drained_stop(client.welcome().pid, deadline, &details).await
-}
-
-/// Follow a draining archond until nothing accepts its socket. One that
-/// accepts but misses the handshake is still stopping, so it is waited for.
-async fn await_drained_stop(
-    pid: u32,
-    deadline: Instant,
-    details: &watch::Sender<Option<String>>,
-) -> anyhow::Result<Shutdown> {
-    assert!(pid > 0, "the draining archond identified its process");
+    let pid = client.welcome().pid;
     loop {
-        match connection().await {
-            Ok(Connection::Ready(current)) => {
-                anyhow::ensure!(
-                    current.welcome().pid == pid,
-                    "another archond started during handover"
-                );
-                match drain_progress(&current).await? {
-                    DrainProgress::Active(text) => {
-                        details.send_replace(Some(text));
-                    }
-                    DrainProgress::Released => return Ok(Shutdown::Released),
-                    DrainProgress::Unanswered => {}
-                }
-            }
-            Ok(Connection::Down) => return Ok(Shutdown::Committed),
-            Ok(Connection::Mismatch(peer)) => {
-                anyhow::bail!(
-                    "an incompatible archond appeared during handover: {}",
-                    peer.error()
-                )
-            }
-            Err(error) => tracing::debug!(error = %format!("{error:#}"), "archond may be stopping"),
+        let Connection::Ready(current) = connection().await? else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            current.welcome().pid == pid,
+            "another archond started during handover"
+        );
+        let reply = current
+            .request_within(Request::Status(Default::default()), RPC)
+            .await;
+        if let Ok(Reply::Status(status)) = reply {
+            let text = status
+                .upgrade
+                .context("archond released the drain without stopping; its feed has the reason")?;
+            details.send_replace(Some(text));
+        } else if let Err(error) = reply {
+            tracing::debug!(%error, "archond may be stopping");
         }
         anyhow::ensure!(
             Instant::now() < deadline,
             "archond did not stop after its drain"
         );
         tokio::time::sleep(POLL).await;
-    }
-}
-
-enum DrainProgress {
-    Active(String),
-    Released,
-    Unanswered,
-}
-
-async fn drain_progress(client: &ArchonClient) -> anyhow::Result<DrainProgress> {
-    let reply = client
-        .request_within(Request::Status(Default::default()), RPC)
-        .await;
-    match reply {
-        Ok(Reply::Status(status)) => Ok(status
-            .upgrade
-            .map_or(DrainProgress::Released, DrainProgress::Active)),
-        Ok(other) => Err(crate::connect::unexpected(&other, "status")),
-        Err(error) => {
-            tracing::debug!(%error, "archond may be stopping");
-            Ok(DrainProgress::Unanswered)
-        }
     }
 }
 
@@ -426,7 +306,7 @@ pub(super) async fn start_aether(
         stop_managed_aether(&program, instance).await?;
     }
     let instance = instance.clone();
-    let started = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         lifecycle::ensure_running_with_progress(&instance, &program, &|message| {
             details.send_replace(Some(message));
         })
@@ -440,10 +320,6 @@ pub(super) async fn start_aether(
     anyhow::ensure!(
         &running == expected,
         "Archon's aetherd serves {running}, expected {expected}"
-    );
-    state.aether_started = matches!(
-        started,
-        lifecycle::Start::Started | lifecycle::Start::Restarted
     );
     state.note(format!("Archon's aetherd {running} is listening."));
     Ok(())
@@ -476,7 +352,7 @@ async fn running_aether(config: &Config, instance: &Instance) -> anyhow::Result<
 pub(super) async fn start_archond(state: &mut State) -> anyhow::Result<()> {
     let plan = handover_plan(state)?;
     if !plan.archond {
-        return check_none_stale(state.target()?).await;
+        return Ok(());
     }
     #[derive(serde::Deserialize)]
     struct Started {
@@ -500,34 +376,10 @@ pub(super) async fn start_archond(state: &mut State) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An update that found archond down starts none, so none may serve
-/// another release now: an unanswered handshake or an old one is an error.
-async fn check_none_stale(target: &str) -> anyhow::Result<()> {
-    assert!(!target.is_empty(), "the update verified its release");
-    match connection().await? {
-        Connection::Down => Ok(()),
-        Connection::Ready(client) => {
-            let welcome = client.welcome();
-            anyhow::ensure!(
-                welcome.daemon_version == target,
-                "archond {} (pid {}) is serving, but this update found archond down and installed {target}",
-                welcome.daemon_version,
-                welcome.pid
-            );
-            Ok(())
-        }
-        Connection::Mismatch(peer) => Err(anyhow::anyhow!(
-            "an archond on another protocol is serving, but this update found archond down and installed {target}: {}",
-            peer.error()
-        )),
-    }
-}
-
 pub(super) async fn orchestrator(
     state: &mut State,
     data: &Path,
     config: &Config,
-    instance: &Instance,
     details: watch::Sender<Option<String>>,
 ) -> anyhow::Result<()> {
     let plan = handover_plan(state)?;
@@ -536,17 +388,15 @@ pub(super) async fn orchestrator(
     }
     let target = state.target()?.to_owned();
     let deadline = Instant::now() + LINK_RETRY;
+    let mut refreshed = state.dedicated;
     for attempt in 1.. {
-        let current = known_status(state, None, deadline, &details).await?;
-        let ready = current.as_ref().filter(|current| {
-            generation_ready(current, &target)
-                && state
-                    .prior_generation
-                    .map_or(!plan.restart_archond, |before| current.generation > before)
-        });
-        if refresh_needed(state, plan, ready.is_some()) {
-            refresh_tools(state, data, config, instance, deadline, &details).await?;
-        } else if let Some(current) = ready {
+        let current = orchestrator_status(state).await?;
+        if let Some(current) = current.as_ref()
+            && generation_ready(current, &target)
+            && state
+                .prior_generation
+                .map_or(!plan.restart_archond, |before| current.generation > before)
+        {
             state.note(format!(
                 "Orchestrator generation {} runs on archon {target} and has its brief.",
                 current.generation
@@ -557,45 +407,29 @@ pub(super) async fn orchestrator(
             state.prior_generation = Some(current.as_ref().map_or(0, |info| info.generation));
             state.save(data)?;
         }
+        if !refreshed {
+            refresh_shared_tools(state, config).await?;
+            refreshed = true;
+        }
         match installed_archon::<OrchestratorInfo>(state, &["orchestrator", "restart"], BRIEF).await
         {
-            Ok(info) => {
-                let verified = known_status(state, Some(info), deadline, &details)
-                    .await?
-                    .context("archond no longer reports the replacement orchestrator")?;
-                return record_replacement(state, &verified, &target);
+            Ok(info) => return record_replacement(state, &info, &target),
+            Err(error) if is_transient(&error) && Instant::now() < deadline => {
+                details.send_replace(Some(format!(
+                    "archond refused to replace the orchestrator (attempt {attempt}): {error:#}. Retrying."
+                )));
             }
             Err(error) if is_transient(&error) => {
-                wait_to_retry(deadline, &details, attempt, error).await?;
+                return Err(error.context(format!(
+                    "archond kept refusing to replace the orchestrator for {}s",
+                    LINK_RETRY.as_secs()
+                )));
             }
             Err(error) => return Err(error),
         }
+        tokio::time::sleep(LINK_RETRY_EVERY).await;
     }
     unreachable!("the retry loop returns")
-}
-
-async fn wait_to_retry(
-    deadline: Instant,
-    details: &watch::Sender<Option<String>>,
-    attempt: u32,
-    refusal: anyhow::Error,
-) -> anyhow::Result<()> {
-    assert!(attempt > 0, "the refusal follows a replacement attempt");
-    assert!(is_transient(&refusal), "only retryable refusals wait");
-    let now = Instant::now();
-    if now < deadline {
-        details.send_replace(Some(format!(
-            "archond refused to replace the orchestrator (attempt {attempt}): {refusal:#}. Retrying."
-        )));
-        tokio::time::sleep_until((now + LINK_RETRY_EVERY).min(deadline)).await;
-    }
-    if Instant::now() >= deadline {
-        return Err(refusal.context(format!(
-            "archond kept refusing to replace the orchestrator for {}s",
-            LINK_RETRY.as_secs()
-        )));
-    }
-    Ok(())
 }
 
 fn record_replacement(
@@ -630,101 +464,47 @@ fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
-fn refresh_needed(state: &State, plan: Handover, ready: bool) -> bool {
-    let survives = !state.dedicated || (plan.aetherd && !state.aether_started);
-    survives && !state.tools_refreshed && (plan.restart_archond || (!state.dedicated && !ready))
-}
-
-async fn refresh_tools(
-    state: &mut State,
-    data: &Path,
-    config: &Config,
-    instance: &Instance,
-    deadline: Instant,
-    details: &watch::Sender<Option<String>>,
-) -> anyhow::Result<()> {
+async fn refresh_shared_tools(state: &State, config: &Config) -> anyhow::Result<()> {
     assert!(
-        !state.tools_refreshed,
-        "this handover has not refreshed MCP yet"
+        !state.dedicated,
+        "the managed daemon loads its tools on startup"
     );
-    assert_eq!(
-        state.dedicated,
-        config.aether.mode == archon_core::config::AetherMode::Dedicated
-    );
-    let effective = effective_aether(&config.aether, instance);
-    let client = crate::cmd::doctor::connect_aether(&effective)
+    let aether = state
+        .aether
+        .as_ref()
+        .context("the installed Aether build is missing")?;
+    let program = checked_program(&aether.program)?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["mcp", "refresh", "archon"])
+        .env_remove("AETHER_REMOTE");
+    if let Some(socket) = &config.aether.socket {
+        command.env("AETHER_SOCKET", socket);
+    }
+    tools::run_command(command, RPC)
         .await
-        .map_err(anyhow::Error::msg)
-        .context("connecting to refresh Archon's MCP server")?;
-    let health = tokio::time::timeout(RPC, client.refresh_mcp(archon_core::mcp_tools::SERVER_NAME))
-        .await
-        .context("timed out refreshing Archon's MCP server")?
-        .context("refreshing Archon's MCP server")?;
-    anyhow::ensure!(
-        matches!(health, McpHealth::Ready { .. }),
-        "Archon's MCP server is not ready after refresh: {health:?}"
-    );
-    let current = known_status(state, None, deadline, details).await?;
-    state.prior_generation = Some(current.map_or(0, |info| info.generation));
-    state.tools_refreshed = true;
-    state.save(data)
+        .context("refreshing Archon's tools in shared Aether")?;
+    Ok(())
 }
 
 fn generation_ready(info: &OrchestratorInfo, target: &str) -> bool {
-    LIVE_STATES.contains(&info.status.as_str())
+    !matches!(info.status.as_str(), "failed" | "cancelled" | "completed")
         && info
             .freshness
             .as_ref()
             .is_some_and(|fresh| bare_version(&fresh.created_by) == target)
 }
 
-async fn known_status(
-    state: &State,
-    mut info: Option<OrchestratorInfo>,
-    deadline: Instant,
-    details: &watch::Sender<Option<String>>,
-) -> anyhow::Result<Option<OrchestratorInfo>> {
-    if info.is_none() {
-        info = orchestrator_status(state, deadline).await?;
-    }
-    while let Some(current) = info
-        .as_ref()
-        .filter(|current| current.status == "unknown" || current.status.starts_with("unknown ("))
-    {
-        let why = format!(
-            "Waiting for live status of orchestrator generation {} ({})",
-            current.generation, current.status
-        );
-        anyhow::ensure!(Instant::now() < deadline, "{why} timed out");
-        details.send_replace(Some(format!("{why}.")));
-        tokio::time::sleep_until((Instant::now() + LINK_RETRY_EVERY).min(deadline)).await;
-        anyhow::ensure!(Instant::now() < deadline, "{why} timed out");
-        info = orchestrator_status(state, deadline).await?;
-    }
-    Ok(info)
-}
-
-async fn orchestrator_status(
-    state: &State,
-    deadline: Instant,
-) -> anyhow::Result<Option<OrchestratorInfo>> {
-    let deadline = deadline.min(Instant::now() + RPC);
-    let mut left = deadline.saturating_duration_since(Instant::now());
-    anyhow::ensure!(
-        !left.is_zero(),
-        "the orchestrator status deadline has passed"
-    );
+async fn orchestrator_status(state: &State) -> anyhow::Result<Option<OrchestratorInfo>> {
+    let deadline = Instant::now() + RPC;
     loop {
-        let error = match installed_archon(state, &["orchestrator", "status"], left).await {
+        let result = installed_archon(state, &["orchestrator", "status"], RPC).await;
+        match result {
             Ok(info) => return Ok(info),
-            Err(error) => error,
-        };
-        tokio::time::sleep_until((Instant::now() + POLL).min(deadline)).await;
-        left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(error);
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(error) => tracing::debug!(%error, "waiting for orchestrator status"),
         }
-        tracing::debug!(%error, "waiting for orchestrator status");
+        tokio::time::sleep(POLL).await;
     }
 }
 
@@ -825,39 +605,4 @@ pub(super) async fn inventory(state: &State, config: &Config) -> String {
             Err(_) => "Orchestrator status unavailable.".to_owned(),
         };
     format!("{archond} {aether} {orchestrator}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_failed_status_command_returns_its_error_at_the_deadline() {
-        let data = tempfile::tempdir().unwrap();
-        let program = data.path().join("archon");
-        archon_core::testing::write_script(
-            &program,
-            "#!/bin/sh\necho 'test status failed' >&2\nexit 1\n",
-        );
-        let state = State::open(
-            data.path(),
-            program,
-            &crate::cli::UpdateArgs::everything(),
-            true,
-            "1.7.0",
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let error = orchestrator_status(&state, deadline).await.unwrap_err();
-        assert!(Instant::now() >= deadline);
-        assert!(
-            format!("{error:#}").contains("test status failed"),
-            "{error:#}"
-        );
-        let expired = orchestrator_status(&state, deadline).await.unwrap_err();
-        assert!(
-            expired.to_string().contains("status deadline has passed"),
-            "{expired:#}"
-        );
-    }
 }

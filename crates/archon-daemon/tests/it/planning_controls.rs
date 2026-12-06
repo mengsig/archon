@@ -207,20 +207,15 @@ async fn a_steer_merges_bounded_timeouts_for_future_spawns() {
     assert_eq!(h.item(&queued.id).await.stage_timeouts["implement"], 180);
 }
 
-/// A deprecated `stage_timeouts` override is kept but sets no deadline: only
-/// the hang guard stops a stage.
 #[tokio::test]
-async fn an_override_sets_the_spawned_agent_no_deadline() {
+async fn an_override_is_the_spawned_agents_deadline() {
     let h = Harness::new().await;
     item(&h, with_timeouts(&[("implement", 180)])).await;
     h.dispatch().await;
-    assert_eq!(h.running().await.len(), 1, "the stage runs");
-    let request = &h.backend.requests()[0];
-    assert_eq!(request.deadline, None);
-    assert!(
-        !request.instructions.contains("180 minutes"),
-        "{}",
-        request.instructions
+    let stage = h.running().await.remove(0);
+    assert_eq!(
+        h.backend.requests()[0].deadline,
+        Some(stage.started_at + chrono::Duration::minutes(180))
     );
 }
 
@@ -285,7 +280,7 @@ async fn reviewer_keys_pass_through_enqueue_and_reach_the_stage_contract() {
 }
 
 #[tokio::test]
-async fn an_unpinned_review_offers_catalog_choices_and_an_effort_default() {
+async fn unnamed_reviewers_receive_the_profile_in_the_spawn_contract() {
     use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
     let mut config = archon_core::config::Config::default();
     config.review.default_tier = Tier::Strong;
@@ -314,8 +309,9 @@ async fn an_unpinned_review_offers_catalog_choices_and_an_effort_default() {
     let requests = h.backend.requests();
     assert_eq!(requests.len(), 1);
     assert!(
-        requests[0].instructions.contains("codex/reviewer")
-            && requests[0].instructions.contains("Default effort medium"),
+        requests[0]
+            .instructions
+            .contains("codex/reviewer at tier strong and effort medium"),
         "{}",
         requests[0].instructions
     );
@@ -365,7 +361,10 @@ async fn a_running_runs_timeout_steer_applies_to_the_next_spawn() {
             .iter()
             .find(|r| r.idempotency_key == review.id.as_str())
             .expect("this review's spawn");
-        assert_eq!(request.deadline, None, "a timeout steer sets no deadline");
+        assert_eq!(
+            request.deadline,
+            Some(review.started_at + chrono::Duration::minutes(75))
+        );
     }
 }
 

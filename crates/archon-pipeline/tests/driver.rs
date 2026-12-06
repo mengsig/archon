@@ -72,10 +72,7 @@ fn linear_pipeline_runs_each_stage_once_and_succeeds() {
         plan.instructions.contains("/archon/worktrees/demo/w1"),
         "contract names the workspace"
     );
-    assert_eq!(
-        plan.timeout_minutes, 120,
-        "the default: a stage has no limit"
-    );
+    assert_eq!(plan.timeout_minutes, 180);
 
     let next = sim.settle(
         "implement",
@@ -238,55 +235,6 @@ fn majority_gate_fails_with_one_of_three_reviewers() {
         error.contains("verdict missing (counts as fail)"),
         "unknown verdict counts as fail: {error}"
     );
-}
-
-/// A pass whose result says its work is `unfinished` is no pass: the gate
-/// counts it apart and says why.
-#[test]
-fn an_unfinished_pass_never_counts_toward_a_gate() {
-    let mut sim = majority_sim();
-    sim.start();
-    sim.settle("build", 0, Agent::Done("built"));
-    sim.settle("review", 0, Agent::Pass);
-    sim.settle("review", 1, Agent::Fail("wrong"));
-    let unfinished = serde_json::json!({"verdict": "pass", "unfinished": true});
-    let actions = sim.settle("review", 2, Agent::Recorded("Half read.", unfinished));
-    let (stage, error) = failed(&actions);
-    assert_eq!(stage, "review");
-    let first = error.lines().next().unwrap();
-    assert!(
-        first.contains("1 of 3 passed: 1 unfinished, 1 failing verdict"),
-        "{first}"
-    );
-    assert!(first.contains("`\"unfinished\": true`"), "{first}");
-}
-
-/// A ship record beside `"unfinished": true` names a change that is not done:
-/// it never ships, whatever else the record holds. One repair turn may
-/// finish it; a second unfinished record fails the run, saying why.
-#[test]
-fn a_record_that_says_it_is_unfinished_never_ships() {
-    let mut sim = sim_reviewed("direct", ReviewLevel::None);
-    sim.start();
-    let unfinished =
-        || Agent::DoneStructured("Half done.", serde_json::json!({"unfinished": true}));
-    let repair = sim.settle("implement", 0, unfinished());
-    assert!(ship_plans(&repair).is_empty(), "nothing ships: {repair:#?}");
-    assert_eq!(spawned(&repair), slots(&[("implement", 2, 0)]));
-    let prompt = &spawn_plans(&repair)[0].prompt;
-    assert!(prompt.contains("says its work is unfinished"), "{prompt}");
-    assert!(prompt.contains("finish what is left"), "{prompt}");
-    assert!(!prompt.contains("change no code"), "{prompt}");
-    assert!(
-        prompt.contains("Half done."),
-        "the repair quotes the summary"
-    );
-
-    let done = sim.settle("implement", 0, unfinished());
-    assert!(ship_plans(&done).is_empty(), "nothing ships: {done:#?}");
-    let (stage, error) = failed(&done);
-    assert_eq!(stage, "implement");
-    assert!(error.contains("says its work is unfinished"), "{error}");
 }
 
 #[test]
@@ -705,7 +653,7 @@ fn errand_completes_with_text_or_a_page_with_and_without_a_repository() {
             assert_eq!(plan.prompt.contains("/src/demo"), with_repo);
             assert!(plan.instructions.contains(WORKSPACE));
             assert!(plan.instructions.contains("\"reports\""));
-            assert_eq!(plan.timeout_minutes, 120);
+            assert_eq!(plan.timeout_minutes, 45);
 
             let reports: Vec<&str> = if with_page { vec![REPORT] } else { Vec::new() };
             let done = sim.settle(
@@ -1252,31 +1200,6 @@ fn a_refused_merge_loops_back_with_its_reason_and_branches() {
     assert!(prompt.contains("`feature` checked out"), "{prompt}");
     let ui = role_branch(&sim, "ui", 1);
     assert!(prompt.contains(&format!("`ui`: `{ui}`")), "{prompt}");
-}
-
-/// A team role whose result says its work is unfinished fails the team like a
-/// failed role, named as such, though every role completed.
-#[test]
-fn a_team_role_that_hands_in_unfinished_work_fails_the_team() {
-    let mut sim = team_sim("");
-    sim.settle("plan", 0, Agent::Done("planned"));
-    sim.settle("build", 0, Agent::Done("api"));
-    let unfinished = serde_json::json!({"unfinished": true});
-    let actions = sim.settle("build", 1, Agent::DoneStructured("half the ui", unfinished));
-    assert!(
-        ship_plans(&actions).is_empty(),
-        "nothing ships: {actions:#?}"
-    );
-    let (stage, error) = failed(&actions);
-    assert_eq!(stage, "build");
-    assert!(
-        error.contains("role `ui` handed in unfinished work"),
-        "{error}"
-    );
-    assert!(
-        !error.contains("role `api`"),
-        "the finished role passed: {error}"
-    );
 }
 
 #[test]
@@ -1870,18 +1793,14 @@ fn adaptive_keeps_one_build_lead_and_archond_ships_its_reviewed_change() {
     assert_eq!(lead.workspace, WorkspaceMode::Worktree);
     assert!(!lead.prompt.contains("{{"));
     // Archon adds the rules for children where it decides who delegates.
-    assert!(lead.prompt.contains("Its Delegation and Builders"));
-    assert!(lead.prompt.contains("say how children are created"));
     assert!(
         lead.prompt
-            .contains("Do not touch the operator's checkout at `")
+            .contains("Delegation section of your stage contract")
     );
-    let builders = lead.workers.as_ref().expect("the lead may start builders");
     assert!(
-        !builders.workers.is_empty(),
-        "the lead may split: {builders:?}"
+        lead.prompt
+            .contains("never to touch the operator's checkout at `")
     );
-    assert_eq!(builders.max_parallel, Some(4));
     assert!(lead.instructions.contains("## Review on record"));
     assert!(
         lead.instructions
@@ -2057,13 +1976,13 @@ fn reviewed_by_all(models: &[&str], found: &[&str]) -> serde_json::Value {
 }
 
 /// The item's review level, not the pipeline, says how many independent
-/// reviewers the lead owes: none, one, or two (second mandatory at strict).
+/// reviewers the lead owes: none, one, or three working alone.
 #[test]
 fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
     for (level, owed) in [
         (ReviewLevel::None, 0),
         (ReviewLevel::Standard, 1),
-        (ReviewLevel::Strict, 2),
+        (ReviewLevel::Strict, 3),
     ] {
         let mut sim = sim_reviewed("adaptive", level);
         let first = sim.start();
@@ -2071,18 +1990,19 @@ fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
         let contract = &spawn_plans(&first)[0].instructions;
         let said = match owed {
             0 => "review level is `none`: delegate no reviewer".to_owned(),
-            1 => "reviewed by one persistent reviewer agent you delegate to".to_owned(),
-            n => format!("reviewed by {n} persistent reviewer agents you delegate to"),
+            1 => "reviewed by an agent you delegate to".to_owned(),
+            n => format!("reviewed by {n} agents you delegate to, each working alone"),
         };
         assert!(contract.contains(&said), "{level:?}: {contract}");
-        let models = ["a/1", "b/2"];
-        let agents = ["agt_1", "agt_2"];
+        let models = ["a/1", "b/2", "c/3"];
+        let agents = ["agt_1", "agt_2", "agt_3"];
         let result = reviewed_by_all(&models[..owed as usize], &agents[..owed as usize]);
         let done = sim.settle("build", 0, Agent::DoneStructured("Built.", result));
         let line = match owed {
             0 => "REVIEW: none, as this item's review level asks".to_owned(),
             1 => "REVIEW: pass, by a/1 (agent agt_1)".to_owned(),
-            _ => "REVIEW: pass, by a/1 (agent agt_1), b/2 (agent agt_2)".to_owned(),
+            _ => "REVIEW: pass, by a/1 (agent agt_1), b/2 (agent agt_2), c/3 (agent agt_3)"
+                .to_owned(),
         };
         assert_eq!(
             shipping(&done).summary,
@@ -2093,17 +2013,17 @@ fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
 }
 
 /// A strict review that names fewer reviewers than Archon found for it, or
-/// fewer than two, is not the review the item asked for.
+/// fewer than three, is not the review the item asked for.
 #[test]
 fn a_strict_review_with_too_few_reviewers_fails_the_run() {
     let mut sim = sim_reviewed("adaptive", ReviewLevel::Strict);
     sim.start();
-    let one = reviewed_by_all(&["a/1"], &["agt_1"]);
-    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", one));
+    let two = reviewed_by_all(&["a/1", "b/2"], &["agt_1", "agt_2"]);
+    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", two));
     let (stage, error) = failed(&done);
     assert_eq!(stage, "build");
-    assert!(error.contains("needs 2 independent reviewers"), "{error}");
-    assert!(error.contains("the record names 1"), "{error}");
+    assert!(error.contains("needs 3 independent reviewers"), "{error}");
+    assert!(error.contains("the record names 2"), "{error}");
 }
 
 /// `direct` is one agent from start to shipped: no delegation, no review
@@ -2637,8 +2557,8 @@ fn a_disputed_fail_with_a_broken_record_gets_no_repair_turn() {
 fn a_record_with_too_few_reviewers_gets_no_repair_turn() {
     let mut sim = sim_reviewed("adaptive", ReviewLevel::Strict);
     sim.start();
-    let one = reviewed_by_all(&["a/1"], &["agt_1"]);
-    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", one));
+    let two = reviewed_by_all(&["a/1", "b/2"], &["agt_1", "agt_2"]);
+    let done = sim.settle("build", 0, Agent::DoneStructured("Built.", two));
     assert!(spawned(&done).is_empty(), "no repair attempt");
     assert_eq!(failed(&done).0, "build");
 }
@@ -2770,11 +2690,9 @@ fn adaptive_never_ships_a_failed_or_blocked_build() {
     }
 }
 
-/// The `swarm` example pipeline, started: its plan stage is live.
+/// The `swarm` built-in, started: its plan stage is live.
 fn swarm_sim() -> Sim {
-    let spec = Arc::new(support::example("swarm"));
-    let plan = support::plan_for(&spec, &["claude-code/opus", "codex/astra"]);
-    let mut sim = Sim::new(spec, plan);
+    let mut sim = sim("swarm");
     assert_eq!(spawned(&sim.start()), slots(&[("plan", 1, 0)]));
     sim
 }
@@ -2796,62 +2714,6 @@ fn assign_tasks(sim: &mut Sim, tasks: &[&str]) {
         sim.reshape(spec, plan).is_empty(),
         "the planner is still live"
     );
-}
-
-/// A swarm worker gets its own task, owned paths and interfaces, the peer
-/// guidance, and the item's whole request as reference; never a peer's task.
-#[test]
-fn a_swarm_worker_gets_its_task_and_the_whole_request() {
-    let mut sim = swarm_sim();
-    let task = |id: &str, path: &str, provides: serde_json::Value, consumes: &[&str]| {
-        serde_json::json!({"id": id, "objective": format!("Build the {id} part."),
-            "paths": [path], "provides": provides, "consumes": consumes,
-            "acceptance": [format!("cargo test -p {id}")]})
-    };
-    let serve = serde_json::json!([{"name": "serve", "signature": "pub fn serve() -> Port"}]);
-    let plan = serde_json::json!({"version": 1, "summary": "api serves, ui calls.",
-        "checks": ["cargo check"],
-        "tasks": [task("api", "crates/api", serve, &[]),
-                  task("ui", "crates/ui", serde_json::json!([]), &["serve"])]});
-    let plan = archon_pipeline::swarm::parse(&plan.to_string(), |_| Ok(false)).expect("valid");
-    let spec =
-        archon_pipeline::reshape::apply(&sim.spec, &plan.assignment("build")).expect("assignable");
-    let models = sim.plan.clone();
-    assert!(sim.reshape(spec, models).is_empty(), "the planner is live");
-    let build = sim.settle("plan", 0, Agent::Done("api, ui"));
-    assert_eq!(spawned(&build), slots(&[("build", 1, 0), ("build", 1, 1)]));
-    let request = "## The whole request, for context\n\n";
-    for (worker, (own, other)) in spawn_plans(&build)
-        .iter()
-        .zip([("api", "ui"), ("ui", "api")])
-    {
-        let prompt = &worker.prompt;
-        let expected = [
-            format!("You build task `{own}`"),
-            format!("Build the {own} part."),
-            "### Paths you own\n\nChange files only here".to_owned(),
-            format!("- `crates/{own}`"),
-            "pub fn serve() -> Port".to_owned(),
-            "team roster".to_owned(),
-            "tell that peer once, then carry\n   on without waiting".to_owned(),
-            format!("{request}This is the item's request verbatim."),
-            "The widget breaks on empty input.".to_owned(),
-        ];
-        for text in expected {
-            assert!(prompt.contains(&text), "{own} lacks {text:?}:\n{prompt}");
-        }
-        assert_eq!(prompt.matches(request).count(), 1, "{prompt}");
-        assert!(
-            !prompt.contains(&format!("Build the {other} part.")),
-            "{prompt}"
-        );
-        let roster = "Archon sends you one roster message";
-        assert!(
-            worker.instructions.contains(roster),
-            "{}",
-            worker.instructions
-        );
-    }
 }
 
 #[test]
@@ -3074,37 +2936,6 @@ fn delivery_work_failure_names_its_review_duty() {
         "{error}"
     );
     assert_eq!(sim.stages.last().unwrap().only_reviews, Some(false));
-}
-
-/// A review-only lead's verified pass that says its work is unfinished is a
-/// broken record: the precheck refuses it and the lead gets its repair turn.
-#[test]
-fn a_review_lead_s_unfinished_pass_gets_the_repair_turn() {
-    let mut result = reviewed_by("codex/astra");
-    result["unfinished"] = serde_json::Value::Bool(true);
-    let duty = archon_pipeline::spec::ReviewDuty {
-        reviewers: 1,
-        may_skip: false,
-        records_verdict: true,
-    };
-    let owed = archon_pipeline::spec::Owed {
-        review: Some(duty),
-        ship_record: false,
-    };
-    let mut finished = result.clone();
-    finished["unfinished"] = serde_json::Value::Bool(false);
-    assert!(archon_pipeline::check_records(owed, Some(&finished)).is_ok());
-    let refused = archon_pipeline::check_records(owed, Some(&result)).unwrap_err();
-    assert!(refused.why.contains("unfinished"), "{}", refused.why);
-    assert_eq!(refused.remedy, archon_pipeline::Remedy::Work);
-
-    let mut sim = sim("review");
-    sim.start();
-    let actions = sim.settle("review", 0, Agent::Recorded("Read half.", result));
-    assert_eq!(finish_state(&actions), None, "no run end: {actions:#?}");
-    assert_eq!(spawned(&actions), slots(&[("review", 2, 0)]));
-    let prompt = &spawn_plans(&actions)[0].prompt;
-    assert!(prompt.contains("finish what is left"), "{prompt}");
 }
 
 /// A review-only lead's pass that its own findings dispute is no pass: the run

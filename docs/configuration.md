@@ -75,19 +75,16 @@ from the lead when `prefer_other_provider` is set and a permitted model of
 another provider exists. If no permitted model reaches the tier, the contract
 names the best permitted one, or the lead's own model, and says so; the agent is
 never sent to look for a model the policy would refuse. `default_effort`
-(default `medium`) is each reviewer's default, which the lead may raise by the
-effort rubric below but never lower: every reviewer runs at `medium` or higher,
-whatever the lead's own effort, unless the model policy caps efforts at `low`. In an
-explicit `<stage>.review` plan each effort is a default too, and one above
-`medium` (or a `default_effort` above it) is that reviewer's least, which the
-rubric only raises: archond cancels a reviewer only on a model the plan does not
-name, or above the policy's cap.
+(default `medium`) is each reviewer's default, which the lead may lower to
+`low` for a small, low-risk diff or raise by the effort rubric below. In an
+explicit `<stage>.review` plan each effort is a default too: archond cancels a
+reviewer only on a model the plan does not name, or above the policy's cap.
 
 `[models] effort_sizing` (default `true` since 1.6.4, global only) sizes every
 effort by one rubric. The orchestrator sizes each stage's effort, and every
-delegating contract each child's: `low` for lookups, listing, formatting and
-mechanical edits, never a review; `medium` for routine changes and reviews of
-ordinary, small or trivial diffs; `high` for non-trivial design,
+delegating contract each child's: `low` for lookups, listing, formatting,
+mechanical edits and reviews of trivial or small low-risk diffs; `medium` for
+routine changes and reviews of ordinary diffs; `high` for non-trivial design,
 risky diffs and reviews of shared code; `x_high` for hard reasoning, such as root-causing a regression,
 concurrency or security analysis, or a fix that failed twice. A reviewer's
 effort moves with it, and the lead states the reason in one line. A stage the
@@ -125,16 +122,14 @@ changes an effort a plan sets (a request, retry, `update_item` or steer, or a
 default-effort stages of mechanical items. It first gives the item a risk class from what the item
 records, and nothing else: its tags, its title and brief, its review level and
 a known diff size (a `diff:small`, `diff:medium` or `diff:large` tag, or the
-size learned from an earlier run of the item). Risk and scope words and diff
-size are recorded as inspection cues. Assess what can break and how serious
-or reversible the impact would be before choosing review, risk tags and effort.
+size learned from an earlier run of the item).
 
 | Class | The item has | An unnamed effort (default-effort stage) becomes |
 | --- | --- | --- |
-| `mechanical` | a `docs:`, `style:`, `chore(release)` or `chore(deps)` title, a version bump, or a tag or title word such as `docs`, `changelog`, `lint`, `typo` or `formatting`, with no risk tag and no strict review | `low` |
+| `mechanical` | a `docs:`, `style:`, `chore(release)` or `chore(deps)` title, a version bump, or a tag or title word such as `docs`, `changelog`, `lint`, `typo` or `formatting`, and nothing riskier | `low` |
 | `ordinary` | none of the others | the stage's own default effort |
-| `elevated` | the `risk:elevated` tag or `review = strict` | the stage's default; at least `high` with `sizer_max_effort` set |
-| `critical` | the `risk:critical` tag | the stage's default; `x_high` with `sizer_max_effort` set |
+| `elevated` | a security, concurrency, locking or migration word in the title or brief; `review = strict`; a large diff; or a `release`, `ci`, `api`, `public-api` or `workflow` tag or title word | the stage's default; at least `high` with `sizer_max_effort` set |
+| `critical` | the `risk:critical` tag, or one of those risk words together with a strict review or a large diff | the stage's default; `x_high` with `sizer_max_effort` set |
 
 Each plan key is sized from its own stage: a stage that `insert_stage`, a
 refresh or a re-shaped pipeline adds starts from the default effort that stage
@@ -155,7 +150,7 @@ rule applied (`unchanged`, `default-lowered`, or the raised target). An effort h
 capped at high; consider a stronger tier`.
 
 The decision is stored with the plan and never made twice. Each item keeps the
-class, its policy signals and inspection cues, and one reason per plan entry (`get_item` and
+class, the signals that gave it and one reason per plan entry (`get_item` and
 `archon queue show` list them; a pinned entry reads `sizer: critical ->
 x_high; the plan pins medium`), and each attempt records its `risk_class`,
 `effort_source` and `effort_reasons`. `archon model-evidence` and the
@@ -240,14 +235,12 @@ acceptance when no permitted, connected model apart from every builder can
 judge it. Approved reference images need a vision model. Off, the strongest
 permitted model judges it, and readiness says `acceptance: not independent`,
 including a live design item's pinned judge when it shares a builder's model
-or vendor. A builder is every work or team stage's agent and, for a lead that
-may delegate builders, every model its worker policy permitted them, a whole
-tier standing for its catalog models. Turning this setting on refuses these runs.
+or vendor. Turning this setting on refuses these runs.
 
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
 default_tier = "balanced"
-default_effort = "medium"      # the default; reviewers never run below medium
+default_effort = "medium"      # the default; the lead may lower it to low for a small, low-risk diff
 prefer_other_provider = true
 auto_repair = true             # one automatic retry when the review, ship record, requirement results or a fixable delivery is refused
 independent_acceptance = false # true: refuse intent acceptance with no model apart from every builder
@@ -326,11 +319,10 @@ budget_usd_per_item = 0.0      # one item may spend this much; 0 = no cap
 budget_usd_total = 0.0         # all spend ever; 0 = no cap
 count_estimated_cost = true    # API-equivalent estimates (such as Codex usage) count toward budgets
 infra_retries = 1              # retries after an infrastructure failure, per stage run; the first wakes the failed agent in place
-stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; with the hang guard on it stops nothing itself; 0 = off
+stall_minutes = 20             # stage watchdog: minutes a `running` agent tree may go without an event or live engine; 0 = off
 stall_fallback_minutes = 45    # the same silence when Aether does not report `engine_alive` (older Aether)
-hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage (with the hang guard on, only once the tree also showed no progress for hang_minutes); 0 = off (stall_minutes = 0 turns it off too)
+hung_tool_minutes = 20         # a stage lead's tool call open this long with no event of the agent: interrupt and wake it once, then stop the stage; 0 = off (stall_minutes = 0 turns it off too)
 hung_check_minutes = 60        # the same for a known long check (`make ci`, `cargo test`, ...); never less than hung_tool_minutes
-hang_minutes = 30              # stage hang guard: stop a stage none of whose agents showed progress this long; 0 = off
 # [limits.per_pipeline] sets the most runs of one pipeline at once (see above)
 
 [autonomy]                     # the knobs, their defaults and the ceiling
@@ -541,7 +533,7 @@ reads, and to `[models]` alone when it reads none. It may delegate once
 more, and no deeper ([`max_delegation_depth`](#structural-limits)).
 Helpers' spend counts toward the daily and total
 budgets. `max_parallel_agents` and the other caps count stage agents
-only (a pipeline with a team stage needs a cap of at least 2, and is refused at
+only (the `swarm` pipeline needs a cap of at least 2, and is refused at
 enqueue under a lower one), so the orchestrator is told to keep its helpers within them. If your
 Aether config sets `[scheduler] run_budget_usd`, Archon's instance inherits
 it, and it is cumulative: once the orchestrator's run has spent it, Aether
@@ -583,10 +575,9 @@ go past:
 ```toml
 [limits]
 max_delegation_depth = 2         # 1..=4
-peer_messaging = true            # false: no peer-messaging offer in a lead's contract
-max_stage_timeout_minutes = 1440 # 1..=43200; deprecated, stops nothing
-learned_stage_timeouts = false   # deprecated, stops nothing
-refresh_stage_timeout_minutes = 30 # 1..=43200; deprecated, stops nothing
+max_stage_timeout_minutes = 1440 # 1..=43200
+learned_stage_timeouts = false
+refresh_stage_timeout_minutes = 30 # 1..=43200
 max_agent_messages = 20          # 1..=200; questions are exempt
 clarification_timeout_minutes = 30 # 1..=43200
 initiative_members = 16          # 1..=64
@@ -598,42 +589,19 @@ initiative_contract_bytes = 2048 # 1..=16384
   every child a leaf. Every level adds agents that run outside
   `max_parallel_agents`. The orchestrator's prompt and each delegating
   stage's contract state the configured depth.
-- `peer_messaging`: a measurement switch, `true` by default, read from
-  Archon's global `config.toml` only. The contract of a lead that may start
-  workers offers, as the lead's choice, to let its builders talk: the lead puts
-  the Team coordination rules into each builder's instructions and sends each a
-  roster message with Aether's `send_message`. With `false` the contract omits
-  that offer and the roster guidance; builders may still be started. It lets a
-  benchmark compare talk on and off without a separate pipeline.
-- Stages have no wall-clock time limit. The **hang guard**
-  (`hang_minutes`, above) stops a stage only when no agent of its tree, its
-  lead or any agent it delegated to at any depth, has shown progress for
-  that long. Progress is any Aether event archond's fleet stream hears of
-  those agents that reflects work, such as a turn, a tool call or result,
-  model output, or a child's task changing state. Lease renewals and delivered
-  mail do not count. Archon checks for fresh progress before cancellation.
-  A tool call still open counts as progress up to its own limit
-  (`hung_tool_minutes`, `hung_check_minutes` for a known long check), and a
-  tree waiting on the operator (a gate or question) or held by Aether (an
-  approval, a quota, an inspection) is never stopped. The stage watchdog
-  (`stall_minutes`, `hung_tool_minutes`) stops nothing on its own while the
-  guard is on: a lead hung in a call is interrupted and woken once its tree
-  has shown no progress for the window, and if it hangs again the guard
-  stops the stage. A stop fails the stage
-  with `agent stalled: stopped by the hang guard after no progress for N
-  min (limits.hang_minutes = W); last activity: ...`, an infrastructure
-  failure `infra_retries` retries and `archon queue retry` can retry. A
-  restart of archond starts every tree's watch over. Stage minutes stay
-  visible in `get_item` and `timing_report`; an item's own `deadline`, set at
-  enqueue, still binds.
-- Deprecated, still accepted so old configs load, and enforcing nothing:
-  `max_stage_timeout_minutes` (bounds the `stage_timeouts` an item may give
-  at `enqueue`, `update_item`, `steer_item` or `retry_item`),
-  `learned_stage_timeouts` (shortens the expected minutes from three times a
-  learned p90; `run_plan` still reports them as `settings[].learned_timeouts`)
-  and `refresh_stage_timeout_minutes` (a refresh stage's expected minutes).
-  A pipeline stage's `timeout_minutes` and an item's `stage_timeouts` are
-  expected durations, shown in plans, never deadlines.
+- `max_stage_timeout_minutes`: the longest per-stage timeout an item may
+  ask for with `stage_timeouts` at `enqueue`, `update_item`, `steer_item` or `retry_item` (`--stage-timeout` on `archon queue add|steer|retry`). A pipeline's
+  own `timeout_minutes` is not capped by it.
+- `learned_stage_timeouts` caps a new attempt's configured timeout at three
+  times its learned p90 when enabled. The cap is rounded up to
+  minutes with a 30-minute floor. `archon settings` shows whether it is enabled
+  and where that value comes from. `run_plan` reports reductions as
+  `settings[].learned_timeouts`, by fan-out slot, with the p90 used. The configured
+  value still sets the timeout when fewer than ten samples exist.
+- `refresh_stage_timeout_minutes`: each stage's timeout in a refresh
+  (`refresh_item`, `archon queue refresh`) whose request names none, instead
+  of the owner's or the pipeline's: a refresh only merges a fresh base, so it
+  gets a short bound. Capped by `max_stage_timeout_minutes`.
 - `clarification_timeout_minutes`: how long a stage holds work dependent on an
   unanswered question before recording its fallback and proceeding. An active
   operator directive with `clarifications=proceed` records the choice at once,

@@ -7,7 +7,6 @@ use std::path::Path;
 use archon_core::catalog::{Gate, StageKind, WorkspaceMode};
 use archon_core::deadline;
 use archon_core::model::{EFFORT_RUBRIC, Effort, EffortContract, ModelChoice, ModelRef};
-use archon_core::model_tier::Tier;
 use archon_core::policy::ModelPolicy;
 use archon_core::run::StageOutcome;
 use serde::Serialize;
@@ -59,9 +58,7 @@ pub fn instructions(
         out.push_str(OUTCOME_RULE);
     }
     if stage.kind == StageKind::Team {
-        out.push_str(TEAM_ROSTER_RULE);
-        out.push_str(PEER_RULES);
-        out.push_str(TEAM_COMMIT_RULE);
+        out.push_str(TEAM_COORDINATION_RULES);
     }
     if stage.kind == StageKind::Review {
         out.push_str(&review_bounds(experiments));
@@ -114,8 +111,8 @@ pub fn instructions(
     out
 }
 
-/// The section naming when Archon stops a stage of `kind` in `mode` at its
-/// item's deadline: the effective `window` that deadline leaves, and
+/// The section naming when Archon stops a stage of `kind` in `mode`: its
+/// effective `window`, the earlier of its own and the item's deadline, and
 /// the reserve kept for verification and hand-off ([`deadline::reserve_minutes`]).
 /// Only a stage that may commit hears of committing, and only if its task has it commit.
 pub fn deadline_rule(kind: StageKind, mode: WorkspaceMode, window: deadline::Effective) -> String {
@@ -164,8 +161,8 @@ fn render_deadline(commits: bool, window: deadline::Effective) -> String {
     let why = match window.binds {
         deadline::Binds::Stage => "",
         deadline::Binds::Item => {
-            " This is the item's own deadline, set by whoever queued it: it is never \
-             extended, so plan for it."
+            " This is the item's own deadline, set by whoever queued it and earlier than \
+             your stage's window: it is never extended, so plan for it, not for the stage's."
         }
     };
     let reserve = deadline::reserve_minutes(minutes);
@@ -184,23 +181,6 @@ fn render_deadline(commits: bool, window: deadline::Effective) -> String {
     rule
 }
 
-/// The section stating the stage hang guard: no wall-clock limit, only a
-/// stop after `minutes` with no progress from any agent of the tree.
-pub fn hang_rule(minutes: u32) -> String {
-    assert!(minutes >= 1, "a guard that is on has a window");
-    let rule = format!(
-        "{HANG_HEADING}\n\
-         - Archon sets this stage no time limit: take the time the work needs. It stops you \
-         and every agent you delegated to only when none of you shows progress (a turn, model \
-         output, a tool call or its result, a child's task changing) for {minutes} minutes, \
-         and the stage fails. A foreground check still running counts as progress up to its \
-         own limit; never wait on nothing. If your task has you commit, commit each working \
-         step as you go, so a retry builds on it.\n"
-    );
-    assert!(rule.ends_with('\n'), "sections end with a newline");
-    rule
-}
-
 /// Whether the record stage holds a review whose reviewers judge the risk.
 fn relays_reviewer(owed: Owed) -> bool {
     owed.review.is_some_and(|duty| duty.reviewers > 0)
@@ -216,45 +196,12 @@ pub fn delegation_rules(
     experiments: Option<&Path>,
     effort_sizing: bool,
 ) -> String {
+    assert!(!models.trim().is_empty(), "the policy is always stated");
     let workspaces = match mode {
         WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_WRITABLE,
         WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
     };
-    let opening = format!(
-        "- Aether's `delegate` hands a scoped part of this stage to a child agent. {}\n\
-         {REQUEST_OUTRANKS_WORKERS}\
-         {workspaces}",
-        depth_rule(depth)
-    );
-    delegation_section(&opening, models, experiments, effort_sizing)
-}
-
-/// [`delegation_rules`] for a lead whose policy permits no worker: it builds
-/// the change itself, and its only children are the reviewers it owes.
-pub fn reviewer_delegation_rules(
-    mode: WorkspaceMode,
-    models: &str,
-    experiments: Option<&Path>,
-    effort_sizing: bool,
-) -> String {
-    let workspaces = match mode {
-        WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_REVIEWER_READS,
-        WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
-    };
-    let opening = format!("{DELEGATE_REVIEWERS_ONLY}{workspaces}");
-    delegation_section(&opening, models, experiments, effort_sizing)
-}
-
-/// The Delegation section: `opening` says who the children are and where
-/// they work; the rest holds for every child.
-fn delegation_section(
-    opening: &str,
-    models: &str,
-    experiments: Option<&Path>,
-    effort_sizing: bool,
-) -> String {
-    assert!(!models.trim().is_empty(), "the policy is always stated");
-    assert!(opening.ends_with('\n'), "rule lines end with a newline");
+    let depth = depth_rule(depth);
     let bounds = review_bounds(experiments);
     let sizing = match effort_sizing {
         true => format!("- {SIZED_CHILDREN}, whatever yours is: {EFFORT_RUBRIC}\n"),
@@ -262,14 +209,17 @@ fn delegation_section(
     };
     format!(
         "\n## Delegation\n\n\
-         {opening}\
+         - Aether's `delegate` hands a scoped part of this stage to a child agent. \
+         {depth}\n\
+         {workspaces}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
          is connected, not what is allowed.\n\
          {sizing}\
          - Wait for every child (`wait_for`) or cancel it (`cancel_agent`) before you \
          finish: Archon cancels whatever still runs when your stage ends, and that work \
-         is lost. A child that finished cannot be asked again. Keep each reviewer alive until you release it.\n\
+         is lost. A child that finished cannot be asked again: for a second look, \
+         delegate a new one.\n\
          {DELEGATE_HAND_OFF}\
          {DELEGATE_CHILD_RULES}\
          {bounds}"
@@ -287,10 +237,11 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         .map(|note| format!(" Archon narrowed them: {note}."))
         .unwrap_or_default();
     if policy.workers.is_empty() {
-        // Planned alone, nothing was narrowed: the reviewer-only Delegation
-        // section ([`reviewer_delegation_rules`]) already says so.
+        // A plan that forbade workers narrowed nothing, so no note says why.
         if narrowed.note.is_none() {
-            return String::new();
+            return "- Workers (every child but a reviewer): no workers: you work alone; \
+                    delegate only the reviewers this contract asks for.\n"
+                .to_owned();
         }
         return format!(
             "- Workers (every child but a reviewer): none. Do the work yourself and \
@@ -304,88 +255,6 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
         policy.describe()
     )
 }
-
-/// The Builders section of a work lead whose pipeline declares builders: the
-/// model and tier it runs on, beside the workers' models when `staffed` (its
-/// policy permits a worker); the record it keeps of its builders; and, when
-/// `peer_messaging` (`[limits] peer_messaging`) is on too, how it may let them talk.
-pub fn builder_rules(
-    lead: &ModelChoice,
-    tier: Option<Tier>,
-    staffed: bool,
-    peer_messaging: bool,
-) -> String {
-    assert!(!lead.model.model.is_empty(), "a lead runs on a model");
-    assert!(
-        staffed || !peer_messaging,
-        "talk is offered only to a staffed lead"
-    );
-    let tier = tier.map_or_else(
-        || "an unranked tier".to_owned(),
-        |t| format!("the {t} tier"),
-    );
-    let mut out = format!(
-        "\n## Builders\n\n- You run on `{}`, {tier}, at {} effort",
-        lead.model, lead.effort
-    );
-    if !staffed {
-        out.push_str(". Your plan permits no builder: build the whole change yourself.\n");
-        out.push_str(&builder_record(false));
-        return out;
-    }
-    out.push_str(
-        "; your builders (every child but a reviewer) run on the worker models this \
-         Delegation section allows. Check their capacity and capabilities against the work \
-         each would own and what you must integrate and verify.\n",
-    );
-    out.push_str(BUILDER_BRIEF);
-    out.push_str(&builder_record(true));
-    if peer_messaging {
-        out.push_str(BUILDER_TALK);
-        out.push_str(&indented(PEER_RULES));
-    }
-    assert!(out.ends_with('\n'), "sections end with a newline");
-    out
-}
-
-const BUILDER_BRIEF: &str = "\
-- Archon sends every builder the item's request. Brief each with the cross-cutting \
-requirements that bear on its part, the interfaces it builds against, and the paths \
-it alone owns (`allowed_paths`).\n";
-
-/// What the lead records of its builders, so runs that split and runs that
-/// build alone can be compared. A staffed lead reports what happened, in the
-/// same words whether talk was offered or not; one with no builder records none.
-fn builder_record(staffed: bool) -> String {
-    let (started, roster, peers) = match staffed {
-        true => (
-            "<builders you started, 0 when you built alone>",
-            "<true if you gave your builders each other's agent ids, else false>",
-            "<messages your builders report sending one another, or null when unknown>",
-        ),
-        false => ("0", "false", "null"),
-    };
-    let record = format!(
-        "- In `complete_task`'s `structured`, add `\"builders\": {{\"started\": {started}, \
-         \"roster\": {roster}, \"peer_messages\": {peers}}}`, and say the same in one line \
-         of your summary.\n"
-    );
-    assert!(
-        staffed || !record.contains('<'),
-        "a lead with no builder has nothing to report"
-    );
-    record
-}
-
-/// The offer to let builders talk; whether they do is the lead's choice.
-const BUILDER_TALK: &str = "\
-- You may let builders talk to each other: Aether lets a child message its parent's \
-subtree, its peers included, and `list_peers` lists them. Whether they do is your \
-choice. To let them, put the rules below in each builder's instructions, ask each to \
-report how many messages it sent its peers, and once every builder of a batch exists \
-send each one roster message with `send_message`: each builder's role, Aether agent \
-id, worktree and branch, and the paths it alone owns. When you replace a builder, \
-send a roster with a higher version; it supersedes the earlier one. The rules:\n";
 
 /// How deep below this agent its children may delegate.
 fn depth_rule(depth: u32) -> String {
@@ -459,16 +328,7 @@ then bring only the changes you accept into your workspace with \
 `integrate_workspace`; nothing integrates by itself. A child that only reads (a \
 reviewer, a researcher) shares your workspace and sees the change as it stands.\n";
 
-/// The request's own process constraints come before the stage prompt's push to delegate.
-const REQUEST_OUTRANKS_WORKERS: &str = "\
-- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
-worker and build alone, but still delegate the reviewers this contract asks for, as \
-they are the gate, not workers. An empty `<stage>.workers` plan key sets an item's \
-worker cap to 0, and Archon enforces it.\n";
-
 const DELEGATE_HAND_OFF: &str = "\
-- Archon sends each child the item's request verbatim as it starts, and tells a reviewer to check each requirement against the change: do \
-not paste the request again, and drop no requirement from your brief.\n\
 - A child starts cold and pays to read whatever you do not tell it. Hand it what you \
 hold, in a few lines: what done means, the paths that matter and what you found \
 there. Never your conversation or the project's history. Read a bounded local \
@@ -478,16 +338,6 @@ objective.\n\
 - A reviewer's hand-off is the exact base and head commits, the changed paths, the \
 checks you ran with their results and the commit they ran on, the risks you know of, \
 and the repository guidance it must apply.\n";
-
-/// Who a lead that may start no worker delegates to.
-const DELEGATE_REVIEWERS_ONLY: &str = "\
-- Do this stage's own work yourself, in this one context. Aether's `delegate` starts \
-only the reviewers this contract asks for, which may be none, each with `leaf: true`; \
-Archon cancels any other child.\n";
-
-const DELEGATE_REVIEWER_READS: &str = "\
-- A reviewer shares your workspace and sees the change as it stands: it only reads, so \
-never pass `workspace_mode: \"isolated\"`.\n";
 
 const DELEGATE_READ_ONLY: &str = "\
 - Your workspace is READ-ONLY, and so is every child's: each one shares it and only \
@@ -794,39 +644,22 @@ fn delegate_all(many: u32, records_verdict: bool) -> String {
     rule
 }
 
-/// `instructions` without the section saying how its stage reviews and whom it
-/// delegates, for a lead that only delivers a pass Archon keeps; `None` without one.
-pub fn without_review_rules(instructions: &str) -> Option<String> {
-    let start = instructions.find(REVIEW_HEADING)?;
-    let body = start + REVIEW_HEADING.len();
-    let end = instructions[body..]
-        .find(SECTION_HEADING)
-        .map_or(instructions.len(), |next| body + next);
-    let kept = format!("{}{}", &instructions[..start], &instructions[end..]);
+/// What the stage holding its run's review does and records, for `duty`.
+fn review_rules(duty: ReviewDuty) -> String {
     assert!(
-        !kept.contains(REVIEW_HEADING),
-        "the contract has one such section"
+        !duty.may_skip || duty.reviewers == 1,
+        "a skip stands in for one reviewer"
     );
-    assert!(kept.len() < instructions.len(), "the section is gone");
-    Some(kept)
-}
-
-/// Who the lead delegates and how the ship record lists their IDs.
-fn review_delegates(duty: ReviewDuty) -> (String, String) {
-    assert!(duty.reviewers > 0, "this stage owes a review");
-    assert!(!duty.may_skip || duty.reviewers == 1);
-    match duty.reviewers {
+    let (who, named) = match duty.reviewers {
+        0 => return NO_REVIEW_RULES.to_owned(),
         1 => (
-            "one persistent reviewer agent you delegate to that wrote none of it (it may \
-             escalate to at most one second reviewer; hard cap: 2 reviewers per stage attempt)"
-                .to_owned(),
+            "an agent you delegate to that wrote none of it".to_owned(),
             "\"<agent id>\"".to_owned(),
         ),
         many => (
             format!(
-                "{many} persistent reviewer agents you delegate to that wrote none of it \
-                 (second reviewer mandatory at `strict`; hard cap: 2 reviewers per stage attempt). \
-                 The second reviewer receives the first reviewer's findings and gives its own. {}",
+                "{many} agents you delegate to, each working alone and none of which \
+                 wrote any of it. {}",
                 delegate_all(many, duty.records_verdict)
             ),
             (1..=many)
@@ -834,16 +667,7 @@ fn review_delegates(duty: ReviewDuty) -> (String, String) {
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-    }
-}
-
-/// What the stage holding its run's review does and records, for `duty`.
-fn review_rules(duty: ReviewDuty) -> String {
-    if duty.reviewers == 0 {
-        assert!(!duty.may_skip, "a skip stands in for one reviewer");
-        return NO_REVIEW_RULES.to_owned();
-    }
-    let (who, named) = review_delegates(duty);
+    };
     let skip = match duty.may_skip {
         true => REVIEW_SKIP_RULE,
         false => "",
@@ -859,20 +683,17 @@ fn review_rules(duty: ReviewDuty) -> String {
         ),
         false => (
             " and `pr.body`.\n",
-            "each reviewer the pass rests on",
+            "each reviewer the pass rests on, a failed one whose findings you fixed included",
             REVIEW_ROUNDS_RULE,
             REVIEW_COVERAGE_RULE,
-            "deliver capped or unreadable reviews as instructed above.",
+            "with a blocking finding open, call `fail_task` and say which.",
         ),
     };
-    let whole_order = crate::child_brief::ReviewerOrder::Persistent.text();
     let rules = format!(
-        "{REVIEW_HEADING}\n\
-         {HOLDS_REVIEW}: the change as it finally stands is reviewed \
+        "\n## Review on record\n\n\
+         - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}\
-         - For reviewers: {whole_order}\n\
-         - List follow-ups in your summary{follow_ups}\
+         {REVIEWER_VERDICT_RULES}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
@@ -912,43 +733,21 @@ fn named_reviewer_rules(
     if !effort_sizing {
         return floored_reviewer_rules(choices, cap);
     }
-    let efforts: Vec<Effort> = choices
-        .iter()
-        .map(|c| floored_reviewer_effort(c.effort, cap))
-        .collect();
-    let highest = efforts
-        .iter()
-        .copied()
-        .max()
-        .expect("a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .zip(&efforts)
-        .map(|(c, effort)| format!("{} at effort {effort}", c.model))
+        .map(|c| {
+            let effort = cap.map_or(c.effort, |cap| c.effort.min(cap));
+            format!("{} at effort {effort}", c.model)
+        })
         .collect();
     format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
-         taken in turn: {}. {}{} Archon cancels a child labelled `reviewer` on any other \
+         taken in turn: {}. {} Archon cancels a child labelled `reviewer` on any other \
          model as it spawns.\n",
         models.join("; "),
-        reviewer_effort_rule(cap),
-        named_effort_least(highest)
+        reviewer_effort_rule(cap)
     )
 }
-
-/// The sentence that keeps a reviewer's named effort above [`REVIEWER_EFFORT_FLOOR`]
-/// its least when the rubric sizes it, given the `highest` named: explicit effort wins.
-pub(crate) fn named_effort_least(highest: Effort) -> &'static str {
-    if highest <= REVIEWER_EFFORT_FLOOR {
-        return "";
-    }
-    NAMED_EFFORT_LEAST
-}
-
-/// What `named_effort_least` states: a contract issued with it holds a named effort above
-/// `medium` as that reviewer's least, wherever the reviewer is replaced.
-pub const NAMED_EFFORT_LEAST: &str =
-    " An effort above `medium` named here is that reviewer's least: the rubric only raises it.";
 
 /// The plan's reviewers with each effort a floor, never a ceiling, as the
 /// watchdog enforces unless `[models] effort_sizing` is on.
@@ -956,10 +755,7 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     assert!(!choices.is_empty(), "a plan names reviewers");
     let models: Vec<String> = choices
         .iter()
-        .map(|c| {
-            let floor = floored_reviewer_effort(c.effort, cap);
-            format!("{} at effort {}", c.model, effort_range(floor, cap))
-        })
+        .map(|c| format!("{} at effort {}", c.model, effort_range(c.effort, cap)))
         .collect();
     let rules = format!(
         "- Delegate every reviewer with role `reviewer`, each on one of these models, \
@@ -970,23 +766,6 @@ fn floored_reviewer_rules(choices: &[ModelChoice], cap: Option<Effort>) -> Strin
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
-}
-
-/// The least effort a delegated reviewer runs at, whatever its lead's effort or
-/// plan: at low effort a reviewer approves most defective changes.
-pub const REVIEWER_EFFORT_FLOOR: Effort = Effort::Medium;
-
-/// A reviewer's `planned` effort raised to [`REVIEWER_EFFORT_FLOOR`], then held
-/// within `cap`, the policy's `max_effort`: only a cap below the floor lowers it.
-pub fn floored_reviewer_effort(planned: Effort, cap: Option<Effort>) -> Effort {
-    let raised = planned.max(REVIEWER_EFFORT_FLOOR);
-    let effort = cap.map_or(raised, |cap| raised.min(cap));
-    assert!(cap.is_none_or(|cap| effort <= cap), "the cap holds");
-    assert!(
-        effort >= REVIEWER_EFFORT_FLOOR || cap.is_some_and(|cap| cap < REVIEWER_EFFORT_FLOOR),
-        "only a cap below the floor lowers a reviewer"
-    );
-    effort
 }
 
 /// `floor` and the higher efforts `cap` leaves: `high`, `high or higher`, `high up to x_high`.
@@ -1019,11 +798,8 @@ pub(crate) fn unnamed_reviewer_effort(floor: Effort, cap: Option<Effort>) -> Str
 /// The rubric's efforts for a review, cheapest first, with the diff each fits:
 /// [`EFFORT_RUBRIC`]'s reviews, level for level.
 const REVIEW_EFFORTS: [(Effort, &str); 4] = [
-    (
-        Effort::Low,
-        "only where the model policy caps efforts at low",
-    ),
-    (Effort::Medium, "for an ordinary, small or trivial diff"),
+    (Effort::Low, "for a trivial or small low-risk diff"),
+    (Effort::Medium, "for an ordinary diff"),
     (Effort::High, "for a risky diff or shared code"),
     (Effort::XHigh, "for concurrency or security analysis"),
 ];
@@ -1031,27 +807,25 @@ const REVIEW_EFFORTS: [(Effort, &str); 4] = [
 /// Where the rubric is absolute: it sets a reviewer's effort from the diff,
 /// the default only where it leaves the diff open, and never above `cap`.
 pub(crate) fn reviewer_effort_rule(cap: Option<Effort>) -> String {
-    let floor = floored_reviewer_effort(Effort::Low, cap);
     let levels: Vec<String> = REVIEW_EFFORTS
         .iter()
-        .filter(|(effort, _)| *effort >= floor && cap.is_none_or(|cap| *effort <= cap))
+        .filter(|(effort, _)| cap.is_none_or(|cap| *effort <= cap))
         .map(|(effort, fits)| format!("`{effort}` {fits}"))
         .collect();
-    assert!(!levels.is_empty(), "the floor is within every cap");
+    assert!(!levels.is_empty(), "low is within every cap");
     let ceiling = match cap {
         Some(cap) if cap < Effort::Max => format!("; never above {cap}, the model policy's cap"),
         _ => String::new(),
     };
     let rule = format!(
         "{SIZED_REVIEWERS}; otherwise the \
-         rubric decides: {}{ceiling}; never below `{floor}`, even for a trivial diff or \
-         when your own effort is lower. This replaces any other effort floor the stage \
-         prompt names. {REASON_RULE}",
+         rubric decides: {}{ceiling}. This replaces any effort floor the stage prompt \
+         names. {REASON_RULE}",
         levels.join(", ")
     );
     debug_assert!(
-        rule.contains(&format!("`{floor}` ")),
-        "every cap leaves the floor's level"
+        rule.contains("`low`"),
+        "every cap leaves the cheapest level"
     );
     rule
 }
@@ -1066,7 +840,6 @@ const REVIEWER_RULE: &str = "- Delegate every reviewer with role `reviewer`";
 const NAMED_REVIEWERS: &str = ", each on one of these models, taken in turn: ";
 const PROFILE_REVIEWERS: &str = ", on ";
 const DEADLINE_HEADING: &str = "\n## Deadline\n";
-const HANG_HEADING: &str = "\n## Hang guard\n";
 /// How the deadline section's last line opens, and a committing stage's hand-off.
 const RESERVE_RULE: &str = "\n- Keep the last ";
 const STOPS_RULE: &str = "\n- Archon stops you and every agent you delegated to at ";
@@ -1107,11 +880,7 @@ fn floored_reviewer_rule(line: &str) -> bool {
     if line.contains(&format!(". {FLOORED_REVIEWERS}: Archon cancels a ")) {
         return true;
     }
-    let rest = &line[REVIEWER_RULE.len()..];
-    if rest.contains(" Give it effort ") && !rest.contains(SIZED_REVIEWERS) {
-        return true;
-    }
-    let Some(profile) = rest.strip_prefix(PROFILE_REVIEWERS) else {
+    let Some(profile) = line[REVIEWER_RULE.len()..].strip_prefix(PROFILE_REVIEWERS) else {
         return false;
     };
     let states_effort = [" at effort ", " and effort "]
@@ -1129,67 +898,6 @@ fn own_reviewer_rules(instructions: &str) -> impl Iterator<Item = &str> {
     before_quotes
         .lines()
         .filter(|line| line.starts_with(REVIEWER_RULE))
-}
-
-/// The sentence of every contract issued since blockers need a probe.
-pub use crate::child_brief::DEMOTION_RULE as PROBE_RULE;
-
-pub const FIX_REVIEW_RULE: &str = "Fix reviews classify each new blocker independently.";
-
-/// How the review section of a rendered contract opens, and how any section does.
-const REVIEW_HEADING: &str = "\n## Review on record\n";
-const SECTION_HEADING: &str = "\n## ";
-
-/// How that section tells a lead its stage holds the review, in every version issued.
-const HOLDS_REVIEW: &str = "- Your stage holds this run's review";
-
-/// The review section of contract `instructions`: the first so headed, up to the next
-/// heading. A later section may quote one (a lesson, a brief), which the lead was not issued.
-fn review_section(instructions: &str) -> Option<&str> {
-    let (_, after) = instructions.split_once(REVIEW_HEADING)?;
-    let section = after
-        .split_once(SECTION_HEADING)
-        .map_or(after, |(own, _)| own);
-    assert!(
-        !section.contains(SECTION_HEADING),
-        "a section ends where the next one opens"
-    );
-    assert!(
-        section.len() <= after.len(),
-        "a section is part of the text"
-    );
-    Some(section)
-}
-
-/// Whether contract `instructions` were issued before [`PROBE_RULE`] (A10): their own
-/// review section does not state it. Only that section tells, never a quoted rule.
-pub fn issued_before_probes(instructions: &str) -> bool {
-    review_section(instructions).is_none_or(|section| !section.contains(PROBE_RULE))
-}
-
-/// Whether contract `instructions` hold their lead to a review read as before
-/// [`PROBE_RULE`]: what its reviewers are still told. A lead holding no review has none read.
-pub fn reviews_before_probes(instructions: &str) -> bool {
-    let holds = |section: &str| section.contains(HOLDS_REVIEW);
-    review_section(instructions).is_some_and(holds) && issued_before_probes(instructions)
-}
-
-/// The lead was issued separate whole-change and fix review orders.
-pub fn has_fix_review_order(instructions: &str) -> bool {
-    review_section(instructions)
-        .is_some_and(|section| section.contains(FIX_REVIEW_RULE) && section.contains(PROBE_RULE))
-}
-
-/// Whether the issued contract allows inspection evidence on a whole-change read.
-pub fn admits_inspection(instructions: &str) -> bool {
-    review_section(instructions).is_some_and(|section| {
-        section.contains(PROBE_RULE) && section.contains(crate::child_brief::INSPECTION_RULE)
-    })
-}
-
-/// The issued review order lets the same agent report and verify its own findings.
-pub fn persistent_review(instructions: &str) -> bool {
-    review_section(instructions).is_some_and(|s| s.contains("REVIEW VERDICT:"))
 }
 
 /// The reviewers contract `instructions` names, as rendered here, each at
@@ -1228,15 +936,10 @@ pub const REASON_RULE: &str =
 /// A model other than `own` where `policy` allows one, else `own`: advice
 /// that names only what the daemon lets a reviewer run on.
 fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
-    let floor = floored_reviewer_effort(Effort::Low, policy.max_effort);
-    let efforts = format!(
-        " Give each reviewer effort {}, whatever your own.",
-        effort_range(floor, policy.max_effort)
-    );
     let Some(allowed) = &policy.allow else {
         return format!(
             "- Delegate every reviewer with role `reviewer`, on a model other than yours \
-             within the model policy: {}.{efforts}\n",
+             within the model policy: {}.\n",
             policy.describe()
         );
     };
@@ -1256,11 +959,11 @@ fn fallback_reviewer_rules(own: &ModelRef, policy: &ModelPolicy) -> String {
         // When `own` is refused too, the spawn carrying this is refused first.
         true => format!(
             "- Delegate every reviewer with role `reviewer`, on your own model {own}{cap}: \
-             this item allows no other.{efforts}\n"
+             this item allows no other.\n"
         ),
         false => format!(
             "- Delegate every reviewer with role `reviewer`, on one of {}{cap}: the models \
-             this item allows other than yours.{efforts}\n",
+             this item allows other than yours.\n",
             others
                 .iter()
                 .map(ToString::to_string)
@@ -1289,30 +992,43 @@ pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
 const REVIEWER_VERDICT_RULES: &str = "\
-- Paste this verdict JSON shape verbatim into each reviewer's instructions, with full `head` and `base` hashes:\n\n\
+- Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
+never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
 ```\n\n\
-A pass lists only non-blocking follow-ups; use `\"fail\"` with blockers or `\"unable\"` with a `reason`. \
-To escalate, add `\"escalate\": {\"model\": \"<allowed>\", \"focus\": \"<area>\", \"reason\": \"<why>\"}`. \
-Submit each round via `mcp__archon__submit_verdict` and notify the lead. Without it send `REVIEW VERDICT: <verdict JSON>` to the lead. After either verdict use `wait_for(message_from=<parent>)`. On release call `complete_task` with your last verdict. \
-If `structured` is unavailable, return only the JSON.\n\n\
-- Mark every finding `\"blocking\": true` or `false`.\n";
+Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
+`\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
+for no round. A pass lists only follow-ups. Ask it to check its verdict with \
+`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
+- Blocking findings are correctness bugs, security or safety issues, failing or missing \
+tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
+`false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
+anew `\"category\": \"test-gap\"`: a follow-up. List the rest as follow-ups in your summary";
 
-/// Distinct heads failed with blockers before incomplete delivery (3 rounds max).
+/// Distinct heads failed with blockers before escalation or one confirmation.
+/// Parallel reviewers of one head count as one round in the stage attempt.
 pub const REVIEW_ROUND_CAP: usize = 3;
 
+/// Minutes archond waits on a capped lead with no reviewer reading, for its
+/// fix trailers and then for its confirmation reviewer, before it ends the stage.
+pub const REVIEW_CAP_WAIT_MINUTES: i64 = 30;
+
 const REVIEW_ROUNDS_RULE: &str = "\
-- Delegate with `wait: false`, then `wait_for`. Reuse the same persistent reviewer across rounds: \
-send fix commits (`base`, new `head`) via `send_message` and include allowed models and efforts in its brief. \
-Round 1 is exhaustive; fix the whole list in one batch. Later rounds verify fixes plus regressions, \
-with no new unrelated findings unless severe. On escalation (or at `strict`, where a second reviewer \
-is mandatory), start ONE second reviewer with the first reviewer's findings, address both lists, \
-and let each verify its own findings. Return verified IDs in `resolved_findings`. Release reviewers at the end. Hard cap: 2 reviewers and 3 rounds per attempt. A reviewer \
-blocked by the parallel-agent cap waits for a slot and is never cancelled. Retry a full delegation slot when available. On an unreadable verdict, \
-ask the same reviewer once to restate. At round cap, reviewer cap, or unreadable verdict after one \
-restate with committed work, finish with your ship record so Archon delivers with \
-`REVIEW: incomplete: <reason>; open blocking findings: <count>`.\n";
+- Delegate with `wait: false`, then use `wait_for`. Wait for all readers before editing. \
+Replace any cancelled reader with a whole-change read. Commit fixes with a \
+`Review-Fix: <id>` trailer per blocker. Have one new reviewer verify each open finding's \
+fix and read only the delta from the last reviewed head, including after a pass. Amend \
+or rebase needs whole-change reads. List all open findings and their IDs \
+(`reviewer-agent:1-based position in findings`) in the prompt. \
+Ask for `resolved_findings` and `findings[].id` for open issues. Carry omissions forward \
+unless a pass covered the committed fix. \
+Tell every delta reviewer to fail only on a defect in its commits or an open finding \
+unfixed: a new finding in code a pass already read is `\"blocking\": false`. New blockers \
+need `failure_scenario` (input and wrong result or crash). The last pass reads the final head. \
+Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
+for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
+The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
 
 /// A review-only lead's rounds: one, whose findings it records rather than fixes.
 const REVIEW_ONLY_ROUNDS_RULE: &str = "\
@@ -1477,8 +1193,6 @@ delivers that head, failing the run when they differ. It adds the review and lat
 stages' results to the body.\n";
 
 const WORK_RULES: &str = "\n## Work stage\n\n\
-- The request's explicit constraints (process, scope, \"no sub-agents\", file or tool \
-limits) outrank the stage prompt's and this contract's default process: follow them.\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
 list what changed and why, the files touched, the exact verification commands you ran \
 with their results, and any known gaps.\n\
@@ -1508,13 +1222,10 @@ verification commands you ran with their results, any assumption you made about 
 peer's work, and any known gaps.\n\
 - Run checks in the foreground or wait on them: never end your turn while one runs.\n";
 
-const TEAM_ROSTER_RULE: &str = "\n## Team coordination\n\n\
+const TEAM_COORDINATION_RULES: &str = "\n## Team coordination\n\n\
 - Once every role has an agent, Archon sends you one roster message: each role's name, \
 Aether agent id, worktree and branch. If a role is replaced, a roster with a higher \
-version follows; it supersedes the earlier one.\n";
-
-/// How peers talk: a team's roles, and the builders a lead lets talk.
-const PEER_RULES: &str = "\
+version follows; it supersedes the earlier one.\n\
 - Your peers are other agents, not the operator: message them with Aether's \
 `send_message` and the agent ids from the roster. Agree interfaces and contracts with \
 the roles that depend on them early, before you build on them. Report a breaking \
@@ -1525,9 +1236,7 @@ signatures.\n\
 - Stay within your role's scope and your own worktree. Never edit, commit in or run \
 git in a peer's worktree; ask its role instead.\n\
 - Never block on a peer for long. If no answer comes, proceed on your best assumption \
-and state it in your summary.\n";
-
-const TEAM_COMMIT_RULE: &str = "\
+and state it in your summary.\n\
 - Commit your work on your own branch: peers see it only once Archon merges every \
 role's branch.\n";
 
@@ -1614,7 +1323,7 @@ const VERDICT_RULES: &str = "\n## Verdict\n\n\
 ```json\n\
 {\"verdict\": \"pass\" | \"fail\",\n \
 \"findings\": [{\"severity\": \"critical|high|medium|low\", \"blocking\": true | false, \
-\"title\": \"…\", \"detail\": \"…\", \"path\": \"relative/path:line\", \"citation\": \"…\"}]}\n\
+\"title\": \"…\", \"detail\": \"…\", \"path\": \"relative/path:line\"}]}\n\
 ```\n\n\
 - The `verdict` is exactly `\"pass\"` or `\"fail\"`, no other word. The stage prompt \
 defines which findings make it `fail`; apply its rule exactly. A `fail` lists a \
@@ -1622,8 +1331,6 @@ finding and always fails; a review with only advice is a `pass`.\n\
 - Mark each finding `\"blocking\": true` when that rule makes it fail the verdict, \
 else `false`: a pass beside a blocking finding counts as a fail, and an unmarked \
 finding blocks when its severity is critical or high.\n\
-- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
-or gives `evidence`: a test name, command output or code line.\n\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict. A missing or unreadable verdict \
 counts as a fail.\n";
@@ -1637,12 +1344,10 @@ a fail included. `fail_task` means only that the review could not be done.\n\
 ```json\n\
 {\"verdict\": \"pass\" | \"fail\",\n \
 \"findings\": [{\"severity\": \"critical|high|medium|low\", \"blocking\": true | false, \
-\"title\": \"…\", \"detail\": \"issue, impact, remedy\", \"path\": \"relative/path:line\", \"citation\": \"…\"}]}\n\
+\"title\": \"…\", \"detail\": \"issue, impact, remedy\", \"path\": \"relative/path:line\"}]}\n\
 ```\n\n\
 - A blocking finding or a failed check makes it `fail`, which never merges. Mark each \
 finding `\"blocking\"`; an unmarked one blocks when its severity is critical or high.\n\
-- A blocker quotes the request, or a spec or doc line with its path, in `citation`, \
-or gives `evidence`: a test name, command output or code line.\n\
 - End the `summary` with a final line that is exactly `VERDICT: PASS` or \
 `VERDICT: FAIL`, matching the structured verdict.\n";
 
@@ -1703,36 +1408,20 @@ installed on this machine, or the user's homes.\n";
 mod tests {
     use super::*;
 
-    /// A lead with no worker to start reads a Delegation section about its
-    /// reviewers alone: no worker, no isolated workspace, no integration.
     #[test]
-    fn a_lead_the_plan_forbids_workers_is_offered_only_its_reviewers() {
+    fn a_lead_the_plan_forbids_workers_is_told_to_work_alone() {
         use archon_core::delegation::{Narrowed, WorkerPolicy};
         let text = super::worker_rule(&Narrowed {
             policy: WorkerPolicy::alone(),
             note: None,
         });
-        assert_eq!(text, "", "the reviewer-only section says it");
-        for mode in [WorkspaceMode::Worktree, WorkspaceMode::RepoReadonly] {
-            let rules = reviewer_delegation_rules(mode, "a/one", None, true);
-            for said in [
-                "## Delegation",
-                "Do this stage's own work yourself, in this one context",
-                "starts only the reviewers this contract asks for, which may be none, each with \
-                 `leaf: true`; Archon cancels any other child",
-                "Archon sends each child the item's request verbatim",
-                "read only, with no edits, commits, stashes or branch switches",
-            ] {
-                assert!(rules.contains(said), "missing {said:?} in {rules}");
-            }
-            assert!(!rules.to_lowercase().contains("worker"), "{rules}");
-            assert!(!rules.contains("integrate_workspace"), "{rules}");
-        }
-        let writable = reviewer_delegation_rules(WorkspaceMode::Worktree, "a/one", None, false);
         assert!(
-            writable.contains("A reviewer shares your workspace"),
-            "{writable}"
+            text.contains(
+                "no workers: you work alone; delegate only the reviewers this contract asks for"
+            ),
+            "{text}"
         );
+        assert!(!text.contains("Archon narrowed"), "{text}");
     }
 
     fn stage(kind: StageKind, gate: Gate, fan_out: u32) -> StageSpec {
@@ -1759,15 +1448,6 @@ mod tests {
     fn window(minutes: u32, binds: deadline::Binds) -> deadline::Effective {
         let at = "2026-10-30T14:05:00Z".parse().unwrap();
         deadline::Effective { at, minutes, binds }
-    }
-
-    #[test]
-    fn the_hang_rule_sets_no_time_limit_and_names_its_window() {
-        let rule = hang_rule(30);
-        assert!(rule.starts_with("\n## Hang guard\n\n"), "{rule}");
-        assert!(rule.contains("no time limit"), "{rule}");
-        assert!(rule.contains("progress (a turn, model output, a tool call or its result, a child's task changing) for 30 minutes"), "{rule}");
-        assert!(!rule.contains(STOPS_RULE), "no deadline to restate: {rule}");
     }
 
     #[test]
@@ -1857,7 +1537,8 @@ mod tests {
         let expected = "\n## Deadline\n\n\
             - Archon stops you and every agent you delegated to at 2026-10-30 14:05 UTC, 40 \
             minutes after your start, and the stage fails. This is the item's own deadline, set \
-            by whoever queued it: it is never extended, so plan for it. If your task has you commit, commit each working \
+            by whoever queued it and earlier than your stage's window: it is never extended, so \
+            plan for it, not for the stage's. If your task has you commit, commit each working \
             step as you go, so a retry builds on it. Finish with time to spare.\n\
             - Keep the last 10 minutes, from 13:55 UTC, for final verification, review and \
             hand-off: start no new work then, and give no child a task that cannot end before \
@@ -1937,8 +1618,6 @@ mod tests {
             assert!(text.contains("a review with only advice is a `pass`"));
             assert!(text.contains("\"blocking\": true | false"), "{kind:?}");
             assert!(text.contains("finding blocks when its severity is critical or high"));
-            assert!(text.contains(CITED_BLOCKER), "{kind:?}");
-            assert!(text.contains("\"citation\": \"…\"}]"), "{kind:?}");
         }
         let work = instructions(
             &stage(StageKind::Work, Gate::None, 1),
@@ -2034,87 +1713,45 @@ mod tests {
     }
 
     #[test]
-    fn review_holders_use_persistent_reviewer_and_incomplete_delivery() {
-        for reviewers in [1, 2] {
+    fn review_holders_re_review_only_the_fix_with_one_reviewer() {
+        for reviewers in [1, 3] {
             let text = work_contract(owing(reviewers, false));
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             for said in [
-                "Delegate with `wait: false`, then `wait_for`",
-                "Reuse the same persistent reviewer across rounds",
-                "send fix commits (`base`, new `head`) via `send_message`",
-                "Round 1 is exhaustive; fix the whole list in one batch",
-                "Later rounds verify fixes plus regressions",
-                "start ONE second reviewer with the first reviewer's findings",
-                "Hard cap: 2 reviewers and 3 rounds per attempt",
-                "A reviewer blocked by the parallel-agent cap waits for a slot and is never cancelled",
-                "On an unreadable verdict, ask the same reviewer once to restate",
-                "REVIEW: incomplete: <reason>; open blocking findings: <count>",
-                "After amend or rebase, get a whole-change pass",
+                "Delegate with `wait: false`, then use `wait_for`",
+                "Wait for all readers before editing",
+                "Replace any cancelled reader with a whole-change read",
+                "Commit fixes with a `Review-Fix: <id>` trailer per blocker",
+                "one new reviewer verify each open finding's fix",
+                "read only the delta from the last reviewed head, including after a pass",
+                "Amend or rebase needs whole-change reads",
+                "List all open findings and their IDs",
+                "Ask for `resolved_findings` and `findings[].id` for open issues",
+                "Carry omissions forward",
+                "On pass, precheck and complete",
+                "Tell every delta reviewer to fail only on a defect in its commits or an open \
+                 finding unfixed",
+                "a new finding in code a pass already read is `\"blocking\": false`",
+                "If you cannot commit every fix, fail",
                 "As many as the review asks must have read the whole change",
                 "must have passed the branch head itself, whole or as a delta from a reviewed base",
                 "stands until a pass read past it",
-                crate::child_brief::REVIEW_PRINCIPLES,
+                &format!(
+                    "After {REVIEW_ROUND_CAP} heads fail with blockers, commit all fixes and wait for Archon's one final confirmation"
+                ),
+                &format!(
+                    "The stage ends after {REVIEW_CAP_WAIT_MINUTES} minutes with no new commit or running child"
+                ),
+                "marks a missing or weak test it finds anew `\"category\": \"test-gap\"`: a follow-up",
             ] {
                 assert!(text.contains(said), "missing {said:?} in {text}");
             }
+            assert!(!text.contains("one new whole-change read at the new head"));
         }
         let delegation = delegation_rules(WorkspaceMode::Worktree, "a/one", 1, None, false);
         assert!(
             delegation.contains("Wait for every child (`wait_for`) or cancel it (`cancel_agent`)")
         );
-    }
-
-    /// Only a contract's own review section tells which blocker rule its lead was issued
-    /// (A10): a rule quoted by a later section, a lesson say, changes neither reading.
-    #[test]
-    fn only_the_review_section_tells_the_blocker_rule_a_lead_was_issued() {
-        const CITATION_RULE: &str = "Archon refuses a blocker with neither.";
-        let lesson = |rule: &str| format!("\n## Learned advice\n\n- Observation: \"{rule}\"\n");
-        for reviewers in [1, 3] {
-            let current = work_contract(owing(reviewers, false));
-            assert!(persistent_review(&current));
-            let issued = current.replace("REVIEW VERDICT:", PROBE_RULE);
-            assert!(!persistent_review(&issued));
-            assert_eq!(issued.matches(PROBE_RULE).count(), 1, "stated once");
-            assert!(!issued_before_probes(&issued));
-            assert!(admits_inspection(&issued));
-            let probe_only = issued.replace(crate::child_brief::INSPECTION_RULE, "");
-            assert!(!issued_before_probes(&probe_only));
-            assert!(!admits_inspection(&probe_only));
-            assert!(!admits_inspection(&format!(
-                "{probe_only}{}",
-                lesson(crate::child_brief::INSPECTION_RULE)
-            )));
-            let quoting_old = format!("{issued}{}", lesson(CITATION_RULE));
-            assert!(
-                !issued_before_probes(&quoting_old),
-                "a quoted old rule is no old contract"
-            );
-            let legacy = issued.replace(PROBE_RULE, CITATION_RULE);
-            let oldest = issued.replace(PROBE_RULE, "");
-            assert!(!reviews_before_probes(&issued), "its reviewers probe");
-            for before in [&legacy, &oldest] {
-                assert!(issued_before_probes(before), "the rule it was issued");
-                assert!(reviews_before_probes(before), "its reviewers are told it");
-                assert!(!admits_inspection(before));
-                let quoting_new = format!("{before}{}", lesson(PROBE_RULE));
-                assert!(
-                    issued_before_probes(&quoting_new) && reviews_before_probes(&quoting_new),
-                    "a quoted new rule is no new contract"
-                );
-            }
-        }
-        // A lead that holds no review has no reviewer read by an earlier rule.
-        for unheld in ["", NO_REVIEW_RULES, &lesson(HOLDS_REVIEW)] {
-            assert!(!reviews_before_probes(unheld), "{unheld}");
-        }
-        assert!(issued_before_probes(""), "no review section, no probe rule");
-        assert!(
-            issued_before_probes(&lesson(PROBE_RULE)),
-            "a stage that holds no review was issued none"
-        );
-        let unheaded = format!("{REVIEW_HEADING}\n- {PROBE_RULE}\n");
-        assert!(!issued_before_probes(&unheaded), "the last section too");
     }
 
     #[test]
@@ -2492,145 +2129,6 @@ mod tests {
         }
     }
 
-    /// A request's "no sub-agents" or other process limit outranks the
-    /// stage's push to delegate; reviewers still run, and cap 0 is stated.
-    #[test]
-    fn a_request_s_constraints_outrank_the_stage_s_default_process() {
-        let work = kind_rules(StageKind::Work);
-        assert!(
-            work.contains(
-                "explicit constraints (process, scope, \"no sub-agents\", file or tool \
-                 limits) outrank the stage prompt's and this contract's default process"
-            ),
-            "{work}"
-        );
-        let rules = delegation_rules(WorkspaceMode::Worktree, "a/one", 2, None, false);
-        for said in [
-            "A request that forbids sub-agents or workers outranks the stage prompt: delegate \
-             no worker and build alone",
-            "still delegate the reviewers this contract asks for, as they are the gate, not workers",
-            "An empty `<stage>.workers` plan key sets an item's worker cap to 0",
-            "Archon sends each child the item's request verbatim as it starts",
-            "tells a reviewer to check each requirement against the change",
-            "do not paste the request again, and drop no requirement from your brief",
-        ] {
-            assert!(rules.contains(said), "missing {said:?} in {rules}");
-        }
-    }
-
-    /// The adaptive lead splits according to the work and available capacity.
-    #[test]
-    fn the_adaptive_build_prompt_has_the_lead_choose_whether_to_split() {
-        let adaptive = crate::Catalog::builtin()
-            .get("adaptive")
-            .expect("built-in")
-            .clone();
-        assert!(!adaptive.file.pipeline.alone, "the lead may start builders");
-        assert!(
-            adaptive.file.pipeline.workers.is_some(),
-            "builders are bounded"
-        );
-        let build = adaptive.prompts.get("build.md").expect("the build prompt");
-        for said in [
-            "You decide whether to build it alone or to split it",
-            "with clear ownership, interfaces and end-to-end acceptance",
-            "lead when shared context, integration or validation dominates",
-            "capacity and the capabilities of the agents available",
-            "limit of 2 to 8 parts",
-            "copy every cross-cutting\n   requirement into the brief of each part",
-            "only after its prerequisite is integrated",
-            "Tell each builder what your contract's Builders section asks for",
-            "a rule\n   stated once applies everywhere it bears",
-        ] {
-            assert!(build.contains(said), "missing {said:?} in {build}");
-        }
-        // Only the contract offers talk, so `[limits] peer_messaging` switches it whole.
-        for gone in ["talk", "roster", "send_message", "peer"] {
-            assert!(!build.contains(gone), "{gone:?} in the prompt: {build}");
-        }
-    }
-
-    fn lead(effort: Effort) -> ModelChoice {
-        ModelChoice::pinned(model("claude-code/opus"), effort)
-    }
-
-    /// The Builders section states the lead's own model and tier, and offers
-    /// peer messaging with the team's own rules unless the switch is off.
-    #[test]
-    fn builder_rules_state_the_lead_s_tier_and_offer_peer_messaging() {
-        let talk = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, true);
-        for said in [
-            "## Builders",
-            "You run on `claude-code/opus`, the strong tier, at medium effort",
-            "Check their capacity and capabilities against the work",
-            "\"builders\": {\"started\"",
-            "0 when you built alone",
-            "You may let builders talk to each other",
-            "Whether they do is your choice",
-            "roster message with `send_message`",
-            "the paths it alone owns",
-            "`list_peers`",
-        ] {
-            assert!(talk.contains(said), "missing {said:?} in {talk}");
-        }
-        assert!(
-            talk.contains(&indented(PEER_RULES)),
-            "the team's own rules: {talk}"
-        );
-        assert!(
-            !talk.contains("Archon merges every role's branch"),
-            "{talk}"
-        );
-        let quiet = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), true, false);
-        assert_no_talk(&quiet);
-        let record = builder_record(true);
-        assert!(
-            talk.contains(&record) && quiet.contains(&record),
-            "both arms report what happened, in the same words: {quiet}"
-        );
-        assert_eq!(
-            quiet,
-            talk.split(BUILDER_TALK).next().unwrap(),
-            "the switch drops only the offer and its rules"
-        );
-        let unranked = builder_rules(&lead(Effort::High), None, true, false);
-        assert!(
-            unranked.contains("an unranked tier, at high effort"),
-            "{unranked}"
-        );
-    }
-
-    /// A lead whose plan permits no builder still learns its own model and
-    /// tier, is told to build alone and records that it started none.
-    #[test]
-    fn builder_rules_of_a_lead_with_no_permitted_builder_record_zero() {
-        let alone = builder_rules(&lead(Effort::Medium), Some(Tier::Strong), false, false);
-        for said in [
-            "- You run on `claude-code/opus`, the strong tier, at medium effort.",
-            "permits no builder",
-            "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",
-        ] {
-            assert!(alone.contains(said), "missing {said:?} in {alone}");
-        }
-        assert_no_talk(&alone);
-    }
-
-    fn assert_no_talk(contract: &str) {
-        for gone in [
-            "talk",
-            "roster message",
-            "send_message",
-            "list_peers",
-            "peers",
-            "Never block on a peer",
-        ] {
-            assert!(
-                !contract.contains(gone),
-                "{gone:?} offered with the switch off: {contract}"
-            );
-        }
-    }
-
     /// Dependency facts accompany the actual base prepared by the daemon.
     #[test]
     fn dependency_rules_name_each_branch_and_the_base_of_a_stacked_change() {
@@ -2716,23 +2214,6 @@ mod tests {
         }
     }
 
-    /// What every Verdict section asks of a blocking finding.
-    const CITED_BLOCKER: &str = "A blocker quotes the request, or a spec or doc line with its \
-        path, in `citation`, or gives `evidence`: a test name, command output or code line.";
-
-    /// A review-only lead records findings in the same schema, its blockers cited.
-    #[test]
-    fn a_review_only_lead_cites_its_blockers() {
-        let mut review_only = owing(1, false);
-        review_only.review = review_only.review.map(|duty| ReviewDuty {
-            records_verdict: true,
-            ..duty
-        });
-        let text = work_contract(review_only);
-        assert!(text.contains(CITED_BLOCKER), "{text}");
-        assert!(text.contains("\"path\": \"relative/path:line\", \"citation\": \"…\"}]"));
-    }
-
     /// A lead delegates the reviewers its review level names and no more: a further
     /// one only for a read the rules require (a delta, an amend's whole read, a replacement).
     #[test]
@@ -2745,10 +2226,13 @@ mod tests {
         for (owed, who) in [
             (
                 owing(1, false),
-                "hard cap: 2 reviewers per stage attempt). ",
+                "reviewed by an agent you delegate to that wrote none of it. ",
             ),
-            (owing(2, false), "after their last reviewed head. "),
-            (review_only, "hard cap: 2 reviewers per stage attempt). "),
+            (owing(3, false), "after their last reviewed head. "),
+            (
+                review_only,
+                "reviewed by an agent you delegate to that wrote none of it. ",
+            ),
         ] {
             let text = work_contract(owed);
             let rule = format!("{who}{REVIEWER_COUNT_RULE}");
@@ -2782,11 +2266,9 @@ mod tests {
         assert!(reviewing.contains("passed the whole change at this head"));
         assert_eq!(reviewing.matches("## Verdict").count(), 1);
         let building = work_contract(owing(1, false));
-        assert!(building.contains(
-            "Archon delivers with `REVIEW: incomplete: <reason>; open blocking findings: <count>`"
-        ));
-        assert!(building.contains("Reuse the same persistent reviewer across rounds"));
-        assert!(building.contains("Name each reviewer the pass rests on:"));
+        assert!(building.contains("with a blocking finding open, call `fail_task` and say which."));
+        assert!(building.contains("Commit fixes with a `Review-Fix: <id>` trailer per blocker"));
+        assert!(building.contains("a failed one whose findings you fixed included:"));
         assert!(building.contains("follow-ups in your summary and `pr.body`.\n"));
         assert!(!building.contains("## Verdict"));
         assert!(building.ends_with("write no `REVIEW:` line yourself.\n"));
@@ -2882,18 +2364,14 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), false);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(rules.contains(
-            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort medium up to x_high"
-        ), "a low plan is raised to the reviewer floor: {rules}");
+            "claude-code/opus at effort medium up to x_high; claude-code/haiku at effort low up to x_high"
+        ));
         assert!(rules.contains("Each effort is a floor, never a ceiling"));
         assert!(rules.contains("on any other model, or below its model's effort, as it spawns"));
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, false);
-        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
-        let low_cap = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Low));
-        let rules = reviewer_model_rules(Some(&named), &own, &low_cap, false);
         assert!(
-            rules.contains("opus at effort low; claude-code/haiku at effort low."),
-            "only a cap below the floor lowers it: {rules}"
+            rules.contains("opus at effort medium; claude-code/haiku at effort low up to medium")
         );
     }
 
@@ -2930,9 +2408,8 @@ mod tests {
         let rules = reviewer_model_rules(Some(&named), &own, &ModelPolicy::default(), true);
         assert!(rules.contains("role `reviewer`"), "{rules}");
         assert!(
-            rules
-                .contains("claude-code/opus at effort medium; claude-code/haiku at effort medium."),
-            "a low plan is raised to the reviewer floor: {rules}"
+            rules.contains("claude-code/opus at effort medium; claude-code/haiku at effort low."),
+            "{rules}"
         );
         assert!(rules.contains("That effort is the default, for a diff the rubric leaves open"));
         assert!(rules.contains("on any other model as it spawns"), "{rules}");
@@ -2942,10 +2419,8 @@ mod tests {
         );
         let capped = ModelPolicy::from_lists(&[], &[], Some(archon_core::model::Effort::Medium));
         let rules = reviewer_model_rules(Some(&named), &own, &capped, true);
-        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort medium."));
-        assert!(
-            rules.contains("`medium` for an ordinary, small or trivial diff; never above medium")
-        );
+        assert!(rules.contains("opus at effort medium; claude-code/haiku at effort low."));
+        assert!(rules.contains("`medium` for an ordinary diff; never above medium"));
         assert!(
             !rules.contains("x_high"),
             "the cap rules x_high out: {rules}"
@@ -3073,11 +2548,11 @@ mod tests {
         assert_eq!(
             open,
             "That effort is the default, for a diff the rubric leaves open; otherwise the \
-             rubric decides: `medium` for an ordinary, small or trivial diff, `high` for a \
-             risky diff or shared code, `x_high` for concurrency or security analysis; never \
-             below `medium`, even for a trivial diff or when your own effort is lower. This \
-             replaces any other effort floor the stage prompt names. Off the default, lower or \
-             higher, state the reason in one line in your result."
+             rubric decides: `low` for a trivial or small low-risk diff, `medium` for an \
+             ordinary diff, `high` for a risky diff or shared code, `x_high` for concurrency or security \
+             analysis. This replaces any \
+             effort floor the stage prompt names. Off the default, lower or higher, state the \
+             reason in one line in your result."
         );
         assert_eq!(reviewer_effort_rule(Some(Max)), open, "max caps nothing");
         let below_max = reviewer_effort_rule(Some(XHigh));
@@ -3085,46 +2560,40 @@ mod tests {
         assert!(!below_max.contains("`max`"), "{below_max}");
         let capped = reviewer_effort_rule(Some(Medium));
         assert!(
-            capped.contains("`medium` for an ordinary, small or trivial diff; never above medium"),
+            capped.contains("`medium` for an ordinary diff; never above medium"),
             "{capped}"
         );
         assert!(!capped.contains("`high`"), "{capped}");
-        let low = reviewer_effort_rule(Some(Low));
         assert!(
-            low.contains("`low` only where the model policy caps efforts at low; never above low"),
-            "{low}"
+            reviewer_effort_rule(Some(Low))
+                .contains("`low` for a trivial or small low-risk diff; never above low")
         );
-        assert!(!low.contains("`medium`"), "{low}");
         let choice = |effort| ModelChoice {
             model: "codex/m".parse().unwrap(),
             effort,
             tier: None,
         };
-        // The rubric may raise any default; a named effort above medium is the least.
-        let least = "An effort above `medium` named here is that reviewer's least";
+        // A trivial diff may go below any default; no default is a floor or a step up.
         for effort in [Medium, High, XHigh, Max] {
             let rules = named_reviewer_rules(&[choice(effort)], None, true);
             assert!(rules.contains(&format!(
                 "codex/m at effort {effort}. That effort is the default"
             )));
-            assert!(rules.contains("never below `medium`"), "{rules}");
-            assert!(!rules.contains("`low`"), "{rules}");
+            assert!(
+                rules.contains("`low` for a trivial or small low-risk diff"),
+                "{rules}"
+            );
             assert!(rules.contains(REASON_RULE), "{rules}");
             assert!(!rules.contains(&format!("{effort} or higher")), "{rules}");
-            assert_eq!(rules.contains(least), effort > Medium, "{rules}");
         }
         // Mixed defaults with the highest at the cap: one ceiling, no contradiction.
         let mixed = named_reviewer_rules(&[choice(Low), choice(High)], Some(High), true);
         assert!(
-            mixed.contains("codex/m at effort medium; codex/m at effort high."),
+            mixed.contains("codex/m at effort low; codex/m at effort high."),
             "{mixed}"
         );
         assert!(mixed.contains("`high` for a risky diff or shared code; never above high"));
         assert!(!mixed.contains("x_high"), "{mixed}");
-        assert!(mixed.contains(least), "{mixed}");
-        let read = stated_reviewers(&mixed).expect("the named reviewers stay readable");
-        assert_eq!(read.len(), 2, "{mixed}");
-        assert_eq!(stated_effort_contract(&mixed), Some(EffortContract::Rubric));
     }
 
     /// The bench's smoke preset allows one model: a reviewer must run on it,
@@ -3188,29 +2657,32 @@ mod tests {
         let rules = &holder[plain.len()..];
         for said in [
             "## Review on record",
-            "one persistent reviewer agent you delegate to that wrote none of it",
+            "reviewed by an agent you delegate to that wrote none of it",
             "{\"review\": {\"verdict\": \"pass\", \"reviewers\": [\"<agent id>\"]}}",
             "{\"review\": {\"verdict\": \"skipped\", \"reason\": \"<why this change needed none>\"}}",
-            "Paste this verdict JSON shape verbatim into each reviewer's instructions",
+            "Paste this JSON verbatim into each reviewer's instructions",
+            "never prose alone",
             "{\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\"",
-            "use `\"fail\"` with blockers or `\"unable\"` with a `reason`",
-            "A pass lists only non-blocking follow-ups",
-            "Submit each round via `mcp__archon__submit_verdict`",
-            "If `structured` is unavailable, return only the JSON",
+            "Use `\"fail\"` with findings for failures",
+            "The `verdict` is exactly `\"pass\"` or `\"fail\"`",
+            "A pass lists only follow-ups",
+            "check its verdict with `mcp__archon__submit_verdict`",
+            "its last message is the JSON alone",
             "`wait_for` takes `tsk_…` IDs",
-            "with full `head` and `base` hashes",
+            "Give full hashes for `head` (reviewed commit) and `base` (diff start)",
             "Name distinct reviewers you delegated, earlier whole reads included",
             "must have passed the branch head itself",
-            "Name each reviewer the pass rests on:",
-            "Block by impact only on wrong behaviour reachable in normal operation",
-            "Mark every finding `\"blocking\": true` or `false`",
-            "List follow-ups in your summary and `pr.body`",
+            "Name each reviewer the pass rests on, a failed one whose findings you fixed included",
+            "Blocking findings are correctness bugs, security or safety issues",
+            "mark every finding `\"blocking\": true` or `false`",
+            "List the rest as follow-ups",
             "write no `REVIEW:` line yourself",
         ] {
             assert!(rules.contains(said), "missing {said:?} in {rules}");
         }
-        assert!(rules.contains("Without it send `REVIEW VERDICT: <verdict JSON>`"));
-        assert!(!rules.contains("end with a `VERDICT:` line"));
+        // Told to end with a `VERDICT:` line and no `head:` line, Codex reviewers
+        // appended it to their JSON verdict, and the gate refused it (1.4.11 gate).
+        assert!(!rules.contains("VERDICT:"), "{rules}");
     }
 
     /// The item's review level sets how many reviewers the holder delegates
@@ -3243,19 +2715,20 @@ mod tests {
             0,
             "no ship agent judges a skip"
         );
-        let strict = work_contract(owing(2, false));
+        let strict = work_contract(owing(3, false));
         for said in [
-            "reviewed by 2 persistent reviewer agents you delegate to that wrote none of it",
-            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\"]",
-            "Delegate all 2 yourself; naming fewer fails the run",
-            "each whole-change read they made still counts toward the 2: delegate only the \
+            "reviewed by 3 agents you delegate to, each working alone and none of which wrote any of it",
+            "\"reviewers\": [\"<reviewer 1 agent id>\", \"<reviewer 2 agent id>\", \"<reviewer 3 agent id>\"]",
+            "Delegate all 3 yourself; naming fewer fails the run",
+            // A run continuing a capped review owes the whole reads earlier runs lack, and a delta.
+            "each whole-change read they made still counts toward the 3: delegate only the \
              whole-change reviewers they lack, and one delta reviewer of the commits after \
              their last reviewed head",
         ] {
             assert!(strict.contains(said), "missing {said:?} in {strict}");
         }
-        // A frozen review carries nothing, so it owes both whole reads again.
-        let mut frozen = owing(2, false);
+        // A frozen review carries nothing, so it owes all three whole reads again.
+        let mut frozen = owing(3, false);
         frozen.review = frozen.review.map(|duty| ReviewDuty {
             records_verdict: true,
             ..duty
@@ -3263,7 +2736,7 @@ mod tests {
         let frozen = work_contract(frozen);
         assert!(
             frozen.contains(
-                "Delegate all 2 yourself, even in a repair: an earlier run's \
+                "Delegate all 3 yourself, even in a repair: an earlier run's \
                              reviewers count for nothing"
             ),
             "{frozen}"
@@ -3273,33 +2746,6 @@ mod tests {
             "{frozen}"
         );
         assert_eq!(strict.matches("skipped").count(), 0);
-    }
-
-    /// A lead that only delivers a kept pass reads no rule to review or delegate,
-    /// and every other section of its contract unchanged.
-    #[test]
-    fn a_delivering_lead_reads_no_review_rules() {
-        let mut frozen = owing(3, false);
-        frozen.review = frozen.review.map(|duty| ReviewDuty {
-            records_verdict: true,
-            ..duty
-        });
-        let text = work_contract(frozen);
-        let delivering = without_review_rules(&text).expect("a contract that holds a review");
-        assert!(!delivering.contains("Delegate all 3"), "{delivering}");
-        assert!(!delivering.contains(REVIEW_HEADING), "{delivering}");
-        let headings = |text: &str| -> Vec<String> {
-            let lines = text.lines().filter(|line| line.starts_with("## "));
-            lines.map(str::to_owned).collect()
-        };
-        let mut left = headings(&text);
-        left.retain(|heading| heading != "## Review on record");
-        assert_eq!(
-            headings(&delivering),
-            left,
-            "only the review section is cut"
-        );
-        assert_eq!(without_review_rules(&delivering), None);
     }
 
     /// archond ships what the record names, so the stage that writes it is

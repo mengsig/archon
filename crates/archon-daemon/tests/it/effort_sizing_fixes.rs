@@ -286,11 +286,7 @@ async fn a_steer_that_moves_no_sizing_input_leaves_a_retried_plan_frozen() {
 
     // A note moves the brief: the item is sized for all it reads now.
     let noted = steer(&h, &queued.id, note("Keep the old layout.")).await;
-    assert_eq!(class(&noted), Some(RiskClass::Ordinary));
-    assert_eq!(
-        noted.model_plan.sizing().unwrap().risk_signals,
-        ["domain:security"]
-    );
+    assert_eq!(class(&noted), Some(RiskClass::Elevated));
 }
 
 #[tokio::test]
@@ -303,7 +299,6 @@ async fn a_steer_that_ends_its_run_still_applies_its_autonomy_and_replies() {
     // Sizing on takes the steered update; sizing off, 1.6.3's order.
     for config in [raising(), sizing_off()] {
         let h = harness(config).await;
-        h.install_example("swarm");
         let stages = ["plan", "build", "integrate"].map(|stage| {
             let choice = crate::common::choice(crate::common::MODEL, Medium);
             (stage.to_owned(), vec![choice])
@@ -346,10 +341,11 @@ async fn a_steer_that_ends_its_run_still_applies_its_autonomy_and_replies() {
     }
 }
 
-/// An update carrying a plan and an explicit risk assessment sizes a started
-/// stage from the old inputs and pending stages from the new inputs.
+/// Check 1 with a plan in the same update: a running update that repeats the
+/// unpinned plan and appends a note that raises the class sizes the started
+/// stage as the item stood before the note, and only the others from it.
 #[tokio::test]
-async fn a_running_update_with_a_plan_only_resizes_pending_stages_for_the_new_risk() {
+async fn a_running_update_s_plan_and_note_size_only_the_stages_not_started() {
     let h = harness(raising()).await;
     let queued = enqueue(&h, "Add a button", &[]).await;
     h.dispatch().await;
@@ -358,8 +354,7 @@ async fn a_running_update_with_a_plan_only_resizes_pending_stages_for_the_new_ri
         Medium
     );
     let patch = ItemPatch {
-        brief_append: Some("A concurrent edit can lose saved changes.".into()),
-        tags: Some(vec!["risk:elevated".into()]),
+        brief_append: Some("It changes how a credential is stored.".into()),
         model_plan: Some(models()),
         ..ItemPatch::default()
     };

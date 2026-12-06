@@ -14,7 +14,6 @@ use std::fmt::Write as _;
 
 use archon_core::autonomy::{AutonomyView, Directive, MAX_DIRECTIVES};
 use archon_core::catalog::{CatalogListing, Gate, PipelineSummary, StageSummary};
-use archon_core::dependency::DependencyLink;
 use archon_core::github::GithubWatch;
 use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::integration::IntegrationStatus;
@@ -24,7 +23,7 @@ use archon_core::notify::Question;
 use archon_core::policy::ModelPolicy;
 use archon_core::protocol::{
     AetherLinkStatus, DaemonStatus, DiskStatus, HostLoadStatus, ItemDetail, OrchestratorInfo,
-    PlanAdoption, QuotaStatus, Reply, ReportPublished, StageWarning, StatusHealth, gib,
+    QuotaStatus, Reply, ReportPublished, StageWarning, StatusHealth, gib,
 };
 use archon_core::queue::{Caps, QueueItem, QueueState};
 use archon_core::repo::Repo;
@@ -34,18 +33,6 @@ use archon_core::run::{OperatorGate, PipelineRun, RunState, StageRun, StageState
 const CLIP_CHARS: usize = 1_500;
 /// Reasons shown on one listing line.
 const LINE_CHARS: usize = 200;
-
-/// A steered item, its budgets-off note, and when each plan change applies.
-fn steered(tool: &str, item: &QueueItem, adoption: &[PlanAdoption], budgets_off: bool) -> String {
-    let mut text = format!("{}{}", item_verb(tool, item), item_line(item, CLIP_CHARS));
-    if budgets_off {
-        let _ = write!(text, "\nNote: {}", archon_core::protocol::BUDGETS_OFF_NOTE);
-    }
-    for adopted in adoption {
-        let _ = write!(text, "\nPlan change {}.", adopted.text());
-    }
-    text
-}
 
 pub(super) fn reply(tool: &str, reply: &Reply) -> String {
     match reply {
@@ -68,17 +55,11 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
         Reply::Status(status) => daemon_status(status),
         Reply::Repo(repo) => format!("{}{}", verb(tool), repo_line(repo)),
         Reply::Repos(repos) => listing("repositories", repos.iter().map(repo_line)),
-        Reply::Item(item) => format!(
-            "{}{}{}",
-            item_verb(tool, item),
-            item_line(item, CLIP_CHARS),
-            supersession(tool, item)
-        ),
+        Reply::Item(item) => format!("{}{}", item_verb(tool, item), item_line(item, CLIP_CHARS)),
         Reply::ItemBudgetsOff(item) => format!(
-            "{}{}{}\nNote: {}",
+            "{}{}\nNote: {}",
             verb(tool),
             item_line(item, CLIP_CHARS),
-            supersession(tool, item),
             archon_core::protocol::BUDGETS_OFF_NOTE
         ),
         Reply::EnqueueAdvised {
@@ -86,12 +67,7 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
             notices,
             budgets_off,
         } => {
-            let mut text = format!(
-                "{}{}{}",
-                item_verb(tool, item),
-                item_line(item, CLIP_CHARS),
-                supersession(tool, item)
-            );
+            let mut text = format!("{}{}", item_verb(tool, item), item_line(item, CLIP_CHARS));
             if *budgets_off {
                 let _ = write!(text, "\nNote: {}", archon_core::protocol::BUDGETS_OFF_NOTE);
             }
@@ -100,11 +76,6 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
             }
             text
         }
-        Reply::ItemSteered {
-            item,
-            adoption,
-            budgets_off,
-        } => steered(tool, item, adoption, *budgets_off),
         Reply::Items(items) => listing("items", items.iter().map(|i| item_line(i, LINE_CHARS))),
         Reply::ItemDetail(detail) => item_detail(detail),
         Reply::ItemSummaries(rows) => item_summaries(rows),
@@ -195,14 +166,6 @@ fn ok(tool: &str) -> &'static str {
             "Precheck complete. Finish as your instructions say with the submitted `summary` and `structured`."
         }
         _ => "Done.",
-    }
-}
-
-/// For a fresh enqueue, which earlier item it was linked to and why.
-fn supersession(tool: &str, item: &QueueItem) -> String {
-    match item.supersession_note() {
-        Some(note) if tool == "enqueue" => format!("\nNote: {note}"),
-        _ => String::new(),
     }
 }
 
@@ -376,16 +339,6 @@ fn sizing_text(text: &mut String, item: &archon_core::queue::QueueItem) {
     }
 }
 
-/// Where an item starts, said once for all its dependencies, then each.
-fn dependency_text(text: &mut String, links: &[DependencyLink]) {
-    if let Some(start) = DependencyLink::starts_from(links) {
-        let _ = write!(text, "\nDependencies: {start}");
-    }
-    for link in links {
-        let _ = write!(text, "\nDependency: {}", link.describe());
-    }
-}
-
 fn item_detail(detail: &ItemDetail) -> String {
     let item = &detail.item;
     let budget = item
@@ -435,7 +388,6 @@ fn item_detail(detail: &ItemDetail) -> String {
             onto.target
         );
     }
-    dependency_text(&mut text, &detail.dependencies);
     if !item.stage_timeouts.is_empty() {
         let timeouts: Vec<String> = (item.stage_timeouts.iter())
             .map(|(stage, minutes)| format!("{stage} {minutes}m"))

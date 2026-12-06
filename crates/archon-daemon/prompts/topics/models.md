@@ -27,8 +27,6 @@ provider: pin its model only when the operator asks for it.
   `<stage>.workers` choices only when the parts need another tier or effort;
   a cheaper tier than the lead is the usual choice. An empty list
   (`"build.workers": []`) forbids that lead any worker, enforced at
-  delegation: set it when a brief says no sub-agents. An `adaptive` lead
-  builds alone by default and decides itself whether to split; its builders
-  run on `build.workers` or the balanced default.
+  delegation: set it when a brief says no sub-agents.
 - `model_evidence` groups attempts by stage, tier and effort as well as by
   model; prefer what it shows over these rules of thumb.

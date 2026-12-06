@@ -13,11 +13,12 @@ ceiling. Agents run on [Aether](https://github.com/mengsig/aether).
   the CLI, or mention `@archon` on a watched GitHub repository. The
   orchestrator answers code questions from its own copy of your
   repositories and queues every change as an item.
-- **Pipelines with real gates.** Thirteen built-in pipelines, from a single
-  agent with no reviewer to a lead with two persistent reviewers, or your own
+- **Pipelines with real gates.** Fourteen built-in pipelines, from a single
+  agent with no reviewer to a lead with three independent ones, or your own
   in TOML. A failed gate sends the findings back to the implementer, which
   keeps its context through the fix.
-- **`archond` ships, not an agent.** It verifies the committed tree and records any incomplete review, pushes without ever forcing, and
+- **`archond` ships, not an agent.** It delivers only the tree the reviewers
+  read, made under your git identity, pushes without ever forcing, and
   opens or reuses the pull request; a restart never opens a second one.
 - **Steer without restarting.** Amend the brief, change a model, budget or
   deadline, or insert, remove or switch the stages still to run.
@@ -114,8 +115,8 @@ standing directives, Lavish, GitHub, questions and lessons.
   A **gate** holds the run on stage verdicts or your approval, and can send
   it back to fix.
 - **Review level:** `none`, `standard` or `strict`. With no pipeline named
-  an item runs `direct`. `direct` and `adaptive` delegate no reviewers at `none`, one with optional escalation at `standard`,
-  and two at `strict`. A pass from the required reviewers records `REVIEW: pass`. Any other pipeline's level follows its
+  an item runs `direct`. `direct`, `adaptive` and `swarm` delegate no, one
+  or three reviewers as the item's level asks. Any other pipeline's level follows its
   gated stages, not a reviewer count: a gated review or test stage makes it
   `standard`, both make it `strict`, so `refactor` is `strict` with one
   reviewer.
@@ -159,7 +160,8 @@ standing directives, Lavish, GitHub, questions and lessons.
 | Pipeline | Stages | Independent checking |
 | --- | --- | --- |
 | `direct` | one agent implements, checks and commits: a fix, a feature, tests, docs or an upgrade | as the item's level asks; none by default |
-| `adaptive` | one lead builds alone or splits large independent work, has it reviewed, and Archon ships it | as the item's level asks; one reviewer by default |
+| `adaptive` | one lead builds, delegates and integrates | as the item's level asks; one reviewer by default |
+| `swarm` | a strong planner splits the change into tasks, cheap workers build them in parallel, a strong lead integrates | as the item's level asks; one reviewer by default |
 | `refactor`, `performance` | baseline or measure → change → verify → review | a test gate and one reviewer |
 
 `agent-testing`, `e2e-testing`, `e2e-strict`, `release-journey`,

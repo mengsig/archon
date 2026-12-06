@@ -21,7 +21,7 @@ use self::interrupt::{Interrupt, Interrupts};
 use self::release::{BINARIES, Source};
 use self::version::Version;
 use super::{emit, to_json};
-use crate::cli::{UpdateArgs, WorkerArgs};
+use crate::cli::UpdateArgs;
 use crate::connect::{archon_bin, connect_existing};
 use archon_core::config::Config;
 
@@ -109,7 +109,7 @@ pub async fn run(args: UpdateArgs, json: bool) -> anyhow::Result<ExitCode> {
     install_only(&args, json, &mut interrupts).await
 }
 
-pub async fn worker(args: WorkerArgs) -> anyhow::Result<ExitCode> {
+pub async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
     pipeline::worker(args).await
 }
 
@@ -297,7 +297,6 @@ impl Place {
 
 fn installed_archon() -> anyhow::Result<PathBuf> {
     let exe = archon_bin()?;
-    pipeline::refuse_as_installation(&exe)?;
     if let Some(refused) = location::refusal(&exe, location::cargo_bin_dir().as_deref()) {
         anyhow::bail!(refused);
     }

@@ -74,27 +74,9 @@ pub(super) async fn deliver(
         Err(error) => return Err(error),
     };
     let _held = ctx.coordination.onto.hold(&onto.pr).await;
-    if let Err(blocked) = still_open(binary, repo, onto).await? {
-        return Ok(Err(blocked));
-    }
     let data_dir = &ctx.paths.data_dir;
     if let Err(refusal) = fast_forward(data_dir, &repo.path, onto, commit, token).await? {
-        return match super::rerouted::destination(ctx, repo, onto).await? {
-            Ok(super::rerouted::Destination::Merged { .. }) => {
-                Err(ArchonError::Unavailable(format!(
-                    "{} merged during the push ({refusal}); retrying delivery",
-                    onto.pr.url()
-                )))
-            }
-            Ok(super::rerouted::Destination::Closed) => Ok(Err(format!(
-                "BLOCKED: {} closed without merging. The push of {commit} was not confirmed: {refusal}",
-                onto.pr.url()
-            ))),
-            Err(blocked) => Ok(Err(format!(
-                "{blocked}. Push of {commit} was not confirmed: {refusal}"
-            ))),
-            Ok(super::rerouted::Destination::Open) => Ok(Err(refusal)),
-        };
+        return Ok(Err(refusal));
     }
     confirm(binary, repo, onto, commit).await
 }
@@ -281,20 +263,6 @@ async fn confirm(
         Err(error) => return Err(error),
     };
     assert_eq!(viewed.pr.identity(), onto.pr, "checked by view_headed");
-    if viewed.pr.state == "MERGED" {
-        // Merged during the push: another try delivers it in a pull request of its own.
-        return Err(ArchonError::Unavailable(format!(
-            "{url} merged while {commit} was pushed to `{}`; it is tried again",
-            onto.head_ref
-        )));
-    }
-    if viewed.pr.state == "CLOSED" {
-        return Ok(Err(format!(
-            "BLOCKED: {url} closed without merging. The push of {commit} to `{}` had succeeded \
-             before confirmation. Reopen the pull request or queue the work again without `onto`",
-            onto.head_ref
-        )));
-    }
     if !viewed.pr.is_open() || viewed.pr.head_ref_name != onto.head_ref {
         return Ok(Err(format!(
             "pushed {commit} to `{}`, but {url} is {} with head `{}` now, so it does not carry \
@@ -321,31 +289,6 @@ async fn confirm(
     )))
 }
 
-/// Fails, for another try to deliver anew, unless `onto`'s pull request is
-/// still open: it may have merged while this delivery waited for its lock.
-async fn still_open(
-    binary: &Path,
-    repo: &Repo,
-    onto: &OntoPullRequest,
-) -> Result<Result<(), String>, ArchonError> {
-    let url = onto.pr.url();
-    let viewed = gh::view_headed(binary, repo, &url).await?;
-    assert_eq!(viewed.pr.identity(), onto.pr, "checked by view_headed");
-    if viewed.pr.state == "CLOSED" {
-        return Ok(Err(format!(
-            "BLOCKED: {url} closed without merging before the push; this attempt did not push. \
-             Reopen the pull request or queue the work again without `onto`"
-        )));
-    }
-    if viewed.pr.is_open() {
-        return Ok(Ok(()));
-    }
-    Err(ArchonError::Unavailable(format!(
-        "{url} is {} now, no longer open as when this delivery began; it is tried again",
-        viewed.pr.state
-    )))
-}
-
 /// [`holds`], off the async runtime: whether `commit` holds GitHub's `head`.
 async fn held_by(repo: &Path, head: &str, commit: &str) -> Result<bool, ArchonError> {
     if !stack::is_commit_id(head) {
@@ -358,25 +301,6 @@ async fn held_by(repo: &Path, head: &str, commit: &str) -> Result<bool, ArchonEr
         .await
         .map_err(|e| ArchonError::io("the ancestry task", std::io::Error::other(e)))?
 }
-
-/// The resolved URL, if it provably holds `onto`'s head, or a refusal.
-pub(super) fn bound_destination(
-    shadow: &Shadow,
-    url: &str,
-    onto: &OntoPullRequest,
-    token: bool,
-) -> Result<Result<String, String>, ArchonError> {
-    assert!(!url.is_empty(), "a checked origin URL");
-    assert!(!onto.is_fork(), "Archon pushes to no fork");
-    let resolved = match token {
-        true => url.to_owned(),
-        false => stack::pinned_url(shadow, url)?,
-    };
-    Ok(elsewhere(&resolved, onto).map_or(Ok(resolved), Err))
-}
-
-/// The one host [`github_slug`] reads an `origin` of.
-const GITHUB_HOST: &str = "github.com";
 
 /// Why `onto`'s pull request is not updated: `origin` is not provably the
 /// github.com repository holding its head. A path on this machine is trusted.
@@ -395,14 +319,6 @@ fn elsewhere(url: &str, onto: &OntoPullRequest) -> Option<String> {
             onto.pr.url()
         ));
     };
-    // A github.com repository of the same name is no mirror to push to.
-    if onto.pr.host != GITHUB_HOST {
-        return Some(format!(
-            "BLOCKED: `origin` is `{slug}` on {GITHUB_HOST}, but {} is on {}; nothing was pushed",
-            onto.pr.url(),
-            onto.pr.host
-        ));
-    }
     if slug.eq_ignore_ascii_case(&onto.head_repository) {
         return None;
     }
@@ -517,24 +433,6 @@ mod tests {
                 "{said}"
             );
         }
-    }
-
-    /// A github.com repository named as the one an Enterprise pull request
-    /// is in does not hold that pull request's head.
-    #[test]
-    fn a_push_never_goes_to_a_repository_of_the_same_name_on_another_host() {
-        let url = "https://ghe.example.com/o/r/pull/100";
-        let hosted = OntoPullRequest {
-            pr: PullRequestRef::from_url(url).unwrap(),
-            ..frozen()
-        };
-        assert_eq!(hosted.head_repository, "o/r", "the same name");
-        for mirror in ["https://github.com/o/r.git", "git@github.com:o/r.git"] {
-            let said = elsewhere(mirror, &hosted).expect(mirror);
-            assert!(said.starts_with("BLOCKED: `origin` is `o/r` on github.com"));
-            assert!(said.contains(url) && said.contains("nothing was pushed"));
-        }
-        assert_eq!(elsewhere("/srv/origin.git", &hosted), None, "a local path");
     }
 
     #[test]

@@ -389,7 +389,6 @@ pub fn orchestrator_create_agent(
             leaf: false,
             delegation_policy: None,
             compaction_tokens: None,
-            child_preamble: None,
         }),
         approval: orchestrator_approval(config),
         run: None,
@@ -2374,7 +2373,8 @@ mod tests {
         }
     }
 
-    /// Routing and effort follow the work described in the rendered prompt.
+    /// A lead at the highest effort and a second whole-diff review were most
+    /// of what a small change cost: neither is chosen without a named reason.
     #[test]
     fn builtin_prompt_picks_the_cheapest_pipeline_and_effort_that_fit() {
         let prompt = unwrapped(&prompt());
@@ -2382,15 +2382,15 @@ mod tests {
             "For a change, the cheapest that fits",
             "`direct`: one author can make and check it, whatever its size. One agent, then the \
              daemon ships.",
-            "`adaptive`: one lead that keeps its context through real fixes and can delegate \
-             independent parts when parallel work pays.",
-            "coordinating fixes and verifying the whole change needs that lead.",
+            "`adaptive`: one lead that keeps its context through real fixes, or integrates parts \
+             that split.",
+            "Send work that names concurrency, locking, security or a migration here, never to \
+             `direct`.",
+            "Never bundle unrelated changes into it.",
+            "`swarm`: 3 or more independent parts in disjoint files, built at once by cheap \
+             workers.",
             "only where they clearly fit",
         ];
-        assert!(
-            !prompt.contains("`swarm`"),
-            "swarm is no built-in: adaptive splits"
-        );
         let at: Vec<usize> = choice.iter().map(|s| prompt.find(s).unwrap()).collect();
         assert!(at.is_sorted(), "cheapest pipeline first: {at:?}");
         for said in [
@@ -2449,14 +2449,14 @@ mod tests {
     fn builtin_prompt_sets_review_per_item_and_reviews_the_whole_once() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "Choose `autonomy.review` and effort by what the change can break and how \
-             serious or reversible the impact is.",
-            "`strict` when its impact could be severe or hard to undo.",
-            "Treat risk words and lists of fixes as cues to inspect the work.",
-            "Separate parts only when each can be delivered and verified independently.",
+            "Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk, not size: \
+             `none` only if its tests prove it and a slip would be cheap to spot, `standard` if \
+             one could hide (shared code, data), `strict` for security, concurrency, \
+             migrations, public APIs or CI.",
+            "coupled parts are one item, reviewed once",
             "An item's gates are its pipeline's; add none.",
-            "On a failure read `get_item`, then `retry_item`, separate independently verifiable \
-             deliverables, or `notify` a `blocker`.",
+            "On a failure read `get_item`, then `retry_item`, split the work, or `notify` a \
+             `blocker`.",
         ] {
             assert!(prompt.contains(said), "missing {said:?}");
         }
@@ -2474,7 +2474,7 @@ mod tests {
     fn builtin_prompt_steers_stacks_and_groups_work_instead_of_restarting_it() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "0, 1 or 3 reviewers in the two above (others fix theirs)",
+            "0, 1 or 3 reviewers in the three above (others fix theirs)",
             "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
             "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
              `switch_pipeline` or `insert_stage` revives it on its branch.",
@@ -2796,7 +2796,7 @@ mod tests {
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
     /// the same files and refreshing one, and 128 B for stale questions.
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 128;
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

@@ -13,3 +13,4 @@ notes = "A small self-contained job: research, compare, summarize, check, draft 
 id = "errand"
 kind = "report"
 prompt = "errand.md"
+timeout_minutes = 45

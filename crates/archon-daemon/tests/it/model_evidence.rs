@@ -605,7 +605,7 @@ allow_delegation = true
         summary: "Reviewed.\nVERDICT: FAIL".into(),
         structured: Some(serde_json::json!({
             "verdict": "fail",
-            "findings": [{"severity": "high", "blocking": true, "title": "t", "detail": "d", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}],
+            "findings": [{"severity": "high", "blocking": true, "title": "t", "detail": "d"}],
         })),
     };
     assert_eq!(h.settle_running(|_| fail.clone()).await.len(), 1);

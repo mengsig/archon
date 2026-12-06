@@ -25,12 +25,9 @@ pub(super) async fn get(ctx: &DaemonContext, query: &StageQuery) -> Result<Reply
     let run = chosen_run(&store, &item, query)?;
     assert_eq!(run.item, item.id, "a run belongs to its item");
     let all = store.stage_runs(&run.id)?;
-    let (picked, kept_post) = match &query.stage {
-        None => (all, String::new()),
-        Some(stage) => (
-            pick(&store, all, stage, &run, query)?,
-            crate::executor::review_post::shown(&store, &item, stage)?,
-        ),
+    let picked = match &query.stage {
+        None => all,
+        Some(stage) => pick(&store, all, stage, &run, query)?,
     };
     // Stage costs come from the spend ledger, as in `GetItem`.
     let mut costed = Vec::with_capacity(picked.len());
@@ -46,7 +43,7 @@ pub(super) async fn get(ctx: &DaemonContext, query: &StageQuery) -> Result<Reply
     let page = query.stage.as_ref().map(|_| query.page_chars());
     let stages = costed
         .into_iter()
-        .map(|(stage, delegation)| view(stage, delegation, &kept_post, (query.offset, page)))
+        .map(|(stage, delegation)| view(stage, delegation, query.offset, page))
         .collect();
     Ok(Reply::StageDetail(Box::new(StageDetail {
         item: item.id,
@@ -257,18 +254,15 @@ fn delegates(
     Ok(agents)
 }
 
-/// A stage run for the reply; `page` characters of its output, followed by
-/// `kept_post`, the review post Archon keeps for it, when a stage was asked for.
+/// A stage run for the reply; `page` characters of its output when a stage
+/// was asked for.
 fn view(
     stage: StageRun,
     delegation: Option<StageDelegation>,
-    kept_post: &str,
-    (offset, page): (usize, Option<usize>),
+    offset: usize,
+    page: Option<usize>,
 ) -> StageRunView {
-    let output = page.map(|limit| {
-        let text = output_text(&stage) + kept_post;
-        TextPage::of(&text, offset, limit)
-    });
+    let output = page.map(|limit| TextPage::of(&output_text(&stage), offset, limit));
     let choice = stage.current_choice().clone();
     StageRunView {
         stage_id: stage.stage_id,

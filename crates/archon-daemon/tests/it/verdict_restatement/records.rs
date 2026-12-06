@@ -13,11 +13,7 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
-pub(super) async fn precheck(
-    h: &Harness,
-    lead: &StageRun,
-    record: Value,
-) -> Result<Reply, ArchonError> {
+async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, ArchonError> {
     let agent = lead
         .aether_agent
         .as_ref()
@@ -43,7 +39,7 @@ fn record(outcome: StageOutcome) -> Value {
     record
 }
 
-pub(super) fn refusal(reply: Result<Reply, ArchonError>) -> String {
+fn refusal(reply: Result<Reply, ArchonError>) -> String {
     match reply {
         Err(ArchonError::Invalid(why)) => why,
         other => panic!("expected a record refusal, got {other:?}"),
@@ -88,7 +84,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
 
         if correct {
             assert!(why.contains("exactly one reviewer"), "{why}");
-            assert!(why.contains("`send_message`"), "{why}");
+            assert!(why.contains("`mcp__aether__delegate`"), "{why}");
             let repeat = refusal(precheck(&h, &lead, proposed.clone()).await);
             assert!(
                 repeat.contains("The required work is unchanged"),
@@ -178,7 +174,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let mut proposed = change(&h.run(&item.id).await.workspace);
     let mut verdict = json!({
         "verdict": "pass", "head": proposed["commit"],
-        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]
+        "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
     });
     let submit = |verdict| {
         let request = call(Some(&reviewer), "Reviewed.", verdict, false);
@@ -192,7 +188,13 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         why.contains("pass and lists open blocking findings"),
         "{why}"
     );
-    assert!(why.contains("Restate your verdict once"), "{why}");
+    assert!(why.contains("Call `submit_verdict` again"), "{why}");
+    verdict["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("blocking");
+    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
+    assert_eq!(unclassified, why);
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
@@ -209,87 +211,6 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
     ));
-}
-
-/// A confirmation the gate cannot read, naming no finding or giving an unknown
-/// `status`, is refused while the reviewer can fix it, never dropped unseen.
-#[tokio::test]
-async fn a_reviewer_corrects_a_confirmation_naming_no_finding_before_completing() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = only_running(&h, "build").await;
-    let parent = lead.aether_agent.as_ref().unwrap();
-    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
-    h.ctx
-        .store
-        .lock()
-        .await
-        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
-        .unwrap();
-    let proposed = change(&h.run(&item.id).await.workspace);
-    let submit = |resolved: Value| {
-        let verdict = json!({"verdict": "pass", "head": proposed["commit"], "findings": [],
-            "resolved_findings": resolved});
-        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            forwarded_reply(&h, &reviewer, request),
-        )
-    };
-    let why = refusal(submit(json!(["A:1"])).await.unwrap());
-    assert!(
-        why.contains("1 `resolved_findings` entry names no finding ID (`\"A:1\"`)"),
-        "{why}"
-    );
-    assert!(why.contains("Restate your verdict once"), "{why}");
-    let own_id = format!("{reviewer}:1");
-    for readable in [
-        json!([{"id": own_id, "summary": "guarded"}]),
-        json!([{"id": own_id, "status": "resolved", "note": "not fixed"}]),
-        json!([{"id": own_id, "status": "open"}]),
-        json!([{"id": own_id, "status": "withdrawn"}]),
-    ] {
-        assert!(matches!(submit(readable).await.unwrap(), Ok(Reply::Ok)));
-    }
-}
-
-/// A reviewer's precheck accepts a blocker lacking a citation or a full probe: Archon
-/// preserves the impact the reviewer recorded. A grounded one is accepted too.
-#[tokio::test]
-async fn a_persistent_reviewer_can_block_by_impact_with_the_available_evidence() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = only_running(&h, "build").await;
-    let parent = lead.aether_agent.as_ref().unwrap();
-    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
-    h.ctx
-        .store
-        .lock()
-        .await
-        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
-        .unwrap();
-    let proposed = change(&h.run(&item.id).await.workspace);
-    let submit = |finding: Value| {
-        let verdict = json!({"verdict": "fail", "head": proposed["commit"], "findings": [finding]});
-        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            forwarded_reply(&h, &reviewer, request),
-        )
-    };
-    let probe = json!({"command": "curl -i /x", "expected": "404", "observed": "400"});
-    let citation = "docs/api.md:12: \"an unknown id answers 404\"";
-    for finding in [
-        json!({"title": "should answer 404", "blocking": true, "failure_scenario": "GET /x answers 400"}),
-        json!({"title": "should answer 404", "blocking": true, "probe": probe}),
-        json!({"title": "should answer 404", "blocking": true, "citation": citation}),
-        json!({"title": "should answer 404", "blocking": true, "citation": citation,
-            "probe": {"command": "curl -i /x", "expected": "404"}}),
-        json!({"title": "should answer 404", "blocking": true, "citation": citation, "probe": probe}),
-    ] {
-        let reply = submit(finding.clone()).await.unwrap();
-        assert!(matches!(reply, Ok(Reply::Ok)), "{finding}: {reply:?}");
-    }
 }
 
 #[tokio::test]
@@ -387,39 +308,6 @@ async fn handoff_repairs_a_blocked_review_record() {
 }
 
 #[tokio::test]
-async fn a_stopped_handoff_cannot_bypass_the_repairs_pruned_fail() {
-    let mut h = Harness::new().await;
-    let (item, lead, proposed) = reviewed_lead(&h).await;
-    stop_handoff(&h, "BLOCKED: the review record was refused").await;
-    h.dispatch().await;
-    let repair = only_running(&h, "build").await;
-    assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
-    assert_ne!(repair.aether_agent, lead.aether_agent);
-    let first = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
-    assert!(first.stopped_review_handoff().is_some());
-    let findings = json!([{"title": "missed an invalid input", "blocking": true,
-        "citation": "the request", "failure_scenario": "an empty record crashes",
-        "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
-    let event = crate::review_rounds::fail(&h, &repair, &proposed["commit"], None, findings);
-    crate::review_rounds::handle(&h, &event).await;
-    let failed = event.agent.unwrap();
-    let tally = crate::review_rounds::read_tally(&h, &repair).await;
-    assert_eq!(tally["fails"][0]["agent"], failed.as_str());
-    h.backend.forget_delegated(&failed);
-    h.restart();
-    archon_daemon::executor::recover(&h.ctx).await.unwrap();
-    h.dispatch().await;
-
-    let told = refusal(precheck(&h, &repair, proposed.clone()).await);
-    assert!(told.contains(&format!("{failed}:1")), "{told}");
-    settle(&h, SUMMARY, proposed).await;
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the old handoff cannot clear the repair's own fail");
-    };
-    assert!(error.contains(&format!("{failed}:1")), "{error}");
-}
-
-#[tokio::test]
 async fn handoff_repairs_a_stop_that_reports_completed_work() {
     repaired_handoff(
         "BLOCKED: The work is complete but I could not submit the review record",
@@ -476,7 +364,7 @@ async fn handoff_cannot_use_a_failed_review() {
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
     let mut fail = verdict_on(&built, "fail");
-    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    fail["findings"] = json!([{"title": "the change drops valid input", "blocking": true}]);
     h.backend.complete_delegated(&reviewer, fail);
     assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
 }
@@ -614,7 +502,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         let item = strict_item(&h).await;
         let lead = only_running(&h, "build").await;
         let parent = lead.aether_agent.as_ref().unwrap();
-        let reviewers: Vec<_> = (0..2)
+        let reviewers: Vec<_> = (0..3)
             .map(|_| h.backend.delegate(parent, REVIEW_MODEL))
             .collect();
         let proposed = record(reviewed_by(&h, &lead, SUMMARY, &reviewers).await);
@@ -622,7 +510,7 @@ async fn too_few_named_reviewers_are_corrected_within_the_cap() {
         short["review"] = pass_by(&reviewers[..1])["review"].clone();
         for left in ["2 correction(s) left", "1 correction(s) left"] {
             let told = refusal(precheck(&h, &lead, short.clone()).await);
-            assert!(told.contains("review level needs 2"), "{told}");
+            assert!(told.contains("review level needs 3"), "{told}");
             assert!(told.contains(left), "{told}");
         }
         if correct {
@@ -684,7 +572,7 @@ async fn a_list_the_lead_cannot_fill_is_never_counted() {
         h.backend.complete_delegated(&worker, json!({}));
     }
     let lists = [
-        (vec![one.as_str()], "review level needs 2"),
+        (vec![one.as_str()], "review level needs 3"),
         (vec!["agt_nobody"], "only 1 completed reviewer(s)"),
         (vec![], "names no reviewer"),
     ];
@@ -947,15 +835,11 @@ async fn a_wrong_tree_never_hides_why_the_review_is_refused() {
 /// The carried fail of the same head would refuse these reads; the run's own whole
 /// reviews judge it afresh, whatever tree the record names.
 #[tokio::test]
-async fn issued_successor_contract_a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted()
- {
+async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
     let h = Harness::new().await;
     let item = strict_item(&h).await;
-    let issued = h.running().await.remove(0);
-    crate::review_rounds::use_issued_probe_rules(&h, &issued).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
-    crate::review_rounds::use_issued_probe_rules(&h, &lead).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut proposed = unshipped(&workspace);
     assert_eq!(proposed["commit"], first.head, "the head the fail read");
@@ -973,67 +857,4 @@ async fn issued_successor_contract_a_wrong_tree_beside_fresh_reviews_over_a_carr
     assert!(told.contains("the ship record names tree"), "{told}");
     assert!(told.contains("2 correction(s) left"), "{told}");
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
-}
-
-/// The cold lead after an early end claims no review for the head the earlier
-/// lead's reviewers passed: the precheck names that review to record, rather
-/// than asking for a new one.
-#[tokio::test]
-async fn a_cold_lead_claiming_no_review_is_told_the_carried_reviewers() {
-    let h = Harness::new().await;
-    strict_item(&h).await;
-    let (cold, reviewers, head) = crate::early_end::cold_after_two_early_ends(&h).await;
-    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
-    let unreviewed = unshipped(&workspace);
-    assert_eq!(unreviewed["commit"], head, "the head is unchanged");
-
-    let why = refusal(precheck(&h, &cold, unreviewed).await);
-    assert!(why.contains("Set `structured.review` to"), "{why}");
-    for reviewer in &reviewers {
-        assert!(why.contains(reviewer.as_str()), "{reviewer}: {why}");
-    }
-}
-
-/// The cold lead names a reviewer no earlier lead delegated beside the carried
-/// ones: its pass rests on no review Archon holds, so it is refused and told
-/// the carried review to name instead.
-#[tokio::test]
-async fn a_cold_lead_naming_an_uncarried_reviewer_is_told_the_carried_review() {
-    let h = Harness::new().await;
-    strict_item(&h).await;
-    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
-    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
-    let stray = "agt_00000000000000000000000009";
-    let mut named = unshipped(&workspace);
-    named["review"] = json!({"verdict": "pass", "reviewers": [reviewers[0].as_str(), stray]});
-
-    let why = refusal(precheck(&h, &cold, named).await);
-    assert!(why.contains("Set `structured.review` to"), "{why}");
-    let offered = why.split("Set `structured.review` to").nth(1).unwrap();
-    assert!(!offered.contains(stray), "{why}");
-    for reviewer in &reviewers {
-        assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
-    }
-}
-
-/// The cold lead names no reviewer, or one carried reviewer twice, for a pass
-/// only the carried review holds: each is refused and told the carried review.
-#[tokio::test]
-async fn a_cold_lead_naming_no_carried_reviewer_or_one_twice_is_told_the_carried_review() {
-    let h = Harness::new().await;
-    strict_item(&h).await;
-    let (cold, reviewers, _) = crate::early_end::cold_after_two_early_ends(&h).await;
-    let workspace = h.ctx.store.lock().await.run(&cold.run).unwrap().workspace;
-    let first = reviewers[0].as_str();
-    let wrong_lists = [json!([]), json!([first, first, first])];
-    for listed in wrong_lists {
-        let mut named = unshipped(&workspace);
-        named["review"] = json!({"verdict": "pass", "reviewers": listed});
-        let why = refusal(precheck(&h, &cold, named).await);
-        let offered = why.split("Set `structured.review` to").nth(1);
-        let offered = offered.unwrap_or_else(|| panic!("{listed}: {why}"));
-        for reviewer in &reviewers {
-            assert!(offered.contains(reviewer.as_str()), "{reviewer}: {why}");
-        }
-    }
 }

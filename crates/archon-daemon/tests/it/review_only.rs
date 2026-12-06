@@ -8,11 +8,10 @@ use crate::common;
 use std::os::unix::fs::PermissionsExt;
 
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
-use archon_core::dependency::DependencyLink;
 use archon_core::error::ArchonError;
 use archon_core::merge::{MergeAuthority, MergeRequest, MergeState};
 use archon_core::notify::NotificationKind;
-use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::pull_request::OntoTarget;
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::StageOutcome;
@@ -21,7 +20,7 @@ use common::delivery::{FakeGh, add_origin, origin_of, pushed, record, shipped_by
 use common::{Harness, REPO_NAME, REVIEW_MODEL, git};
 use serde_json::{Value, json};
 
-pub(crate) const FORK_PR: &str = "https://github.com/o/r/pull/200";
+const FORK_PR: &str = "https://github.com/o/r/pull/200";
 const CONTRIBUTOR: &str = "contributor@example.com";
 
 fn green() -> Value {
@@ -31,7 +30,7 @@ fn green() -> Value {
 /// A harness with an `origin`, a scripted `gh`, and pull request #200 from
 /// `contributor/r`'s `patch`: one commit by [`CONTRIBUTOR`] past `main`,
 /// which `origin` holds only as `refs/pull/200/head`. Returns that head.
-pub(crate) async fn fork_pull_request() -> (Harness, FakeGh, String) {
+async fn fork_pull_request() -> (Harness, FakeGh, String) {
     let h = Harness::new().await;
     add_origin(&h);
     let gh = FakeGh::install(&h);
@@ -43,7 +42,7 @@ pub(crate) async fn fork_pull_request() -> (Harness, FakeGh, String) {
 }
 
 /// #200 as GitHub shows it, at `head` over the base commit `base`.
-pub(crate) fn shown_pr(head: &str, base: &str) -> Value {
+fn shown_pr(head: &str, base: &str) -> Value {
     json!({
         "id": "PR_node200",
         "number": 200,
@@ -62,7 +61,7 @@ pub(crate) fn shown_pr(head: &str, base: &str) -> Value {
 /// `origin`'s `main` rewritten after the review to a commit that does not
 /// hold the review's fork, as GitHub then shows #200's base: the pull
 /// request's change now starts before the commits its reviewers read.
-pub(crate) fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
+fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
     let origin = origin_of(h);
     let tree = git(&origin, &["rev-parse", "main^{tree}"]);
     let rewritten = git(&origin, &["commit-tree", &tree, "-m", "Rewritten base"]);
@@ -74,7 +73,7 @@ pub(crate) fn rewrite_base(h: &Harness, gh: &FakeGh, head: &str) -> String {
 /// One commit by [`CONTRIBUTOR`] on top of what the fork's clone holds,
 /// made in a clone the harness repository never sees, and published as
 /// GitHub publishes a fork's head: `origin`'s `refs/pull/200/head`.
-pub(crate) fn contributor_commit(h: &Harness, file: &str, text: &str) -> String {
+fn contributor_commit(h: &Harness, file: &str, text: &str) -> String {
     let fork = h.dir.path().join("fork");
     if !fork.exists() {
         let origin = origin_of(h);
@@ -104,7 +103,7 @@ pub(crate) fn contributor_commit(h: &Harness, file: &str, text: &str) -> String 
     git(&fork, &["rev-parse", "HEAD"])
 }
 
-pub(crate) fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
+fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) -> EnqueueRequest {
     EnqueueRequest {
         intent: None,
         onto: None,
@@ -129,10 +128,7 @@ pub(crate) fn enqueue_request(title: &str, pipeline: &str, review: ReviewLevel) 
     }
 }
 
-pub(crate) async fn enqueue(
-    h: &Harness,
-    request: EnqueueRequest,
-) -> Result<QueueItem, ArchonError> {
+async fn enqueue(h: &Harness, request: EnqueueRequest) -> Result<QueueItem, ArchonError> {
     match h.cli(Request::Enqueue(request)).await? {
         Reply::Item(item) => Ok(item),
         other => panic!("enqueue replied {other:?}"),
@@ -141,7 +137,7 @@ pub(crate) async fn enqueue(
 
 /// A `review` item onto #200 at `review`, dispatched: its lead runs on a
 /// branch at the fork's head, told what it reviews.
-pub(crate) async fn review_item(h: &Harness, head: &str, review: ReviewLevel) -> QueueItem {
+async fn review_item(h: &Harness, head: &str, review: ReviewLevel) -> QueueItem {
     let mut asked = enqueue_request("review #200", "review", review);
     asked.onto = Some(OntoTarget::Pr(200));
     let item = enqueue(h, asked).await.expect("a fork's pull request");
@@ -642,7 +638,7 @@ async fn a_review_of_the_tail_against_a_retargeted_base_passes_nothing() {
 
 /// An item that `depends_on` the passed review, dispatched: its branch
 /// starts at the reviewed head, beneath which it is told to change nothing.
-pub(crate) async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
+async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> QueueItem {
     let mut asked = enqueue_request("build on #200", "direct", ReviewLevel::None);
     asked.depends_on = vec![review.id.clone()];
     let item = enqueue(h, asked).await.expect("stacked");
@@ -659,11 +655,7 @@ pub(crate) async fn stacked_on(h: &Harness, review: &QueueItem, head: &str) -> Q
 }
 
 /// The stacked item's stage completes with `commit` having shaped its worktree.
-pub(crate) async fn settle_stacked(
-    h: &Harness,
-    item: &QueueItem,
-    commit: impl FnOnce(&std::path::Path),
-) {
+async fn settle_stacked(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std::path::Path)) {
     let workspace = h.run(&item.id).await.workspace;
     commit(&workspace);
     let made = StageOutcome::Completed {
@@ -675,7 +667,7 @@ pub(crate) async fn settle_stacked(
 }
 
 /// One more commit in `workspace` under the repository's git identity.
-pub(crate) fn own_commit(workspace: &std::path::Path) {
+fn own_commit(workspace: &std::path::Path) {
     own_commit_named(workspace, "own.txt");
 }
 
@@ -714,71 +706,6 @@ async fn a_stack_on_reviewed_fork_commits_ships_them_unchanged_in_a_pull_request
         gh.calls()
             .iter()
             .any(|c| c.starts_with("pr create --base main"))
-    );
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-}
-
-/// `get_item` shows an item started at a passed review's head as stacked
-/// on that pull request, as it builds on its commits.
-#[tokio::test]
-async fn a_stack_on_a_passed_review_is_shown_stacked_on_its_pull_request() {
-    let (h, _gh, head, review) = reviewed_fork().await;
-    let item = stacked_on(&h, &review, &head).await;
-
-    let asked = Request::GetItem {
-        item: item.id.clone(),
-    };
-    let Reply::ItemDetail(detail) = h.cli(asked).await.expect("get_item") else {
-        panic!("get_item replied no detail");
-    };
-    let [
-        DependencyLink::Stacks {
-            item: on,
-            branch,
-            pull_request: Some(pr),
-            merged: false,
-            closed: false,
-        },
-    ] = detail.dependencies.as_slice()
-    else {
-        panic!("stacked on #200: {:?}", detail.dependencies);
-    };
-    assert_eq!((on, branch.as_str()), (&review.id, "patch"));
-    assert_eq!(pr.url(), FORK_PR);
-}
-
-/// An item after one that built on a passed review but shipped nothing only
-/// waited for it: it starts from the base, carries none of the review's
-/// commits, and its delivery is not held to that review.
-#[tokio::test]
-async fn an_item_after_a_review_stack_that_shipped_nothing_is_not_held_to_the_review() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let first = stacked_on(&h, &review, &head).await;
-    let unchanged = StageOutcome::Completed {
-        summary: "Measured on #200; nothing to change".into(),
-        structured: Some(json!({"no_change": {"reason": "measured only"}})),
-    };
-    h.settle_running(|_| unchanged.clone()).await;
-    h.dispatch().await;
-    let state = h.state(&first.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-
-    let mut asked = enqueue_request("after the measurement", "direct", ReviewLevel::None);
-    asked.depends_on = vec![first.id.clone()];
-    let after = enqueue(&h, asked).await.expect("waits for it");
-    h.dispatch().await;
-    let workspace = h.run(&after.id).await.workspace;
-    let base = git(&origin_of(&h), &["rev-parse", "main"]);
-    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
-    settle_stacked(&h, &after, own_commit).await;
-
-    let state = h.state(&after.id).await;
-    let QueueState::Succeeded { summary, .. } = &state else {
-        panic!("it ships on its own: {state:?}");
-    };
-    assert!(
-        summary.contains("https://github.com/o/r/pull/1"),
-        "{summary}"
     );
     nothing_pushed_to_the_fork(&h, &gh, &head);
 }
@@ -917,425 +844,6 @@ async fn second_level(h: &Harness, gh: &FakeGh, head: &str, review: &QueueItem) 
         1
     );
     second
-}
-
-/// A stack on a stack stays held to the review it carries when its parent is
-/// retried while it runs: the fork it made still holds the reviewed commits,
-/// so a foreign commit on the parent's branch is still refused.
-#[tokio::test]
-async fn a_stack_on_a_stack_stays_held_to_its_review_when_the_parent_is_retried() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let second = second_level(&h, &gh, &head, &review).await;
-    let first = h.item(&second.dependencies[0]).await;
-    let parent_branch = h.run(&first.id).await.branch;
-    let retry = Request::RetryItem {
-        item: first.id.clone(),
-        model_plan: None,
-        model_reasons: None,
-        fresh: false,
-        brief_append: None,
-        stage_timeouts: Default::default(),
-    };
-    h.cli(retry)
-        .await
-        .expect("a shipped stack parent is retried");
-    h.dispatch().await;
-    let runs = h.ctx.store.lock().await.runs_for_item(&first.id).unwrap();
-    let rerun = runs.last().expect("a second run");
-    assert!(!rerun.shipped, "its newest run has shipped nothing yet");
-
-    let workspace = h.run(&second.id).await.workspace;
-    other_commit(&workspace);
-    let to = format!("HEAD:refs/heads/{parent_branch}");
-    git(&workspace, &["push", "--quiet", "origin", &to]);
-    own_commit_named(&workspace, "next.txt");
-    let run = h.run(&second.id).await.id;
-    let stage = h.running().await.into_iter().find(|s| s.run == run);
-    let agent = stage.and_then(|s| s.aether_agent).expect("the stack runs");
-    let made = StageOutcome::Completed {
-        summary: "Built on the stack; cargo test passes".into(),
-        structured: Some(record(&workspace)),
-    };
-    executor::stage_settled(&h.ctx, &agent, made).await.unwrap();
-    h.dispatch().await;
-
-    let QueueState::Failed { error, .. } = h.state(&second.id).await else {
-        panic!("refused: {:?}", h.state(&second.id).await);
-    };
-    assert!(error.contains("other@example.com"), "{error}");
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-}
-
-/// The running stage of `item`'s newest run completes with `commit` having
-/// shaped its worktree; other running items are left as they are.
-async fn settle_one(h: &Harness, item: &QueueItem, commit: impl FnOnce(&std::path::Path)) {
-    let run = newest_run(h, item).await;
-    commit(&run.workspace);
-    let made = StageOutcome::Completed {
-        summary: "Built it; cargo test passes".into(),
-        structured: Some(record(&run.workspace)),
-    };
-    settle_one_with(h, item, made).await;
-}
-
-/// The running stage of `item`'s newest run completes with `outcome`.
-async fn settle_one_with(h: &Harness, item: &QueueItem, outcome: StageOutcome) {
-    let run = newest_run(h, item).await;
-    let stage = h.running().await.into_iter().find(|s| s.run == run.id);
-    let agent = stage.and_then(|s| s.aether_agent).expect("the item runs");
-    executor::stage_settled(&h.ctx, &agent, outcome)
-        .await
-        .unwrap();
-    h.dispatch().await;
-}
-
-async fn newest_run(h: &Harness, item: &QueueItem) -> archon_core::run::PipelineRun {
-    let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
-    runs.into_iter().last().expect("the item ran")
-}
-
-fn no_change() -> StageOutcome {
-    StageOutcome::Completed {
-        summary: "Nothing to change".into(),
-        structured: Some(json!({"no_change": {"reason": "already done"}})),
-    }
-}
-
-fn retry(item: &QueueItem, fresh: bool) -> Request {
-    Request::RetryItem {
-        item: item.id.clone(),
-        model_plan: None,
-        model_reasons: None,
-        fresh,
-        brief_append: None,
-        stage_timeouts: Default::default(),
-    }
-}
-
-/// A stack three deep on a review stays held to it when the stack it forked
-/// from was retried fresh after its own parent needed no change, and so
-/// recorded no parent since: the fork the item made
-/// still carries the reviewed commits, so a foreign commit is still refused.
-#[tokio::test]
-async fn a_deep_stack_stays_held_to_its_review_when_its_ancestors_are_retried() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let second = second_level(&h, &gh, &head, &review).await;
-    let first = h.item(&second.dependencies[0]).await;
-    settle_one(&h, &second, |w| own_commit_named(w, "second.txt")).await;
-    let mut asked = enqueue_request("build on both", "direct", ReviewLevel::None);
-    asked.depends_on = vec![second.id.clone()];
-    let third = enqueue(&h, asked).await.expect("stacked a third time");
-    h.dispatch().await;
-    let second_branch = h.run(&second.id).await.branch;
-
-    h.cli(retry(&first, true))
-        .await
-        .expect("first retried fresh");
-    h.dispatch().await;
-    settle_one_with(&h, &first, no_change()).await;
-    h.cli(retry(&second, true))
-        .await
-        .expect("second retried fresh");
-    h.dispatch().await;
-    let recorded = h.ctx.store.lock().await.stack_parents(&second.id).unwrap();
-    assert!(recorded.is_empty(), "second forked anew: {recorded:?}");
-
-    let workspace = h.run(&third.id).await.workspace;
-    other_commit(&workspace);
-    let to = format!("HEAD:refs/heads/{second_branch}");
-    git(&workspace, &["push", "--quiet", "origin", &to]);
-    settle_one(&h, &third, |w| own_commit_named(w, "third.txt")).await;
-
-    let QueueState::Failed { error, .. } = h.state(&third.id).await else {
-        panic!("refused: {:?}", h.state(&third.id).await);
-    };
-    assert!(error.contains("other@example.com"), "{error}");
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-}
-
-/// An item that only waited for a stack on a review, which needed no change,
-/// is not held to that review when the stack is retried and delivers a
-/// branch while the item runs: it forked from the base and carries none of it.
-#[tokio::test]
-async fn an_item_that_only_waited_is_not_held_to_a_review_its_parent_built_on_later() {
-    let (h, _gh, head, review) = reviewed_fork().await;
-    let first = stacked_on(&h, &review, &head).await;
-    settle_one_with(&h, &first, no_change()).await;
-    let state = h.state(&first.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    let mut asked = enqueue_request("after the stack", "direct", ReviewLevel::None);
-    asked.depends_on = vec![first.id.clone()];
-    let after = enqueue(&h, asked).await.expect("queued after it");
-    h.dispatch().await;
-    let workspace = h.run(&after.id).await.workspace;
-    let base = git(&origin_of(&h), &["rev-parse", "main"]);
-    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
-
-    h.cli(retry(&first, false))
-        .await
-        .expect("the parent is retried");
-    h.dispatch().await;
-    settle_one(&h, &first, own_commit).await;
-    let state = h.state(&first.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    settle_one(&h, &after, |w| own_commit_named(w, "after.txt")).await;
-
-    let state = h.state(&after.id).await;
-    assert!(
-        matches!(state, QueueState::Succeeded { .. }),
-        "not held to #200's review: {state:?}"
-    );
-}
-
-/// An item stacked on one that only waited for a stack on a review carries
-/// none of the reviewed commits, so its delivery is not held to that review:
-/// the ancestry is followed through recorded forks, never ordering edges.
-#[tokio::test]
-async fn a_stack_on_an_item_that_only_waited_for_a_review_stack_is_not_held_to_it() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let first = stacked_on(&h, &review, &head).await;
-    settle_one_with(&h, &first, no_change()).await;
-    let mut asked = enqueue_request("after the measurement", "direct", ReviewLevel::None);
-    asked.depends_on = vec![first.id.clone()];
-    let after = enqueue(&h, asked).await.expect("waits for it");
-    h.dispatch().await;
-    let base = git(&origin_of(&h), &["rev-parse", "main"]);
-    let workspace = h.run(&after.id).await.workspace;
-    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
-    settle_stacked(&h, &after, own_commit).await;
-    let state = h.state(&after.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-
-    let mut asked = enqueue_request("on top of it", "direct", ReviewLevel::None);
-    asked.depends_on = vec![after.id.clone()];
-    let top = enqueue(&h, asked).await.expect("stacked on it");
-    h.dispatch().await;
-    let shipped = pushed(&origin_of(&h), &h.run(&after.id).await.branch).expect("shipped");
-    let workspace = h.run(&top.id).await.workspace;
-    assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), shipped);
-    settle_stacked(&h, &top, |w| own_commit_named(w, "top.txt")).await;
-
-    let state = h.state(&top.id).await;
-    let QueueState::Succeeded { summary, .. } = &state else {
-        panic!("not held to #200's review: {state:?}");
-    };
-    assert!(
-        summary.contains("https://github.com/o/r/pull/2"),
-        "{summary}"
-    );
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-}
-
-/// An item that checks no branch out only waits for a passed review: it
-/// never starts on the reviewed head, so it is not shown stacked on it.
-#[tokio::test]
-async fn a_read_only_item_after_a_passed_review_only_waits_for_it() {
-    let (h, _gh, _head, review) = reviewed_fork().await;
-    let mut asked = enqueue_request("ask about #200", "ask", ReviewLevel::None);
-    asked.depends_on = vec![review.id.clone()];
-    let item = enqueue(&h, asked).await.expect("queued after the review");
-
-    let shown = Request::GetItem {
-        item: item.id.clone(),
-    };
-    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
-        panic!("get_item replied no detail");
-    };
-    let waits = DependencyLink::Waits {
-        item: review.id.clone(),
-    };
-    assert_eq!(detail.dependencies, vec![waits]);
-}
-
-/// A passed review added after an item's branch stacked on a parent's pull
-/// request never supplied that fork: an ordinary retry keeps to the branch.
-#[tokio::test]
-async fn a_review_added_after_a_branch_stacked_leaves_its_fork() {
-    let (h, _gh, _head, review) = reviewed_fork().await;
-    let asked = enqueue_request("parent", "direct", ReviewLevel::None);
-    let parent = enqueue(&h, asked).await.expect("queued");
-    h.dispatch().await;
-    settle_stacked(&h, &parent, own_commit).await;
-    let state = h.state(&parent.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    let mut asked = enqueue_request("child", "direct", ReviewLevel::None);
-    asked.depends_on = vec![parent.id.clone()];
-    let child = enqueue(&h, asked).await.expect("stacked");
-    h.dispatch().await;
-    let started = h.run(&child.id).await;
-    let cancel = Request::CancelItem {
-        item: child.id.clone(),
-        reason: None,
-    };
-    h.cli(cancel).await.expect("cancelled");
-    let patch = ItemPatch {
-        add_depends_on: vec![review.id.clone()],
-        ..ItemPatch::default()
-    };
-    let update = Request::UpdateItem {
-        item: child.id.clone(),
-        patch,
-    };
-    h.cli(update).await.expect("a passed review added");
-
-    h.cli(retry(&child, false)).await.expect("retried");
-    h.dispatch().await;
-    let state = h.state(&child.id).await;
-    assert_eq!(state.kind(), "running", "{state:?}");
-    let again = newest_run(&h, &child).await;
-    assert_ne!(again.id, started.id, "a new run");
-    assert_eq!(again.branch, started.branch, "on the branch it forked");
-    // Its agent and `get_item` go by that fork too, not by the review added since.
-    let requests = h.backend.requests();
-    let told = &requests.last().expect("its stage was spawned").instructions;
-    let stacked = told.contains("## Stacked on a reviewed pull request");
-    assert!(!stacked, "its branch began on no review: {told}");
-    let shown = Request::GetItem {
-        item: child.id.clone(),
-    };
-    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
-        panic!("get_item replied no detail");
-    };
-    let [
-        DependencyLink::Stacks { item: on, .. },
-        DependencyLink::Waits { item: waited },
-    ] = detail.dependencies.as_slice()
-    else {
-        panic!("stacked on its parent only: {:?}", detail.dependencies);
-    };
-    assert_eq!((on, waited), (&parent.id, &review.id));
-}
-
-/// Forget what `item`'s branches recorded of their forks, as a branch forked
-/// before forks were recorded has it.
-async fn as_unrecorded(h: &Harness, item: &QueueItem) {
-    let mut store = h.ctx.store.lock().await;
-    let runs = store.runs_for_item(&item.id).unwrap();
-    assert!(!runs.is_empty(), "a run started on the branch");
-    let key = format!("stack_fork:{}", item.id);
-    store.kv_delete(&key).unwrap();
-    for run in &runs {
-        let key = format!("stack_fork:{}@{}", item.id, run.branch);
-        store.kv_delete(&key).unwrap();
-        let left = store.branch_stack_fork(&item.id, &run.branch).unwrap();
-        assert_eq!(left, None, "no record of `{}` is left", run.branch);
-    }
-}
-
-/// The blocker `item` failed with.
-async fn blocker(h: &Harness, item: &QueueItem) -> String {
-    match h.state(&item.id).await {
-        QueueState::Failed { error, .. } => error,
-        other => panic!("refused: {other:?}"),
-    }
-}
-
-/// A branch forked before forks were recorded, whose item depends on a passed
-/// review, is given no review Archon picks for it now: nothing proves whether
-/// it carries the reviewed commits. Its delivery and an ordinary retry are
-/// refused, saying so; a fresh retry starts on the reviewed head, recorded.
-#[tokio::test]
-async fn an_unrecorded_branch_after_a_review_is_refused_until_retried_fresh() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let item = stacked_on(&h, &review, &head).await;
-    let first = h.run(&item.id).await;
-    as_unrecorded(&h, &item).await;
-
-    settle_stacked(&h, &item, own_commit).await;
-    let error = blocker(&h, &item).await;
-    assert!(error.contains("forked before Archon recorded"), "{error}");
-    assert!(error.contains("--fresh"), "{error}");
-    assert!(!gh.calls().iter().any(|c| c.starts_with("pr create")));
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-
-    h.cli(retry(&item, false)).await.expect("retried");
-    h.dispatch().await;
-    let error = blocker(&h, &item).await;
-    assert!(error.contains("forked before Archon recorded"), "{error}");
-    assert_eq!(newest_run(&h, &item).await.id, first.id, "no run started");
-
-    h.cli(retry(&item, true)).await.expect("retried fresh");
-    h.dispatch().await;
-    let fresh = newest_run(&h, &item).await;
-    assert_ne!(fresh.branch, first.branch, "a new branch");
-    assert_eq!(git(&fresh.workspace, &["rev-parse", "HEAD"]), head);
-    let store = h.ctx.store.lock().await;
-    let fork = store.branch_stack_fork(&item.id, &fresh.branch).unwrap();
-    let carried = fork.and_then(|fork| fork.review).expect("recorded");
-    assert_eq!((&carried.item, carried.direct), (&review.id, true));
-}
-
-/// A refresh or restack fix delivers on its owner's branch, so what an
-/// unrecorded branch may build on is searched through a fix to that owner: a
-/// branch after a fix of a stack on a passed review is refused, where the
-/// fix's own dependencies and rows alone name no review.
-#[tokio::test]
-async fn an_unrecorded_branch_after_a_fix_of_a_reviewed_stack_is_refused() {
-    let (h, gh, head, review) = reviewed_fork().await;
-    let owner = stacked_on(&h, &review, &head).await;
-    settle_stacked(&h, &owner, own_commit).await;
-    let shipped = h.state(&owner.id).await;
-    assert!(
-        matches!(shipped, QueueState::Succeeded { .. }),
-        "{shipped:?}"
-    );
-    let asked = enqueue_request("refresh the stack", "direct", ReviewLevel::None);
-    let fix = enqueue(&h, asked).await.expect("queued");
-    h.dispatch().await;
-    settle_one_with(&h, &fix, no_change()).await;
-    let mut asked = enqueue_request("build after the refresh", "direct", ReviewLevel::None);
-    asked.depends_on = vec![fix.id.clone()];
-    let item = enqueue(&h, asked).await.expect("queued after the fix");
-    h.dispatch().await;
-    as_unrecorded(&h, &item).await;
-    // What a refresh of the owner records: it worked on the owner's branch.
-    let branch = h.run(&owner.id).await.branch;
-    let target = json!({"owner": owner.id.to_string(), "branch": branch, "team": false});
-    let key = format!("restack_target:{}", fix.id);
-    let mut store = h.ctx.store.lock().await;
-    store.kv_set(&key, &target.to_string()).unwrap();
-    let recorded = store.stack_fix(&fix.id).unwrap().expect("a fix");
-    assert_eq!(recorded.owner, owner.id, "the fix answers for the stack");
-    drop(store);
-
-    settle_one(&h, &item, own_commit).await;
-    let error = blocker(&h, &item).await;
-    assert!(error.contains("forked before Archon recorded"), "{error}");
-    let named = format!("review item {}", review.id);
-    assert!(error.contains(&named), "found through the fix: {error}");
-    let calls = gh.calls();
-    let created = calls.iter().filter(|c| c.starts_with("pr create"));
-    assert_eq!(created.count(), 1, "only the stack's own pull request");
-    nothing_pushed_to_the_fork(&h, &gh, &head);
-}
-
-/// Of two review items of one pull request, only the one that passed and
-/// whose head the item starts from is shown stacked on.
-#[tokio::test]
-async fn only_the_passed_review_of_a_pull_request_is_shown_stacked_on() {
-    let (h, _gh, _head, review) = reviewed_fork().await;
-    let mut again = enqueue_request("review #200 again", "review", ReviewLevel::Standard);
-    again.onto = Some(OntoTarget::Pr(200));
-    let again = enqueue(&h, again).await.expect("a second review");
-    let mut asked = enqueue_request("on both reviews", "direct", ReviewLevel::None);
-    asked.depends_on = vec![review.id.clone(), again.id.clone()];
-    let item = enqueue(&h, asked).await.expect("queued after both");
-
-    let shown = Request::GetItem {
-        item: item.id.clone(),
-    };
-    let Reply::ItemDetail(detail) = h.cli(shown).await.expect("get_item") else {
-        panic!("get_item replied no detail");
-    };
-    let [DependencyLink::Stacks { item: on, .. }, other] = detail.dependencies.as_slice() else {
-        panic!("stacked on the passed review: {:?}", detail.dependencies);
-    };
-    assert_eq!(on, &review.id);
-    assert!(
-        !matches!(other, DependencyLink::Stacks { .. }),
-        "the second review passed nothing: {other:?}"
-    );
-    assert_eq!(other.item(), &again.id);
 }
 
 #[tokio::test]
@@ -1951,7 +1459,7 @@ fn amend(item: &QueueItem, text: &str) -> Request {
     }
 }
 
-pub(crate) fn retry_with(item: &QueueItem, text: Option<&str>) -> Request {
+fn retry_with(item: &QueueItem, text: Option<&str>) -> Request {
     Request::RetryItem {
         item: item.id.clone(),
         model_plan: None,

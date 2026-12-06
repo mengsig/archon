@@ -1,5 +1,5 @@
-//! Under the issued contract before separate fix reviews, delegation after a
-//! failed read starts a later round, even on the same head.
+//! A reviewer the lead delegated after a fail was read is a later round,
+//! whatever head it reads and whether or not it answers that fail's IDs.
 //! Parallel reads delegated before that fail was read are one round.
 
 use archon_core::aether_ids::AetherAgentId;
@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 
 use crate::common::{Harness, MODEL, REVIEW_MODEL};
 use crate::executor::adaptive_item;
-use crate::review_rounds::use_issued_probe_rules;
 
 const HEAD: &str = "0000003abcdef";
 
@@ -23,7 +22,7 @@ async fn failed(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId, fin
 }
 
 fn vague() -> Value {
-    json!({"title": "Consider the error path", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}})
+    json!({"title": "Consider the error path", "blocking": true})
 }
 
 /// Whether `lead` was told it cannot count `reviewer`.
@@ -41,14 +40,12 @@ async fn a_reviewer_delegated_after_a_fail_of_the_same_head_needs_a_scenario() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    use_issued_probe_rules(&h, &lead).await;
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);
     let peer = h.backend.delegate(&lead, REVIEW_MODEL);
     let concrete = json!({
         "title": "an invalid input panics", "blocking": true,
         "failure_scenario": "a crafted input reaches it",
-        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     failed(&h, &lead, &first, concrete).await;
     assert_eq!(refused(&h, &lead, &first), None, "a concrete fail counts");
@@ -73,14 +70,12 @@ async fn a_fail_read_late_still_precedes_the_reviewer_delegated_after_it() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    use_issued_probe_rules(&h, &lead).await;
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);
     let peer = h.backend.delegate(&lead, REVIEW_MODEL);
     let concrete = json!({
         "title": "an invalid input panics", "blocking": true,
         "failure_scenario": "a crafted input reaches it",
-        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     let verdict = json!({"verdict": "fail", "head": HEAD, "findings": [concrete]});
     h.backend.complete_delegated(&first, verdict);
@@ -108,7 +103,6 @@ async fn a_grandchild_moves_no_reviewer_delegated_after_a_fail() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    use_issued_probe_rules(&h, &lead).await;
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);
     let worker = h.backend.delegate_as(&lead, MODEL, "worker");
@@ -116,7 +110,6 @@ async fn a_grandchild_moves_no_reviewer_delegated_after_a_fail() {
     let concrete = json!({
         "title": "an invalid input panics", "blocking": true,
         "failure_scenario": "a crafted input reaches it",
-        "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"},
     });
     let verdict = json!({"verdict": "fail", "head": HEAD, "findings": [concrete]});
     h.backend.complete_delegated(&first, verdict);

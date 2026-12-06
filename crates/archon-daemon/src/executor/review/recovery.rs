@@ -4,7 +4,7 @@ use archon_core::id::StageRunId;
 use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun};
 use serde_json::{Value, json};
 
-use super::{Selection, reviewers, verified_review};
+use super::{Capped, Selection, capped_at_completion, reviewers, verified_review};
 use crate::context::DaemonContext;
 use crate::worktree::{self, daemon_git::DaemonGit};
 
@@ -98,6 +98,7 @@ fn mentions_cap_handoff(line: &str) -> bool {
 
 pub(in crate::executor) enum Disposition {
     AsReported,
+    Capped(Capped),
     Repair(Box<Repair>),
 }
 
@@ -114,19 +115,10 @@ pub(in crate::executor) async fn decide(
     let Some((stage, run, owed)) = eligible(ctx, id).await? else {
         return Ok(Disposition::AsReported);
     };
-    let Ok(children) = super::settlement_children(ctx, &stage).await? else {
-        return Ok(Disposition::AsReported);
-    };
-    let Ok(found) = reviewers(
-        ctx,
-        &run,
-        &stage,
-        (&children, Selection::Settled),
-        owed,
-        None,
-    )
-    .await?
-    else {
+    if let Some(capped) = capped_at_completion(ctx, &stage).await? {
+        return Ok(Disposition::Capped(capped));
+    }
+    let Ok(found) = reviewers(ctx, &run, &stage, Selection::Settled, owed, None).await? else {
         return Ok(Disposition::AsReported);
     };
     let Some(review) = found.submission() else {
@@ -135,7 +127,7 @@ pub(in crate::executor) async fn decide(
     if !still_committed(&run, &found.head).await? {
         return Ok(Disposition::AsReported);
     }
-    let verified = verified_review(&run, &found).await?;
+    let verified = verified_review(&run, &found.head).await?;
     let record = json!({"commit": verified.head, "tree": verified.tree, "review": review});
     Ok(Disposition::Repair(Box::new(Repair { stage, run, record })))
 }
@@ -227,10 +219,6 @@ pub(super) async fn source(
     let matches = saved
         .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
     if !matches
-        || !super::rounds::attempt_children(ctx, &stage.id)
-            .await?
-            .children
-            .is_empty()
         || !ctx
             .backend
             .descendants(super::lead_of(stage)?)

@@ -35,8 +35,6 @@ pub(super) async fn build(
     let mut snapshot = {
         let store = ctx.read_on(on).await?;
         let mut snapshot = store.dispatch_snapshot(now)?;
-        snapshot.running_total =
-            crate::executor::active_reviewer_slots(&store, snapshot.running_total)?;
         if !ctx.config.limits.count_estimated_cost {
             (snapshot.spend_today_usd, snapshot.spend_total_usd) =
                 store.spend_totals(now, false)?;
@@ -134,21 +132,21 @@ impl ModelReads<'_> {
         };
         let projected = self.as_run_reads(stored)?;
         let item = projected.as_ref().unwrap_or(stored);
-        if !item.model_plan.needs_catalog_repair(&item.id, self.catalog) {
-            return Ok(None);
-        }
-        let spec = self.shaped_spec(item)?;
-        if let Some(reason) = invalid_pin(item, self.catalog, TierMove::Dispatch, spec.as_ref()) {
+        if let Some(reason) = invalid_pin(item, self.catalog, TierMove::Dispatch) {
             return Ok(Some(ModelHold {
                 reason,
                 kind: ModelHoldKind::InvalidPin,
             }));
         }
-        let (Some(env), Some(spec)) = (self.env(item.repo.as_ref()), spec) else {
+        if !item.model_plan.needs_catalog_repair(&item.id, self.catalog) {
+            return Ok(None);
+        }
+        let (Some(env), Some(spec)) = (self.env(item.repo.as_ref()), self.shaped_spec(item)?)
+        else {
             return Ok(None);
         };
         hold_error(
-            (item, TierMove::Dispatch, Some(&spec)),
+            (item, TierMove::Dispatch),
             self.catalog,
             crate::executor::model_catalog::repair_item(
                 self.ctx,
@@ -222,7 +220,7 @@ impl ModelReads<'_> {
             return Ok(None);
         };
         hold_error(
-            (item, TierMove::InRun, Some(driver.spec())),
+            (item, TierMove::InRun),
             self.catalog,
             crate::executor::model_catalog::repair_pending(
                 self.ctx,
@@ -238,7 +236,7 @@ impl ModelReads<'_> {
 }
 
 fn hold_error<T>(
-    (item, when, spec): (&QueueItem, TierMove, Option<&archon_pipeline::PipelineSpec>),
+    (item, when): (&QueueItem, TierMove),
     catalog: &ModelCatalog,
     result: Result<T, ArchonError>,
 ) -> Result<Option<ModelHold>, ArchonError> {
@@ -248,7 +246,7 @@ fn hold_error<T>(
         Err(error) => {
             let kind = if catalog.not_ready_reason().is_some() {
                 ModelHoldKind::CatalogUnavailable
-            } else if invalid_pin(item, catalog, when, spec).is_some() {
+            } else if invalid_pin(item, catalog, when).is_some() {
                 ModelHoldKind::InvalidPin
             } else {
                 ModelHoldKind::NoReplacement
@@ -262,19 +260,13 @@ fn hold_error<T>(
 }
 
 /// The first choice of `item` the catalog refuses that the daemon may not
-/// replace at `when`: at dispatch a pinned tier's model resolves again. A key
-/// the item's pipeline `spec` never uses holds nothing; `None` reads every key.
+/// replace at `when`: at dispatch a pinned tier's model resolves again.
 pub(crate) fn invalid_pin(
     item: &QueueItem,
     catalog: &ModelCatalog,
     when: TierMove,
-    spec: Option<&archon_pipeline::PipelineSpec>,
 ) -> Option<String> {
     if catalog.not_ready_reason().is_some() {
-        return None;
-    }
-    // No re-plan revives a retired built-in: its start fails naming the replacement.
-    if spec.is_none() && archon_pipeline::builtin::retired(&item.pipeline).is_some() {
         return None;
     }
     let origins = item.model_plan.origins(&item.id);
@@ -283,8 +275,7 @@ pub(crate) fn invalid_pin(
         .model_plan
         .0
         .iter()
-        .filter(|(key, _)| key.as_str() != archon_pipeline::acceptance::STAGE)
-        .filter(|(key, _)| spec.is_none_or(|spec| !spec.ignores_plan_key(key)));
+        .filter(|(key, _)| key.as_str() != archon_pipeline::acceptance::STAGE);
     for (key, choices) in executed {
         let slots = &origins[key];
         assert_eq!(choices.len(), slots.len(), "an origin per choice");
@@ -564,29 +555,6 @@ impl Envs {
                 (id.clone(), cap.unwrap_or(0))
             })
             .collect()
-    }
-}
-
-/// The pipeline `item` would run, as steered, its repository's config read
-/// afresh; `None` when it cannot be read, so every plan key counts.
-pub(crate) fn item_spec(
-    store: &archon_queue::Store,
-    item: &QueueItem,
-) -> Result<Option<archon_pipeline::PipelineSpec>, ArchonError> {
-    let repo = match item.repo.as_ref() {
-        Some(id) => Some(store.repo(&resolve::repo_ref(id))?),
-        None => None,
-    };
-    let Ok(env) = RepoEnv::new(repo) else {
-        return Ok(None);
-    };
-    let Ok((_, spec)) = crate::knobs::item_specs(&env, item) else {
-        return Ok(None);
-    };
-    match crate::executor::steer::shaped_in(store, item, spec) {
-        Ok(spec) => Ok(Some(spec)),
-        Err(error) if error.is_store() => Err(error),
-        Err(_) => Ok(None),
     }
 }
 

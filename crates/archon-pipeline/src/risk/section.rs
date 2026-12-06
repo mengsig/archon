@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::Assessment;
-use crate::layout::{RISK_END as END, RISK_START as START, defused, wrap};
+use crate::layout::{RISK_END as END, RISK_START as START, wrap};
 
 /// Files named one by one; the rest are counted.
 const MAX_FILES: usize = 25;
@@ -135,9 +135,13 @@ pub fn section(assessment: &Assessment, evidence: Evidence<'_>) -> String {
         !evidence.label.trim().is_empty(),
         "the label's fate is told"
     );
+    let level = assessment.level;
     let mut inner = format!(
-        "{}\n{}\n\n**Evidence**\n\n",
-        opening(assessment),
+        "## Risk: {level}\n\n**{}**\n\n<details>\n<summary>Why this level, and the \
+         diff, checks, review and label</summary>\n\n**Why this level.** {}\n\n{}\n\n\
+         **Evidence**\n\n",
+        level.meaning(),
+        assessment.decided,
         assessment.why.trim()
     );
     for line in evidence_lines(evidence) {
@@ -151,36 +155,6 @@ pub fn section(assessment: &Assessment, evidence: Evidence<'_>) -> String {
         "one section"
     );
     text
-}
-
-/// How the section for `assessment` opens, through the line saying how its
-/// level was decided: Archon's own words, before any an agent or a remote gave.
-fn opening(assessment: &Assessment) -> String {
-    let level = assessment.level;
-    assert!(
-        !assessment.decided.trim().is_empty(),
-        "every level says how it was decided"
-    );
-    format!(
-        "## Risk: {level}\n\n**{}**\n\n<details>\n<summary>Why this level, and the \
-         diff, checks, review and label</summary>\n\n**Why this level.** {}\n",
-        level.meaning(),
-        assessment.decided
-    )
-}
-
-/// Whether `body`, one Archon composed with a [`section`] at its foot, holds
-/// there the section of `assessment`: its level and, whole, how it was decided.
-/// Text quoting either, there or above, never counts.
-pub fn decided_in(body: &str, assessment: &Assessment) -> bool {
-    let Some(from) = body.rfind(START) else {
-        return false;
-    };
-    let foot = &body[from..];
-    assert!(foot.starts_with(START), "from its start marker");
-    let written = format!("{START}\n{}", defused(&opening(assessment)));
-    assert!(written.ends_with('\n'), "the decision is a whole line");
-    foot.starts_with(&written)
 }
 
 fn evidence_lines(evidence: Evidence<'_>) -> Vec<String> {
@@ -204,7 +178,6 @@ fn evidence_lines(evidence: Evidence<'_>) -> Vec<String> {
     ));
     let review = evidence
         .review
-        .and_then(|text| text.lines().next())
         .unwrap_or("no review is on record for this change.");
     lines.push(format!("Review: {review}"));
     lines.push(format!("Label: {}", evidence.label.trim()));

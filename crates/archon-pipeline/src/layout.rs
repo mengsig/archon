@@ -80,41 +80,6 @@ pub fn compose(body: &str, top: &[&str], bottom: &[&str]) -> String {
     composed
 }
 
-/// The text of the first risk section Archon wrote in `body`, markers
-/// included; `None` when it holds none.
-pub fn risk_section(body: &str) -> Option<&str> {
-    let (from, to) = owned_span(body, RISK_START, RISK_END)?;
-    assert!(from < to && to <= body.len(), "a span of the body");
-    let section = &body[from..to];
-    assert!(
-        section.contains(RISK_START),
-        "it opens with the start marker"
-    );
-    Some(section)
-}
-
-/// Technical text outside Archon's sections. For a reroute, the recorded
-/// body supplies current acceptance, so discard the previous managed copy.
-pub fn technical_text(body: &str, replace_acceptance: bool) -> String {
-    let rest = without_owned(&body.replace("\r\n", "\n"));
-    if replace_acceptance
-        && let Some((from, to)) = owned_span(
-            &rest,
-            "<!-- archon:acceptance -->",
-            "<!-- /archon:acceptance -->",
-        )
-    {
-        assert!(
-            from < to && to <= rest.len(),
-            "a complete acceptance section"
-        );
-        return format!("{}\n\n{}", rest[..from].trim_end(), rest[to..].trim_start())
-            .trim()
-            .to_owned();
-    }
-    rest.trim().to_owned()
-}
-
 /// `body` without any section Archon wrote, the rest as it was.
 fn without_owned(body: &str) -> String {
     let mut rest = body.to_owned();

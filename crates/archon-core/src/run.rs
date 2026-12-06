@@ -274,20 +274,17 @@ impl Verdict {
     /// in is an example or a quote. A whole field of [`PASS_WITH_FOLLOW_UPS`]
     /// is a pass, which [`Self::from_structured`] holds to its findings.
     fn from_field(text: &str) -> Option<Self> {
-        if Self::passes_with_follow_ups(text) {
+        let whole = text.trim();
+        if PASS_WITH_FOLLOW_UPS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(whole))
+        {
             return Some(Self::Pass);
         }
         match strip_label(text, "verdict") {
             Some(value) => Some(Self::from_word(value, BlockerMentions::Dispute)),
             None => Self::leading(text, BlockerMentions::Dispute),
         }
-    }
-
-    /// Whether a whole structured field uses a pass-with-follow-ups verdict word.
-    pub fn passes_with_follow_ups(text: &str) -> bool {
-        PASS_WITH_FOLLOW_UPS
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case(text.trim()))
     }
 
     /// What the last `VERDICT: <word>` line of `text` says, in any letter
@@ -300,7 +297,7 @@ impl Verdict {
     }
 
     /// [`Self::from_summary`], with blocker `mentions` read as given.
-    pub fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
+    fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
         let (line, value) = last_verdict_line(text)?;
         let verdict = Self::from_word(value, mentions);
         let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
@@ -586,20 +583,16 @@ fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
 /// else an object opening it on lines of its own (`leading_json`), unwrapped
 /// from the `complete_task` arguments `{summary, structured}`.
 pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
-    let (data, _) = raw_summary_json(summary)?;
-    Some(unwrap_summary(data))
-}
-
-fn unwrap_summary(mut data: serde_json::Value) -> serde_json::Value {
-    match is_wrapper(&data) {
-        true => data["structured"].take(),
+    let data = raw_summary_json(summary)?;
+    Some(match is_wrapper(&data) {
+        true => data["structured"].clone(),
         false => data,
-    }
+    })
 }
 
 /// The inner `summary` of a summary written as `{summary, structured}`.
 pub fn wrapped_summary(summary: &str) -> Option<String> {
-    let (data, _) = raw_summary_json(summary).filter(|(data, _)| is_wrapper(data))?;
+    let data = raw_summary_json(summary).filter(is_wrapper)?;
     Some(
         data["summary"]
             .as_str()
@@ -608,44 +601,12 @@ pub fn wrapped_summary(summary: &str) -> Option<String> {
     )
 }
 
-/// A parsed review record and all lines outside it, including prose before a verdict.
-pub fn summary_json_and_prose(summary: &str) -> (Option<serde_json::Value>, Vec<&str>) {
-    let Some((data, source)) = raw_summary_json(summary) else {
-        return (None, summary.lines().collect());
-    };
-    if !data.is_object() {
-        return (Some(data), summary.lines().collect());
-    }
-    let lines = match source {
-        JsonSource::Whole => Vec::new(),
-        JsonSource::Leading(rest) => rest.lines().collect(),
-        // fenced_json accepted exactly one top-level JSON block.
-        JsonSource::Fenced => markdown_lines(summary)
-            .filter(|(kind, _)| {
-                !matches!(
-                    kind,
-                    LineKind::FenceOpen | LineKind::Fenced | LineKind::FenceClose
-                )
-            })
-            .map(|(_, line)| line)
-            .collect(),
-    };
-    (Some(unwrap_summary(data)), lines)
-}
-
-enum JsonSource<'a> {
-    Whole,
-    Fenced,
-    Leading(&'a str),
-}
-
 /// The whole summary, its one fenced block, or else the object opening it, as JSON.
-fn raw_summary_json(summary: &str) -> Option<(serde_json::Value, JsonSource<'_>)> {
+fn raw_summary_json(summary: &str) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(summary)
         .ok()
-        .map(|data| (data, JsonSource::Whole))
-        .or_else(|| fenced_json(summary).map(|data| (data, JsonSource::Fenced)))
-        .or_else(|| leading_json(summary).map(|(data, rest)| (data, JsonSource::Leading(rest))))
+        .or_else(|| fenced_json(summary))
+        .or_else(|| leading_json(summary).map(|(data, _)| data))
 }
 
 /// A JSON object on lines of its own that opens `summary` (blank lines aside)
@@ -1214,10 +1175,6 @@ impl StageState {
     }
 }
 
-/// How the error of an attempt whose lead ended its task without its stage
-/// result starts: the slot's warm resume finds it by this.
-pub const EARLY_END: &str = "The lead ended its task without its stage result";
-
 /// One agent's worth of work: a stage, its attempt number, and for fan-out
 /// stages which parallel slot it filled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1361,12 +1318,6 @@ impl StageRun {
                         .is_some_and(|s| s.starts_with(" refused at spawn:")))
     }
 
-    /// Whether its lead ended the task without its stage result, which Archon
-    /// records under [`EARLY_END`] and resumes once in the same agent.
-    pub fn ended_early(&self) -> bool {
-        matches!(&self.state, StageState::Failed { error } if error.starts_with(EARLY_END))
-    }
-
     /// Whether its agent failed on its engine's login: an infrastructure
     /// failure, never evidence about the model.
     pub fn failed_on_engine_login(&self) -> bool {
@@ -1452,23 +1403,6 @@ pub fn review_field(text: &str) -> String {
     line
 }
 
-/// Whether an ID has the syntax a review uses to name an earlier finding.
-pub fn is_review_finding_id(id: &str) -> bool {
-    let Some((agent, ordinal)) = id.split_once(':') else {
-        return false;
-    };
-    let Some(suffix) = agent.strip_prefix("agt_") else {
-        return false;
-    };
-    !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && !ordinal.starts_with('0')
-        && ordinal.parse::<std::num::NonZeroUsize>().is_ok()
-        && ordinal.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// A stored review tally, read for the failing verdicts it holds: the fails
 /// with a blocking finding, and the rest as (agent, head). It decodes only as
 /// archond stores one, so a tally of any other shape is corrupt.
@@ -1499,72 +1433,6 @@ impl TalliedFails {
     }
 }
 
-/// A saved result for a child whose tally has no fail head.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(try_from = "serde_json::Value")]
-pub enum UncountedRead {
-    NoFail,
-    Unreadable(String),
-    Open {
-        head: String,
-        base: Option<String>,
-        ids: Vec<String>,
-    },
-}
-
-impl TryFrom<serde_json::Value> for UncountedRead {
-    type Error = String;
-
-    fn try_from(stored: serde_json::Value) -> Result<Self, Self::Error> {
-        use serde_json::Value;
-
-        if stored.as_str() == Some("NoFail") {
-            return Ok(Self::NoFail);
-        }
-        let Value::Object(tagged) = stored else {
-            return Err("expected a saved review disposition".into());
-        };
-        if tagged.len() != 1 {
-            return Err("a saved review disposition has one tag".into());
-        }
-        let (tag, payload) = tagged.into_iter().next().expect("one disposition tag");
-        match (tag.as_str(), payload) {
-            ("Unreadable", Value::String(why)) => Ok(Self::Unreadable(why)),
-            ("Open", open) => Self::read_open(open),
-            _ => Err(format!("invalid saved review disposition {tag:?}")),
-        }
-    }
-}
-
-impl UncountedRead {
-    fn read_open(open: serde_json::Value) -> Result<Self, String> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            head: ReadCommit,
-            base: Option<ReadCommit>,
-            ids: Vec<String>,
-        }
-
-        if !open
-            .as_object()
-            .is_some_and(|fields| fields.contains_key("base"))
-        {
-            return Err("a saved open disposition is an object with a base field".into());
-        }
-        let Fields { head, base, ids } = serde_json::from_value(open)
-            .map_err(|error| format!("invalid saved open disposition: {error}"))?;
-        if ids.is_empty() || ids.iter().any(|id| !is_review_finding_id(id)) {
-            return Err("a saved open disposition needs valid finding IDs".into());
-        }
-        Ok(Self::Open {
-            head: head.0,
-            base: base.map(|base| base.0),
-            ids,
-        })
-    }
-}
-
 /// Every field archond has kept in a tally, each in the type it wrote: `told`
 /// by 1.4 alone, the rest as they were added.
 #[derive(Debug, Deserialize)]
@@ -1579,8 +1447,6 @@ struct StoredTally {
     told: bool,
     #[serde(default)]
     read: Vec<TalliedAgent>,
-    #[serde(default)]
-    uncounted: std::collections::BTreeMap<TalliedAgent, UncountedRead>,
     #[serde(default)]
     earlier: Option<Vec<TalliedAgent>>,
     #[serde(default)]
@@ -1614,26 +1480,6 @@ struct StoredTally {
     failing_since: Option<crate::Timestamp>,
     #[serde(default)]
     untold: Vec<TalliedAgent>,
-    #[serde(default)]
-    named: Vec<TalliedAgent>,
-    #[serde(default)]
-    admitted_reviewers: Vec<TalliedAgent>,
-    #[serde(default)]
-    escalations: Vec<serde_json::Map<String, serde_json::Value>>,
-    #[serde(default)]
-    restate_requested: std::collections::BTreeMap<String, u32>,
-    #[serde(default)]
-    last_inbox: Option<(u64, Option<String>)>,
-    #[serde(default)]
-    pending_notes: Vec<(String, String)>,
-    #[serde(default)]
-    unreadable_final: Option<String>,
-    #[serde(default)]
-    reviewer_cap_hit: bool,
-    #[serde(default)]
-    round_cap_notified: bool,
-    #[serde(default)]
-    migration_notified: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1667,8 +1513,9 @@ enum StoredFail {
 
 /// A reviewer as archond names one in a tally: the id Aether gave it, `agt_`
 /// and a ULID in the 26 characters Aether writes.
-#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
+#[expect(dead_code, reason = "decoding it is the check")]
 struct TalliedAgent(String);
 
 impl TryFrom<String> for TalliedAgent {
@@ -1688,6 +1535,7 @@ impl TryFrom<String> for TalliedAgent {
 /// lowercase hexadecimal digits.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
+#[expect(dead_code, reason = "decoding it is the check")]
 struct ReadCommit(String);
 
 impl TryFrom<String> for ReadCommit {
@@ -3183,13 +3031,6 @@ mod tests {
                 "head": "abc1234",
                 "findings": ["a bug"]
             }],
-            "uncounted": {
-                "agt_01JB000000000000000000000S": {
-                    "Open": {"head": "def1234", "base": "abc1234", "ids": ["agt_01JB000000000000000000000R:1"]}
-                },
-                "agt_01JB000000000000000000000Q": {"Unreadable": "no result"}
-            },
-            "named": ["agt_01JB000000000000000000000S"],
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
@@ -3202,8 +3043,6 @@ mod tests {
             ("prior_findings", serde_json::json!([0])),
             ("confirm", serde_json::json!([])),
             ("stopped", serde_json::json!(9)),
-            ("uncounted", serde_json::json!(["NoFail"])),
-            ("named", serde_json::json!(["agt_invalid"])),
         ] {
             let mut bad = tally.clone();
             bad[key] = invalid;
@@ -3211,32 +3050,6 @@ mod tests {
                 TalliedFails::try_from(bad).is_err(),
                 "{key} has the wrong shape"
             );
-        }
-    }
-
-    #[test]
-    fn uncounted_tally_reads_require_the_writers_wire_shape() {
-        use serde_json::json;
-
-        let id = "agt_01JB000000000000000000000R:1";
-        let read = |value| {
-            TalliedFails::try_from(json!({
-                "fails": [],
-                "uncounted": {"agt_01JB000000000000000000000S": value}
-            }))
-        };
-        assert_eq!(read(json!("NoFail")).unwrap().reviewers(), 0);
-        for malformed in [
-            json!({"NoFail": null}),
-            json!({"Open": ["abc1234", null, [id]]}),
-            json!({"Open": {"head": "", "base": null, "ids": [id]}}),
-            json!({"Open": {"head": "abc1234", "base": "no", "ids": [id]}}),
-            json!({"Open": {"head": "abc1234", "ids": [id]}}),
-            json!({"Open": {"head": "abc1234", "base": null, "ids": []}}),
-            json!({"Open": {"head": "abc1234", "base": null, "ids": ["not a finding"]}}),
-        ] {
-            let decoded = read(malformed.clone());
-            assert!(decoded.is_err(), "accepted {malformed}: {decoded:?}");
         }
     }
 

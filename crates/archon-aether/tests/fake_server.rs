@@ -54,7 +54,6 @@ fn spawn_request() -> SpawnRequest {
         network: Some(NetworkPolicy::Denied),
         keep: false,
         delegation_policy: None,
-        child_preamble: None,
     }
 }
 
@@ -1880,54 +1879,6 @@ async fn reference_wire_shape_is_frozen_across_retries_and_refused_after_capabil
             .contains("lacks references")
     );
     assert_eq!(fake.received_named("create_agent").len(), 2);
-}
-
-#[tokio::test]
-async fn a_child_preamble_is_sent_as_config_and_refused_by_an_aether_without_it() {
-    let (_dir, fake) = fake_aether().await;
-    fake.set_features(vec![archon_aether::wire::CHILD_PREAMBLE_FEATURE.into()]);
-    fake.set_default(
-        "create_agent",
-        Scripted::reply("agent", fake::agent(AGENT, Some(TASK))),
-    );
-    fake.set_default(
-        "get_task",
-        Scripted::reply(
-            "task",
-            fake::task(TASK, Some(AGENT), RUN, json!({"state":"assigned"})),
-        ),
-    );
-    let mut request = spawn_request();
-    request.leaf = false;
-    request.child_preamble = Some("the item's request".into());
-    backend(&fake, any_model())
-        .await
-        .spawn(request.clone())
-        .await
-        .unwrap();
-    let creates = fake.received_named("create_agent");
-    assert_eq!(creates[0]["config"]["child_preamble"], "the item's request");
-    request.child_preamble = None;
-    backend(&fake, any_model())
-        .await
-        .spawn(request.clone())
-        .await
-        .unwrap();
-    let creates = fake.received_named("create_agent");
-    assert!(
-        creates[1]["config"].get("child_preamble").is_none(),
-        "omitted"
-    );
-    fake.set_features(vec![]);
-    request.child_preamble = Some("the item's request".into());
-    let refused = backend(&fake, any_model()).await.spawn(request).await;
-    assert!(
-        refused
-            .unwrap_err()
-            .to_string()
-            .contains("lacks child_preamble")
-    );
-    assert_eq!(fake.received_named("create_agent").len(), 2, "never sent");
 }
 
 /// The quota sweep can recheck a live reviewer's own block with a single read.

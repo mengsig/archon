@@ -83,7 +83,7 @@ pub(super) async fn sweep(
 }
 
 /// The warning `stage` is owed at `now`; `None` before its time, once it
-/// was warned, for a deadline wake and for a stage no item deadline binds.
+/// was warned, for a deadline wake and for a stage without a deadline.
 fn owed(
     store: &archon_queue::Store,
     stage: &StageRun,
@@ -94,8 +94,7 @@ fn owed(
         Err(ArchonError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    // Only an item's deadline stops a stage: a park's or an older archond's is lifted.
-    let Some(deadline) = super::held::deadline_of(&stored, now).0 else {
+    let Some(deadline) = stored.request.deadline else {
         return Ok(None);
     };
     if stored.deadline_warned || stored.deadline_wake || stored.timeout_minutes == 0 {

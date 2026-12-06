@@ -128,11 +128,9 @@ mod tests {
             workspace: archon_core::catalog::WorkspaceMode::Worktree,
             team: None,
             keep: false,
-            outlives_task: false,
             resume: None,
             reviewers: None,
             workers: None,
-            offers_builders: false,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,
         }

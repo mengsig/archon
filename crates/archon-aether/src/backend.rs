@@ -1,5 +1,7 @@
 //! `AgentBackend` over a live Aether connection (ARCHITECTURE §4.5).
 
+mod review;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -1046,6 +1048,14 @@ impl AgentBackend for AetherBackend {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let task = self.link.client()?.get_task(task).await?;
         Ok(task_outcome(&task))
+    }
+
+    async fn review_outcome(
+        &self,
+        agent: &AetherAgentId,
+        task: &AetherTaskId,
+    ) -> Result<Option<StageOutcome>, ArchonError> {
+        review::outcome(&*self.link.client()?, agent, task).await
     }
 
     async fn review_model(

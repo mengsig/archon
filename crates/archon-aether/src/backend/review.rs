@@ -1,0 +1,161 @@
+//! Select a reviewer's final text before interpreting any verdict.
+
+use archon_core::Timestamp;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
+use archon_core::error::ArchonError;
+use archon_core::run::StageOutcome;
+use serde_json::{Value, json};
+
+use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
+
+pub(super) async fn outcome(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    let completed = match client.get_task(task).await {
+        Ok(record) => {
+            if record.id != *task || record.owner.as_ref().is_some_and(|owner| owner != agent) {
+                return Err(ArchonError::Protocol(format!(
+                    "unexpected task for reviewer {agent}"
+                )));
+            }
+            match task_outcome(&record) {
+                Some(done @ StageOutcome::Completed { .. }) => Some(done),
+                other => return Ok(other),
+            }
+        }
+        Err(ArchonError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let query = |kind: &str| EventQuery {
+        agent: Some(agent.clone()),
+        task: Some(task.clone()),
+        types: vec![kind.into()],
+        ..Default::default()
+    };
+    let Some(message) = final_message(client, query("agent.message"), agent, task).await? else {
+        return completed.map(Some).ok_or_else(|| {
+            ArchonError::NotFound(format!("no result or final message for {agent}"))
+        });
+    };
+    let task_at = if completed.is_some() {
+        let events = client.latest_events_raw(query("task.completed"), 1).await?;
+        if let Some(event) = events.first() {
+            review_event_seq(event, agent, task, "task.completed")?;
+            timestamp(event)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    select(completed, task_at, &message).map(Some)
+}
+
+async fn final_message(
+    client: &AetherClient,
+    query: EventQuery,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+) -> Result<Option<Value>, ArchonError> {
+    const PAGE: usize = 16;
+    let mut before = u64::MAX;
+    loop {
+        let page = client
+            .events_before_raw(before, query.clone(), PAGE)
+            .await?;
+        let full = page.len() == PAGE;
+        for event in page {
+            let seq = review_event_seq(&event, agent, task, "agent.message")?;
+            if seq >= before {
+                return Err(ArchonError::Protocol(
+                    "review messages are not in descending order".into(),
+                ));
+            }
+            before = seq;
+            if event["kind"]["role"] == "assistant" {
+                return Ok(Some(event));
+            }
+        }
+        if !full {
+            return Ok(None);
+        }
+    }
+}
+
+fn timestamp(event: &Value) -> Option<Timestamp> {
+    event["at"].as_str()?.parse().ok()
+}
+
+fn select(
+    completed: Option<StageOutcome>,
+    task_at: Option<Timestamp>,
+    message: &Value,
+) -> Result<StageOutcome, ArchonError> {
+    let newer = timestamp(message)
+        .zip(task_at)
+        .is_some_and(|(message, result)| message > result);
+    let mut attribution = None;
+    if let Some(result) = completed {
+        let StageOutcome::Completed { ref structured, .. } = result else {
+            unreachable!("only a completed reviewer supplies a result");
+        };
+        if !newer {
+            return Ok(result);
+        }
+        attribution = structured
+            .as_ref()
+            .map(|data| json!({"head": data.get("head"), "base": data.get("base")}));
+    }
+    let blocks = message["kind"]["content"]
+        .as_array()
+        .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
+    let texts = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            b["text"]
+                .as_str()
+                .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(StageOutcome::Completed {
+        summary: texts.join("\n"),
+        structured: attribution,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_text_wins_and_the_task_wins_unproven_order() {
+        let result = StageOutcome::Completed {
+            summary: "VERDICT: FAIL".into(),
+            structured: Some(json!({"head":"1234567", "findings":[{"blocking":true}]})),
+        };
+        let message = json!({"at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":"VERDICT: PASS"}]}});
+        for at in [
+            None,
+            timestamp(&message),
+            Some("2026-01-03T12:00:00Z".parse().unwrap()),
+        ] {
+            assert_eq!(select(Some(result.clone()), at, &message).unwrap(), result);
+        }
+        let earlier = Some("2026-01-01T12:00:00Z".parse().unwrap());
+        let latest = select(Some(result.clone()), earlier, &message).unwrap();
+        assert!(
+            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none())
+        );
+        assert!(
+            matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")
+        );
+        let missing_time = json!({"kind": message["kind"]});
+        assert_eq!(
+            select(Some(result.clone()), earlier, &missing_time).unwrap(),
+            result
+        );
+    }
+}

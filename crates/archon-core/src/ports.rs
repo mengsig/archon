@@ -514,6 +514,15 @@ pub trait AgentBackend: Send + Sync {
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
+    /// The final text of a settled reviewer, using task-scoped history when available.
+    async fn review_outcome(
+        &self,
+        _agent: &AetherAgentId,
+        task: &AetherTaskId,
+    ) -> Result<Option<StageOutcome>, ArchonError> {
+        self.task_outcome(task).await
+    }
+
     /// Model that settled a review task, when the execution history is available.
     async fn review_model(
         &self,

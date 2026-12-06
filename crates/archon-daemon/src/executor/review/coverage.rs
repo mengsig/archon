@@ -154,9 +154,7 @@ pub(super) struct Verdicts<'a> {
     pub carried: &'a [(String, Verdict)],
 }
 
-/// The branch head and each verdict on its commits, `named` first, or why a named or
-/// left-out one is not on the branch (an `earlier` one is dropped). `base` gives the fork.
-pub(super) fn place(
+fn place(
     history: &mut History,
     base: Base,
     verdicts: Verdicts,
@@ -166,23 +164,66 @@ pub(super) fn place(
         return Ok(Err("the run's workspace has no commit to review".into()));
     };
     let forks = fork_points(dir, base, &head)?;
+    Ok(place_at(history, (&head, &forks), verdicts, BTreeMap::new())?.map(|placed| (head, placed)))
+}
+
+/// Each verdict on the branch's commits, `named` first. A named or left-out read that
+/// cannot be placed refuses the review, whereas an unusable earlier read is dropped.
+pub(super) fn place_at(
+    history: &mut History,
+    (head, forks): (&str, &[String]),
+    verdicts: Verdicts,
+    mut passes: BTreeMap<String, Placed>,
+) -> Result<Result<Vec<Placed>, String>, ArchonError> {
     let Verdicts { named, .. } = verdicts;
     let mut placed = Vec::with_capacity(named.len() + verdicts.earlier.len());
     for (agent, verdict) in named {
-        match place_one(history, &head, &forks, agent, verdict)? {
+        if let Some(read) = passes.remove(agent) {
+            placed.push(read);
+            continue;
+        }
+        match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(read),
             Err(why) => return Ok(Err(format!("reviewer {agent} {why}"))),
         }
     }
+    assert!(
+        passes.is_empty(),
+        "every prepared pass names a selected reviewer"
+    );
     assert_eq!(placed.len(), named.len(), "every named verdict is placed");
-    if let Err(why) = place_unnamed(history, (&head, &forks), verdicts, &mut placed)? {
+    if let Err(why) = place_unnamed(history, (head, forks), verdicts, &mut placed)? {
         return Ok(Err(why));
     }
     assert!(
         placed.iter().all(|read| is_commit_id(&read.head)),
         "every placed head is a full commit id"
     );
-    Ok(Ok((head, placed)))
+    Ok(Ok(placed))
+}
+
+/// Drop unplaceable passes from multi-review settlement. Keep every fail for the gate.
+pub(super) fn place_settled_passes(
+    history: &mut History,
+    (head, forks): (&str, &[String]),
+    verdicts: &mut Vec<super::Read>,
+) -> Result<BTreeMap<String, Placed>, ArchonError> {
+    assert!(
+        verdicts.len() > 1,
+        "settlement is choosing among multiple reads"
+    );
+    let mut passes = BTreeMap::new();
+    for (agent, verdict) in std::mem::take(verdicts) {
+        if verdict.pass {
+            let Ok(read) = place_one(history, head, forks, &agent, &verdict)? else {
+                continue;
+            };
+            let old = passes.insert(agent.clone(), read);
+            assert!(old.is_none(), "each reviewer has one settled verdict");
+        }
+        verdicts.push((agent, verdict));
+    }
+    Ok(passes)
 }
 
 /// Add the `earlier` and `left_out` verdicts to `placed` as unnamed reads, or say why a
@@ -361,7 +402,7 @@ fn base_starts(dir: &Path, base: Base, head: &str) -> Result<Vec<String>, Archon
 
 /// `agent`'s verdict with its head and base as full commit ids, the base
 /// dropped when it is at or before the fork: such a reviewer read the whole change.
-pub(super) fn place_one(
+fn place_one(
     history: &mut History,
     head: &str,
     forks: &[String],

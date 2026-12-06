@@ -46,7 +46,7 @@ pub(super) async fn outcome(
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
     };
-    let task_at = if completed.is_some() {
+    let task_order = if completed.is_some() {
         let events = match client.latest_events_raw(query("task.completed"), 1).await {
             Ok(events) => events,
             Err(ArchonError::NotFound(_)) => return Ok(completed),
@@ -54,14 +54,14 @@ pub(super) async fn outcome(
         };
         if let Some(event) = events.first() {
             review_event_seq(event, agent, task, "task.completed")?;
-            timestamp(event)
+            event_order(event)
         } else {
             None
         }
     } else {
         None
     };
-    select(completed, task_at, &message).map(Some)
+    select(completed, task_order, &message).map(Some)
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
@@ -122,17 +122,19 @@ async fn final_message(
     }
 }
 
-fn timestamp(event: &Value) -> Option<Timestamp> {
-    event["at"].as_str()?.parse().ok()
+fn event_order(event: &Value) -> Option<u64> {
+    event["at"].as_str()?.parse::<Timestamp>().ok()?;
+    event["seq"].as_u64().filter(|&seq| seq > 0)
 }
 
 fn select(
     completed: Option<StageOutcome>,
-    task_at: Option<Timestamp>,
+    task_order: Option<u64>,
     message: &Value,
 ) -> Result<StageOutcome, ArchonError> {
-    let newer = timestamp(message)
-        .zip(task_at)
+    // The event sequence orders events even when their clocks tie or move backward.
+    let newer = event_order(message)
+        .zip(task_order)
         .is_some_and(|(message, result)| message > result);
     let structured = match completed {
         Some(result) if !newer => return Ok(result),
@@ -143,7 +145,7 @@ fn select(
     let blocks = message["kind"]["content"]
         .as_array()
         .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
-    let texts = blocks
+    let summary = blocks
         .iter()
         .filter(|b| b["type"] == "text")
         .map(|b| {
@@ -151,9 +153,9 @@ fn select(
                 .as_str()
                 .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<String, _>>()?;
     Ok(StageOutcome::Completed {
-        summary: texts.join("\n"),
+        summary,
         structured,
     })
 }
@@ -207,15 +209,14 @@ mod tests {
             summary: "VERDICT: FAIL".into(),
             structured: Some(json!({"head":"1234567", "findings":[{"blocking":true}]})),
         };
-        let message = json!({"at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":"VERDICT: PASS"}]}});
-        for at in [
-            None,
-            timestamp(&message),
-            Some("2026-01-03T12:00:00Z".parse().unwrap()),
-        ] {
-            assert_eq!(select(Some(result.clone()), at, &message).unwrap(), result);
+        let message = json!({"seq":42, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":"VERDICT: PASS"}]}});
+        for order in [None, Some(42), Some(43)] {
+            assert_eq!(
+                select(Some(result.clone()), order, &message).unwrap(),
+                result
+            );
         }
-        let earlier = Some("2026-01-01T12:00:00Z".parse().unwrap());
+        let earlier = Some(41);
         let latest = select(Some(result.clone()), earlier, &message).unwrap();
         assert!(
             matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data["findings"][0]["blocking"] == true)
@@ -223,10 +224,30 @@ mod tests {
         assert!(
             matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")
         );
-        let missing_time = json!({"kind": message["kind"]});
+        let missing_time = json!({"seq":42, "kind": message["kind"]});
         assert_eq!(
             select(Some(result.clone()), earlier, &missing_time).unwrap(),
             result
         );
+    }
+
+    #[test]
+    fn assistant_text_blocks_preserve_existing_line_boundaries() {
+        for (parts, expected) in [
+            (["VERDICT: PASS", " if fixed"], "VERDICT: PASS if fixed"),
+            (["VERDICT: ", "PASS"], "VERDICT: PASS"),
+        ] {
+            let message = json!({"kind":{"content":[
+                {"type":"text","text":parts[0]},
+                {"type":"text","text":parts[1]}
+            ]}});
+            assert_eq!(
+                select(None, None, &message).unwrap(),
+                StageOutcome::Completed {
+                    summary: expected.into(),
+                    structured: None
+                }
+            );
+        }
     }
 }

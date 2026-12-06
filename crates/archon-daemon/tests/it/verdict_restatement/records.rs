@@ -830,6 +830,36 @@ async fn an_unknown_id_whose_stand_ins_fail_is_never_counted() {
 }
 
 #[tokio::test]
+async fn an_unknown_id_cannot_use_a_worker_as_a_reviewer() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let stopped = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend
+        .stop_delegated(&stopped, StageOutcome::Cancelled { reason: None });
+    let worker = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&worker))).await;
+    h.backend.complete_delegated_with(
+        &worker,
+        StageOutcome::Completed {
+            summary: "Work done.".into(),
+            structured: Some(verdict_on(&built, "pass")),
+        },
+    );
+    let mut proposed = record(built);
+    proposed["review"]["reviewers"] = json!(["agt_nobody"]);
+
+    let told = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(told.contains("only 0 completed reviewer(s)"), "{told}");
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.run(&item.id).await.state,
+        RunState::Failed { .. }
+    ));
+}
+
+#[tokio::test]
 async fn an_unknown_id_whose_stand_in_cannot_be_read_is_never_counted() {
     let h = Harness::new().await;
     let (_, lead, mut proposed) = reviewed_lead(&h).await;

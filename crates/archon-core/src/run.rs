@@ -708,7 +708,7 @@ pub enum LineKind {
 /// Where [`markdown_lines`] is: in an open fence, or after a quote line.
 #[derive(Default)]
 struct Scan {
-    fence: Option<(char, usize)>,
+    fence: Option<((char, usize), usize)>,
     quoted: bool,
 }
 
@@ -730,28 +730,45 @@ pub fn markdown_lines(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
 fn line_kind(scan: &mut Scan, line: &str) -> LineKind {
     let start = line.trim_start();
     let columns = indent_columns(line);
-    if let Some(open) = scan.fence {
-        if columns >= 4 || !closes(start, open) {
+    if let Some((open, list_column)) = scan.fence {
+        if list_column > 0 && columns < list_column && !start.is_empty() {
+            scan.fence = None;
+        } else if columns >= list_column + 4 || !closes(start, open) {
             return LineKind::Fenced;
+        } else {
+            scan.fence = None;
+            return LineKind::FenceClose;
         }
-        scan.fence = None;
-        return LineKind::FenceClose;
     }
     if columns < 4 {
-        scan.fence = fence_marker(start);
+        scan.fence = fence_marker(start).map(|open| (open, 0)).or_else(|| {
+            let marker = list_marker_len(start)?;
+            let body = &start[marker + 1..];
+            let padding = indent_columns(body);
+            if padding >= 4 {
+                return None;
+            }
+            let end = columns + marker;
+            let separator = if start.as_bytes()[marker] == b'\t' {
+                4 - end % 4
+            } else {
+                1
+            };
+            fence_marker(body.trim_start()).map(|open| (open, end + separator + padding))
+        });
     }
     // A quote's open paragraph runs on through any line but a blank one or one that interrupts it.
     scan.quoted &= !start.is_empty() && scan.fence.is_none() && !interrupts_paragraph(line);
-    match (scan.fence.is_some(), columns) {
-        (true, 0) => LineKind::FenceOpen,
-        (true, _) => LineKind::NestedFenceOpen,
-        (false, 0..4) if start.starts_with('>') => {
+    match (scan.fence, columns) {
+        (Some((_, 0)), 0) => LineKind::FenceOpen,
+        (Some(_), _) => LineKind::NestedFenceOpen,
+        (None, 0..4) if start.starts_with('>') => {
             scan.quoted = quote_holds_paragraph(start);
             LineKind::Quote
         }
-        (false, 0) if scan.quoted => LineKind::Quote,
-        (false, 0) => LineKind::Prose,
-        (false, _) => LineKind::Indented,
+        (None, 0) if scan.quoted => LineKind::Quote,
+        (None, 0) => LineKind::Prose,
+        (None, _) => LineKind::Indented,
     }
 }
 

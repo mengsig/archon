@@ -8,29 +8,37 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
     let line = markdown_lines(summary)
         .filter(|(kind, _)| *kind == LineKind::Prose)
         .map(|(_, line)| line.trim_end())
-        .filter(|line| {
-            let Some(label) = line.get(..7) else {
-                return false;
-            };
-            if !label.eq_ignore_ascii_case("verdict") {
-                return false;
-            }
-            let rest = line[7..].trim_start();
-            let word = rest
-                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                .split(|c: char| !c.is_alphanumeric())
-                .next()
-                .unwrap_or("");
-            rest.starts_with(':')
-                || word.eq_ignore_ascii_case("PASS")
-                || word.eq_ignore_ascii_case("FAIL")
-        })
+        .filter(|line| declaration(line))
         .last();
     match line {
         Some("VERDICT: PASS") => Ok(true),
         Some("VERDICT: FAIL") => Ok(false),
         _ => Err(REQUIRED.to_owned()),
     }
+}
+
+fn declaration(line: &str) -> bool {
+    const MARKUP: [char; 3] = ['*', '_', '`'];
+    let Some((label, rest)) = line.trim_start_matches(MARKUP).split_at_checked(7) else {
+        return false;
+    };
+    if !label.eq_ignore_ascii_case("verdict") || rest.starts_with(char::is_alphanumeric) {
+        return false;
+    }
+    let rest = rest.trim_start_matches(MARKUP).trim_start();
+    if rest.is_empty() || rest.starts_with([':', '=']) {
+        return true;
+    }
+    let decision = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let (word, suffix) = decision.split_at(
+        decision
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(decision.len()),
+    );
+    let status = word.eq_ignore_ascii_case("PASS")
+        || word.eq_ignore_ascii_case("FAIL")
+        || (word.len() > 1 && word.bytes().all(|b| b.is_ascii_uppercase()));
+    status && !suffix.trim_start().starts_with(char::is_alphanumeric)
 }
 
 pub fn explicit_blocker(data: &Value) -> bool {
@@ -119,10 +127,15 @@ mod tests {
             "VERDICT: PASS\nVERDICT FAIL",
             "VERDICT: PASS\nVERDICT FAIL — parser.rs:42 panics",
             "VERDICT: PASS\nVERDICT = FAIL",
+            "VERDICT: PASS\nVERDICT = UNDECIDED",
+            "VERDICT: PASS\nVERDICT =",
+            "VERDICT: PASS\nVERDICT PENDING",
+            "VERDICT: PASS\n**VERDICT: FAIL**",
             "VERDICT: PASS\nVERDICT: unclear",
             "VERDICT: pass",
             "> VERDICT: PASS",
             "```\nVERDICT: PASS\n```",
+            "- ```text\n  VERDICT: PASS\n  ```",
         ] {
             assert!(explicit_verdict(text).is_err(), "{text}");
         }
@@ -131,6 +144,16 @@ mod tests {
             Ok(false)
         );
         assert_eq!(explicit_verdict("VERDICT: FAIL\nVERDICT: PASS"), Ok(true));
+        assert_eq!(
+            explicit_verdict(
+                "VERDICT: PASS\n\nVerdict PASS and FAIL are the labels covered by the new test."
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            explicit_verdict("- ```text\n  clean\n  ```\n\nVERDICT: PASS"),
+            Ok(true)
+        );
     }
 
     #[test]

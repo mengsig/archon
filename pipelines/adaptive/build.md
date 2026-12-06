@@ -71,10 +71,10 @@ read again.
    findings (path, issue, impact, remedy). Give it these instructions verbatim:
 
    Put `Review head: <hash>` and `Review base: <hash>` on separate lines of the review task objective.
-   End the task summary or final message with a single line `VERDICT: PASS` or `VERDICT: FAIL`. If an unreadable reviewer cannot answer a clarification, delegate one fresh reviewer on the same head within this round. A second unreadable verdict fails the round.
+   End the task summary or final message with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Ask once for an unreadable verdict. If unreachable, use one fresh reviewer on the same head in this round. Another unreadable verdict fails the round.
    List blockers in the structured `findings` array with `"blocking": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance.
    Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups.
-   Re-reviews check the fixes and their regressions, leaving unchanged code alone.
+   Re-review only the fixes and regressions they cause.
 
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your

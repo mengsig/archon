@@ -1010,11 +1010,11 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n";
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
-In the review task objective, put `Review head: <hash>` and `Review base: <hash>` on separate lines. Before completing, precheck the same summary with `submit_verdict`; use `restating: true` when answering a clarification. \
-End the task summary or final message with a single line `VERDICT: PASS` or `VERDICT: FAIL`. If an unreadable reviewer cannot answer a clarification, delegate one fresh reviewer on the same head within this round. A second unreadable verdict fails the round. \
+Put `Review head: <hash>` and `Review base: <hash>` on separate task objective lines. Precheck the summary with `submit_verdict`, using `restating: true` for clarification. \
+End the task summary or final message with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Ask once for an unreadable verdict. If unreachable, use one fresh reviewer on the same head in this round. Another unreadable verdict fails the round. \
 List blockers in the structured `findings` array with `\"blocking\": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance. \
 Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups. \
-Re-reviews check the fixes and their regressions, leaving unchanged code alone.\n\n";
+Re-review only the fixes and regressions they cause.\n\n";
 
 const FINDING_RULES: &str = "\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \

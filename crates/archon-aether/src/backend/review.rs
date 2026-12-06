@@ -68,6 +68,9 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {
         unreachable!("only a completed task contributes review coordinates");
     };
+    if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
+        data.remove("assigned_range");
+    }
     for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
         let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) else {
             continue;
@@ -179,6 +182,23 @@ mod tests {
             data["assigned_range"],
             json!({"head":"ccccccc","base":"ddddddd"})
         );
+    }
+
+    #[test]
+    fn only_the_objective_can_supply_an_assignment() {
+        let review = StageOutcome::Completed {
+            summary: "VERDICT: PASS".into(),
+            structured: Some(json!({"assigned_range":{"head":"aaaaaaa"}, "findings":[]})),
+        };
+        let StageOutcome::Completed {
+            summary,
+            structured,
+        } = with_assignment(review, "")
+        else {
+            panic!("expected completed review")
+        };
+        assert_eq!(summary, "VERDICT: PASS");
+        assert_eq!(structured, Some(json!({"findings":[]})));
     }
 
     #[test]

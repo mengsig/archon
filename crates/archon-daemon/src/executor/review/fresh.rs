@@ -71,7 +71,7 @@ pub(super) async fn readable(
     if pending(&*ctx.store.lock().await, stage)?.is_none() {
         return Ok(());
     }
-    let range = archon_pipeline::review::stated_range(summary, data);
+    let range = archon_pipeline::review::stated_range(data);
     let head = match range["head"].as_str() {
         Some(head) => head.to_owned(),
         None if archon_pipeline::review::explicit_verdict(summary) == Ok(false) => {

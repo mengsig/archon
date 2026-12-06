@@ -249,15 +249,16 @@ async fn an_adaptive_reviewer_can_restate_once_without_a_structured_record() {
         assert!(refusal(submit("VERDICT: PASS\nVERDICT FAIL", false).await).contains("Restate"));
     }
     assert!(matches!(submit("VERDICT: PASS", true).await, Ok(Reply::Ok)));
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     h.backend.complete_delegated_with(
         &reviewer,
         crate::common::completed(&format!(
-            "Only non-blocking findings remain.\nhead: {}\nVERDICT: PASS",
+            "head: {}\nVERDICT: PASS",
             proposed["commit"].as_str().unwrap()
         )),
     );
-    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
-    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(why.contains("passed with unverified coverage"), "{why}");
     assert!(matches!(
         submit("VERDICT FAIL", true).await,
         Err(ArchonError::Forbidden(_))
@@ -328,59 +329,6 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
             .as_array()
             .is_none_or(Vec::is_empty)
     );
-}
-
-#[tokio::test]
-async fn a_reported_json_fix_range_cannot_supply_a_whole_read() {
-    const CURRENT: &str = "I reviewed only this fix delta. My actual review range is below.";
-    const PRIOR: &str = "I reviewed the entire change. Prior reviewer range, reproduced here as evidence of the old bug:";
-    const PRIOR_FENCED: &str = "My review range covers the entire change, unlike the previous reviewer whose delta is reproduced below as historical evidence:";
-    let hard_break = format!("{CURRENT}  ");
-    for (introduction, fenced, historical) in [
-        (CURRENT, false, false),
-        (CURRENT, true, false),
-        (&hard_break, false, false),
-        ("Review range:", true, false),
-        (PRIOR, false, true),
-        (PRIOR_FENCED, true, true),
-    ] {
-        let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
-        let lead = only_running(&h, "build").await;
-        let earlier = record(shipped_by(&h, &lead, SUMMARY, json!({})).await);
-        let reader = h
-            .backend
-            .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
-        let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reader))).await;
-        let workspace = h.run(&item.id).await.workspace;
-        let earlier_commit = earlier["commit"].as_str().unwrap();
-        let mut meta = verdict_on(&built, "pass");
-        meta["base"] = git(&workspace, &["rev-parse", &format!("{earlier_commit}^")])
-            .trim()
-            .into();
-        let range = json!({"base":earlier_commit, "head":meta["head"]});
-        let block = if fenced {
-            format!("```json\n{range}\n```")
-        } else {
-            range.to_string()
-        };
-        let summary = format!("{introduction}\n{block}\nVERDICT: PASS");
-        h.backend.complete_delegated_with(
-            &reader,
-            StageOutcome::Completed {
-                summary,
-                structured: Some(meta),
-            },
-        );
-        let result = precheck(&h, &lead, record(built)).await;
-        if historical {
-            assert!(matches!(result, Ok(Reply::Ok)), "{result:?}");
-        } else {
-            let why = refusal(result);
-            assert!(why.contains("unverified coverage"), "{why}");
-            assert!(why.contains("two commits as `base`"), "{why}");
-        }
-    }
 }
 
 #[tokio::test]

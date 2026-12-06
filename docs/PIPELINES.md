@@ -418,11 +418,9 @@ An unreadable replacement fails the round. An explicit FAIL stays failed even
 when all listed findings are follow-ups. An adaptive reviewer that cannot complete
 its review should report why and end with FAIL. Review task objectives carry
 `Review head: <hash>` and `Review base: <hash>` on separate lines so a bare
-decision can be attributed to its assigned diff. To report the range actually
-read, supply `head` and `base` in the structured result or on labelled lines.
-A summary can also open with a JSON range or introduce it with `Review range:`
-on its own line. The object can be bare or in a JSON fence. JSON examples
-elsewhere in the summary do not report the current range.
+decision can be attributed to its assigned diff. Report the range actually read in the
+structured result’s `head` and `base` fields. If the two ranges disagree or
+neither is available, Archon records the decision with unverified coverage.
 
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for

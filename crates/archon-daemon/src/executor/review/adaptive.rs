@@ -69,8 +69,7 @@ async fn classify(
         unreadable => unreadable,
     };
     let text = text.as_deref();
-    let range =
-        archon_pipeline::review::stated_range(text.unwrap_or_default(), structured.as_ref());
+    let range = archon_pipeline::review::stated_range(structured.as_ref());
     if matches!(state, Some("asked" | "failed"))
         || text.is_some_and(|s| reask::answered_note(state, s))
     {

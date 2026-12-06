@@ -11,8 +11,7 @@ Attempt {{attempt}}: preserve earlier work and address all feedback below.
 Keep ownership of this change from sizing through fixes and verification. The
 Delegation section of your stage contract says how children are created, which
 models they may use and what each must be told; its Review on record section
-says how many reviewers this item needs, which may be none. This prompt says
-when a child pays for itself. Reading is most of what a run costs: read what
+says how many reviewers this item needs, which may be none. Reading is most of what a run costs: read what
 the change needs once, and hand a child what you know instead of having it
 read again.
 
@@ -70,7 +69,7 @@ read again.
    verdict your contract shows, on the head it read, with actionable
    findings (path, issue, impact, remedy). Give it these instructions verbatim:
 
-   Put `Review head: <hash>` and `Review base: <hash>` on separate lines of the review task objective.
+   Assign `Review head: <hash>` and `Review base: <hash>` on separate objective lines. Report `head` and `base` in the structured result.
    End the task summary or final message with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Ask once for an unreadable verdict. If unreachable, use one fresh reviewer on the same head in this round. Another unreadable verdict fails the round.
    List blockers in the structured `findings` array with `"blocking": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance.
    Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups.

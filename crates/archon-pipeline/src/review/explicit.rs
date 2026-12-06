@@ -43,92 +43,24 @@ fn blocking_flag(finding: &Value) -> Option<bool> {
     finding.get("blocking").and_then(Value::as_bool)
 }
 
-#[derive(serde::Deserialize)]
-struct ReportedRange {
-    #[serde(default)]
-    head: Value,
-    #[serde(default)]
-    base: Value,
-}
-
-fn reported_ranges(summary: &str) -> Vec<ReportedRange> {
-    let mut expects_range = true;
-    markdown_lines(summary)
-        .filter(|(_, line)| !line.trim().is_empty())
-        .filter_map(|(kind, line)| {
-            if expects_range && kind == LineKind::FenceOpen {
-                let tag = line.trim_start_matches(['`', '~']).trim();
-                expects_range = tag.is_empty() || tag.eq_ignore_ascii_case("json");
-                return None;
-            }
-            let payload = expects_range && matches!(kind, LineKind::Prose | LineKind::Fenced);
-            let introduction = line
-                .trim_end()
-                .rsplit(". ")
-                .next()
-                .unwrap_or_default()
-                .trim_start();
-            expects_range = kind == LineKind::Prose
-                && (introduction.eq_ignore_ascii_case("Review range:")
-                    || matches!(
-                        introduction,
-                        "My review range is below." | "My actual review range is below."
-                    ));
-            if !payload || !line.trim_start().starts_with('{') {
-                return None;
-            }
-            let offset = line.as_ptr() as usize - summary.as_ptr() as usize;
-            serde_json::Deserializer::from_str(&summary[offset..])
-                .into_iter::<ReportedRange>()
-                .next()?
-                .ok()
-        })
-        .collect()
-}
-
-fn coordinate(
-    summary: &str,
-    data: Option<&Value>,
-    reported: &[ReportedRange],
-    label: &str,
-) -> Result<Option<String>, String> {
-    let lines = super::labelled_lines(summary, label).map(Value::String);
-    let fields = data
-        .into_iter()
-        .flat_map(|data| [data.get(label), data["assigned_range"].get(label)])
-        .flatten()
-        .chain(reported.iter().map(|range| {
-            if label == "head" {
-                &range.head
-            } else {
-                &range.base
-            }
-        }))
-        .filter(|v| !v.is_null())
-        .cloned();
-    let mut agreed = None;
-    for field in lines.chain(fields) {
-        let commit = commit_of(Some(&field))
-            .ok_or_else(|| format!("review coverage has an unresolved {label} {field}"))?;
-        super::same_commit(
-            label,
-            agreed.as_ref(),
-            Some(commit.clone()),
-            "reported range",
-        )?;
-        if agreed
-            .as_ref()
-            .is_none_or(|prior| commit.len() > prior.len())
-        {
-            agreed = Some(commit);
+fn coordinate(data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
+    let Some(data) = data else { return Ok(None) };
+    let parse = |value: &Value| {
+        if value.is_null() {
+            return Ok(None);
         }
-    }
-    Ok(agreed)
+        commit_of(Some(value))
+            .map(Some)
+            .ok_or_else(|| format!("review coverage has an unresolved {label} {value}"))
+    };
+    let reported = parse(&data[label])?;
+    let assigned = parse(&data["assigned_range"][label])?;
+    super::same_commit(label, reported.as_ref(), assigned.clone(), "assigned range")?;
+    Ok(reported.into_iter().chain(assigned).max_by_key(String::len))
 }
 
-pub fn stated_range(summary: &str, data: Option<&Value>) -> Value {
-    let reported = reported_ranges(summary);
-    let field = |label| match coordinate(summary, data, &reported, label) {
+pub fn stated_range(data: Option<&Value>) -> Value {
+    let field = |label| match coordinate(data, label) {
         Ok(value) => serde_json::json!(value),
         Err(why) => Value::String(why),
     };
@@ -139,9 +71,8 @@ impl Verdict {
     /// Read the decision independently of the evidence of which diff it covered.
     pub fn explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
-        let reported = reported_ranges(summary);
-        let reported_head = coordinate(summary, structured, &reported, "head");
-        let reported_base = coordinate(summary, structured, &reported, "base");
+        let reported_head = coordinate(structured, "head");
+        let reported_base = coordinate(structured, "base");
         let mut coverage_error = reported_head
             .as_ref()
             .err()
@@ -181,14 +112,6 @@ mod tests {
 
     const HEAD: &str = "1234567890abcdef";
 
-    fn read(summary: &str, data: Option<&Value>, head: Option<&str>) -> Result<Verdict, String> {
-        let summary = head.map_or_else(
-            || summary.to_owned(),
-            |head| format!("head: {head}\n{summary}"),
-        );
-        Verdict::explicit(&summary, data)
-    }
-
     #[test]
     fn only_the_last_verdict_declaration_decides() {
         for text in [
@@ -212,16 +135,9 @@ mod tests {
 
     #[test]
     fn a_delta_never_widens_to_a_whole_read() {
-        let review = read("base: HEAD~1\nVERDICT: PASS", None, Some(HEAD)).unwrap();
-        assert!(review.pass && review.coverage_error.is_some());
-        assert!(
-            read("head: abcdef0\nhead: abcdef1\nVERDICT: PASS", None, None)
-                .unwrap()
-                .coverage_error
-                .is_some()
-        );
         for word in ["PASS", "FAIL"] {
             for data in [
+                Value::Null,
                 json!({"head":HEAD, "base":42}),
                 json!({"head":HEAD, "base":"1234567", "assigned_range":{"base":"abcdef0"}}),
                 json!({"head":"opaque", "assigned_range":{"head":HEAD}}),
@@ -231,10 +147,27 @@ mod tests {
                 assert!(review.coverage_error.is_some());
             }
         }
-        assert_eq!(
-            stated_range("base: abcdef0\nhead: abcdef1", None),
-            json!({"base":"abcdef0","head":"abcdef1"})
-        );
+    }
+
+    #[test]
+    fn only_structured_or_assigned_coordinates_establish_coverage() {
+        let summary = r#"{"head":"abcdef1","base":"abcdef0"}
+head: abcdef1
+base: abcdef0
+Review range:
+```json
+{"head":"abcdef1","base":"abcdef0"}
+```
+VERDICT: PASS"#;
+        let range = json!({"head":HEAD,"base":"1234567"});
+        for data in [range.clone(), json!({"assigned_range":range})] {
+            let review = Verdict::explicit(summary, Some(&data)).unwrap();
+            assert!(review.pass && review.coverage_error.is_none());
+            assert_eq!(review.head, HEAD);
+            assert_eq!(review.base.as_deref(), Some("1234567"));
+        }
+        let review = Verdict::explicit(summary, None).unwrap();
+        assert!(review.pass && review.coverage_error.is_some());
     }
 
     #[test]
@@ -245,10 +178,10 @@ mod tests {
         );
         let meta =
             json!({"findings":[{}, {"title":"follow up"}, {"blocking":"true"}], "status":"failed"});
-        let parsed = read(&summary, Some(&meta), Some(HEAD)).unwrap();
+        let parsed = Verdict::explicit(&summary, Some(&meta)).unwrap();
         assert!(parsed.pass);
         assert_eq!(parsed.findings, Some(1));
-        let parsed = read(&summary, Some(&blocked), Some(HEAD)).unwrap();
+        let parsed = Verdict::explicit(&summary, Some(&blocked)).unwrap();
         assert!(!parsed.pass);
         assert_eq!(parsed.blocking_findings, ["crashes"]);
     }
@@ -262,10 +195,10 @@ mod tests {
             json!({"status":"failed","verdict":"unable","findings":42}),
             json!({"findings":[{"blocking":false}]}),
         ] {
-            let parsed = read(advisory, Some(&meta), Some(HEAD)).unwrap();
+            let parsed = Verdict::explicit(advisory, Some(&meta)).unwrap();
             assert!(parsed.pass);
-            assert_eq!(parsed.head, HEAD);
+            assert!(parsed.coverage_error.is_some());
         }
-        assert!(read("Done.", Some(&json!({"verdict":"pass"})), Some(HEAD)).is_err());
+        assert!(Verdict::explicit("Done.", Some(&json!({"verdict":"pass"}))).is_err());
     }
 }

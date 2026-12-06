@@ -88,9 +88,11 @@ archon setup
 make ci      # fmt check, clippy -D warnings, rustdoc -D warnings, tests
 ```
 
-`make ci` holds one of `CI_HOST_SLOTS` (default 1) host-wide CI slots while
-it runs, so at most that many full runs, Aether's included, load the host at
-once. In the slot it waits for free memory and runs at low priority; see
+`make ci` holds a host-wide CI slot while it runs. The slot count comes from
+`${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` when present, otherwise from
+`CI_HOST_SLOTS` (default 1). Archon and Aether share the slots, limiting how
+many full runs load the host at once. In the slot it waits for free memory
+and runs at low priority. See
 [CONTRIBUTING.md](../CONTRIBUTING.md) for the knobs and for which checks a
 pull request into `next` needs.
 

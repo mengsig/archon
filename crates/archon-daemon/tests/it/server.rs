@@ -510,6 +510,7 @@ async fn web_uses_protocol_23_to_26_and_bundled_clients_need_parity() {
                 feature::RUN_PLAN,
                 feature::ITEM_FILTERS,
                 feature::ENQUEUE_ADVICE,
+                feature::ITEM_STATUS,
             ] {
                 assert!(served.iter().any(|f| f == served_feature), "{served:?}");
             }

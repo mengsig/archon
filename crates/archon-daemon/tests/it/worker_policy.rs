@@ -1,74 +1,18 @@
 //! A delegating stage lead's workers: the delegation policy Archon sends
 //! Aether, the worker rule in its contract, and the note `get_item` shows
-//! when the model policy leaves the lead no permitted worker. The worker cases
-//! run on [`STAFFED`], the `alone` cases on [`SOLO`], and built-in `adaptive`
-//! leads are offered builders and, by default, peer messaging.
+//! when the model policy leaves the lead no permitted worker.
 
-use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::config::Config;
 use archon_core::delegation::WorkerChoice;
-use archon_core::delegation::WorkerPolicy;
 use archon_core::model::{Effort, ModelChoice, ModelPlan, ModelRef};
 use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
 use archon_core::ports::SpawnRequest;
-use archon_core::protocol::{EnqueueRequest, ItemDetail, Reply, RepoRef, Request};
+use archon_core::protocol::{ItemDetail, Reply, Request};
 use archon_core::queue::QueueItem;
 
 use crate::common::delivery::add_origin;
 use crate::common::{Harness, MODEL, REVIEW_MODEL, choice, completed};
-use crate::executor::{DRAFTED_THEN_LED, led_item, seed_review_catalog};
-
-/// The shape `adaptive` had before its lead built alone: one delegating
-/// lead with a balanced worker default, holding the review, Archon shipping.
-const STAFFED: &str = r#"[pipeline]
-name = "staffed"
-description = "a lead with workers builds and reviews; Archon ships"
-version = 1
-workspace = "worktree"
-requires_repo = true
-
-[pipeline.review]
-level = "standard"
-stage = "build"
-
-[pipeline.ship]
-stage = "build"
-
-[pipeline.workers]
-tier = "balanced"
-effort = "medium"
-max_parallel = 2
-
-[[stage]]
-id = "build"
-kind = "work"
-prompt = "implement.md"
-allow_delegation = true
-"#;
-
-/// [`STAFFED`] with `alone = true`: its lead builds alone and delegates only
-/// its reviewers.
-const SOLO: &str = r#"[pipeline]
-name = "solo"
-description = "a lead builds alone and has it reviewed; Archon ships"
-version = 1
-workspace = "worktree"
-requires_repo = true
-alone = true
-
-[pipeline.review]
-level = "standard"
-stage = "build"
-
-[pipeline.ship]
-stage = "build"
-
-[[stage]]
-id = "build"
-kind = "work"
-prompt = "implement.md"
-allow_delegation = true
-"#;
+use crate::executor::{DRAFTED_THEN_LED, adaptive_item, led_item, seed_review_catalog};
 
 const FAST: &str = "codex/gpt-5-mini";
 const OTHER_BALANCED: &str = "codex/gpt-5-balanced";
@@ -113,16 +57,10 @@ fn allowing(models: &[&str]) -> Config {
     config
 }
 
-/// A [`STAFFED`] item, dispatched, with its build lead on [`MODEL`].
-async fn staffed_item(h: &Harness) -> QueueItem {
-    build_lead(h, plan_of(&[("build", MODEL)])).await.0
-}
-
-/// Enqueue a [`STAFFED`] item under `plan` and dispatch its build lead.
+/// Enqueue an adaptive item under `plan` and dispatch its build lead.
 async fn build_lead(h: &Harness, plan: ModelPlan) -> (QueueItem, SpawnRequest) {
     add_origin(h);
-    h.add_pipeline("staffed", STAFFED);
-    let item = h.enqueue_in("staffed", "a change", plan).await.unwrap();
+    let item = h.enqueue_in("adaptive", "a change", plan).await.unwrap();
     h.dispatch().await;
     let requests = h.backend.requests();
     assert_eq!(requests.len(), 1, "the build lead spawned");
@@ -150,13 +88,13 @@ fn worker_line(request: &SpawnRequest) -> &str {
 /// permits, its reviewers bounded to the model its contract names, and its
 /// contract and `get_item` say so.
 #[tokio::test]
-async fn a_staffed_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy() {
+async fn an_adaptive_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy() {
     let mut config = Config::default();
     config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
     config.models.max_effort = Some(Effort::High);
     let h = Harness::with_config(config).await;
     seed_review_catalog(&h).await;
-    let item = staffed_item(&h).await;
+    let item = adaptive_item(&h).await;
     let build = h.backend.requests()[0].clone();
     let policy = build
         .delegation_policy
@@ -168,11 +106,13 @@ async fn a_staffed_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy(
         (Some(Tier::Balanced), Some(Effort::Medium), Some(2))
     );
     assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert!(!policy.exempt_models.is_empty(), "{policy:?}");
+    assert_eq!(policy.exempt_models.len(), 1, "{policy:?}");
     let named = policy.exempt_models[0].to_string();
     assert!(
-        build.instructions.contains("allowed models (") && build.instructions.contains(&named),
-        "the contract names the reviewers the policy allows: {}",
+        build
+            .instructions
+            .contains(&format!("on {named} at tier balanced")),
+        "the contract names the reviewer the policy allows: {}",
         build.instructions
     );
     let rule = format!(
@@ -203,7 +143,7 @@ async fn a_worker_fallback_keeps_the_lead_s_reviewer_exemptions() {
     };
     let catalog = ModelCatalog::new(vec![strong(MODEL), strong(REVIEW_MODEL)]);
     h.set_catalog(catalog).await;
-    staffed_item(&h).await;
+    adaptive_item(&h).await;
     let build = h.backend.requests()[0].clone();
     let policy = build
         .delegation_policy
@@ -223,18 +163,14 @@ async fn a_worker_fallback_keeps_the_lead_s_reviewer_exemptions() {
         "the narrowest policy: one worker at the lowest effort"
     );
     assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert!(!policy.exempt_models.is_empty(), "{policy:?}");
-    assert!(
-        policy.exempt_models.iter().all(|m| allowed.contains(m)),
-        "{policy:?}"
-    );
+    assert_eq!(policy.exempt_models.len(), 1, "{policy:?}");
+    assert!(allowed.contains(&policy.exempt_models[0]), "{policy:?}");
     let named = policy.exempt_models[0].to_string();
     assert!(
         build
             .instructions
-            .contains("Delegate every reviewer with role `reviewer`. Choose the initial")
-            && build.instructions.contains(&named),
-        "the contract names the reviewers the policy exempts: {}",
+            .contains(&format!("with role `reviewer`, on {named} at")),
+        "the contract names the reviewer the policy exempts: {}",
         build.instructions
     );
 }
@@ -287,7 +223,6 @@ async fn a_named_reviewer_denied_mid_run_is_left_out_of_the_lead_s_policy() {
 async fn a_planned_workers_key_replaces_the_default_and_no_default_sends_none() {
     let h = Harness::new().await;
     add_origin(&h);
-    h.add_pipeline("staffed", STAFFED);
     let low = choice(MODEL, Effort::Low);
     let plan = ModelPlan(
         [
@@ -296,7 +231,7 @@ async fn a_planned_workers_key_replaces_the_default_and_no_default_sends_none() 
         ]
         .into(),
     );
-    h.enqueue_in("staffed", "a planned change", plan)
+    h.enqueue_in("adaptive", "a planned change", plan)
         .await
         .unwrap();
     h.dispatch().await;
@@ -543,261 +478,4 @@ async fn a_leaf_stage_runs_though_its_unused_worker_pin_left_the_catalog() {
         requests.iter().all(|request| request.leaf),
         "no review delegates"
     );
-}
-
-/// Enqueue an item of `pipeline` at review `level` under `plan` and dispatch its lead.
-async fn lead_of(h: &Harness, pipeline: &str, plan: ModelPlan, level: ReviewLevel) -> SpawnRequest {
-    add_origin(h);
-    let request = EnqueueRequest {
-        intent: None,
-        onto: None,
-        stage_timeouts: Default::default(),
-        deadline: None,
-        repo: Some(RepoRef(crate::common::REPO_NAME.into())),
-        pipeline: Some(pipeline.into()),
-        title: format!("a {pipeline} change"),
-        brief: format!("brief for a {pipeline} change"),
-        priority: Default::default(),
-        depends_on: Vec::new(),
-        tags: Vec::new(),
-        model_plan: plan.into(),
-        model_reasons: None,
-        budget_usd: None,
-        idempotency_key: None,
-        autonomy: AutonomyPatch {
-            review: Some(level),
-            ..Default::default()
-        },
-        origin: None,
-    };
-    let reply = h.cli(Request::Enqueue(request)).await.unwrap();
-    assert!(matches!(reply, Reply::Item(_)), "enqueued: {reply:?}");
-    h.dispatch().await;
-    let requests = h.backend.requests();
-    assert_eq!(requests.len(), 1, "the build lead spawned");
-    requests[0].clone()
-}
-
-/// An `alone` lead builds alone at every review level: it is sent no worker,
-/// its contract never mentions one, and it still owes the level's reviewers.
-/// A plan naming `build.workers` still loads and is ignored.
-#[tokio::test]
-async fn an_alone_lead_builds_alone_and_owes_only_its_reviewers() {
-    for (level, owed) in [
-        (
-            ReviewLevel::Standard,
-            "reviewed by one persistent reviewer agent you delegate to",
-        ),
-        (
-            ReviewLevel::Strict,
-            "reviewed by 2 persistent reviewer agents you delegate to",
-        ),
-    ] {
-        let h = Harness::with_config(allowing(&[MODEL, FAST, REVIEW_MODEL])).await;
-        set_catalog(&h, &[(FAST, Tier::Fast), (REVIEW_MODEL, Tier::Balanced)]).await;
-        h.add_pipeline("solo", SOLO);
-        let plan = plan_of(&[("build", MODEL), ("build.workers", FAST)]);
-        let lead = lead_of(&h, "solo", plan, level).await;
-        assert!(!lead.leaf, "the lead delegates its reviewers");
-        let policy = lead.delegation_policy.clone().expect("a bounded lead");
-        assert!(policy.workers.is_empty(), "{policy:?}");
-        assert_eq!(
-            WorkerPolicy {
-                exempt_roles: Vec::new(),
-                exempt_models: Vec::new(),
-                ..policy.clone()
-            },
-            WorkerPolicy::alone()
-        );
-        assert_eq!(policy.exempt_roles, ["reviewer"]);
-        let contract = &lead.instructions;
-        assert!(contract.contains(owed), "{level:?}: {contract}");
-        assert!(contract.contains("- Delegate every reviewer with role `reviewer`"));
-        assert!(
-            contract.contains("Do this stage's own work yourself, in this one context"),
-            "{contract}"
-        );
-        assert!(!contract.to_lowercase().contains("worker"), "{contract}");
-        assert!(!contract.contains("integrate_workspace"), "{contract}");
-        assert!(!contract.contains("## Builders"), "{contract}");
-    }
-}
-
-/// An `alone` plan whose `build.workers` pin has left the catalog still
-/// dispatches: the pin is never used, so it is neither resolved nor repaired.
-#[tokio::test]
-async fn an_alone_lead_runs_though_its_ignored_worker_pin_left_the_catalog() {
-    const RETIRING: &str = "codex/retiring";
-    let h = Harness::new().await;
-    set_catalog(&h, &[(RETIRING, Tier::Balanced)]).await;
-    add_origin(&h);
-    h.add_pipeline("solo", SOLO);
-    let plan = plan_of(&[("build", MODEL), ("build.workers", RETIRING)]);
-    let item = h.enqueue_in("solo", "a change", plan).await.unwrap();
-    set_catalog(&h, &[(FAST, Tier::Fast)]).await;
-    h.dispatch().await;
-    let requests = h.backend.requests();
-    assert_eq!(
-        requests.len(),
-        1,
-        "the lead spawned: {:?}",
-        h.state(&item.id).await
-    );
-    let policy = requests[0]
-        .delegation_policy
-        .clone()
-        .expect("a bounded lead");
-    assert!(policy.workers.is_empty(), "{policy:?}");
-    let stored = h.item(&item.id).await.model_plan;
-    let kept = stored.plan().choices_for("build.workers").unwrap();
-    assert_eq!(kept[0].model.to_string(), RETIRING, "kept as stored");
-}
-
-/// The adaptive lead's contract, with `[limits] peer_messaging` as given.
-async fn adaptive_contract(peer_messaging: bool) -> SpawnRequest {
-    let mut config = allowing(&[MODEL, FAST, REVIEW_MODEL]);
-    config.limits.peer_messaging = peer_messaging;
-    let h = Harness::with_config(config).await;
-    let catalog = [
-        (MODEL, Tier::Strong),
-        (FAST, Tier::Fast),
-        (REVIEW_MODEL, Tier::Balanced),
-    ];
-    set_catalog(&h, &catalog).await;
-    let plan = plan_of(&[("build", MODEL), ("build.workers", FAST)]);
-    lead_of(&h, "adaptive", plan, ReviewLevel::Standard).await
-}
-
-/// The adaptive lead may start builders: it is sent its plan's workers, its
-/// contract states its own model and tier beside them and, unless the
-/// measurement switch is off, offers peer messaging with the team's rules.
-#[tokio::test]
-async fn an_adaptive_lead_is_offered_builders_and_peer_messaging_unless_switched_off() {
-    let lead = adaptive_contract(true).await;
-    let policy = lead.delegation_policy.clone().expect("a bounded lead");
-    let fast = ModelChoice::pinned(FAST.parse().unwrap(), Effort::Medium);
-    assert_eq!(policy.workers, [WorkerChoice::from_plan(&fast)]);
-    let contract = &lead.instructions;
-    let own = format!("- You run on `{MODEL}`, the strong tier, at medium effort");
-    for said in [
-        own.as_str(),
-        "- Workers (every child but a reviewer)",
-        "## Builders",
-        "\"builders\": {\"started\"",
-        "You may let builders talk to each other",
-        "roster message with `send_message`",
-        "  - Never block on a peer for long.",
-        "reviewed by one persistent reviewer agent you delegate to",
-    ] {
-        assert!(contract.contains(said), "missing {said:?} in {contract}");
-    }
-    assert!(contract.find("- Workers (") < contract.find("## Builders"));
-    let off = adaptive_contract(false).await;
-    let objective = &off.objective;
-    assert!(
-        objective.contains("lead when shared context, integration or validation dominates"),
-        "{objective}"
-    );
-    for gone in ["talk", "roster", "peer"] {
-        assert!(
-            !objective.contains(gone),
-            "{gone:?} in the prompt: {objective}"
-        );
-    }
-    let quiet = off.instructions;
-    assert!(quiet.contains(&own), "{quiet}");
-    assert!(
-        quiet.contains("\"builders\": {\"started\""),
-        "still recorded"
-    );
-    let record = "\"roster\": <true if you gave your builders each other's agent ids, else false>";
-    assert!(
-        contract.contains(record) && quiet.contains(record),
-        "either arm reports what happened: {quiet}"
-    );
-    for gone in [
-        "let builders talk",
-        "roster message",
-        "Never block on a peer",
-        "list_peers",
-        "sent them a roster",
-        "sending each other",
-    ] {
-        assert!(!quiet.contains(gone), "{gone:?} offered when off: {quiet}");
-    }
-}
-
-/// An adaptive lead the model policy leaves no permitted builder is told to
-/// build alone and still records that it started none.
-#[tokio::test]
-async fn an_adaptive_lead_left_no_builder_still_records_none_started() {
-    let h = Harness::with_config(allowing(&[MODEL])).await;
-    set_catalog(&h, &[(MODEL, Tier::Strong)]).await;
-    let plan = plan_of(&[("build", MODEL)]);
-    let lead = lead_of(&h, "adaptive", plan, ReviewLevel::None).await;
-    let policy = lead.delegation_policy.clone().expect("a bounded lead");
-    assert!(policy.workers.is_empty(), "{policy:?}");
-    let contract = &lead.instructions;
-    let own = format!("- You run on `{MODEL}`, the strong tier, at medium effort.");
-    for said in [
-        own.as_str(),
-        "## Builders",
-        "permits no builder",
-        "\"builders\": {\"started\": 0, \"roster\": false, \"peer_messages\": null}",
-    ] {
-        assert!(contract.contains(said), "missing {said:?} in {contract}");
-    }
-    assert!(!contract.contains("let builders talk"), "{contract}");
-}
-
-/// A `direct` agent is offered no builders, whether it delegates only the
-/// reviewer it owes or its plan pins `implement.workers`: direct declares none.
-#[tokio::test]
-async fn a_direct_lead_is_offered_no_builders_even_with_pinned_workers() {
-    for workers in [None, Some(FAST)] {
-        let h = Harness::with_config(allowing(&[MODEL, FAST, REVIEW_MODEL])).await;
-        let catalog = [
-            (MODEL, Tier::Strong),
-            (FAST, Tier::Fast),
-            (REVIEW_MODEL, Tier::Balanced),
-        ];
-        set_catalog(&h, &catalog).await;
-        let mut entries = vec![("implement", MODEL)];
-        entries.extend(workers.map(|fast| ("implement.workers", fast)));
-        let lead = lead_of(&h, "direct", plan_of(&entries), ReviewLevel::Standard).await;
-        assert!(!lead.leaf, "it delegates its reviewer");
-        let contract = &lead.instructions;
-        assert!(contract.contains("## Delegation"), "{contract}");
-        for gone in [
-            "## Builders",
-            "You run on `",
-            "let builders talk",
-            "\"builders\"",
-        ] {
-            assert!(
-                !contract.contains(gone),
-                "{gone:?} in direct's contract ({workers:?}): {contract}"
-            );
-        }
-    }
-}
-
-/// Any lead left no worker reads the same neutral reviewer-only rules, which
-/// tell a lead of another pipeline nothing about building a change.
-#[tokio::test]
-async fn a_lead_left_no_worker_reads_neutral_reviewer_only_rules() {
-    let h = Harness::with_config(allowing(&[MODEL, REVIEW_MODEL])).await;
-    set_catalog(&h, &[]).await;
-    let plan = plan_of(&[("build", MODEL), ("build.review", REVIEW_MODEL)]);
-    let (_, lead) = build_lead(&h, plan).await;
-    let policy = lead.delegation_policy.clone().expect("a bounded lead");
-    assert!(policy.workers.is_empty(), "{policy:?}");
-    let contract = &lead.instructions;
-    assert!(
-        contract.contains("Do this stage's own work yourself, in this one context"),
-        "{contract}"
-    );
-    assert!(!contract.contains("Build the whole change"), "{contract}");
-    assert!(!contract.contains("integrate_workspace"), "{contract}");
-    assert!(worker_line(&lead).contains("): none. Do the work yourself"));
 }

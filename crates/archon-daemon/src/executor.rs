@@ -9,10 +9,8 @@
 
 pub(crate) mod acceptance;
 pub mod archive;
-mod child_brief;
 pub mod coordination;
 mod dependencies;
-pub(crate) mod dependency_kind;
 mod descendants;
 pub(crate) mod design_ledger;
 pub(crate) mod design_page;
@@ -26,7 +24,6 @@ pub(crate) mod frozen;
 mod gate_news;
 mod gates;
 pub(crate) mod gh;
-mod hang_guard;
 mod held;
 mod hung;
 pub(crate) mod initiative_ship;
@@ -46,10 +43,7 @@ pub(crate) mod onto;
 pub(crate) mod operator_merge;
 mod pages;
 pub(crate) mod plan_view;
-mod premature;
 mod proposal;
-mod prose_turn;
-mod provenance;
 pub mod pull_requests;
 pub mod quota_wait;
 mod reap;
@@ -61,7 +55,6 @@ pub(crate) mod restack;
 pub(crate) mod restatement;
 mod resume;
 mod review;
-pub(crate) mod review_post;
 mod revive;
 mod roster;
 mod run_node;
@@ -93,16 +86,11 @@ use archon_pipeline::{RunDriver, ShipPlan, SpawnPlan};
 use crate::context::DaemonContext;
 use crate::worktree::users::LiveWorkspaces;
 
-pub(crate) use child_brief::{brief_deferred_children, brief_new_child};
 pub(crate) use discard::item_stopped;
 pub(crate) use finish::{notification, notify};
 pub(crate) use late_child::lift_new_child;
 pub(crate) use recover::{prune_finished_run_vars, set_run_auto_merge};
-pub(crate) use review::{active_slots as active_reviewer_slots, reviewer_waits, reviewer_wakes};
-pub use review::{
-    admit_waiting as admit_waiting_reviewers, on_reviewer_created, on_reviewer_ended,
-    reviewer_message,
-};
+pub(crate) use review::standard_review_already_read;
 pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
@@ -144,12 +132,6 @@ pub struct RunTable {
     /// Completed stages whose verification failed on a `gh` call, to be
     /// settled again once their wait has passed.
     pub settle_retries: BTreeMap<StageRunId, SettleRetry>,
-    /// Spawned stages whose check for a lead parked before binding could not read
-    /// Aether, and when the sweep checks again; never a hold on their settlement.
-    pub park_checks: BTreeMap<StageRunId, std::time::Instant>,
-    /// Per-stage locks of the look that reminds a parked lead, so its park event and
-    /// a late bind look one at a time; weak, so a look that ended releases its own.
-    pub park_looks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     /// When the sweep last counted each running stage's review.
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.
@@ -446,25 +428,42 @@ pub async fn stage_deadline_stopped(
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, settled
-/// its task and again when Aether lists it completed: syncs its verdict into the
-/// attempt's review tally and asks it once to restate if unreadable.
+/// its task and again when Aether lists it completed: stops the lead's stage, escalating, once its review-fix loop
+/// failed [`archon_pipeline::contract::REVIEW_ROUND_CAP`] rounds, and
+/// otherwise tells the lead at once when the result is no verdict the gate reads.
 pub async fn reviewer_settled(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    review::reviewer_settled(ctx, lead, reviewer).await?;
-    review::reviewer_unreadable(ctx, lead, reviewer).await
+    let Some(capped) = review::reviewer_settled(ctx, lead, reviewer).await? else {
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
+    };
+    stop_capped_review(ctx, capped).await
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, failed
-/// or was cancelled: notifies the lead when it could not run.
+/// or was cancelled: stops a capped confirmation, else tells the lead when it could not run.
 pub(crate) async fn reviewer_stopped(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
-    review::reviewer_unreadable(ctx, lead, reviewer).await
+    let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
+    };
+    stop_capped_review(ctx, capped).await
+}
+
+async fn stop_capped_review(
+    ctx: &DaemonContext,
+    capped: review::Capped,
+) -> Result<(), ArchonError> {
+    if stall::escalation_marked(&*ctx.store.lock().await, &capped.stage)? {
+        return Ok(());
+    }
+    let follow = sweep::stop_review_loop(ctx, &capped.stage, &capped.reason).await?;
+    run_follow_up(ctx, follow).await
 }
 
 /// Called by the event pump when an agent's turn ended: an attempt resumed
@@ -475,17 +474,6 @@ pub async fn turn_ended(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<()
         return Ok(());
     };
     let follow = resume::check(ctx, &stage.id).await?;
-    run_follow_up(ctx, follow).await
-}
-
-/// Called by the event pump when `agent`'s turn left it waiting on its inbox alone, as
-/// event `seq` says: a lead parked with its task open is reminded once, then stopped.
-pub(crate) async fn lead_idle(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    seq: u64,
-) -> Result<(), ArchonError> {
-    let follow = prose_turn::idle(ctx, agent, seq).await?;
     run_follow_up(ctx, follow).await
 }
 
@@ -875,7 +863,7 @@ async fn remove_ended_worktree(
     };
     // While the worktree exists, its symlinks show where its stacks run from.
     crate::compose::tear_down(ctx, &cleanup.item, &cleanup.worktree, when).await?;
-    finish::remove_worktree(ctx, cleanup, when, mark, None).await?;
+    finish::remove_worktree(ctx, cleanup, when, Some(mark)).await?;
     Ok(FollowUp::default())
 }
 

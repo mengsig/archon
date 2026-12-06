@@ -7,7 +7,7 @@ mod spawn;
 
 pub(super) use deviations::{pending, resume_decisions, stranded_questions};
 pub(crate) use records::{readiness, readiness_text, require_current};
-pub(super) use spawn::{attach, observes_requirements, record_builders, section, select_model};
+pub(super) use spawn::{attach, observes_requirements, section, select_model};
 
 use archon_core::acceptance::{AcceptanceRecord, AcceptanceResult, RequirementResult};
 use archon_core::catalog::StageKind;

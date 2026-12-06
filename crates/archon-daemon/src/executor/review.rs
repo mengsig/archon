@@ -4,11 +4,9 @@
 //! A named delta read it left unanchored may rest on a fresh lead's settled
 //! earlier reviewers, which Archon finds, checks and records itself. A
 //! reviewer of the attempt that failed the change counts, named or not. Reads
-//! from the item's earlier runs on the branch, and from this run's earlier attempts
-//! by other leads, count while it still holds their heads; a lead that delegated no
-//! reviewer rests on them alone while they cover its head.
+//! from the item's earlier runs on the branch count while it still holds their heads.
 
-mod admission;
+mod confirm;
 mod coverage;
 mod handoff;
 mod record;
@@ -16,21 +14,18 @@ pub(super) mod recovery;
 mod restate;
 mod rounds;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
-use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::protocol::Reply;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
-use archon_pipeline::review::{
-    self, BlockerDecisions, MAX_NAMED_REVIEWERS, OpenBlocker, Reviewer, Verdict,
-};
+use archon_pipeline::review::{self, MAX_NAMED_REVIEWERS, Reviewer, Verdict};
 use archon_pipeline::spec::Owed;
 use archon_pipeline::{Refusal, Remedy, ShipRecord};
 use archon_queue::RunReview;
@@ -40,24 +35,15 @@ use crate::context::DaemonContext;
 use crate::worktree;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
-pub(crate) use admission::{active_slots, reviewer_waits, reviewer_wakes};
-pub use admission::{admit_waiting, on_reviewer_created, on_reviewer_ended};
 use coverage::{Base, Held, History, Verdicts};
-pub(super) use handoff::{FindingsFile, write_report};
+pub(super) use handoff::FindingsFile;
 use record::{RecordedIds, Report, same_run_blockers};
-pub(super) use record::{attach as attach_rounds, prior_handoff, reviewer_order};
+pub(super) use record::{attach as attach_rounds, prior_handoff};
 pub(super) use restate::reviewer_unreadable;
-pub(super) use rounds::{attempt_resumed, recount, reviewer_settled};
-
-/// Direct reviewer children of `lead` in `beneath`.
-pub(super) fn direct_reviewers<'a>(
-    lead: &AetherAgentId,
-    beneath: &'a [Descendant],
-) -> impl Iterator<Item = &'a Descendant> {
-    beneath
-        .iter()
-        .filter(move |d| d.parent == *lead && d.role.eq_ignore_ascii_case(REVIEWER_ROLE))
-}
+pub(super) use rounds::{
+    Capped, attempt_resumed, capped_at_completion, capped_on_failure,
+    confirmation_reviewer_stopped, recount, review_fix_waiting, reviewer_settled,
+};
 
 /// Agents named in a refusal: enough to see what the lead delegated to.
 const MAX_LISTED: usize = 6;
@@ -75,146 +61,30 @@ struct Found {
     implicit: Vec<String>,
     /// What every reviewer read returned, fails included.
     reads: Vec<Read>,
-    /// The readers the branch places as whole-change ones, whatever base each gave.
-    whole: Vec<String>,
     /// The reviewer ids Archon resolved other than as the lead named them.
     corrections: Vec<String>,
-    decisions: BlockerDecisions,
+    inferred: InferredResolutions,
 }
 
 impl Found {
-    /// The pass a record names for this review; `None` when it rests on no reader, or on
-    /// more than a record names.
     fn submission(&self) -> Option<serde_json::Value> {
-        let agents = if self.reads.is_empty() {
-            self.reviewers
-                .iter()
-                .map(|reviewer| reviewer.agent.as_str())
-                .collect()
-        } else {
-            self.nameable()
-        };
-        let fits = !agents.is_empty() && agents.len() <= MAX_NAMED_REVIEWERS;
-        fits.then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
-    }
-
-    /// The readers to name for this review: all of them when a record holds them, else
-    /// the reviewers it rests on, those a cut record needs first. A caller cuts these.
-    fn nameable(&self) -> Vec<&str> {
         assert!(!self.reads.is_empty(), "a verified review has evidence");
         assert!(
             !self.reviewers.is_empty(),
             "a verified review counts reviewers"
         );
-        let readers: Vec<&str> = self.reads.iter().map(|(by, _)| by.as_str()).collect();
-        if readers.len() <= MAX_NAMED_REVIEWERS {
-            return readers;
-        }
-        let mut rested: Vec<&str> = (self.reviewers.iter())
-            .map(|reviewer| reviewer.agent.as_str())
-            .filter(|agent| readers.contains(agent))
-            .collect();
-        rested.sort_unstable();
-        rested.dedup();
-        let anchored = self.anchored_pass(&rested);
-        // Stable: a record cut to its limit keeps a pass of the head and what it stands on.
-        rested.sort_by_key(|agent| self.rank(agent, &anchored));
-        rested
-    }
-
-    /// Whether the branch places `agent`'s read as one of the whole change: a base at
-    /// or behind where the change starts reads all of it.
-    fn reads_whole(&self, agent: &str) -> bool {
-        self.whole.iter().any(|whole| whole == agent)
-    }
-
-    /// The fewest passes among `rested` that lead from a pass of the head back to a
-    /// whole-change read, each delta starting where the next read up to: a cut keeps them first.
-    fn anchored_pass<'a>(&'a self, rested: &[&'a str]) -> Vec<&'a str> {
-        assert!(!rested.is_empty(), "a review that holds rests on a reader");
-        let read_by = |agent: &str| self.reads.iter().find(|(by, _)| by == agent);
-        let passes: Vec<&Read> = (rested.iter().filter_map(|agent| read_by(agent)))
-            .filter(|(_, read)| read.pass)
-            .collect();
-        let of_head = |at: &usize| rounds::same_commit(&self.head, &passes[*at].1.head);
-        let mut heads: Vec<usize> = (0..passes.len()).filter(of_head).collect();
-        // A whole-change pass of the head stands on no other read, so it is tried first.
-        heads.sort_by_key(|at| !self.reads_whole(&passes[*at].0));
-        let mut met: Vec<bool> = (0..passes.len()).map(|at| heads.contains(&at)).collect();
-        let mut toward_head: Vec<Option<usize>> = vec![None; passes.len()];
-        let mut next: VecDeque<usize> = heads.iter().copied().collect();
-        // Breadth first: the first whole-change read met ends a shortest chain.
-        while let Some(at) = next.pop_front() {
-            let (agent, read) = passes[at];
-            if self.reads_whole(agent) {
-                let chain = chain_from_head(&passes, &toward_head, at);
-                let from_head = heads.iter().any(|head| passes[*head].0 == chain[0]);
-                assert!(from_head, "a chain starts at a pass of the head");
-                return chain;
-            }
-            let Some(base) = read.base.as_deref() else {
-                continue;
-            };
-            let starts: Vec<usize> = (0..passes.len())
-                .filter(|from| !met[*from] && rounds::same_commit(base, &passes[*from].1.head))
-                .collect();
-            for from in starts {
-                met[from] = true;
-                toward_head[from] = Some(at);
-                next.push_back(from);
-            }
-        }
-        // No chain ends at a whole-change read: a pass of the head leads the cut alone.
-        let alone = heads.first().map(|at| passes[*at].0.as_str());
-        alone.into_iter().collect()
-    }
-
-    /// Where `agent` stands in a cut record: the `anchored` pass of the head in its order,
-    /// then whole-change reads, then readers of earlier heads, then other passes of the head.
-    fn rank(&self, agent: &str, anchored: &[&str]) -> usize {
-        if let Some(at) = anchored.iter().position(|kept| *kept == agent) {
-            return at;
-        }
-        let read = self.reads.iter().find(|(by, _)| by == agent);
-        let (_, read) = read.expect("a reviewer to name is a reader");
-        let after = match (
-            self.reads_whole(agent),
-            rounds::same_commit(&self.head, &read.head),
-        ) {
-            (true, _) => 0,
-            (false, false) => 1,
-            (false, true) => 2,
-        };
-        anchored.len() + after
+        let agents: Vec<_> = self.reads.iter().map(|(agent, _)| agent).collect();
+        (agents.len() <= MAX_NAMED_REVIEWERS)
+            .then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
     }
 }
 
-/// The readers from a pass of the head to the read at `end`, each step given by
-/// `toward_head`: the pass of the head first, the read it stands on last.
-fn chain_from_head<'a>(
-    passes: &[&'a Read],
-    toward_head: &[Option<usize>],
-    end: usize,
-) -> Vec<&'a str> {
-    assert_eq!(passes.len(), toward_head.len(), "one step per pass");
-    let mut chain = vec![passes[end].0.as_str()];
-    let mut at = end;
-    while let Some(after) = toward_head[at] {
-        chain.push(passes[after].0.as_str());
-        at = after;
-        assert!(
-            chain.len() <= passes.len(),
-            "each pass is on the chain once"
-        );
-    }
-    chain.reverse();
-    chain
-}
+/// Finding ID to the reviewer whose passing read contained its committed fix.
+pub(super) type InferredResolutions = BTreeMap<String, String>;
 
-#[derive(Default)]
 pub(super) struct Verified {
-    pub review: Option<RunReview>,
-    pub decisions: Option<Box<BlockerDecisions>>,
+    pub review: RunReview,
+    pub inferred: InferredResolutions,
 }
 
 /// The reviewers a review rests on, the verdicts they returned and how their
@@ -231,7 +101,7 @@ type Finding = Result<Found, Refusal>;
 /// A reviewer's agent id and the verdict its task returned.
 type Read = (String, Verdict);
 
-/// Check and record a live reviewer's round verdict without ending its session.
+/// Check a live reviewer's result without creating review evidence.
 pub(super) async fn check_submission(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -248,94 +118,44 @@ pub(super) async fn check_submission(
     );
     assert!(!stage.state.is_terminal());
     let beneath = ctx.backend.descendants(lead).await?;
-    let Some(child) = direct_reviewers(lead, &beneath).find(|child| {
+    let live = confirm::reviewers(lead, &beneath).any(|child| {
         child.agent == *agent && child.state == DescendantState::Live && child.task.is_some()
-    }) else {
+    });
+    if !live {
         return Err(ArchonError::Forbidden(
             "only a live reviewer can submit its verdict".into(),
         ));
-    };
+    }
+    if let Some(data) = sent.structured
+        && review::pass_with_open_blockers(data)
+    {
+        return Err(ArchonError::Invalid(
+            "Your verdict is pass and lists open blocking findings. Submit verdict fail with the \
+            blocker IDs and details, or use blocking: false for genuine follow-ups. Call \
+            `submit_verdict` again with the corrected verdict before `complete_task`."
+                .into(),
+        ));
+    }
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
+    let open = open_before_reviewer(ctx, (stage, &beneath), agent, None);
     let outcome = StageOutcome::Completed {
         summary: sent.summary.to_owned(),
         structured: sent.structured.cloned(),
     };
-    rounds::record_live_submission(ctx, stage, (lead, child, &beneath), outcome, None)
+    read_settling(outcome, (agent, &recorded), open)
         .await?
         .map(|_| Reply::Ok)
         .map_err(ArchonError::Invalid)
-}
-
-/// Process a verdict message sent directly from a live persistent reviewer to its lead.
-pub async fn reviewer_message(
-    ctx: &DaemonContext,
-    lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
-    seq: u64,
-    text: &str,
-) -> Result<(), ArchonError> {
-    // Reviewers may also ask questions or report progress to the lead.
-    let Some(text) = text.trim().strip_prefix("REVIEW VERDICT:") else {
-        return Ok(());
-    };
-    let text = text.trim();
-    if lead == reviewer {
-        return Ok(());
-    }
-    let stage = ctx.store.lock().await.stage_run_by_agent(lead)?;
-    let Some(stage) = stage.filter(|s| !s.state.is_terminal()) else {
-        return Ok(());
-    };
-    let beneath = ctx.backend.descendants(lead).await?;
-    let Some(child) = direct_reviewers(lead, &beneath)
-        .find(|d| d.agent == *reviewer && d.state == DescendantState::Live)
-    else {
-        return Ok(());
-    };
-    let outcome = StageOutcome::Completed {
-        summary: text.to_owned(),
-        structured: serde_json::from_str(text).ok(),
-    };
-    if let Err(reply) =
-        rounds::record_live_submission(ctx, &stage, (lead, child, &beneath), outcome, Some(seq))
-            .await?
-    {
-        let key = format!(
-            "archon:review-msg-reply:{}:{}:{seq}:{}",
-            stage.id,
-            reviewer,
-            handoff::digest(&reply)
-        );
-        let _ = rounds::tell(ctx, reviewer, &reply, &key).await?;
-    }
-    Ok(())
 }
 
 /// The verdicts of the reviewers earlier leads of a stage delegated to on its run's
 /// branch, each beside the reviewer it names, in the same order.
 #[derive(Debug, Default)]
 struct Carried {
-    persistent_reviewers: BTreeSet<String>,
     reads: Vec<Read>,
     reviewers: Vec<Reviewer>,
-    /// Results that stand beside the carried review without earning coverage.
-    objections: Vec<Read>,
     /// An earlier recorded fail could not be read, so nothing is carried.
     lost: bool,
-}
-
-impl Carried {
-    fn check_resolutions(
-        &self,
-        decisions: &BlockerDecisions,
-        persistent_local: impl Fn(&str) -> bool,
-    ) -> Result<(), Refusal> {
-        let persistent =
-            |agent: &str| self.persistent_reviewers.contains(agent) || persistent_local(agent);
-        for (id, resolution) in &decisions.resolved {
-            record::check_owner(&resolution.agent, id, persistent).map_err(Refusal::work)?;
-        }
-        Ok(())
-    }
 }
 
 /// What checking the verdicts against the branch came to.
@@ -343,7 +163,10 @@ enum Checked {
     /// The passes hold for the branch at this head, a review item's change
     /// read from this fork.
     Held(Held, String, Option<String>),
-    Refused(Refusal),
+    Refused(String),
+    /// Every fail is answered and only whole-change coverage or a pass of the final
+    /// head is missing: one more review of the whole change at the head settles it.
+    Owed(String),
     /// The passes hold, but the ship record names another tree than the head's:
     /// rewriting the record answers that.
     Misrecorded(String),
@@ -361,256 +184,89 @@ pub(super) async fn verify(
     stage: &StageRun,
     owed: Owed,
     outcome: StageOutcome,
-) -> Result<(StageOutcome, Verified), ArchonError> {
+) -> Result<(StageOutcome, Option<Verified>), ArchonError> {
     assert_eq!(
         stage.run, run.id,
         "a stage's review is checked with its own run"
     );
     let StageOutcome::Completed {
         summary,
-        structured,
+        structured: Some(mut structured),
     } = outcome
     else {
-        return Ok((outcome, Verified::default()));
+        return Ok((outcome, None));
     };
-    let delegated_ship = !owed.ship_record
-        && owed
-            .review
-            .is_some_and(|d| d.reviewers > 0 && !d.records_verdict);
-    if structured.is_none() && !delegated_ship {
-        return Ok((
-            StageOutcome::Completed {
-                summary,
-                structured,
-            },
-            Verified::default(),
-        ));
-    }
-    let mut structured = structured.unwrap_or_else(|| serde_json::json!({}));
+    // A missing ship record binds nothing: the stage's gate refuses it.
     let record = owed
         .ship_record
         .then(|| ShipRecord::read(Some(&structured)));
     let shipped = record.and_then(Result::ok).map(|record| record.tree);
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    let verified = settle_review(
-        ctx,
-        run,
-        stage,
-        (count, delegated_ship),
-        &mut structured,
-        shipped,
-    )
-    .await?;
-    Ok((
-        StageOutcome::Completed {
-            summary,
-            structured: Some(structured),
-        },
-        verified,
-    ))
-}
-
-async fn settle_review(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    stage: &StageRun,
-    (count, delegated_ship): (u32, bool),
-    structured: &mut serde_json::Value,
-    shipped: Option<String>,
-) -> Result<Verified, ArchonError> {
-    let named = review::claimed_reviewers(structured);
-    let may_deliver = shipped.is_some() || delegated_ship;
-    if count == 0 || (!may_deliver && named.is_none()) {
-        return record_verified(run, structured, None).await;
-    }
-    let source = match &named {
-        Some(names) => recovery::source(ctx, stage, names).await?,
-        None => None,
-    };
-    let source = source.as_ref().unwrap_or(stage);
-    let children = match settlement_children(ctx, source).await? {
-        Ok(children) => children,
-        Err(refusal) => return record_verified(run, structured, Some(Err(refusal))).await,
-    };
-    let found = match named {
-        Some(names) => Some(
-            verified_claim(
+    let found = match review::claimed_reviewers(&structured) {
+        Some(named) if count > 0 => {
+            let source = recovery::source(ctx, stage, &named).await?;
+            let selection = Selection::Named(&named);
+            let checked = reviewers(
                 ctx,
                 run,
-                source,
-                (&children, &names),
+                source.as_ref().unwrap_or(stage),
+                selection,
                 count,
-                shipped.clone(),
-            )
-            .await?,
+                shipped,
+            );
+            Some(checked.await?)
+        }
+        _ => None,
+    };
+    let (implicit, reads, corrections) = match &found {
+        Some(Ok(found)) => (
+            found.implicit.clone(),
+            found.reads.clone(),
+            found.corrections.clone(),
         ),
-        None => None,
+        _ => Default::default(),
     };
-    if may_deliver && source.id != stage.id {
-        rounds::sync_at_completion(ctx, stage, None).await?;
+    if !implicit.is_empty() {
+        tracing::info!(stage = %stage.id, ?implicit, "anchored named delta reviews on the lead's earlier reviewers");
     }
-    if may_deliver
-        && let Some((reason, open)) = incomplete_if_owed(ctx, stage, &found).await?
-        && (shipped.is_some() || has_deliverable_commit(ctx, run).await?)
-    {
-        review::record_incomplete(structured, &reason, &open);
-        return Ok(Verified::default());
-    }
-    record_verified(run, structured, found).await
-}
-
-async fn verified_claim(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    source: &StageRun,
-    (children, named): (&[Descendant], &[String]),
-    count: u32,
-    shipped: Option<String>,
-) -> Result<Finding, ArchonError> {
-    let escalated = rounds::escalation_owed(&*ctx.store.lock().await, &source.id)?;
-    let required = if escalated { count.max(2) } else { count };
-    let found = reviewers(
-        ctx,
-        run,
-        source,
-        (children, Selection::Named(named)),
-        required,
-        shipped,
-    )
-    .await?;
-    if let Ok(pass) = &found {
-        let store = ctx.store.lock().await;
-        if let Some(refusal) = unfulfilled_escalation(&store, run, source, pass)? {
-            return Ok(Err(refusal));
-        }
-    }
-    Ok(found)
-}
-
-fn unfulfilled_escalation(
-    store: &archon_queue::Store,
-    run: &PipelineRun,
-    source: &StageRun,
-    pass: &Found,
-) -> Result<Option<Refusal>, ArchonError> {
-    let previous = earlier_stages(store, run, source, lead_of(source)?)?;
-    let catalog = store.model_catalog();
-    let mut admitted_since = BTreeSet::new();
-    for stage in std::iter::once(source).chain(previous.iter().rev()) {
-        let tally = rounds::load_from(store, &stage.id)?;
-        admitted_since.extend(tally.admitted_reviewers);
-        for escalation in tally.escalations {
-            if stage.id != source.id && !pass.reviewers.iter().any(|r| r.agent == escalation.by) {
-                continue;
-            }
-            let requested: ModelRef =
-                escalation.request.model.parse().map_err(|err| {
-                    ArchonError::Corrupt(format!("stored escalation model: {err}"))
-                })?;
-            let secondary = pass.reviewers.iter().any(|reviewer| {
-                reviewer.agent != escalation.by
-                    && admitted_since.contains(&reviewer.agent)
-                    && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
-                        catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
-                    })
-            });
-            if !secondary {
-                return Ok(Some(Refusal::work(format!(
-                    "Reviewer 1 requested escalation. Start the second reviewer on {requested} and name both in `review.reviewers`."
-                ))));
-            }
-        }
-    }
-    Ok(None)
-}
-
-// A separate ship stage still needs a commit on the item branch before review can release it.
-async fn has_deliverable_commit(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-) -> Result<bool, ArchonError> {
-    let Ok(base) = resolved_base(ctx, run).await? else {
-        return Ok(false);
+    let (head, fork) = match &found {
+        Some(Ok(found)) => (Some(found.head.clone()), found.fork.clone()),
+        _ => (None, None),
     };
-    let workspace = run.workspace.clone();
-    let branch = run.branch.clone();
-    tokio::task::spawn_blocking(move || {
-        if !worktree::head(&workspace)?.is_branch(&branch) {
-            return Ok(false);
+    let (verified, checked) = match found {
+        Some(Ok(found)) => {
+            let review = verified_review(run, &found.head).await?;
+            let verified = Verified {
+                review,
+                inferred: found.inferred,
+            };
+            (Some(verified), Some(Ok(found.reviewers)))
         }
-        let Some(head) = worktree::commit_id(&workspace, "HEAD")? else {
-            return Ok(false);
-        };
-        let starts = coverage::fork_points(&workspace, base.base(), &head)?;
-        Ok(!starts.is_empty() && !starts.contains(&head))
-    })
-    .await
-    .map_err(|error| ArchonError::io("reviewed commit task", std::io::Error::other(error)))?
-}
-
-async fn incomplete_if_owed(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    found: &Option<Finding>,
-) -> Result<Option<(String, Vec<String>)>, ArchonError> {
-    if let Some(Ok(pass)) = found {
-        let store = ctx.store.lock().await;
-        let tally = rounds::load_from(&store, &stage.id)?;
-        if tally.unreadable_final.is_none() && !tally.beyond_round_limit(&pass.head) {
-            return Ok(None);
-        }
-    }
-    rounds::incomplete_delivery(ctx, stage).await
-}
-
-async fn record_verified(
-    run: &PipelineRun,
-    structured: &mut serde_json::Value,
-    found: Option<Finding>,
-) -> Result<Verified, ArchonError> {
-    let mut verified = Verified::default();
-    let found = match found {
-        Some(Ok(found)) => found,
-        Some(Err(mut refusal)) => {
-            verified.decisions = refusal.review_decisions.take();
-            review::record_check(structured, Some(Err(refusal)));
-            return Ok(verified);
-        }
-        None => {
-            review::record_check(structured, None);
-            return Ok(verified);
-        }
+        Some(Err(why)) => (None, Some(Err(why))),
+        None => (None, None),
     };
-    assert!(
-        !found.reviewers.is_empty(),
-        "a verified review has reviewers"
-    );
-    assert!(
-        found.decisions.open.is_empty(),
-        "a verified review has no open blockers"
-    );
-    if !found.implicit.is_empty() {
-        tracing::info!(run = %run.id, implicit = ?found.implicit, "anchored named delta reviews on the lead's earlier reviewers");
+    review::record_check(&mut structured, checked);
+    if let Some(head) = head {
+        review::record_reviewed_head(&mut structured, &head);
     }
-    verified.review = Some(verified_review(run, &found).await?);
-    verified.decisions = Some(Box::new(found.decisions));
-    review::record_check(structured, Some(Ok(found.reviewers)));
-    review::record_reviewed_head(structured, &found.head);
-    if let Some(fork) = found.fork {
-        review::record_reviewed_fork(structured, &fork);
+    if let Some(fork) = fork {
+        review::record_reviewed_fork(&mut structured, &fork);
     }
-    review::record_implicit(structured, &found.implicit);
-    if !found.reads.is_empty() {
-        review::record_reads(structured, &found.reads);
+    review::record_implicit(&mut structured, &implicit);
+    if !reads.is_empty() {
+        review::record_reads(&mut structured, &reads);
     }
-    review::record_corrections(structured, &found.corrections);
-    Ok(verified)
+    review::record_corrections(&mut structured, &corrections);
+    let outcome = StageOutcome::Completed {
+        summary,
+        structured: Some(structured),
+    };
+    Ok((outcome, verified))
 }
 
 /// The review a held pass verified: the branch `head` its passes were held to
 /// and that commit's tree in `run`'s workspace.
-async fn verified_review(run: &PipelineRun, found: &Found) -> Result<RunReview, ArchonError> {
-    let head = &found.head;
+async fn verified_review(run: &PipelineRun, head: &str) -> Result<RunReview, ArchonError> {
     assert!(is_commit_id(head), "a reviewed head is a full commit id");
     let (workspace, commit) = (run.workspace.clone(), head.to_ascii_lowercase());
     let tree = tokio::task::spawn_blocking(move || stack::tree_of(&workspace, &commit))
@@ -620,7 +276,6 @@ async fn verified_review(run: &PipelineRun, found: &Found) -> Result<RunReview, 
     Ok(RunReview {
         head: head.to_ascii_lowercase(),
         tree: tree.to_ascii_lowercase(),
-        allows_same_tree_commit: found.decisions.resolved.values().all(|r| !r.inferred),
     })
 }
 
@@ -635,7 +290,7 @@ async fn reviewers(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
-    (beneath, selection): (&[Descendant], Selection<'_>),
+    selection: Selection<'_>,
     owed: u32,
     shipped: Option<String>,
 ) -> Result<Finding, ArchonError> {
@@ -645,73 +300,29 @@ async fn reviewers(
     );
     assert!(owed > 0, "a review is owed before checking reviewers");
     let lead = lead_of(stage)?;
-    if let Selection::Named(names) = selection
-        && direct_reviewers(lead, beneath).next().is_some()
-        && names
-            .iter()
-            .any(|id| !direct_reviewers(lead, beneath).any(|child| child.agent.as_str() == id))
-    {
-        let tally = rounds::attempt_children(ctx, &stage.id).await?;
-        for child in direct_reviewers(lead, beneath) {
-            if let Some(rounds::UncountedRead::Unreadable(why)) =
-                tally.uncounted.get(child.agent.as_str())
-            {
-                return Ok(Err(Refusal::work(format!(
-                    "earlier reviewer {} {why}",
-                    child.agent
-                ))));
-            }
-        }
-    }
-    if let Some(kept) = kept_pass(ctx, (run, stage), (lead, beneath), selection).await? {
-        return Ok(kept);
-    }
-    let mut carried = carried_reads(ctx, run, stage, lead).await?;
+    let beneath = match lead_descendants(ctx, lead).await? {
+        Ok(beneath) => beneath,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let carried = carried_reads(ctx, run, stage, lead).await?;
     if carried.reads.is_empty()
-        && let Some(refusal) = unrun_review(ctx, run, stage, beneath, owed).await?
+        && let Some(refusal) = unrun_review(ctx, run, stage, &beneath, owed).await?
     {
         return Ok(Err(refusal));
     }
-    if !carried.reads.is_empty() && direct_reviewers(lead, beneath).next().is_none() {
-        if let Err(refusal) = add_attempt_objections(ctx, stage, beneath, &mut carried).await? {
-            return Ok(Err(refusal));
-        }
-        return carried_only(ctx, run, &carried, (selection, owed), shipped).await;
-    }
-    verify_local(
-        ctx,
-        (run, stage, lead),
-        beneath,
-        (owed, &carried),
-        selection,
-        shipped,
-    )
-    .await
-}
-
-async fn verify_local(
-    ctx: &DaemonContext,
-    (run, stage, lead): (&PipelineRun, &StageRun, &AetherAgentId),
-    beneath: &[Descendant],
-    (owed, carried): (u32, &Carried),
-    selection: Selection<'_>,
-    shipped: Option<String>,
-) -> Result<Finding, ArchonError> {
-    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
-    assert_eq!(stage.run, run.id);
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, &beneath)?;
     // With earlier runs' reads on record, a delta reviewer may be all this run names.
     let owed_named = if carried.reads.is_empty() { owed } else { 1 };
-    let attempt = (stage, beneath, &recorded);
+    let attempt = (stage, beneath.as_slice(), &recorded);
     let (chosen, correction) = match selection {
         Selection::Settled => (
             settled_choice(ctx, (lead, attempt), owed_named).await?,
             None,
         ),
         Selection::Named(named) => {
-            match choose(ctx, (lead, attempt), beneath, named, owed_named).await? {
+            match choose(ctx, (lead, attempt), &beneath, named, owed_named).await? {
                 Ok(chosen) => (Ok(chosen), None),
-                Err(refused) if needs_known_id_rewrite(lead, beneath, named) => (
+                Err(refused) if needs_known_id_rewrite(lead, &beneath, named) => (
                     settled_choice(ctx, (lead, attempt), owed_named).await?,
                     Some(refused),
                 ),
@@ -726,632 +337,21 @@ async fn verify_local(
     let found = verify_choice(
         ctx,
         (run, stage, &recorded),
-        beneath,
-        (owed, carried),
+        &beneath,
+        (owed, &carried),
         chosen,
         shipped,
     )
     .await?;
-    let found = found.and_then(|pass| {
-        if recorded.persistent
-            && let Some(id) = recorded.unverified_prior(&pass.decisions)
-        {
-            return Err(Refusal::work(format!(
-                "The owning reviewer must verify its open finding {id}."
-            )));
-        }
-        carried.check_resolutions(&pass.decisions, |agent| {
-            recorded.persistent && beneath.iter().any(|child| child.agent.as_str() == agent)
-        })?;
-        Ok(pass)
-    });
     let Some(refusal) = correction else {
         return Ok(found);
     };
     Ok(Err(review_rewrite(found, refusal)))
 }
 
-async fn add_attempt_objections(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    beneath: &[Descendant],
-    carried: &mut Carried,
-) -> Result<Result<(), Refusal>, ArchonError> {
-    assert!(
-        !carried.reads.is_empty(),
-        "an older review would stand alone"
-    );
-    let lead = lead_of(stage)?;
-    assert!(direct_reviewers(lead, beneath).next().is_none());
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
-    let reads = match left_out_reads(ctx, (stage, &recorded), beneath, &[]).await? {
-        Ok(reads) => reads,
-        Err(why) => return Ok(Err(Refusal::work(why))),
-    };
-    carried.objections.extend(reads);
-    Ok(Ok(()))
-}
-
-/// The finding for a lead that delegated no reviewer, from the reads `carried` alone. The
-/// reviewers a record names must make the pass themselves, beside the reads it leaves out.
-async fn carried_only(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    (selection, owed): (Selection<'_>, u32),
-    shipped: Option<String>,
-) -> Result<Finding, ArchonError> {
-    assert!(!carried.reads.is_empty(), "only carried reads stand alone");
-    assert!(owed >= 1, "only an owed review is checked");
-    let Selection::Named(named) = selection else {
-        return carried_alone(ctx, run, carried, CarriedSelection::All { shipped }, owed).await;
-    };
-    let misnamed = named_uncarried(named, carried, owed);
-    // Every carried read is judged first: the names a record leaves out set no fail aside.
-    let every = carried_alone(ctx, run, carried, CarriedSelection::All { shipped }, owed);
-    let whole = match every.await? {
-        Ok(whole) => whole,
-        Err(stands) => {
-            return Ok(Err(match misnamed {
-                Some(mut refusal) => {
-                    refusal.review_decisions = stands.review_decisions;
-                    refusal
-                }
-                None => stands,
-            }));
-        }
-    };
-    if misnamed.is_none() {
-        if carried.reads.iter().all(|(by, _)| named.contains(by)) {
-            return Ok(Ok(whole));
-        }
-        // Judged at the head the history was: a worktree moved since sets no read aside.
-        let selection = CarriedSelection::Named {
-            reviewers: named,
-            head: &whole.head,
-        };
-        if let Ok(found) = carried_alone(ctx, run, carried, selection, owed).await? {
-            assert_eq!(found.head, whole.head, "one head is verified");
-            return Ok(Ok(found));
-        }
-    }
-    // What the names do not make, the carried reads together do: the lead is told whom to name.
-    let Some(review) = carried_offer(ctx, run, carried, &whole, owed).await? else {
-        return Ok(Err(unnameable(ctx, run, carried, &whole, owed).await?));
-    };
-    let how = misnamed.map_or_else(String::new, |refusal| format!(": {}", refusal.why));
-    let why = format!(
-        "the submitted reviewer IDs do not identify the verified review at {}{how}. Set \
-         `structured.review` to `{review}`",
-        whole.head
-    );
-    Ok(Err(Refusal::new(why, Remedy::Rewrite)))
-}
-
-enum CarriedSelection<'a> {
-    All {
-        shipped: Option<String>,
-    },
-    Named {
-        reviewers: &'a [String],
-        head: &'a str,
-    },
-}
-
-/// A subset is checked only after the full history and the submitted tree held at its head.
-async fn carried_alone(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    selection: CarriedSelection<'_>,
-    owed: u32,
-) -> Result<Finding, ArchonError> {
-    assert!(!carried.reads.is_empty(), "only carried reads stand alone");
-    assert_eq!(
-        carried.reads.len(),
-        carried.reviewers.len(),
-        "each carried read names its reviewer"
-    );
-    let (named, at, shipped) = match selection {
-        CarriedSelection::All { shipped } => (None, None, shipped),
-        CarriedSelection::Named { reviewers, head } => (Some(reviewers), Some(head), None),
-    };
-    let is_named = |agent: &str| named.is_none_or(|names| names.iter().any(|name| name == agent));
-    let (mine, beside): (Vec<usize>, Vec<usize>) =
-        (0..carried.reads.len()).partition(|at| is_named(&carried.reads[*at].0));
-    assert!(!mine.is_empty(), "a named carried reviewer was read");
-    let reads_at =
-        |at: &[usize]| -> Vec<Read> { at.iter().map(|i| carried.reads[*i].clone()).collect() };
-    // Read as named, so none anchors another; one left unnamed stands as a carried read does.
-    let read = (
-        reads_at(&mine),
-        carried.objections.clone(),
-        Some(Vec::new()),
-    );
-    let checked = holding(ctx, run, read, &reads_at(&beside), (owed, at)).await?;
-    let (held, head) = match beside_tree(&run.workspace, checked, shipped).await? {
-        Checked::Held(held, head, _) => (held, head),
-        Checked::Refused(refusal) => return Ok(Err(refusal)),
-        Checked::Misrecorded(why) => return Ok(Err(Refusal::new(why, Remedy::Rewrite))),
-        Checked::Unanchored(_) => unreachable!("carried reads are judged without anchors"),
-    };
-    assert!(
-        at.is_none_or(|pinned| pinned == head),
-        "a pinned check is judged at its pin"
-    );
-    if let Err(refusal) = carried.check_resolutions(&held.decisions, |_| false) {
-        return Ok(Err(refusal));
-    }
-    tracing::info!(%head, reads = carried.reads.len(), named = mine.len(), "earlier leads' reviews stand for an unchanged head");
-    Ok(Ok(carried_found(carried, &mine, held, head)))
-}
-
-/// The review `held` at `head` by the carried reads at `named`: those it counts, then
-/// the unnamed whole-change reads the level counts beside them.
-fn carried_found(carried: &Carried, named: &[usize], held: Held, head: String) -> Found {
-    assert!(is_commit_id(&head), "the passes are held to a commit");
-    let counted = held.passes.iter().chain(&held.answered);
-    let mut counted: Vec<usize> = counted.map(|i| named[*i]).collect();
-    counted.sort_unstable();
-    counted.dedup();
-    assert!(!counted.is_empty(), "a review that holds has a pass");
-    let unnamed = held.carried.iter().map(|agent| {
-        let at = carried.reads.iter().position(|(by, _)| by == agent);
-        at.expect("a counted carried read is one of those carried")
-    });
-    let reviewers = counted.into_iter().chain(unnamed);
-    let named_whole = held.whole.iter().map(|i| &carried.reads[named[*i]].0);
-    Found {
-        reviewers: reviewers.map(|i| carried.reviewers[i].clone()).collect(),
-        head,
-        fork: None,
-        implicit: held.implicit,
-        decisions: held.decisions,
-        reads: carried.reads.clone(),
-        whole: named_whole.chain(&held.carried).cloned().collect(),
-        corrections: Vec::new(),
-    }
-}
-
-/// The pass a record may name for the carried review `whole`: every reader when a record
-/// holds them, else the cut of [`carried_cut`], judged as a record naming it is. `None` if not.
-async fn carried_offer(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    whole: &Found,
-    owed: u32,
-) -> Result<Option<serde_json::Value>, ArchonError> {
-    let names: Vec<String> = match carried.reads.len() <= MAX_NAMED_REVIEWERS {
-        true => (whole.nameable().into_iter().map(str::to_owned)).collect(),
-        false => match carried_cut(ctx, run, carried, whole, owed).await? {
-            Some(names) => names,
-            None => return Ok(None),
-        },
-    };
-    assert!(!names.is_empty(), "a review that holds has a reader");
-    assert!(names.len() <= MAX_NAMED_REVIEWERS, "an offer fits a record");
-    let is_carried = |name: &String| carried.reads.iter().any(|(by, _)| by == name);
-    assert!(
-        names.iter().all(is_carried),
-        "only carried readers are offered"
-    );
-    let leaves_out = names.len() < carried.reads.len();
-    if leaves_out {
-        let offer = CarriedSelection::Named {
-            reviewers: &names,
-            head: &whole.head,
-        };
-        let alone = carried_alone(ctx, run, carried, offer, owed).await?;
-        if let Err(short) = alone {
-            tracing::warn!(head = %whole.head, why = %short.why, "no nameable part of the carried review makes it alone");
-            return Ok(None);
-        }
-    }
-    Ok(Some(
-        serde_json::json!({"verdict": "pass", "reviewers": names}),
-    ))
-}
-
-/// The carried readers a record's limit keeps of the review `whole`, read by more than it
-/// names: `coverage::cut_to` on the reads placed at its head. `None` when no cut is found.
-async fn carried_cut(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    whole: &Found,
-    owed: u32,
-) -> Result<Option<Vec<String>>, ArchonError> {
-    assert!(
-        carried.reads.len() > MAX_NAMED_REVIEWERS,
-        "fewer readers are all named"
-    );
-    assert!(is_commit_id(&whole.head), "the review is held to a commit");
-    let resolved = match resolved_base(ctx, run).await? {
-        Ok(resolved) => resolved,
-        Err(none) => {
-            tracing::warn!(head = %whole.head, why = %none.why, "no cut of the carried review without its base");
-            return Ok(None);
-        }
-    };
-    let ranked: Vec<String> = (whole.nameable().into_iter().map(str::to_owned)).collect();
-    let (reads, head) = (carried.reads.clone(), whole.head.clone());
-    let workspace = run.workspace.clone();
-    let cut = tokio::task::spawn_blocking(move || {
-        let every = Verdicts {
-            named: &reads,
-            earlier: &[],
-            left_out: &[],
-            carried: &[],
-        };
-        let mut history = History::new(&workspace);
-        let placed = coverage::place_at(&mut history, resolved.base(), every, head)?;
-        let (head, placed) = match placed {
-            Ok(placed) => placed,
-            Err(why) => {
-                tracing::warn!(%why, "the carried reads are no longer placed as they were judged");
-                return Ok(None);
-            }
-        };
-        let at = (head.as_str(), owed);
-        coverage::cut_to(&mut history, &placed, at, &ranked, MAX_NAMED_REVIEWERS)
-    });
-    cut.await
-        .map_err(|e| ArchonError::io("carried cut task", std::io::Error::other(e)))?
-}
-
-/// Why no record names the carried review `whole`: more reviewers read it than a record
-/// holds, and Archon found no cut of them that makes it. Says which new reviews do.
-async fn unnameable(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    whole: &Found,
-    owed: u32,
-) -> Result<Refusal, ArchonError> {
-    assert!(
-        whole.reads.len() > MAX_NAMED_REVIEWERS,
-        "fewer readers are all named"
-    );
-    assert!(is_commit_id(&whole.head), "the review is held to a commit");
-    // Else as many as the level owes: a lead's own whole reads of the head judge it afresh.
-    let (needed, remedy) = match one_new_read_settles(ctx, run, carried, whole, owed).await? {
-        true => ("one whole-change review".to_owned(), Remedy::FinalReview),
-        false => (
-            format!("{owed} whole-change review(s)"),
-            Remedy::MissingReview,
-        ),
-    };
-    let needed = format!("{needed} of this head");
-    let step = whole_review_of_head(ctx, run, Some(&whole.head), needed).await?;
-    let why = format!(
-        "the earlier leads' review at {} was read by {} reviewers, more than a record names, \
-         and Archon found no {MAX_NAMED_REVIEWERS} of them to name that make it. {step}",
-        whole.head,
-        whole.reads.len()
-    );
-    Ok(Refusal::new(why, remedy))
-}
-
-/// The agent of the hypothetical read [`one_new_read_settles`] judges; no Aether agent has it.
-const NEW_READ: &str = "archon-new-read";
-
-/// Whether one new whole-change pass of `whole`'s head makes the review when its lead names
-/// it beside the `carried` reads: judged as a named pass by a reader none of them has.
-async fn one_new_read_settles(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    carried: &Carried,
-    whole: &Found,
-    owed: u32,
-) -> Result<bool, ArchonError> {
-    assert!(is_commit_id(&whole.head), "the new read is of a commit");
-    let by_an_agent = |(by, _): &Read| by != NEW_READ;
-    assert!(
-        carried.reads.iter().all(by_an_agent),
-        "no carried read is the hypothetical one"
-    );
-    let pass = Verdict {
-        pass: true,
-        head: whole.head.clone(),
-        base: None,
-        scope_known: true,
-        findings: None,
-        blocking: None,
-        blocking_findings: Vec::new(),
-        listed_findings: Vec::new(),
-        resolved_findings: Vec::new(),
-        open_findings: Some(Vec::new()),
-        escalate: None,
-    };
-    let read = (
-        vec![(NEW_READ.to_owned(), pass)],
-        carried.objections.clone(),
-        None,
-    );
-    let at = (owed, Some(whole.head.as_str()));
-    let checked = holding(ctx, run, read, &carried.reads, at).await?;
-    Ok(matches!(checked, Checked::Held(..)))
-}
-
-/// Why a record's `named` reviewers are refused when only the `carried` reads stand: none,
-/// more than a record holds, one twice, one no carried read is by, or fewer than `owed`.
-fn named_uncarried(named: &[String], carried: &Carried, owed: u32) -> Option<Refusal> {
-    assert!(!carried.reads.is_empty(), "only carried reads stand");
-    assert!(owed >= 1, "only an owed review is checked");
-    let rewrite = |why: String| Some(Refusal::new(why, Remedy::Rewrite));
-    if named.is_empty() {
-        return rewrite("`review.reviewers` names no reviewer agent".into());
-    }
-    if named.len() > MAX_NAMED_REVIEWERS {
-        let count = named.len();
-        return rewrite(format!(
-            "it names {count} reviewers, and a record names at most {MAX_NAMED_REVIEWERS}"
-        ));
-    }
-    if let Some(twice) = (named.iter().enumerate()).find(|(at, agent)| named[..*at].contains(agent))
-    {
-        return rewrite(format!("it names reviewer {} twice", twice.1));
-    }
-    let is_carried = |agent: &str| carried.reads.iter().any(|(by, _)| by == agent);
-    let stray: Vec<&str> = (named.iter().map(String::as_str))
-        .filter(|agent| !is_carried(agent))
-        .collect();
-    let listed: Vec<&str> = carried.reads.iter().map(|(by, _)| by.as_str()).collect();
-    assert!(!listed.is_empty(), "the carried reviewers are named");
-    if !stray.is_empty() {
-        return rewrite(format!(
-            "the record names {}, which reviewed nothing this lead may carry: only the earlier \
-             leads' reviewers {} stand for this change",
-            stray.join(", "),
-            listed.join(", ")
-        ));
-    }
-    let mut distinct = listed;
-    distinct.sort_unstable();
-    distinct.dedup();
-    let needed = (owed as usize).min(distinct.len());
-    (named.len() < needed).then(|| {
-        let why = format!(
-            "it names {} reviewer(s), and the earlier leads' review it carries rests on {needed}",
-            named.len()
-        );
-        Refusal::new(why, Remedy::Rewrite)
-    })
-}
-
-/// The pass Archon keeps for a `review` item's owed post, for a lead of a later
-/// run that reviewed nothing itself: credited from the verified record its
-/// source stage left in the store, never from Aether. `None` when no kept pass
-/// applies, so the run is judged by its own reviewers alone.
-async fn kept_pass(
-    ctx: &DaemonContext,
-    (run, stage): (&PipelineRun, &StageRun),
-    (lead, beneath): (&AetherAgentId, &[Descendant]),
-    selection: Selection<'_>,
-) -> Result<Option<Finding>, ArchonError> {
-    assert_eq!(stage.run, run.id, "the stage is of the run");
-    let deliverable =
-        super::review_post::deliverable(&*ctx.store.lock().await, run, &stage.stage_id)?;
-    let Some((kept, reviewers)) = deliverable else {
-        return Ok(None);
-    };
-    let delegated_review = direct_reviewers(lead, beneath).next().is_some();
-    if !delegated_review && beneath.iter().any(|child| &child.parent == lead) {
-        rounds::sync_at_completion(ctx, stage, Some(beneath)).await?;
-    }
-    let reviewing = delegated_review || lead_tallied_review(ctx, run, stage, beneath).await?;
-    if reviewing || replaced_lead_reviewed(ctx, run, stage).await? {
-        return Ok(None);
-    }
-    let kept_set = super::review_post::reviewer_set(kept.reviewers.clone());
-    if let Selection::Named(named) = selection
-        && super::review_post::reviewer_set(named.to_vec()) != kept_set
-    {
-        let review = serde_json::json!({"verdict": "pass", "reviewers": kept_set});
-        let why = format!(
-            "this run delivers the pass Archon keeps for `{}`: set `structured.review` to `{review}`",
-            kept.head
-        );
-        return Ok(Some(Err(Refusal::new(why, Remedy::Rewrite))));
-    }
-    if let Some(why) = kept_pass_moved(ctx, run, &kept).await? {
-        return Ok(Some(Err(Refusal::work(why))));
-    }
-    assert!(!reviewers.is_empty(), "a kept pass names its reviewers");
-    Ok(Some(Ok(Found {
-        reviewers,
-        head: kept.head,
-        fork: kept.fork,
-        implicit: Vec::new(),
-        reads: Vec::new(),
-        corrections: Vec::new(),
-        whole: Vec::new(),
-        decisions: BlockerDecisions::default(),
-    })))
-}
-
-/// Why the pass `kept` no longer covers what its comment says passed: `run`'s
-/// branch left its head, or the pull request no longer starts where its
-/// reviewers read from. Names the recovery that can review it again.
-async fn kept_pass_moved(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    kept: &super::review_post::KeptPost,
-) -> Result<Option<String>, ArchonError> {
-    assert!(is_commit_id(&kept.head), "kept for a full commit id");
-    let workspace = run.workspace.clone();
-    let branch = tokio::task::spawn_blocking(move || worktree::commit_id(&workspace, "HEAD"))
-        .await
-        .map_err(|e| ArchonError::io("branch head task", std::io::Error::other(e)))??;
-    if !branch.is_some_and(|branch| branch.eq_ignore_ascii_case(&kept.head)) {
-        return Ok(Some(format!(
-            "the branch moved off `{}`, the head the kept pass read",
-            kept.head
-        )));
-    }
-    let again = format!(
-        "Post nothing and call `fail_task` saying so; `archon queue retry {} --fresh` reviews \
-         the pull request again",
-        run.item
-    );
-    let fork = match resolved_base(ctx, run).await? {
-        Ok(resolved) => resolved.fork,
-        Err(none) => return Ok(Some(startless_pass(kept, &none))),
-    };
-    let (Some(read_from), Some(fork)) = (kept.fork.as_deref(), fork) else {
-        return Ok(Some(format!(
-            "Archon cannot tell where the change the pass kept for `{}` read starts, so it \
-             cannot stand for the pull request. {again}",
-            kept.head
-        )));
-    };
-    assert!(is_commit_id(&fork), "a trusted fork is a full commit id");
-    if fork.eq_ignore_ascii_case(read_from) {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "the pull request's change now starts at `{fork}` on its base, not at `{read_from}`, \
-         where the reviewers of the pass kept for `{}` read from: it carries commits none of \
-         them read. {again}",
-        kept.head
-    )))
-}
-
-/// Why the pass `kept` cannot be delivered while its pull request has no start
-/// to review from, and what recovers it: a new `review` item after a retarget,
-/// else nothing until GitHub shows a base the head shares history with.
-fn startless_pass(kept: &super::review_post::KeptPost, none: &NoStart) -> String {
-    assert!(is_commit_id(&kept.head), "kept for a full commit id");
-    assert!(!none.why.is_empty(), "a refusal says why");
-    let recovery = match none.retargeted {
-        true => {
-            "No retry of this item, fresh or not, can review the pull request, as a retry \
-             keeps the base branch the item was queued with: queue a new `review` item onto \
-             the pull request, which reads it against the base branch it targets now"
-        }
-        false => {
-            "Nothing can review the pull request, by a retry of this item or a new `review` \
-             item, until GitHub shows a base commit that its head shares history with; retry \
-             this item once it does"
-        }
-    };
-    format!(
-        "{}, so the pass kept for `{}` no longer covers it. Post nothing and call `fail_task` \
-         saying so. {recovery}",
-        none.why, kept.head
-    )
-}
-
-/// Whether this lead's attempts in the run already recorded review activity.
-async fn lead_tallied_review(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    stage: &StageRun,
-    beneath: &[Descendant],
-) -> Result<bool, ArchonError> {
-    let store = ctx.store.lock().await;
-    let attempts = store.stage_runs(&run.id)?;
-    assert!(
-        attempts.iter().any(|attempt| attempt.id == stage.id),
-        "the stage is one of its run's"
-    );
-    let own = attempts.iter().filter(|attempt| {
-        attempt.stage_id == stage.stage_id && attempt.aether_agent == stage.aether_agent
-    });
-    for attempt in own {
-        assert_eq!(attempt.run, run.id, "the run's own stages");
-        let read = rounds::reviewers_read(&store, &attempt.id)?;
-        if read.reported || read.fail_stands(beneath) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether a lead that `stage` replaced in `run` had reviewers of its own. One
-/// whose reviewers cannot be listed counts as having had them: the run then
-/// reviews for itself, which costs a review and never credits a superseded pass.
-async fn replaced_lead_reviewed(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    stage: &StageRun,
-) -> Result<bool, ArchonError> {
-    let attempts = ctx.store.lock().await.stage_runs(&run.id)?;
-    assert!(
-        attempts.iter().any(|attempt| attempt.id == stage.id),
-        "the stage is one of its run's"
-    );
-    let replaced = attempts.iter().filter(|attempt| {
-        attempt.stage_id == stage.stage_id
-            && attempt.id != stage.id
-            && attempt.aether_agent != stage.aether_agent
-    });
-    for attempt in replaced {
-        assert_eq!(attempt.run, run.id, "the run's own stages");
-        match delegated_reviewers(ctx, attempt).await {
-            Ok(false) => {}
-            Ok(true) => return Ok(true),
-            Err(error) if transient(&error) => return Err(error),
-            Err(error) => {
-                tracing::warn!(stage = %attempt.id, %error, "a replaced lead's reviewers are unknown; no kept pass is credited");
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether an attempt of `run`'s stage `stage_id` read a verdict a reviewer of
-/// its own returned, as its review tally in the store kept it.
-pub(super) fn tallied_reviewer(
-    store: &archon_queue::Store,
-    run: &archon_core::id::PipelineRunId,
-    stage_id: &str,
-) -> Result<bool, ArchonError> {
-    let attempts = store.stage_runs(run)?;
-    assert!(
-        attempts.iter().all(|attempt| &attempt.run == run),
-        "the run's own stages"
-    );
-    for attempt in attempts.iter().filter(|a| a.stage_id == stage_id) {
-        if rounds::reviewers_read(store, &attempt.id)?.reported {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `stage`'s lead had reviewers of its own: as its attempt's review
-/// tally in the store kept them, or as Aether lists them now. A worker it
-/// delegated to is no reviewer, whatever its own check found.
-pub(super) async fn delegated_reviewers(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-) -> Result<bool, ArchonError> {
-    let read = rounds::reviewers_read(&*ctx.store.lock().await, &stage.id)?;
-    if read.reported {
-        return Ok(true);
-    }
-    let Some(lead) = stage.aether_agent.as_ref() else {
-        // No lead to list its children: a fail on record stands as a review.
-        return Ok(read.fail_stands(&[]));
-    };
-    let beneath = ctx.backend.descendants(lead).await?;
-    assert!(
-        beneath.iter().all(|d| &d.agent != lead),
-        "a lead is not its own descendant"
-    );
-    Ok(direct_reviewers(lead, &beneath).next().is_some() || read.fail_stands(&beneath))
-}
-
-fn review_rewrite(found: Finding, mut original: Refusal) -> Refusal {
-    let found = match found {
-        Ok(found) => found,
-        Err(refusal) => {
-            original.review_decisions = refusal.review_decisions;
-            return original;
-        }
+fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
+    let Ok(found) = found else {
+        return original;
     };
     let Some(review) = found.submission() else {
         return original;
@@ -1400,69 +400,24 @@ async fn verify_choice(
     conclude(ctx, (lead_of(stage)?, beneath), carried, chosen, checked).await
 }
 
-/// Why a record that claims no review is refused before it is sent: no review
-/// ran, or the earlier leads' reviews it may carry stand, and it names them.
 pub(super) async fn missing_review_precheck(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     owed: u32,
 ) -> Result<Option<Refusal>, ArchonError> {
-    assert_eq!(
-        stage.run, run.id,
-        "a stage's review is checked with its own run"
-    );
-    assert!(owed >= 1, "only an owed review is checked");
     let lead = lead_of(stage)?;
-    let beneath = match settlement_children(ctx, stage).await? {
+    let beneath = match lead_descendants(ctx, lead).await? {
         Ok(beneath) => beneath,
         Err(refusal) => return Ok(Some(refusal)),
     };
-    if rounds::incomplete_delivery(ctx, stage).await?.is_some() {
-        return Ok(None);
-    }
-    let mut carried = carried_reads(ctx, run, stage, lead).await?;
-    if carried.reads.is_empty() {
-        return unrun_review(ctx, run, stage, &beneath, owed).await;
-    }
-    if direct_reviewers(lead, &beneath).next().is_some() {
-        return Ok(None);
-    }
-    if let Err(refusal) = add_attempt_objections(ctx, stage, &beneath, &mut carried).await? {
-        return Ok(Some(refusal));
-    }
-    // A cold repair keeps the review its predecessors left: it is told their IDs.
-    let all = CarriedSelection::All { shipped: None };
-    let found = match carried_alone(ctx, run, &carried, all, owed).await? {
-        Ok(found) => found,
-        Err(refusal) => return Ok(Some(refusal)),
-    };
-    let Some(review) = carried_offer(ctx, run, &carried, &found, owed).await? else {
-        return Ok(Some(unnameable(ctx, run, &carried, &found, owed).await?));
-    };
-    let why = format!(
-        "the record claims no review, though the earlier leads' review at {} stands for this \
-         change. Set `structured.review` to `{review}`",
-        found.head
-    );
-    Ok(Some(Refusal::new(why, Remedy::Rewrite)))
+    unrun_review(ctx, run, stage, &beneath, owed).await
 }
 
 fn lead_of(stage: &StageRun) -> Result<&AetherAgentId, ArchonError> {
     stage.aether_agent.as_ref().ok_or_else(|| {
         ArchonError::Protocol(format!("review-holding stage {} has no lead", stage.id))
     })
-}
-
-async fn settlement_children(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-) -> Result<Result<Vec<Descendant>, Refusal>, ArchonError> {
-    let children = lead_descendants(ctx, lead_of(stage)?).await?;
-    if let Ok(beneath) = &children {
-        rounds::sync_at_completion(ctx, stage, Some(beneath)).await?;
-    }
-    Ok(children)
 }
 
 async fn lead_descendants(
@@ -1489,7 +444,7 @@ async fn unrun_review(
     assert!(owed > 0);
     assert_eq!(stage.run, run.id);
     let lead = lead_of(stage)?;
-    if direct_reviewers(lead, beneath).next().is_some() {
+    if confirm::reviewers(lead, beneath).next().is_some() {
         return Ok(None);
     }
     let tally = rounds::attempt_children(ctx, &stage.id).await?;
@@ -1498,6 +453,56 @@ async fn unrun_review(
     }
     let why = missing_review(ctx, run, owed).await?;
     Ok(Some(Refusal::new(why, Remedy::MissingReview)))
+}
+
+/// A usable review already occupies this head's standard reviewer slot.
+pub(crate) async fn standard_review_already_read(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    beneath: &[Descendant],
+) -> Result<Option<String>, ArchonError> {
+    assert!(!stage.state.is_terminal());
+    assert_eq!(stage.aether_agent.as_ref(), Some(lead));
+    let completed: Vec<_> = confirm::reviewers(lead, beneath)
+        .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
+        .collect();
+    if completed.is_empty() {
+        return Ok(None);
+    }
+    let store = ctx.store.lock().await;
+    let run = store.run(&stage.run)?;
+    let recorded = RecordedIds::of(&store, stage, beneath)?;
+    drop(store);
+    let Ok(reads) = earlier_verdicts(ctx, &completed, (stage, beneath, &recorded)).await? else {
+        return Ok(None);
+    };
+    if reads.is_empty() {
+        return Ok(None);
+    }
+    let head = super::restatement::corrections::head_of(&run.workspace).await?;
+    let at_head = |verdict: &Verdict| rounds::same_commit(&head, &verdict.head);
+    if let Some((agent, _)) = reads
+        .iter()
+        .find(|(_, verdict)| !verdict.pass && at_head(verdict))
+    {
+        return Ok(Some(format!(
+            "reviewer {agent} already failed this head. Commit fixes for its open findings before delegating one successor"
+        )));
+    }
+    if !reads
+        .iter()
+        .any(|(_, verdict)| verdict.pass && at_head(verdict))
+    {
+        return Ok(None);
+    }
+    let names: Vec<_> = reads.into_iter().map(|(agent, _)| agent).collect();
+    let checked = reviewers(ctx, &run, stage, Selection::Named(&names), 1, None).await?;
+    Ok(checked.ok().and_then(|found| {
+        found.submission().map(|record| format!(
+            "this head already has its standard review. Set `structured.review` to `{record}`, call `submit_verdict`, then complete the task with the accepted record"
+        ))
+    }))
 }
 
 /// Use a later read already returned by one of the lead's reviewers. Every
@@ -1514,10 +519,10 @@ async fn recover_whole_pass<'a>(
         .as_ref()
         .expect("a checked stage has a lead");
     assert_eq!(chosen.picked.len(), chosen.verdicts.len());
-    if !matches!(&checked, Checked::Refused(_)) {
+    if !matches!(&checked, Checked::Refused(_) | Checked::Owed(_)) {
         return Ok((chosen, checked));
     }
-    let omitted: Vec<_> = direct_reviewers(lead, beneath)
+    let omitted: Vec<_> = confirm::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
         .filter(|child| {
             chosen
@@ -1591,14 +596,12 @@ async fn conclude(
             let found = found(ctx, (&picked, carried), (held, head), verdicts, corrections).await?;
             Ok(Found { fork, ..found })
         }
-        Checked::Refused(mut refusal) => {
-            if !corrections.is_empty() {
-                refusal
-                    .why
-                    .push_str(&format!(" ({})", lead_children(beneath, lead)));
-            }
-            Err(refusal)
-        }
+        Checked::Refused(why) if !corrections.is_empty() => Err(Refusal::work(format!(
+            "{why} ({})",
+            lead_children(beneath, lead)
+        ))),
+        Checked::Refused(why) => Err(Refusal::work(why)),
+        Checked::Owed(why) => Err(Refusal::new(why, Remedy::FinalReview)),
         Checked::Misrecorded(why) => Err(Refusal::new(why, Remedy::Rewrite)),
         Checked::Unanchored(_) => unreachable!("the earlier reviewers were read"),
     })
@@ -1625,29 +628,17 @@ async fn check_chosen(
         verdicts.len(),
         "one verdict per reviewer picked"
     );
-    let left_out = match left_out_reads(ctx, (stage, recorded), beneath, picked).await? {
+    let left_out = match left_out_fails(ctx, (stage, recorded), beneath, picked).await? {
         Ok(left_out) => left_out,
-        Err(why) => return Ok(Checked::Refused(Refusal::work(why))),
+        Err(why) => return Ok(Checked::Refused(why)),
     };
     let check_with = |earlier: Option<Vec<Read>>, carrying: bool| {
-        let mut objections = left_out.clone();
-        let earlier_attempts: &[Read] = if carrying {
-            objections.extend_from_slice(&carried.objections);
-            &carried.reads
-        } else {
-            &[]
-        };
-        let read = (verdicts.clone(), objections, earlier);
-        holding(ctx, run, read, earlier_attempts, (owed, None))
+        let read = (verdicts.clone(), left_out.clone(), earlier);
+        let carried: &[Read] = if carrying { &carried.reads } else { &[] };
+        holding(ctx, run, read, carried, owed)
     };
     // A run whose own whole reviews read the final head judges it afresh.
-    if !carried.reads.is_empty()
-        && picked.len() >= owed as usize
-        && !carried.reads.iter().any(|(agent, read)| {
-            (recorded.persistent || carried.persistent_reviewers.contains(agent))
-                && keeps_review_open(read)
-        })
-    {
+    if !carried.reads.is_empty() && picked.len() >= owed as usize {
         let alone = check_with(None, false).await?;
         if matches!(&alone, Checked::Held(held, ..) if held.whole_at_head >= owed as usize) {
             return Ok(alone);
@@ -1658,7 +649,7 @@ async fn check_chosen(
         Checked::Unanchored(stray) => {
             match earlier_reads(ctx, (stage, recorded), lead, beneath, picked).await? {
                 Ok(earlier) => check(Some(earlier)).await?,
-                Err(why) => Checked::Refused(Refusal::work(format!("{stray}: {why}"))),
+                Err(why) => Checked::Refused(format!("{stray}: {why}")),
             }
         }
         checked => checked,
@@ -1730,8 +721,8 @@ async fn carried_reads(
         carried.reviewers.len(),
         "one reviewer per read"
     );
-    if let Some(lost) = carry_objections(ctx, &stages, &mut carried, &not_reviewers).await? {
-        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's reviewer result is still unknown, so nothing is carried");
+    if let Some(lost) = lost_fail(ctx, &stages, &carried.reads, &not_reviewers).await? {
+        tracing::warn!(stage = %stage.id, reviewer = %lost, "an earlier run's recorded fail is no longer readable, so nothing is carried");
         return Ok(Carried {
             lost: true,
             ..Carried::default()
@@ -1775,23 +766,14 @@ async fn carry_lead(
     for child in done {
         // What cannot be read carries nothing: the run needs its own review instead.
         // Boxed: unboxed, the daemon's future overflows the compiler's query depth.
-        let read: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
-            Box::pin(carried_read(ctx, run, child, &records, &carried.reads));
-        let read = read.await?;
-        let mut verdict = match read {
+        let read = Box::pin(carried_read(ctx, run, child, &records, &carried.reads)).await?;
+        let verdict = match read {
             Ok(verdict) => verdict,
             Err(why) => {
                 tracing::warn!(agent = %child.agent, %why, "an earlier run's review is not carried");
                 continue;
             }
         };
-        let (stage, issued) = records
-            .reading(child.agent.as_str())
-            .unwrap_or((records.led[0], &records.attempts[0]));
-        if issued.persistent {
-            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
-            carried.persistent_reviewers.insert(child.agent.to_string());
-        }
         carried.reads.push((child.agent.to_string(), verdict));
         carried
             .reviewers
@@ -1808,38 +790,6 @@ struct CarriedRecords<'a> {
     in_order: bool,
 }
 
-impl CarriedRecords<'_> {
-    fn reading(&self, agent: &str) -> Option<(&StageRun, &RecordedIds)> {
-        assert_eq!(self.led.len(), self.attempts.len());
-        let ids = RecordedIds::reading(&self.attempts, agent)?;
-        self.led
-            .iter()
-            .copied()
-            .zip(&self.attempts)
-            .find(|(_, attempt)| std::ptr::eq(*attempt, ids))
-    }
-
-    fn untallied(
-        &self,
-        store: &archon_queue::Store,
-        agent: &str,
-    ) -> Result<RecordedIds, ArchonError> {
-        assert_eq!(
-            self.led.len(),
-            self.attempts.len(),
-            "one record per attempt led"
-        );
-        let mut records = self.led.iter().copied().zip(&self.attempts);
-        let (first, issued) = records
-            .next()
-            .expect("the carried lead has an issuing attempt");
-        let history = records
-            .rfind(|(_, ids)| self.in_order && ids.started_before(agent))
-            .unwrap_or((first, issued));
-        issued.untallied(store, history, agent)
-    }
-}
-
 /// An earlier run's reviewer `child`, read as the attempt that read it did, its blockers
 /// judged against the reads carried `before` it alone, so no reading re-enters this one.
 async fn carried_read(
@@ -1849,47 +799,36 @@ async fn carried_read(
     records: &CarriedRecords<'_>,
     before: &[Read],
 ) -> Result<Result<Verdict, String>, ArchonError> {
-    assert!(
-        !records.attempts.is_empty(),
-        "a carried reviewer has an issuing attempt"
-    );
+    let CarriedRecords {
+        led,
+        attempts,
+        in_order,
+    } = records;
+    assert_eq!(led.len(), attempts.len(), "one record per attempt led");
     assert!(
         before
             .iter()
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let recorded = records.reading(child.agent.as_str());
-    if let Some(saved) = recorded
-        .and_then(|(_, ids)| ids.verdicts.get(child.agent.as_str()))
-        .filter(|v| has_dispositions(v))
-    {
-        return Ok(Ok(saved.clone()));
-    }
     let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
-    let Some((stage, recorded)) = recorded else {
-        let ids = records.untallied(&*ctx.store.lock().await, child.agent.as_str())?;
-        let verdict = verdict_in(&outcome, &child.agent, &ids, &BTreeSet::new());
-        return Ok(verdict.map(|mut verdict| {
-            verdict.resolved_findings.clear();
-            if verdict.pass {
-                // Trailer inference requires an authoritative list of open dispositions.
-                verdict.open_findings = None;
-            }
-            verdict
-        }));
-    };
+    let unread = RecordedIds::default();
+    let recorded = RecordedIds::reading(attempts, child.agent.as_str());
+    // A result no tallied attempt read, or of leads out of order, settles nothing.
+    let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
+        let mut ran = led.iter().zip(attempts);
+        ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
+    });
     let open = async {
-        Ok(if records.in_order {
-            open_ids(ctx, (run, stage), Vec::new(), (before, &[])).await
-        } else {
-            BTreeSet::new()
+        Ok(match read_in {
+            Some(stage) => open_ids(ctx, (run, stage), Vec::new(), before).await,
+            None => BTreeSet::new(),
         })
     };
-    read_settling(outcome, (&child.agent, recorded), open).await
+    read_settling(outcome, (&child.agent, recorded.unwrap_or(&unread)), open).await
 }
 
 /// Whether each lead's attempts in `stages` run unbroken, so that walking lead by lead walks
@@ -1925,62 +864,40 @@ async fn recorded_by(
     Ok(attempts)
 }
 
-/// Keep omitted open notices from earlier tallies. An unknown result or lost fail prevents carry.
-async fn carry_objections(
+/// A reviewer whose fail an earlier attempt in `stages` recorded but whose verdict is not
+/// among the `carried` reads: carrying the rest would let that fail go unanswered. A fail
+/// of a child Aether still lists in another role, `not_reviewers`, was never a review.
+async fn lost_fail(
     ctx: &DaemonContext,
     stages: &[StageRun],
-    carried: &mut Carried,
+    carried: &[Read],
     not_reviewers: &[String],
 ) -> Result<Option<String>, ArchonError> {
     assert!(
         not_reviewers
             .iter()
-            .all(|a| carried.reads.iter().all(|(c, _)| c != a)),
+            .all(|a| carried.iter().all(|(c, _)| c != a)),
         "a child is carried as a reviewer or listed in another role, not both"
     );
     for earlier in stages {
         let tallied = rounds::attempt_children(ctx, &earlier.id).await?;
-        for (agent, head) in tallied.children {
-            assert!(!agent.is_empty(), "a tallied child names its agent");
-            let mut known = carried.reads.iter().chain(&carried.objections);
-            if known.any(|(a, _)| a == &agent) {
-                continue;
-            }
-            let uncounted = tallied.uncounted.get(&agent);
-            if head.is_none()
-                && let Some(notice) = uncounted.and_then(rounds::open_verdict)
-            {
-                carried.objections.push((agent, notice));
-                continue;
-            }
-            if not_reviewers.contains(&agent) {
-                continue;
-            }
-            if head.is_some() {
-                return Ok(Some(agent));
-            }
-            let report = tallied.reports.get(&agent);
-            let saved = report
-                .and_then(record::Report::verdict)
-                .filter(has_dispositions);
-            match saved {
-                Some(read) if read.pass && keeps_review_open(&read) => {
-                    carried.objections.push((agent, read));
-                }
-                Some(read) if read.pass => {}
-                None if report.is_none()
-                    && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) => {}
-                _ => return Ok(Some(agent)),
-            }
+        let mut failed = tallied
+            .children
+            .into_iter()
+            .filter(|(_, head)| head.is_some());
+        let unread = |agent: &String| {
+            carried.iter().all(|(a, _)| a != agent) && !not_reviewers.contains(agent)
+        };
+        if let Some((agent, _)) = failed.find(|(agent, _)| unread(agent)) {
+            assert!(!agent.is_empty(), "a recorded fail names its reviewer");
+            return Ok(Some(agent));
         }
     }
     Ok(None)
 }
 
-/// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree,
-/// then the settled earlier attempts of `run` itself, whose lead is not `lead`: a passing
-/// review a cold retry's predecessor left on record still counts. A review item's frozen
-/// head carries none.
+/// The attempts of `stage` in the item's earlier runs on `run`'s branch and in its worktree
+/// whose lead is not `lead`. A review item's frozen head carries none.
 fn earlier_stages(
     store: &archon_queue::Store,
     run: &PipelineRun,
@@ -2008,35 +925,16 @@ fn earlier_stages(
             s.stage_id == stage.stage_id && s.aether_agent.as_ref().is_some_and(|a| a != lead)
         }));
     }
-    let carried_runs = stages.len();
-    let mut own: Vec<StageRun> = store
-        .stage_runs(&run.id)?
-        .into_iter()
-        .filter(|s| s.stage_id == stage.stage_id && s.id != stage.id)
-        .filter(|s| s.state.is_terminal() && run_order(s) < run_order(stage))
-        .filter(|s| s.aether_agent.as_ref().is_some_and(|a| a != lead))
-        .collect();
-    own.sort_by(|a, b| run_order(a).cmp(&run_order(b)));
-    stages.extend(own);
     assert!(
-        stages[..carried_runs].iter().all(|s| s.run != run.id),
-        "earlier runs come first, the stage's own run after them"
-    );
-    assert!(
-        stages.iter().all(|s| s.id != stage.id),
-        "the stage does not carry itself"
+        stages.iter().all(|s| s.run != run.id),
+        "the stage's own run is not carried"
     );
     Ok(stages)
 }
 
-/// Where a stage run falls among its run's own: attempts first, then start time, and on
-/// a tie in that, creation order, which its ID keeps.
-fn run_order(stage: &StageRun) -> (u32, archon_core::Timestamp, &archon_core::id::StageRunId) {
-    (stage.attempt, stage.started_at, &stage.id)
-}
-
-/// The omitted reviewers' fails and explicit open dispositions, or why a result is unknown.
-async fn left_out_reads(
+/// The fails of `stage`'s attempt by its reviewers other than the `picked` ones, or why one
+/// cannot be read: each stands as a named fail does.
+async fn left_out_fails(
     ctx: &DaemonContext,
     (stage, recorded): (&StageRun, &RecordedIds),
     beneath: &[Descendant],
@@ -2046,129 +944,51 @@ async fn left_out_reads(
         .aether_agent
         .as_ref()
         .expect("a checked stage has its agent");
-    assert!(picked.iter().all(|child| &child.parent == lead));
+    assert!(!picked.is_empty(), "a review names its reviewers");
     let mut tallied = rounds::attempt_children(ctx, &stage.id).await?;
     let mut reads = Vec::with_capacity(tallied.children.len());
     for (agent, tallied_head) in tallied.children {
         if picked.iter().any(|p| p.agent.as_str() == agent) {
             continue;
         }
-        let saved = tallied.reports.remove(&agent);
-        let tallied_head = match saved.as_ref().filter(|_| recorded.persistent) {
-            Some(report) if report.pass == Some(true) => {
-                if tallied_head.is_some()
-                    && let Some(fix) = &report.head
-                    && !branch_contains_fix(ctx, stage, fix).await?
-                {
-                    return Ok(Err(format!(
-                        "Reviewer {agent} verified a fix at {fix} that is no longer on the branch. Have the owner verify the delivered head."
-                    )));
-                }
-                None
-            }
-            Some(report) if report.pass == Some(false) => report.head.clone(),
-            _ => tallied_head,
-        };
-        if let Some(head) = tallied_head {
-            reads.push((agent, tallied_fail(head, saved)));
-            continue;
-        }
-        let legacy_pass = saved
-            .as_ref()
-            .is_some_and(|r| r.pass == Some(true) && r.open_findings.is_none());
-        let uncounted = tallied.uncounted.get(&agent);
-        let kept = saved
-            .and_then(|report| report.verdict())
-            .filter(has_dispositions)
-            .or_else(|| uncounted.and_then(rounds::open_verdict));
-        if let Some(verdict) = kept {
-            if keeps_review_open(&verdict) {
-                reads.push((agent, verdict));
-            }
-            continue;
-        }
-        if !legacy_pass && matches!(uncounted, Some(rounds::UncountedRead::NoFail)) {
-            continue;
-        }
         let listed = beneath
             .iter()
             .find(|d| d.parent == *lead && d.agent.as_str() == agent && d.task.is_some());
         let Some(child) = listed else {
-            return Ok(Err(forgotten_reviewer(&agent, uncounted)));
+            // Aether no longer lists it: any fail the tally kept still stands.
+            match tallied_head {
+                Some(head) => {
+                    let saved = tallied.reports.remove(&agent);
+                    reads.push((agent, tallied_fail(head, saved)));
+                }
+                None if !tallied.every_fail_kept => {
+                    return Ok(Err(forgotten_unkept(&agent)));
+                }
+                None => {}
+            }
+            continue;
         };
-        match omitted_verdict(ctx, child, recorded).await? {
-            Ok(Some(verdict)) => reads.push((agent, verdict)),
-            Ok(None) => {}
-            Err(why) => return Ok(Err(why)),
+        // A fail Aether could not show may be the one that stands.
+        let outcome = match result_of(ctx, child).await? {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                return Ok(Err(format!(
+                    "reviewer {agent} of this attempt, which the record leaves out, {why}"
+                )));
+            }
+        };
+        // Read for its fail alone, which no settled blocker changes.
+        match verdict_in(&outcome, &child.agent, recorded, &BTreeSet::new()) {
+            Ok(verdict) if !verdict.pass => reads.push((agent, verdict)),
+            Ok(_) => {}
+            Err(why) => tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing"),
         }
     }
     assert!(
-        reads.iter().all(|(_, read)| keeps_review_open(read)),
-        "only fails and open dispositions are judged beside the named reads"
+        reads.iter().all(|(_, read)| !read.pass),
+        "only fails are left out"
     );
     Ok(Ok(reads))
-}
-
-async fn branch_contains_fix(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    fix: &str,
-) -> Result<bool, ArchonError> {
-    let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
-    let fix = fix.to_owned();
-    tokio::task::spawn_blocking(move || worktree::is_ancestor(&workspace, &fix, "HEAD"))
-        .await
-        .map_err(|err| ArchonError::io("reviewed fix ancestry", std::io::Error::other(err)))?
-}
-
-async fn omitted_verdict(
-    ctx: &DaemonContext,
-    child: &Descendant,
-    recorded: &RecordedIds,
-) -> Result<Result<Option<Verdict>, String>, ArchonError> {
-    assert!(child.task.is_some(), "an omitted read names its task");
-    let agent = &child.agent;
-    let outcome = match result_of(ctx, child).await? {
-        Ok(outcome) => outcome,
-        Err(why) => {
-            return Ok(Err(format!(
-                "reviewer {agent} of this attempt, which the record leaves out, {why}"
-            )));
-        }
-    };
-    assert_ne!(
-        *agent, child.parent,
-        "an omitted review is a child of the lead"
-    );
-    let verdict = match verdict_in(&outcome, agent, recorded, &BTreeSet::new()) {
-        Ok(verdict) => keeps_review_open(&verdict).then_some(verdict),
-        Err(why) => {
-            tracing::debug!(%agent, %why, "a child with no verdict reviewed nothing");
-            None
-        }
-    };
-    Ok(Ok(verdict))
-}
-
-fn has_dispositions(read: &Verdict) -> bool {
-    !read.pass || read.open_findings.is_some()
-}
-
-fn forgotten_reviewer(agent: &str, uncounted: Option<&rounds::UncountedRead>) -> String {
-    match uncounted {
-        Some(rounds::UncountedRead::Unreadable(why)) => format!(
-            "reviewer {agent} of this attempt, which the record leaves out, is no longer listed by Aether and {why}"
-        ),
-        _ => forgotten_unkept(agent),
-    }
-}
-
-fn keeps_review_open(read: &Verdict) -> bool {
-    !read.pass
-        || read
-            .open_findings
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty())
 }
 
 /// Why a left-out reviewer that Aether no longer lists refuses the review when
@@ -2182,25 +1002,22 @@ fn forgotten_unkept(agent: &str) -> String {
     )
 }
 
-/// The fail the attempt recorded, with legacy head-only failures earning no scope credit.
+/// The fail of `head` the attempt's tally read, for a reviewer Aether no
+/// longer lists: read as a whole-change fail.
 fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
     assert!(!head.is_empty(), "a counted fail names its head");
-    if let Some(saved) = report.and_then(|r| r.verdict()) {
-        assert!(!saved.pass && rounds::same_commit(&saved.head, &head));
-        return saved;
-    }
+    assert!(report.as_ref().is_none_or(|r| r.pass == Some(false)));
+    let (listed_findings, resolved_findings) =
+        report.map_or_else(Default::default, |r| (r.findings, r.resolved_findings));
     Verdict {
         pass: false,
         head,
         base: None,
-        scope_known: false,
         findings: None,
         blocking: None,
         blocking_findings: Vec::new(),
-        listed_findings: Vec::new(),
-        resolved_findings: Vec::new(),
-        open_findings: None,
-        escalate: None,
+        listed_findings,
+        resolved_findings,
     }
 }
 
@@ -2215,11 +1032,6 @@ async fn found(
 ) -> Result<Found, ArchonError> {
     assert!(!held.passes.is_empty(), "a review that holds has a pass");
     assert!(is_commit_id(&head), "held to a full commit id");
-    assert!(
-        held.whole.iter().all(|i| *i < reads.len()),
-        "a named read is placed by its index among those read"
-    );
-    let whole: Vec<String> = (held.whole.iter().map(|i| reads[*i].0.clone())).collect();
     let mut counted: Vec<usize> = held.passes.into_iter().chain(held.answered).collect();
     counted.sort_unstable();
     counted.dedup();
@@ -2252,9 +1064,8 @@ async fn found(
         head,
         fork: None,
         implicit: held.implicit,
-        decisions: held.decisions,
+        inferred: held.inferred,
         reads,
-        whole,
         corrections,
     })
 }
@@ -2342,7 +1153,7 @@ async fn settled_choice<'a>(
             "wait for all delegated agents before recording the review",
         )));
     }
-    let completed: Vec<_> = direct_reviewers(lead, beneath)
+    let completed: Vec<_> = confirm::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
         .collect();
     let reads = earlier_verdicts(ctx, &completed, (stage, beneath, recorded)).await?;
@@ -2376,7 +1187,7 @@ async fn completed_readers<'a>(
     owed: u32,
     unknown: &str,
 ) -> Result<Result<(Vec<&'a Descendant>, Vec<Read>), String>, ArchonError> {
-    let children: Vec<&Descendant> = direct_reviewers(lead, beneath).collect();
+    let children: Vec<&Descendant> = beneath.iter().filter(|d| d.parent == *lead).collect();
     let refuse = |why: &str| {
         format!(
             "{}, and {why}: name the reviewers by the ids listed",
@@ -2503,16 +1314,6 @@ async fn verdicts_of(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(picked.len());
     for child in picked {
-        if let Some(saved) = recorded
-            .verdicts
-            .get(child.agent.as_str())
-            .filter(|v| has_dispositions(v))
-        {
-            let mut verdict = saved.clone();
-            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
-            verdicts.push((child.agent.to_string(), verdict));
-            continue;
-        }
         let read = match result_of(ctx, child).await? {
             Ok(outcome) => {
                 let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
@@ -2521,11 +1322,7 @@ async fn verdicts_of(
             Err(why) => Err(why),
         };
         match read {
-            Ok(mut verdict) => {
-                rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict)
-                    .await?;
-                verdicts.push((child.agent.to_string(), verdict));
-            }
+            Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
             Err(why) => return Ok(Err(format!("reviewer {} {why}", child.agent))),
         }
     }
@@ -2547,16 +1344,6 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
-        if let Some(saved) = recorded
-            .verdicts
-            .get(child.agent.as_str())
-            .filter(|v| has_dispositions(v))
-        {
-            let mut verdict = saved.clone();
-            rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict).await?;
-            verdicts.push((child.agent.to_string(), verdict));
-            continue;
-        }
         // A fail Aether could not show may be the one that stands.
         let outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
@@ -2564,11 +1351,7 @@ async fn earlier_verdicts(
         };
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
-            Ok(mut verdict) => {
-                rounds::promote_persistent_base(ctx, stage, child.agent.as_str(), &mut verdict)
-                    .await?;
-                verdicts.push((child.agent.to_string(), verdict));
-            }
+            Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
             Err(why) => {
                 tracing::debug!(agent = %child.agent, %why, "an earlier reviewer anchors nothing")
             }
@@ -2588,8 +1371,7 @@ async fn ran_another_attempt(ctx: &DaemonContext, stage: &StageRun) -> Result<bo
     Ok(shares_agent(&runs, stage))
 }
 
-/// Whether another attempt among the run's stage `runs` names `stage`'s agent. A run of the
-/// same slot and attempt (a warm resume, a wake) is the same attempt going on.
+/// Whether another of the run's stage `runs` names `stage`'s agent.
 fn shares_agent(runs: &[StageRun], stage: &StageRun) -> bool {
     let lead = stage
         .aether_agent
@@ -2600,12 +1382,8 @@ fn shares_agent(runs: &[StageRun], stage: &StageRun) -> bool {
         runs.iter().any(|s| s.id == stage.id),
         "a stage is checked within its own run"
     );
-    let same_attempt = |s: &StageRun| {
-        (s.stage_id.as_str(), s.attempt, s.fan_index)
-            == (stage.stage_id.as_str(), stage.attempt, stage.fan_index)
-    };
     runs.iter()
-        .any(|s| s.id != stage.id && !same_attempt(s) && s.aether_agent.as_ref() == Some(lead))
+        .any(|s| s.id != stage.id && s.aether_agent.as_ref() == Some(lead))
 }
 
 /// The lead's direct children, other than the `picked` ones, that completed
@@ -2616,7 +1394,7 @@ fn earlier_reviewers<'a>(
     picked: &[&Descendant],
 ) -> Result<Vec<&'a Descendant>, String> {
     assert!(!picked.is_empty(), "earlier reviewers anchor named ones");
-    let children = || direct_reviewers(lead, beneath);
+    let children = || beneath.iter().filter(|d| d.parent == *lead);
     let running: Vec<&Descendant> = children()
         .filter(|d| d.state == DescendantState::Live)
         .collect();
@@ -2688,12 +1466,6 @@ fn pick_named<'a>(
         let Some(child) = children.iter().find(|d| d.agent.as_str() == name) else {
             return Err(wrong_list(missing(&children, name)));
         };
-        if !child.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
-            return Err(wrong_list(format!(
-                "it names {name}, delegated as `{}` instead of `reviewer`",
-                child.role
-            )));
-        }
         if !finished(child) {
             let action = match (&child.state, &child.task) {
                 (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),
@@ -2779,17 +1551,6 @@ fn verdict_in(
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
-    let verdict = parsed_verdict(outcome, reviewer, recorded, open)?;
-    recorded.check_dispositions(reviewer.as_str(), &verdict)?;
-    Ok(verdict)
-}
-
-fn parsed_verdict(
-    outcome: &StageOutcome,
-    reviewer: &AetherAgentId,
-    recorded: &RecordedIds,
-    open: &BTreeSet<String>,
-) -> Result<Verdict, String> {
     match outcome {
         StageOutcome::Completed {
             summary,
@@ -2811,27 +1572,19 @@ async fn read_settling(
     open: impl Future<Output = Result<BTreeSet<String>, ArchonError>>,
 ) -> Result<Result<Verdict, String>, ArchonError> {
     let unsettled = verdict_in(&outcome, reviewer, recorded, &BTreeSet::new());
-    if unsettled.is_ok() {
+    let could = matches!(
+        &outcome,
+        StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
+    );
+    if unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
-    let StageOutcome::Completed {
-        summary,
-        structured: Some(data),
-    } = &outcome
-    else {
-        return Ok(unsettled);
-    };
-    let earlier = recorded.for_reviewer(reviewer.as_str());
-    let rounds = recorded.rounds_before(reviewer.as_str());
-    if !review::could_settle_as_read(summary, data, (&earlier, &rounds)) {
-        return Ok(unsettled);
-    }
-    let open = if recorded.persistent {
-        recorded.owner_blockers_before_pass(reviewer.as_str(), data)
-    } else {
-        Box::pin(open).await?
-    };
-    Ok(verdict_in(&outcome, reviewer, recorded, &open))
+    Ok(verdict_in(
+        &outcome,
+        reviewer,
+        recorded,
+        &Box::pin(open).await?,
+    ))
 }
 
 /// The IDs `reviewer` of the live attempt `stage` must resolve, from the attempt's `reports`
@@ -2874,8 +1627,7 @@ async fn open_before_reviewer(
     if carried.lost {
         return Ok(BTreeSet::new());
     }
-    let past = (&carried.reads[..], &carried.objections[..]);
-    Ok(Box::pin(open_ids(ctx, (&run, stage), attempt, past)).await)
+    Ok(Box::pin(open_ids(ctx, (&run, stage), attempt, &carried.reads)).await)
 }
 
 /// The reads of the `reports` by reviewers created before `reviewer`, or whose order Aether
@@ -2908,7 +1660,7 @@ async fn open_ids(
     ctx: &DaemonContext,
     (run, stage): (&PipelineRun, &StageRun),
     attempt: Vec<Read>,
-    (carried, objections): (&[Read], &[Read]),
+    carried: &[Read],
 ) -> BTreeSet<String> {
     assert!(
         attempt.is_empty() || stage.run == run.id,
@@ -2916,10 +1668,10 @@ async fn open_ids(
     );
     let union = async {
         let handed_on = same_run_blockers(&*ctx.store.lock().await, stage)?;
-        if !holds_fail_commits(run, attempt.iter().chain(carried).chain(objections))? {
+        if !holds_fail_commits(run, attempt.iter().chain(carried))? {
             return Ok(Err("a failed read names a commit not held".to_owned()));
         }
-        let open = open_list(ctx, run, attempt, (carried.to_vec(), objections.to_vec())).await?;
+        let open = open_list(ctx, run, attempt, carried.to_vec()).await?;
         Ok::<_, ArchonError>(open.map(|open| {
             let gate = open.into_iter().map(|blocker| blocker.id);
             gate.chain(handed_on).collect::<BTreeSet<String>>()
@@ -2954,13 +1706,12 @@ fn holds_fail_commits<'a>(
 
 /// Whether the named `verdicts`, beside the `left_out` fails, hold for the branch holding any
 /// `shipped` tree. `earlier` reads may anchor delta reads; `None` asks first if any is needed.
-/// The branch ends at the commit `at`, or where the worktree stands when none is given.
 async fn holding(
     ctx: &DaemonContext,
     run: &PipelineRun,
     (verdicts, left_out, earlier): (Vec<Read>, Vec<Read>, Option<Vec<Read>>),
     carried: &[Read],
-    (owed, at): (u32, Option<&str>),
+    owed: u32,
 ) -> Result<Checked, ArchonError> {
     assert!(!verdicts.is_empty(), "a named reviewer was read");
     assert!(
@@ -2971,22 +1722,26 @@ async fn holding(
     );
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(none) => return Ok(Checked::Refused(Refusal::work(none.why))),
+        Err(why) => return Ok(Checked::Refused(why)),
     };
     if resolved.fork.is_some()
         && let Some(why) = unbased_pass(&verdicts, earlier.as_deref())
     {
-        return Ok(Checked::Refused(Refusal::work(why)));
+        return Ok(Checked::Refused(why));
     }
     // A review item reads a frozen pull request whole: `earlier_leads` carries it nothing.
     assert!(
         resolved.reviewed_pr.is_none() || carried.is_empty(),
         "a review item carries nothing"
     );
-    let (carried, at) = (carried.to_vec(), at.map(str::to_owned));
+    let carried = carried.to_vec();
     let workspace = run.workspace.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        let base = resolved.base();
+        let base = Base {
+            branch: &resolved.branch,
+            onto_head: resolved.onto_head.as_deref(),
+            merged_from: resolved.merged_from.as_deref(),
+        };
         let read = Verdicts {
             named: &verdicts,
             earlier: earlier.as_deref().unwrap_or_default(),
@@ -2997,7 +1752,6 @@ async fn holding(
             reviewed_pr: resolved.reviewed_pr.as_ref(),
             owed,
             anchors_named: earlier.is_none(),
-            at: at.as_deref(),
         };
         let checked = on_branch(&workspace, base, read, expect)?;
         Ok(match checked {
@@ -3010,17 +1764,38 @@ async fn holding(
         .map_err(|e| ArchonError::io("reviewed commits task", std::io::Error::other(e)))?
 }
 
+/// The blocking findings open for `stage`'s lead after its attempt's `reports`, judged
+/// by the gate's own rule beside the reads carried from earlier runs; `Err` says why not.
+async fn note_blockers(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reports: &[record::Report],
+) -> Result<Result<Vec<coverage::OpenBlocker>, String>, ArchonError> {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("a reviewed stage has its lead");
+    assert!(!reports.is_empty(), "a note follows a read verdict");
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    let carried = carried_reads(ctx, &run, stage, lead).await?.reads;
+    let attempt: Vec<Read> = reports
+        .iter()
+        .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
+        .collect();
+    open_list(ctx, &run, attempt, carried).await
+}
+
 /// The gate's open blockers over `attempt` and `carried` reads of `run`; it reads no
 /// reviewer result, so reading one may ask it. `Err` says why they cannot be told.
 async fn open_list(
     ctx: &DaemonContext,
     run: &PipelineRun,
     attempt: Vec<Read>,
-    (carried, objections): (Vec<Read>, Vec<Read>),
-) -> Result<Result<Vec<OpenBlocker>, String>, ArchonError> {
+    carried: Vec<Read>,
+) -> Result<Result<Vec<coverage::OpenBlocker>, String>, ArchonError> {
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(none) => return Ok(Err(none.why)),
+        Err(why) => return Ok(Err(why)),
     };
     let workspace = run.workspace.clone();
     let open = tokio::task::spawn_blocking(move || {
@@ -3029,8 +1804,7 @@ async fn open_list(
             onto_head: resolved.onto_head.as_deref(),
             merged_from: resolved.merged_from.as_deref(),
         };
-        let history = &mut History::new(&workspace);
-        coverage::note_blockers(history, base, &attempt, (&carried, &objections))
+        coverage::note_blockers(&mut History::new(&workspace), base, &attempt, &carried)
     });
     open.await
         .map_err(|e| ArchonError::io("open blockers task", std::io::Error::other(e)))?
@@ -3045,30 +1819,11 @@ struct Resolved {
     reviewed_pr: Option<OntoPullRequest>,
 }
 
-impl Resolved {
-    /// Where the change under review starts, as the coverage judge reads it.
-    fn base(&self) -> Base<'_> {
-        Base {
-            branch: &self.branch,
-            onto_head: self.onto_head.as_deref(),
-            merged_from: self.merged_from.as_deref(),
-        }
-    }
-}
-
-/// Why a reviewed pull request's change has no start to review from.
-struct NoStart {
-    why: String,
-    /// It targets another base branch than the one its item froze: only a new
-    /// `review` item reads it against that branch.
-    retargeted: bool,
-}
-
 /// The base `run`'s review reads from, or why a reviewed pull request's fork is not trusted.
 async fn resolved_base(
     ctx: &DaemonContext,
     run: &PipelineRun,
-) -> Result<Result<Resolved, NoStart>, ArchonError> {
+) -> Result<Result<Resolved, String>, ArchonError> {
     let ReviewBase {
         branch,
         onto_head,
@@ -3088,7 +1843,7 @@ async fn resolved_base(
     // No local ref names the start, nor a refresh's: only GitHub's base.
     let fork = match trusted_fork(ctx, run, repo, reviewed).await? {
         Ok(fork) => fork,
-        Err(none) => return Ok(Err(none)),
+        Err(why) => return Ok(Err(why)),
     };
     assert!(!fork.is_empty(), "a trusted fork names its commit");
     Ok(Ok(Resolved {
@@ -3106,39 +1861,30 @@ async fn missing_review(
     owed: u32,
 ) -> Result<String, ArchonError> {
     assert!(owed > 0, "only required reviews need a recovery step");
-    let needed = format!("{owed} whole-change review(s)");
-    let step = whole_review_of_head(ctx, run, None, needed).await?;
+    let resolved = resolved_base(ctx, run).await?;
+    let workspace = run.workspace.clone();
+    let step = tokio::task::spawn_blocking(move || {
+        let Some(head) = worktree::commit_id(&workspace, "HEAD")? else {
+            return Ok("Commit the change before delegating its review".to_owned());
+        };
+        let resolved = resolved.map_err(ArchonError::Invalid)?;
+        let base = Base {
+            branch: &resolved.branch,
+            onto_head: resolved.onto_head.as_deref(),
+            merged_from: resolved.merged_from.as_deref(),
+        };
+        whole_review_step(
+            &workspace,
+            base,
+            &head,
+            &format!("{owed} whole-change review(s)"),
+        )
+    })
+    .await
+    .map_err(|e| ArchonError::io("missing review scope", std::io::Error::other(e)))??;
     Ok(format!(
         "no review ran and this item's review level needs {owed}. {step}"
     ))
-}
-
-/// How a lead gets `needed`: by delegating a review of the whole change at its
-/// worktree's head, or by committing first when it has none.
-async fn whole_review_of_head(
-    ctx: &DaemonContext,
-    run: &PipelineRun,
-    reviewed_head: Option<&str>,
-    needed: String,
-) -> Result<String, ArchonError> {
-    assert!(!needed.is_empty(), "the step says what it is for");
-    assert!(reviewed_head.is_none_or(is_commit_id));
-    let resolved = resolved_base(ctx, run).await?;
-    let workspace = run.workspace.clone();
-    let reviewed_head = reviewed_head.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        let head = match reviewed_head {
-            Some(head) => Some(head),
-            None => worktree::commit_id(&workspace, "HEAD")?,
-        };
-        let Some(head) = head else {
-            return Ok("Commit the change before delegating its review".to_owned());
-        };
-        let resolved = resolved.map_err(|none| ArchonError::Invalid(none.why))?;
-        whole_review_step(&workspace, resolved.base(), &head, &needed)
-    })
-    .await
-    .map_err(|e| ArchonError::io("missing review scope", std::io::Error::other(e)))?
 }
 
 fn whole_review_step(
@@ -3168,8 +1914,6 @@ struct Expected<'a> {
     /// Whether a named delta nothing named anchors is refused as unanchored, to be
     /// checked again with the lead's earlier reviewers.
     anchors_named: bool,
-    /// The head an earlier step of this check judged: this one is held to it too.
-    at: Option<&'a str>,
 }
 
 /// The verdicts `read`, placed on the branch in `workspace` and judged there.
@@ -3182,62 +1926,42 @@ fn on_branch(
     assert!(!read.named.is_empty(), "a named reviewer was read");
     assert!(expect.owed >= 1, "only an owed review is checked");
     let mut history = History::new(workspace);
-    let placed = match expect.at {
-        Some(head) => coverage::place_at(&mut history, base, read, head.to_owned())?,
-        None => coverage::place(&mut history, base, read)?,
-    };
-    let (head, placed) = match placed {
+    let (head, placed) = match coverage::place(&mut history, base, read)? {
         Ok(placed) => placed,
-        Err(why) => return Ok(Checked::Refused(Refusal::work(why))),
+        Err(why) => return Ok(Checked::Refused(why)),
     };
     if let Some(why) = moved_off(expect.reviewed_pr, &head) {
-        return Ok(Checked::Refused(Refusal::work(why)));
+        return Ok(Checked::Refused(why));
     }
     if expect.anchors_named
         && let Some(stray) = coverage::unanchored_named(&mut history, &placed)?
     {
         return Ok(Checked::Unanchored(stray));
     }
-    let refusal = match coverage::counted(&mut history, &placed, &head, expect.owed)? {
+    let why = match coverage::counted(&mut history, &placed, &head, expect.owed)? {
         Ok(held) => return Ok(Checked::Held(held, head, None)),
-        Err(refusal) => refusal,
+        Err(why) => why,
     };
-    review_step(&mut history, base, &placed, (&head, expect.owed), refusal).map(Checked::Refused)
-}
-
-fn review_step(
-    history: &mut History,
-    base: Base<'_>,
-    placed: &[coverage::Placed],
-    (head, owed): (&str, u32),
-    mut refusal: Refusal,
-) -> Result<Refusal, ArchonError> {
-    assert!(owed > 0);
-    assert!(
-        refusal.review_decisions.is_some(),
-        "the gate judged the findings"
-    );
-    let step = if coverage::one_read_settles(history, placed, head, owed)? {
-        refusal.remedy = Remedy::FinalReview;
-        final_review_step(history.dir(), base, head, placed)?
-    } else if refusal.why.contains("read only from")
-        || refusal.why.contains("reviewers read the whole change")
+    if coverage::one_read_settles(&mut history, &placed, &head, expect.owed)? {
+        let step = final_review_step(workspace, base, &head, &placed)?;
+        return Ok(Checked::Owed(format!("{why}. {step}")));
+    }
+    let step = if why.contains("read only from") || why.contains("reviewers read the whole change")
     {
-        whole_review_step(history.dir(), base, head, "each missing whole-change read")?
-    } else if refusal
-        .why
-        .contains("0 of the reviewers named passed the branch head")
-    {
+        whole_review_step(workspace, base, &head, "each missing whole-change read")?
+    } else if why.contains("0 of the reviewers named passed the branch head") {
         format!(
-            "Send `{head}` to the persistent reviewer for verification from its last reviewed head. Wait for its verdict before calling `submit_verdict`"
+            "Call `mcp__aether__delegate` (role `reviewer`, `wait: false`) for one review of \
+            `{head}`, whole or from the last reviewed head. Call `wait_for` and include its \
+            result before calling `submit_verdict`"
         )
     } else {
         String::new()
     };
-    if !step.is_empty() {
-        refusal.why.push_str(&format!(". {step}"));
-    }
-    Ok(refusal)
+    Ok(Checked::Refused(match step.is_empty() {
+        true => why,
+        false => format!("{why}. {step}"),
+    }))
 }
 
 /// What settles a review that owes one more read: exactly one reviewer of the whole
@@ -3261,7 +1985,10 @@ fn final_review_step(
         |fork| format!("the whole diff `git diff {fork} {head}` from the merge base"),
     );
     Ok(format!(
-        "Every fail on record is answered. Ask exactly one reviewer already on record ({}) to verify {scope}, judging the fixes since its last reviewed head first. Send it the commits via `send_message`, wait for its report, then call `submit_verdict`. Tell it a review \
+        "Every fail on record is answered, so one review settles this. Call \
+        `mcp__aether__delegate` (role `reviewer`, `wait: false`) for exactly one reviewer of \
+        {scope}, judging the fixes since the last reviewed head first. Call `wait_for`, list \
+        it among the reviewers beside {}, then call `submit_verdict`. Tell it a review \
         with only follow-ups (`\"blocking\": false`) passes: its fail stands like any other",
         named.join(", ")
     ))
@@ -3279,7 +2006,7 @@ async fn beside_tree(
     };
     let held_at = match &checked {
         Checked::Held(_, head, _) => Some(head.clone()),
-        Checked::Refused(_) => None,
+        Checked::Refused(_) | Checked::Owed(_) => None,
         Checked::Misrecorded(_) | Checked::Unanchored(_) => {
             unreachable!("the reviews alone are judged before the tree")
         }
@@ -3301,13 +2028,12 @@ async fn beside_tree(
         (checked, Ok(())) => checked,
         (Checked::Held(..), Err(why)) => Checked::Misrecorded(why),
         // Said first and briefly: the record keeps one line of a bounded length.
-        (Checked::Refused(mut refusal), Err(_)) => {
-            refusal.why.insert_str(
-                0,
-                "the ship record names another tree than the branch head's, and ",
-            );
-            Checked::Refused(refusal)
-        }
+        (Checked::Refused(why), Err(_)) => Checked::Refused(format!(
+            "the ship record names another tree than the branch head's, and {why}"
+        )),
+        (Checked::Owed(why), Err(_)) => Checked::Owed(format!(
+            "the ship record names another tree than the branch head's, and {why}"
+        )),
         _ => unreachable!("matched above"),
     })
 }
@@ -3334,7 +2060,7 @@ struct ReviewBase {
 async fn base_of(ctx: &DaemonContext, run: &PipelineRun) -> Result<ReviewBase, ArchonError> {
     let store = ctx.store.lock().await;
     let item = store.item(&run.item)?;
-    let stacked = super::onto::run_start_review(&store, &item, run)?;
+    let stacked = super::onto::reviewed_dependency(&store, &item)?;
     let refresh = store.stack_fix(&run.item)?.and_then(|fix| fix.refresh);
     let merged_from = refresh.and_then(|refresh| refresh.from);
     let (onto_head, reviewed_pr) = match item.onto.map(|onto| *onto) {
@@ -3375,7 +2101,7 @@ async fn trusted_fork(
     run: &PipelineRun,
     repo: Repo,
     reviewed: &OntoPullRequest,
-) -> Result<Result<String, NoStart>, ArchonError> {
+) -> Result<Result<String, String>, ArchonError> {
     assert!(
         reviewed.review_only,
         "only a review item reviews a pull request whole"
@@ -3383,21 +2109,18 @@ async fn trusted_fork(
     assert!(is_commit_id(&reviewed.head_sha), "frozen at enqueue");
     let url = reviewed.pr.url();
     let shown = super::gh::base_commit(&ctx.config.github.binary, &repo, &url).await?;
-    let none = |why: String, retargeted| NoStart { why, retargeted };
     if shown.branch != reviewed.base_ref {
         // A retarget can put the base inside the change and hide its start.
-        let why = format!(
+        return Ok(Err(format!(
             "{url} now targets `{}`, not `{}` as when it was queued: its change has no \
              start to review from",
             shown.branch, reviewed.base_ref
-        );
-        return Ok(Err(none(why, true)));
+        )));
     }
     let Some(base) = shown.commit else {
-        let why = format!(
+        return Ok(Err(format!(
             "GitHub shows no base commit for {url}: its change has no start to review from"
-        );
-        return Ok(Err(none(why, false)));
+        )));
     };
     let data_dir = ctx.paths.data_dir.clone();
     let (workspace, branch, head) = (
@@ -3413,12 +2136,11 @@ async fn trusted_fork(
     .await
     .map_err(|e| ArchonError::io("review fork task", std::io::Error::other(e)))??;
     let Some(fork) = fork else {
-        let why = format!(
+        return Ok(Err(format!(
             "{url}'s head {} shares no history with its base `{}` on GitHub: its change has \
              no start to review from",
             reviewed.head_sha, reviewed.base_ref
-        );
-        return Ok(Err(none(why, false)));
+        )));
     };
     assert!(is_commit_id(&fork), "merge-base prints a full commit id");
     Ok(Ok(fork))
@@ -3491,9 +2213,6 @@ fn held(child: &Descendant) -> String {
     };
     format!("{} on {} {how}", child.agent, child.model)
 }
-
-#[cfg(test)]
-mod order_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3572,7 +2291,7 @@ mod tests {
     }
 
     /// Attempt `n` of `run`'s `build` stage, run by `agent_id`.
-    pub(super) fn attempt(run: &PipelineRunId, n: u32, agent_id: &str) -> StageRun {
+    fn attempt(run: &PipelineRunId, n: u32, agent_id: &str) -> StageRun {
         StageRun {
             only_reviews: None,
             id: archon_core::id::StageRunId::new(),
@@ -3605,203 +2324,6 @@ mod tests {
         }
     }
 
-    fn pass_on(head: &str) -> Verdict {
-        Verdict {
-            pass: true,
-            head: head.into(),
-            base: None,
-            scope_known: true,
-            findings: Some(0),
-            blocking: Some(0),
-            blocking_findings: Vec::new(),
-            listed_findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            open_findings: Some(Vec::new()),
-            escalate: None,
-        }
-    }
-
-    /// Read by more reviewers than a record may name, a review names only the readers it
-    /// rests on, the one that passed its head first though its ID sorts last.
-    #[test]
-    fn a_review_read_by_more_than_a_record_names_submits_the_readers_it_rests_on() {
-        let name = |n: usize| format!("agt_{n:02}");
-        let reviewer = |agent: String| Reviewer {
-            model: "a/review".into(),
-            agent,
-        };
-        let last = MAX_NAMED_REVIEWERS + 2;
-        let head_of = |n: usize| if n == last { "abc" } else { "old" };
-        let reads: Vec<Read> = (0..=last).map(|n| (name(n), pass_on(head_of(n)))).collect();
-        let mut found = Found {
-            reviewers: vec![reviewer(name(3)), reviewer(name(1)), reviewer(name(3))],
-            head: "abc".into(),
-            fork: None,
-            implicit: Vec::new(),
-            reads,
-            whole: (0..=last).map(name).collect(),
-            corrections: Vec::new(),
-            decisions: BlockerDecisions::default(),
-        };
-        let submitted = found.submission().expect("its own readers fit a record");
-        assert_eq!(
-            submitted["reviewers"],
-            serde_json::json!([name(1), name(3)])
-        );
-        found.reviewers = (0..=last).map(|n| reviewer(name(n))).collect();
-        assert_eq!(found.submission(), None, "more than a record names");
-        let ordered = found.nameable();
-        assert_eq!(ordered[0], name(last), "the head's reader comes first");
-        let others: Vec<String> = (0..last).map(name).collect();
-        assert_eq!(ordered[1..], others, "then the others in order");
-    }
-
-    /// Cut to a record's limit, the names keep a pass of the head, then the pass its
-    /// delta starts from and the other whole-change reads, before the head's other readers.
-    #[test]
-    fn a_cut_review_names_the_head_s_pass_and_what_it_starts_from_first() {
-        let name = |n: usize| format!("agt_{n:02}");
-        let last = MAX_NAMED_REVIEWERS + 2;
-        // The first two read the first head whole; the rest read the fix after it.
-        let read = |n: usize| match n {
-            0 | 1 => pass_on("old"),
-            _ => Verdict {
-                base: Some("old".into()),
-                ..pass_on("abc")
-            },
-        };
-        let reviewer = |n: usize| Reviewer {
-            model: "a/review".into(),
-            agent: name(n),
-        };
-        let found = Found {
-            reviewers: (0..=last).map(reviewer).collect(),
-            head: "abc".into(),
-            fork: None,
-            implicit: Vec::new(),
-            reads: (0..=last).map(|n| (name(n), read(n))).collect(),
-            whole: vec![name(0), name(1)],
-            corrections: Vec::new(),
-            decisions: BlockerDecisions::default(),
-        };
-        let ordered = found.nameable();
-        let first: Vec<String> = vec![name(2), name(0), name(1)];
-        assert_eq!(ordered[..3], first, "the pass, its start, the whole reads");
-        let rest: Vec<String> = (3..=last).map(name).collect();
-        assert_eq!(ordered[3..], rest, "then the head's other readers");
-    }
-
-    /// Two passes read the head: one after a line of deltas, one from the first head, which
-    /// a whole-change read passed. A cut keeps the short chain, though the long sorts first.
-    #[test]
-    fn a_cut_review_follows_the_shortest_chain_from_a_pass_of_the_head() {
-        let name = |n: usize| format!("agt_{n:02}");
-        let delta = |base: &str, head: &str| Verdict {
-            base: Some(base.into()),
-            ..pass_on(head)
-        };
-        let reads: Vec<Read> = vec![
-            (name(0), pass_on("c0")),
-            (name(1), delta("c0", "c1")),
-            (name(2), delta("c1", "c2")),
-            (name(3), delta("c2", "abc")),
-            (name(4), delta("c0", "abc")),
-        ];
-        let reviewer = |n: usize| Reviewer {
-            model: "a/review".into(),
-            agent: name(n),
-        };
-        let mut found = Found {
-            reviewers: (0..reads.len()).map(reviewer).collect(),
-            head: "abc".into(),
-            fork: None,
-            implicit: Vec::new(),
-            reads,
-            whole: vec![name(0)],
-            corrections: Vec::new(),
-            decisions: BlockerDecisions::default(),
-        };
-        let names: Vec<String> = (0..5).map(name).collect();
-        let rested: Vec<&str> = names.iter().map(String::as_str).collect();
-        assert_eq!(found.anchored_pass(&rested), [name(4), name(0)]);
-        // Without the short route, the long one is followed back to the whole-change read.
-        found.reads.pop();
-        let long: Vec<String> = [3, 2, 1, 0].map(name).to_vec();
-        assert_eq!(found.anchored_pass(&rested[..4]), long);
-        // No whole-change read at its end: a pass of the head leads alone.
-        found.whole.clear();
-        assert_eq!(found.anchored_pass(&rested[..4]), [name(3)]);
-    }
-
-    /// A read from where the change starts is a whole-change one, though it names a base.
-    /// Sorting after eleven deltas of the head, two such reads still lead a cut record.
-    #[test]
-    fn a_cut_review_ranks_a_read_from_the_change_s_start_as_a_whole_change_one() {
-        let name = |n: usize| format!("agt_{n:02}");
-        let last = MAX_NAMED_REVIEWERS + 1;
-        let from = |base: &str| Verdict {
-            base: Some(base.into()),
-            ..pass_on("abc")
-        };
-        // One read the first head whole, eleven the fix after it, two the head from the fork.
-        let read = |n: usize| match n {
-            0 => pass_on("old"),
-            n if n + 2 > last => from("fork"),
-            _ => from("old"),
-        };
-        let reviewer = |n: usize| Reviewer {
-            model: "a/review".into(),
-            agent: name(n),
-        };
-        let found = Found {
-            reviewers: (0..=last).map(reviewer).collect(),
-            head: "abc".into(),
-            fork: None,
-            implicit: Vec::new(),
-            reads: (0..=last).map(|n| (name(n), read(n))).collect(),
-            whole: vec![name(0), name(last - 1), name(last)],
-            corrections: Vec::new(),
-            decisions: BlockerDecisions::default(),
-        };
-        let ordered = found.nameable();
-        assert_eq!(ordered.len(), last + 1, "every reader it rests on");
-        let first: Vec<String> = vec![name(last - 1), name(0), name(last)];
-        assert_eq!(
-            ordered[..3],
-            first,
-            "the head's whole pass, then the others"
-        );
-        let deltas: Vec<String> = (1..last - 1).map(name).collect();
-        assert_eq!(ordered[3..], deltas, "the deltas come after, cut first");
-    }
-
-    /// Runs that started at one instant still fall in order: by attempt, then by
-    /// creation, which their IDs keep, whatever order they are listed in.
-    #[test]
-    fn runs_started_at_one_instant_order_by_attempt_then_creation() {
-        let run = PipelineRunId::new();
-        let mut retry = attempt(&run, 2, "agt_c");
-        let mut first = attempt(&run, 1, "agt_a");
-        let mut resumed = attempt(&run, 1, "agt_a");
-        let at = first.started_at;
-        for stage in [&mut retry, &mut first, &mut resumed] {
-            stage.started_at = at;
-        }
-        assert!(retry.id < first.id, "the retry was created first");
-        assert!(
-            run_order(&first) < run_order(&resumed),
-            "creation breaks the tie"
-        );
-        assert!(
-            run_order(&resumed) < run_order(&retry),
-            "the attempt comes first"
-        );
-        let mut listed = [&retry, &resumed, &first];
-        listed.sort_by(|a, b| run_order(a).cmp(&run_order(b)));
-        let ids: Vec<_> = listed.iter().map(|s| &s.id).collect();
-        assert_eq!(ids, [&first.id, &resumed.id, &retry.id]);
-    }
-
     /// A kept agent's earlier attempt delegated too, so no earlier reviewer
     /// of its can be told to be this attempt's.
     #[test]
@@ -3817,20 +2339,6 @@ mod tests {
             !shares_agent(std::slice::from_ref(&kept), &kept),
             "alone in its run"
         );
-    }
-
-    /// A warm resume or a wake goes on in the same attempt: it is no other one.
-    #[test]
-    fn a_lead_resumed_in_its_own_attempt_shares_no_agent() {
-        let run = PipelineRunId::new();
-        let ended = attempt(&run, 1, "agt_lead");
-        let resumed = attempt(&run, 1, "agt_lead");
-        let runs = [ended.clone(), resumed.clone()];
-        assert!(!shares_agent(&runs, &resumed));
-        assert!(!shares_agent(&runs, &ended));
-        let later = attempt(&run, 2, "agt_lead");
-        let runs = [ended, resumed.clone(), later];
-        assert!(shares_agent(&runs, &resumed), "a later attempt is another");
     }
 
     /// Only what this lead delegated and completed may anchor, and nothing
@@ -3870,16 +2378,14 @@ mod tests {
         let beneath = ["agt_r1", "agt_r2", "agt_r3"]
             .map(|id| child(id, "agt_lead", DescendantState::Completed));
         let report = |agent: &str, pass| record::Report {
-            version: Some(record::ReportVersion::Scoped),
             agent: agent.into(),
             model: "a/review".into(),
             pass,
             head: Some("abcdef1234567".into()),
-            base: Some(None),
+            base: None,
             finding_count: Some(0),
             findings: Vec::new(),
             resolved_findings: Vec::new(),
-            open_findings: Some(Vec::new()),
             seen: None,
         };
         let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));

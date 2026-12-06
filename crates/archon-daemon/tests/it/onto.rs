@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
-use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoPatch, RepoRef, Request};
+use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoRef, Request};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
 use archon_core::queue::{QueueItem, QueueState};
-use archon_core::repo::ShipMode;
 use common::delivery::{
     add_origin, change, origin_of, pass_by, pushed, record, shipped_by, verdict_on,
 };
@@ -298,151 +297,6 @@ async fn a_replay_returns_the_frozen_item_after_its_pull_request_merged() {
     let other = h.cli(Request::Enqueue(keyed)).await;
     assert!(other.is_err(), "another target is no replay");
     assert_eq!(item_count(&h).await, 1);
-}
-
-#[tokio::test]
-async fn keyed_enqueue_replays_after_adoption_clears_the_destination() {
-    let (h, gh, head) = setup().await;
-    gh.show(100, &head, json!({}));
-    let mut keyed = request("onto 100", Some(OntoTarget::Pr(100)), &[]);
-    keyed.idempotency_key = Some("rerouted".into());
-    let Reply::Item(mut adopted) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
-        panic!("enqueue replied no item");
-    };
-    let frozen = adopted.onto.take().expect("enqueued onto the PR");
-    adopted.title = "edited after enqueue".into();
-    h.ctx.store.lock().await.update_item(&adopted).unwrap();
-    gh.show(100, &head, json!({"state": "MERGED"}));
-    let before = gh.calls();
-
-    assert_adopted_replay(&h, &keyed, &adopted).await;
-
-    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
-    let changed = db.execute(
-        "UPDATE items SET request = json_insert(request, '$.frozen_onto', json(?1)) WHERE id = ?2",
-        rusqlite::params![serde_json::to_string(&frozen).unwrap(), adopted.id.as_str()],
-    ).unwrap();
-    assert_eq!(changed, 1, "legacy adoption cached its resolved PR");
-    assert_adopted_replay(&h, &keyed, &adopted).await;
-    assert_eq!(before, gh.calls(), "neither replay queries GitHub");
-}
-
-async fn assert_adopted_replay(h: &Harness, keyed: &EnqueueRequest, adopted: &QueueItem) {
-    let Reply::Item(again) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
-        panic!("replay replied no item");
-    };
-    assert_eq!(
-        &again, adopted,
-        "the first item with its current destination"
-    );
-    let mut retitled = keyed.clone();
-    retitled.title.clone_from(&adopted.title);
-    let mut other_pr = keyed.clone();
-    other_pr.onto = Some(OntoTarget::Pr(101));
-    let mut untargeted = keyed.clone();
-    untargeted.onto = None;
-    for changed in [retitled, other_pr, untargeted] {
-        let refused = h.cli(Request::Enqueue(changed)).await.unwrap_err();
-        assert!(
-            refused.to_string().contains("used for a different request"),
-            "{refused}"
-        );
-    }
-    assert_eq!(item_count(h).await, 1);
-}
-
-async fn item_with_approved_intent(h: &Harness) -> QueueItem {
-    let ledger = crate::intent_acceptance::record(h);
-    let binding = archon_core::intent::IntentBinding {
-        id: ledger.id.clone(),
-        version: ledger.version,
-        requirements: vec![],
-    };
-    let mut item = h.enqueue("intent source").await;
-    let mut store = h.ctx.store.lock().await;
-    store.save_approved_intent(&ledger).unwrap();
-    item.intent = Some(Box::new(ledger.explicit_binding(&binding).unwrap()));
-    store.update_item(&item).unwrap();
-    item
-}
-
-async fn link_pull_request(h: &Harness, source: &QueueItem, linked: bool) {
-    use archon_core::protocol::{GithubKind, GithubRef, ManualLinkRelation};
-    let item = source.id.clone();
-    let relation = ManualLinkRelation::Mentioned;
-    let reference = GithubRef {
-        host: "github.com".into(),
-        repo: "o/r".into(),
-        number: 100,
-        kind: GithubKind::PullRequest,
-    };
-    let request = if linked {
-        Request::LinkIssue {
-            item,
-            reference,
-            relation,
-        }
-    } else {
-        Request::UnlinkIssue {
-            item,
-            reference,
-            relation,
-        }
-    };
-    assert!(matches!(h.cli(request).await.unwrap(), Reply::Ok));
-}
-
-#[tokio::test]
-async fn keyed_replay_keeps_the_inherited_intent_after_adoption_and_unlinking() {
-    let (h, gh, head) = setup().await;
-    gh.show(100, &head, json!({}));
-    let _models = crate::intent_acceptance::models_listed(&h, &[MODEL, REVIEW_MODEL]).await;
-    let source = item_with_approved_intent(&h).await;
-    link_pull_request(&h, &source, true).await;
-    let mut keyed = request(
-        "inherit the approved intent",
-        Some(OntoTarget::Pr(100)),
-        &[],
-    );
-    let mut stages = plan();
-    stages.0.insert(
-        "intent-acceptance".into(),
-        vec![choice(REVIEW_MODEL, Effort::High)],
-    );
-    keyed.model_plan = stages.into();
-    keyed.idempotency_key = Some("frozen-intent".into());
-    let Reply::Item(mut adopted) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
-        panic!("enqueue replied no item");
-    };
-    assert_eq!(adopted.intent, source.intent);
-    assert!(adopted.onto.take().is_some());
-    h.ctx.store.lock().await.update_item(&adopted).unwrap();
-    link_pull_request(&h, &source, false).await;
-    gh.show(100, &head, json!({"state": "MERGED"}));
-    let before = gh.calls();
-
-    let mut named = keyed.clone();
-    named.intent = source.intent.as_deref().cloned();
-    let different = h.cli(Request::Enqueue(named)).await.unwrap_err();
-    assert!(
-        different.to_string().contains("different request"),
-        "{different}"
-    );
-    let db = rusqlite::Connection::open(&h.ctx.paths.store).unwrap();
-    for legacy in [false, true] {
-        if legacy {
-            let changed = db.execute(
-                "UPDATE items SET request = json_remove(request, '$.inherited_intent') WHERE id = ?1",
-                [adopted.id.as_str()],
-            ).unwrap();
-            assert_eq!(changed, 1);
-        }
-        let Reply::Item(again) = h.cli(Request::Enqueue(keyed.clone())).await.unwrap() else {
-            panic!("replay replied no item");
-        };
-        assert_eq!(again, adopted, "legacy={legacy}");
-    }
-    assert_eq!(before, gh.calls(), "replay never re-resolves the merged PR");
 }
 
 #[tokio::test]
@@ -911,11 +765,10 @@ async fn a_head_that_moved_since_enqueue_fails_delivery_without_a_force_push() {
     assert!(!gh.calls().contains("pr edit"));
 }
 
-/// A delivered onto item has no branch of its own on `origin`, so it is not
-/// refreshed, told to queue `onto` it; a child only waits for it and starts
-/// from the base, with no pull request of its branch looked up.
+/// A delivered onto item has no branch of its own on `origin`: a child is
+/// not stacked on it and it is not refreshed, both told to queue `onto` it.
 #[tokio::test]
-async fn a_delivered_onto_item_is_waited_for_not_stacked_on_nor_refreshed() {
+async fn a_delivered_onto_item_is_neither_stacked_on_nor_refreshed() {
     let (h, gh, head) = setup().await;
     gh.show(100, &head, json!({}));
     gh.follow_origin(&origin_of(&h));
@@ -934,60 +787,17 @@ async fn a_delivered_onto_item_is_waited_for_not_stacked_on_nor_refreshed() {
     let refused = h.orchestrator(refresh).await.unwrap_err().to_string();
     let advice = format!("`onto` {}", parent.id);
     assert!(refused.contains(&advice), "{refused}");
-    let parent_branch = h.run(&parent.id).await.branch;
     let asked = request("child", None, &[&parent]);
     let Reply::Item(child) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
         panic!("enqueue replied no item");
     };
     h.dispatch().await;
 
-    let state = h.state(&child.id).await;
-    assert_eq!(state.kind(), "running", "the child starts: {state:?}");
-    let workspace = h.run(&child.id).await.workspace;
-    assert_eq!(
-        head_of(&workspace),
-        git(&origin_of(&h), &["rev-parse", "main"])
-    );
-    assert!(
-        !workspace.join("feature.txt").exists(),
-        "none of #100's code"
-    );
-    let stacked = h.ctx.store.lock().await.stack_parents(&child.id).unwrap();
-    assert!(stacked.is_empty(), "{stacked:?}");
-    assert!(!gh.calls().contains(&parent_branch), "{}", gh.calls());
-}
-
-/// Work queued onto an item that delivered into #100, once the repository
-/// ships locally, is delivered on that item's branch: the branch starts on
-/// that pull request, beneath no review, so no review holds the work.
-#[tokio::test]
-async fn local_work_onto_an_item_that_delivered_into_a_pull_request_is_delivered() {
-    let (h, gh, head) = setup().await;
-    gh.show(100, &head, json!({}));
-    gh.follow_origin(&origin_of(&h));
-    let (owner, _) = delivered_onto(&h, || {}).await;
-    let state = h.state(&owner.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
-    let patch = RepoPatch {
-        ship: Some(ShipMode::Local),
-        ..RepoPatch::default()
+    let QueueState::Failed { error, .. } = h.state(&child.id).await else {
+        panic!("the child does not start: {:?}", h.state(&child.id).await);
     };
-    let repo = RepoRef(REPO_NAME.into());
-    h.cli(Request::RepoUpdate { repo, patch }).await.unwrap();
-
-    let mut asked = request("local fix", Some(OntoTarget::Item(owner.id.clone())), &[]);
-    asked.pipeline = Some("direct".into());
-    asked.model_plan = ModelPlan::default().into();
-    let Reply::Item(fix) = h.cli(Request::Enqueue(asked)).await.unwrap() else {
-        panic!("enqueue replied no item");
-    };
-    h.dispatch().await;
-    let stage = h.running().await.remove(0);
-    let outcome = shipped_by(&h, &stage, "Fixed it; cargo test passes", json!({})).await;
-    h.settle_running(|_| outcome.clone()).await;
-    h.dispatch().await;
-    let state = h.state(&fix.id).await;
-    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert!(error.contains(&advice), "{error}");
+    assert!(error.contains("https://github.com/o/r/pull/100"), "{error}");
 }
 
 /// A pull request an `onto` item delivered into belongs to its owner and

@@ -171,15 +171,10 @@ async fn due_review_with_an_alternate(h: &Harness) -> (StageRun, AetherAgentId) 
 }
 
 async fn due_review(h: &Harness, alternates: &[&str]) -> (StageRun, AetherAgentId) {
-    let at_medium: Vec<(&str, Effort)> = alternates.iter().map(|m| (*m, Effort::Medium)).collect();
-    due_review_at(h, &at_medium).await
-}
-
-async fn due_review_at(h: &Harness, alternates: &[(&str, Effort)]) -> (StageRun, AetherAgentId) {
     let lead = common::choice("codex/small", Effort::Medium);
-    let reviewers = std::iter::once((common::REVIEW_MODEL, Effort::Medium))
+    let reviewers = std::iter::once(common::REVIEW_MODEL)
         .chain(alternates.iter().copied())
-        .map(|(model, effort)| common::choice(model, effort))
+        .map(|model| common::choice(model, Effort::Medium))
         .collect();
     let plan = ModelPlan(
         [
@@ -189,13 +184,6 @@ async fn due_review_at(h: &Harness, alternates: &[(&str, Effort)]) -> (StageRun,
         .into(),
     );
     let mut request = common::enqueue_request(common::REPO_NAME, "adaptive", "review quota", plan);
-    if alternates
-        .iter()
-        .any(|(_, effort)| *effort > Effort::Medium)
-    {
-        let reason = ("build.review".to_owned(), "a hard review".to_owned());
-        request.model_reasons = Some([reason].into());
-    }
     request.autonomy = AutonomyPatch {
         review: Some(ReviewLevel::Standard),
         ..Default::default()
@@ -281,47 +269,6 @@ async fn a_replacement_completes_the_same_task_and_passes_the_gate() {
             .unwrap()
             .is_some()
     );
-}
-
-/// An alternate the plan names above `medium` keeps that effort as its least when it
-/// replaces a `medium` reviewer: the contract states it so under effort sizing.
-#[tokio::test]
-async fn a_replacement_keeps_the_alternates_higher_named_effort() {
-    let h = Harness::new().await;
-    let (stage, reviewer) = due_review_at(&h, &[(ALTERNATE_MODEL, Effort::High)]).await;
-    let lead = stage.aether_agent.as_ref().unwrap();
-    sweep(&h).await;
-    sweep(&h).await;
-    let after = h.backend.descendants(lead).await.unwrap();
-    assert_eq!(after[0].agent, reviewer);
-    assert_eq!(after[0].model.to_string(), ALTERNATE_MODEL);
-    assert_eq!(after[0].effort, Some(Effort::High), "{:?}", after[0]);
-}
-
-/// A named effort above the policy cap is replaced at the effort its contract rendered.
-#[tokio::test]
-async fn a_replacement_keeps_the_rendered_effort_under_a_cap() {
-    let h = Harness::new().await;
-    let (stage, reviewer) = due_review_at(&h, &[(ALTERNATE_MODEL, Effort::High)]).await;
-    let lead = stage.aether_agent.as_ref().unwrap();
-    let key = format!("spawn_request:{}", stage.id);
-    {
-        let mut store = h.ctx.store.lock().await;
-        let mut saved: serde_json::Value =
-            serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
-        assert_eq!(saved["issued_reviewers"][1]["effort"], json!("high"));
-        saved["issued_reviewers"][1]["effort"] = json!("x_high");
-        store.kv_set(&key, &saved.to_string()).unwrap();
-    }
-    let dir = h.repo.join(".archon");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("config.toml"), "[models]\nmax_effort = \"high\"\n").unwrap();
-    sweep(&h).await;
-    sweep(&h).await;
-    let after = h.backend.descendants(lead).await.unwrap();
-    assert_eq!(after[0].agent, reviewer);
-    assert_eq!(after[0].model.to_string(), ALTERNATE_MODEL);
-    assert_eq!(after[0].effort, Some(Effort::High), "{:?}", after[0]);
 }
 
 #[tokio::test]

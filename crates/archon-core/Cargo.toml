@@ -16,7 +16,6 @@ dirs = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 ulid = { workspace = true }
@@ -28,6 +27,7 @@ testing = []
 [dev-dependencies]
 # Enables `testing` for this crate's own tests.
 archon-core = { path = ".", features = ["testing"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

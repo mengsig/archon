@@ -12,19 +12,20 @@ const SIZED_STAGE_NUDGES: [(&str, &str, &str); 3] = [
         "implement",
         "The balanced tier at medium effort for a routine change; high for non-trivial \
          design, a subtle change or a risky diff; low for lookups, docs, config, formatting \
-         and other mechanical edits. If resolving and verifying fixes calls for a lead who \
-         can coordinate them, re-queue that on adaptive.",
+         and other mechanical edits. The agent escalates a \
+         change that turns out risky: concurrency, locking, security or a migration; re-queue \
+         that on adaptive.",
     ),
     (
         "adaptive",
         "build",
-        "The strong tier at medium effort (the default); high for non-trivial design \
-         or a risky diff; x_high for hard reasoning, such as root-causing a \
+        "The strong tier at medium effort (the default); high for non-trivial design, hard \
+         multi-file work or a risky diff; x_high for hard reasoning, such as root-causing a \
          regression, concurrency or security analysis, or a fix that failed twice: that the \
-         operator prefers strong models is not one. The lead decides at runtime whether to \
-         split, and chooses its reviewer within model policy. Its builders run on the \
-         balanced tier at medium, at most 4 at once ([pipeline.workers]), not on the lead's \
-         model: give `build.workers` only when the parts need another model or effort.",
+         operator prefers strong models is not one. The lead chooses its reviewer at runtime \
+         within model policy. Its workers run on the balanced tier at medium, at most 2 at once \
+         ([pipeline.workers]), not on the lead's model: give `build.workers` only when the parts \
+         need another model or effort.",
     ),
     (
         "code-audit",
@@ -93,14 +94,11 @@ mod tests {
     /// names what the rubric does, and every other piece of guidance stays.
     #[test]
     fn the_served_nudges_agree_with_the_rubric() {
-        for granted in [
-            "`low` for lookups, listing, formatting and mechanical edits",
-            "`medium` for routine changes",
-            "`high` for non-trivial design, risky diffs",
-            "`x_high` for hard reasoning, such as root-causing a regression",
-        ] {
-            assert!(EFFORT_RUBRIC.contains(granted), "{granted}");
-        }
+        assert!(EFFORT_RUBRIC.contains("`low` for lookups, listing, formatting, mechanical edits"));
+        assert!(
+            EFFORT_RUBRIC
+                .contains("`x_high` for hard reasoning, such as root-causing a regression")
+        );
         let mut sized = crate::Catalog::builtin().listing();
         sized_nudges(&mut sized);
         for pipeline in &sized.pipelines {
@@ -125,6 +123,10 @@ mod tests {
         }
         let implement = nudge(&sized, "direct", "implement");
         assert!(
+            EFFORT_RUBRIC.contains("`medium` for routine changes")
+                && EFFORT_RUBRIC.contains("`high` for non-trivial design, risky diffs")
+        );
+        assert!(
             implement.contains("medium effort for a routine change; high for non-trivial design"),
             "high by reasoning and risk, as the rubric: {implement}"
         );
@@ -140,12 +142,8 @@ mod tests {
         let build = nudge(&sized, "adaptive", "build");
         assert!(build.contains("x_high for hard reasoning, such as root-causing a regression"));
         assert!(
-            build.contains("The lead decides at runtime whether to split"),
-            "the lead chooses: {build}"
-        );
-        assert!(
             build.contains("`build.workers`"),
-            "the builder guidance stays"
+            "the worker guidance stays"
         );
         let audit = nudge(&sized, "code-audit", "audit");
         assert!(

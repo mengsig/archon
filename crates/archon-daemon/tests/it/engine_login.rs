@@ -98,10 +98,7 @@ async fn a_login_failure_holds_its_engine_and_wakes_the_same_agents_once_it_work
     for stage in &running {
         let told = h.backend.resumed_with(stage);
         assert!(told.contains("Auth: OAuth token has expired"), "{told}");
-        assert!(
-            !told.contains("Archon now stops you"),
-            "no deadline: {told}"
-        );
+        assert_eq!(told.matches("Archon now stops you").count(), 1, "{told}");
     }
     let lifted = h.notices(NotificationKind::Outcome).await;
     let lines = lifted.iter().filter(|l| l.contains("logs in again after"));
@@ -203,8 +200,15 @@ async fn a_restart_keeps_holding_the_engine_without_a_second_blocker() {
     assert_eq!(h.kv(archon_daemon::engine_login::HOLDS_KEY).await, None);
 }
 
+/// The stored deadline of the stage run `id`'s spawn.
+async fn stored_deadline(h: &Harness, id: &archon_core::id::StageRunId) -> archon_core::Timestamp {
+    let raw = h.kv(&format!("spawn_request:{id}")).await.expect("stored");
+    let spawn: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    serde_json::from_value(spawn["request"]["deadline"].clone()).expect("a deadline")
+}
+
 #[tokio::test]
-async fn a_login_wait_acquires_a_park_deadline_only_on_resume() {
+async fn a_waiting_wake_gets_back_the_time_it_waited() {
     let h = Harness::new().await;
     h.enqueue("waits on its login").await;
     h.dispatch().await;
@@ -214,28 +218,30 @@ async fn a_login_wait_acquires_a_park_deadline_only_on_resume() {
     h.settle_running(login_failed).await;
     h.dispatch().await;
     let waiting = h.live_stages().await.remove(0);
-    assert_eq!(common::stored_deadline(&h, &waiting).await, None);
+    let reserved = stored_deadline(&h, &waiting.id).await;
 
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let wait = std::time::Duration::from_millis(1100);
+    tokio::time::sleep(wait).await;
     h.backend.log_in(ENGINE);
-    let before = archon_core::now();
     h.dispatch().await;
-    assert_eq!(h.backend.woken(), std::slice::from_ref(&agent));
-    let until = common::stored_deadline(&h, &waiting)
-        .await
-        .expect("the resumed agent's park");
-    let park = chrono::Duration::days(7);
-    assert!((before + park..=archon_core::now() + park).contains(&until));
+    assert_eq!(h.backend.woken(), [agent]);
+    let moved = stored_deadline(&h, &waiting.id).await;
+    let waited = chrono::Duration::from_std(wait).unwrap();
     assert!(
-        h.backend
-            .updates()
-            .iter()
-            .any(|(target, update)| { target == &agent && update.deadline == Some(until) })
+        moved - reserved >= waited,
+        "moved by the wait: {reserved} -> {moved}"
     );
     let woken = h.ctx.store.lock().await.stage_run(&waiting.id).unwrap();
     let told = h.backend.resumed_with(&woken);
-    assert!(!told.contains("Archon now stops you"), "{told}");
-    assert!(told.contains("Archon woke you to continue"), "{told}");
+    let at = moved.format("%Y-%m-%d %H:%M UTC").to_string();
+    assert!(told.contains(&at), "told the moved deadline {at}: {told}");
+    assert_eq!(told.matches("Archon now stops you").count(), 1, "{told}");
+    assert_eq!(
+        told.matches("Keep the last").count(),
+        1,
+        "the reserve: {told}"
+    );
+    assert!(told.contains("never makes unverified work pass"), "{told}");
 }
 
 /// Aether's `kind` for `stage`'s agent, as its event stream carries it.

@@ -33,8 +33,9 @@ impl Collecting {
         self.items().contains(item)
     }
 
-    /// Mark `item` until the returned mark is dropped, or `None` if already held.
-    /// Callers check their item state or retry count under the store lock.
+    /// Mark `item` until the returned mark is dropped, or `None` while a
+    /// sweep still holds its mark. Take the run table first, and mark only
+    /// an item that is still settled.
     pub fn mark(&self, item: QueueItemId) -> Option<Mark> {
         let fresh = self.items().insert(item.clone());
         if !fresh {

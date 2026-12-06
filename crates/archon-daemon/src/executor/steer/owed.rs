@@ -166,24 +166,6 @@ pub(super) fn owe(
     store.kv_set(&key(stage), &serde_json::to_string(&all)?)
 }
 
-/// Whether stage run `stage` is still owed a model step for `choice`, which
-/// the sweep retries: a refused one is forgotten, a note owed beside it is not it.
-pub(super) fn owes_choice(
-    store: &Store,
-    stage: &StageRunId,
-    choice: &ModelChoice,
-) -> Result<bool, ArchonError> {
-    let owed = load(store, stage)?;
-    assert!(
-        owed.iter().all(|step| !step.key.is_empty()),
-        "each step is keyed"
-    );
-    let same = |asked: &ModelChoice| (&asked.model, asked.effort) == (&choice.model, choice.effort);
-    Ok(owed
-        .iter()
-        .any(|step| step.choice.as_ref().is_some_and(same)))
-}
-
 /// Stage runs a steer still owes something.
 pub(crate) fn owed(store: &Store) -> Result<Vec<StageRunId>, ArchonError> {
     let mut stages = Vec::new();
@@ -258,44 +240,41 @@ async fn make(
         !stage.state.is_terminal(),
         "only a live stage run is steered"
     );
-    assert!(!delivery.key.is_empty(), "Aether dedupes by key");
+    assert!(
+        !delivery.key.is_empty(),
+        "Aether dedupes a repeat by its key"
+    );
     if delivery.helpers.is_some() {
         return tell_helpers(ctx, agent, delivery).await;
     }
     // A resumed attempt settles on its turn's last word, so the turn is left to end (§6.7).
     let resumed = stage.aether_task.is_none();
-    let refused_model = match update_choice(ctx, stage, agent, delivery).await {
-        Ok(refused_model) => refused_model,
-        Err(error) => return unmade(ctx, stage, error).await,
+    // A refused model is reported; the lead keeps its turn and model and hears the note alone.
+    let told = async {
+        let refused_model = update_choice(ctx, stage, agent, delivery).await?;
+        let (lead, interrupt) = delivery.told_lead(refused_model.is_some());
+        if interrupt && !resumed {
+            ctx.backend.interrupt(agent).await?;
+        }
+        let mut held = None;
+        if let Some(text) = lead {
+            held = Some(tell_lead(ctx, agent, text, &delivery.key, delivery.relay).await?);
+        }
+        Ok((refused_model, held))
+    };
+    let (refused_model, held) = match told.await {
+        Ok(told) => told,
+        Err(error) if resume::unanswered(&error) => {
+            tracing::info!(stage = %stage.id, %agent, %error, "steer not delivered; the next sweep retries");
+            return Ok(false);
+        }
+        Err(error) if error.is_store() => return Err(error),
+        Err(refusal) => return refused(ctx, stage, &refusal, None).await.map(|()| true),
     };
     assert!(
         refused_model.is_none() || delivery.choice.is_some(),
         "only a model step has its model refused"
     );
-    // A refused model and the limits sent beside it are settled; only the note may wait.
-    let (lead, interrupt) = delivery.told_lead(refused_model.is_some());
-    let told = async {
-        if interrupt && !resumed {
-            ctx.backend.interrupt(agent).await?;
-        }
-        match lead {
-            Some(text) => Ok(Some(
-                tell_lead(ctx, agent, text, &delivery.key, delivery.relay).await?,
-            )),
-            None => Ok(None),
-        }
-    };
-    let held = match told.await {
-        Ok(held) => held,
-        Err(error) if refused_model.is_some() && resume::unanswered(&error) => {
-            let settled = (delivery, lead);
-            settle_refused_model(&mut *ctx.store.lock().await, &stage.id, settled, true)?;
-            let refusal = refused_model.as_ref().expect("checked above");
-            refused(ctx, stage, refusal, Some(&arrived(delivery, false))).await?;
-            return unmade(ctx, stage, error).await;
-        }
-        Err(error) => return unmade(ctx, stage, error).await,
-    };
     if let Some(text) = held.filter(|_| resumed) {
         resume::told(&mut *ctx.store.lock().await, &stage.id, text)?;
     }
@@ -306,99 +285,17 @@ async fn make(
     Ok(true)
 }
 
-/// A step Aether did not take: `false` to repeat it when unanswered, the
-/// store's failure as is, `true` once a refusal is reported and the step dropped.
-async fn unmade(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    error: ArchonError,
-) -> Result<bool, ArchonError> {
-    if resume::unanswered(&error) {
-        tracing::info!(stage = %stage.id, %error, "steer not delivered; the next sweep retries");
-        return Ok(false);
-    }
-    if error.is_store() {
-        return Err(error);
-    }
-    refused(ctx, stage, &error, None).await.map(|()| true)
-}
-
-/// Keep owing step `delivery` of `stage` without its model, refused for good, so a
-/// retry never asks for it again: its note `lead` and, unless `limits_sent`, its limits.
-fn settle_refused_model(
-    store: &mut Store,
-    stage: &StageRunId,
-    (delivery, lead): (&Delivery, Option<&str>),
-    limits_sent: bool,
-) -> Result<(), ArchonError> {
-    assert!(delivery.choice.is_some(), "only a model step is refused");
-    let mut all = load(store, stage)?;
-    let Some(step) = all.iter_mut().find(|step| step.key == delivery.key) else {
-        return Err(ArchonError::Corrupt(format!(
-            "steer step {} owed to stage run {stage} vanished while it was made",
-            delivery.key
-        )));
-    };
-    let settled = Delivery {
-        choice: None,
-        cost_budget_usd: step.cost_budget_usd.filter(|_| !limits_sent),
-        deadline: step.deadline.filter(|_| !limits_sent),
-        interrupt: false,
-        lead: lead.map(str::to_owned),
-        note: RefusedNote::Lead,
-        ..step.clone()
-    };
-    // A step with nothing left is made in this same pass, so is forgotten there.
-    if settled.is_empty() {
-        return Ok(());
-    }
-    *step = settled;
-    assert!(
-        all.iter().all(|step| !step.is_empty()),
-        "owed steps bring something"
-    );
-    store.kv_set(&key(stage), &serde_json::to_string(&all)?)
-}
-
-/// The model of step `delivery` (`sent` as it went out) refused for good with
-/// `refusal`: dropped from the owed step, then its limits sent alone. When those
-/// go unanswered the refusal is reported now and the limits stay owed.
-async fn refuse_model(
-    ctx: &DaemonContext,
-    (stage, agent): (&StageRun, &AetherAgentId),
-    (delivery, sent): (&Delivery, &Delivery),
-    refusal: ArchonError,
-) -> Result<Option<ArchonError>, ArchonError> {
-    assert!(
-        is_refusal(&refusal),
-        "only a refusal for good settles the model"
-    );
-    assert_eq!(delivery.key, sent.key, "the same step");
-    let lead = delivery.told_lead(true).0;
-    let mut store = ctx.store.lock().await;
-    settle_refused_model(&mut store, &stage.id, (delivery, lead), false)?;
-    drop(store);
-    match limits_alone(ctx, agent, sent).await {
-        Ok(()) => Ok(Some(refusal)),
-        Err(error) if resume::unanswered(&error) => {
-            refused(ctx, stage, &refusal, Some(&[])).await?;
-            Err(error)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Send `delivery`'s model and limits; the model's refusal when the catalog,
 /// policy or Aether refuses it for good, its limits then sent alone.
 async fn update_choice(
     ctx: &DaemonContext,
     stage: &StageRun,
     agent: &AetherAgentId,
-    asked: &Delivery,
+    delivery: &Delivery,
 ) -> Result<Option<ArchonError>, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(agent));
     assert!(!stage.state.is_terminal());
-    let mut delivery = current_limits(&*ctx.store.lock().await, &stage.id, asked)?;
+    let mut delivery = current_limits(&*ctx.store.lock().await, &stage.id, delivery)?;
     if let Some(choice) = &mut delivery.choice
         && let Err(error) = check_choice(ctx, stage, choice).await
     {
@@ -409,7 +306,9 @@ async fn update_choice(
         if resume::unanswered(&error) || error.is_store() {
             return Err(error);
         }
-        return refuse_model(ctx, (stage, agent), (asked, &delivery), error).await;
+        return limits_alone(ctx, agent, &delivery)
+            .await
+            .map(|()| Some(error));
     }
     let delivery = &delivery;
     if delivery.patch().is_empty() {
@@ -417,7 +316,9 @@ async fn update_choice(
     }
     match patch_lead(ctx, agent, delivery).await {
         Err(error) if delivery.choice.is_some() && is_refusal(&error) => {
-            return refuse_model(ctx, (stage, agent), (asked, delivery), error).await;
+            return limits_alone(ctx, agent, delivery)
+                .await
+                .map(|()| Some(error));
         }
         sent => sent?,
     }

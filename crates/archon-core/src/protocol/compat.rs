@@ -7,8 +7,6 @@ use super::{
 };
 use crate::autonomy::{AutonomyPatch, AutonomyPolicy, ProposalMode};
 use crate::catalog::{StageKind, StageSummary};
-use crate::ops::DEFAULT_DRAIN_SECS;
-use crate::queue::QueueItem;
 use crate::repo::Repo;
 use crate::settings::OperatorSettings;
 
@@ -20,15 +18,8 @@ pub mod client_feature {
     pub const MODEL_CATALOG_WAIT: &str = "model_catalog_wait";
     /// A successful enqueue may return advice alongside its item.
     pub use crate::protocol::feature::ENQUEUE_ADVICE;
-    /// A plan steer of a running item may say when each change takes effect.
-    pub use crate::protocol::feature::STEER_ADOPTION;
     /// Every feature this release's clients decode.
-    pub const ALL: [&str; 4] = [
-        ONTO_EDGES,
-        MODEL_CATALOG_WAIT,
-        ENQUEUE_ADVICE,
-        STEER_ADOPTION,
-    ];
+    pub const ALL: [&str; 3] = [ONTO_EDGES, MODEL_CATALOG_WAIT, ENQUEUE_ADVICE];
 }
 
 /// What one connection's client declared it decodes.
@@ -37,7 +28,6 @@ pub struct ClientFeatures {
     onto_edges: bool,
     model_catalog_wait: bool,
     enqueue_advice: bool,
-    steer_adoption: bool,
     legacy_design_types: bool,
 }
 
@@ -51,7 +41,6 @@ impl ClientFeatures {
                 .any(|f| f == client_feature::MODEL_CATALOG_WAIT),
             onto_edges: features.iter().any(|f| f == client_feature::ONTO_EDGES),
             enqueue_advice: features.iter().any(|f| f == client_feature::ENQUEUE_ADVICE),
-            steer_adoption: features.iter().any(|f| f == client_feature::STEER_ADOPTION),
             legacy_design_types: false,
         }
     }
@@ -62,7 +51,6 @@ impl ClientFeatures {
             onto_edges: true,
             model_catalog_wait: true,
             enqueue_advice: true,
-            steer_adoption: true,
             legacy_design_types: false,
         }
     }
@@ -141,16 +129,11 @@ impl ClientFeatures {
         while let Request::Tracked { request, .. } | Request::ForAgent { request, .. } = inner {
             inner = request;
         }
-        match inner {
-            Request::SetSettings {
-                legacy_proposals, ..
-            } => *legacy_proposals = self.legacy_design_types,
-            // Both releases speak 27, and the earlier one always sent its
-            // default explicitly. The current CLI cannot send this wait.
-            Request::Upgrade(upgrade) if upgrade.drain_secs == 30 * 60 => {
-                upgrade.drain_secs = DEFAULT_DRAIN_SECS;
-            }
-            _ => {}
+        if let Request::SetSettings {
+            legacy_proposals, ..
+        } = inner
+        {
+            *legacy_proposals = self.legacy_design_types;
         }
         match request {
             Request::TaskGraph { mut filter, limit } if !self.onto_edges => {
@@ -175,14 +158,11 @@ impl ClientFeatures {
                 item, budgets_off, ..
             } = reply
         {
-            return item_reply(*item, budgets_off);
-        }
-        if !self.steer_adoption
-            && let Reply::ItemSteered {
-                item, budgets_off, ..
-            } = reply
-        {
-            return item_reply(*item, budgets_off);
+            return if budgets_off {
+                Reply::ItemBudgetsOff(*item)
+            } else {
+                Reply::Item(*item)
+            };
         }
         match &mut reply {
             Reply::TaskGraph(graph) => {
@@ -224,21 +204,12 @@ impl ClientFeatures {
     }
 }
 
-/// The plain item reply an older client decodes, budgets-off note kept.
-fn item_reply(item: QueueItem, budgets_off: bool) -> Reply {
-    if budgets_off {
-        Reply::ItemBudgetsOff(item)
-    } else {
-        Reply::Item(item)
-    }
-}
-
 fn adapt_design_types(reply: &mut Reply) {
     match reply {
         Reply::Item(item) | Reply::ItemBudgetsOff(item) => {
             item.autonomy.proposal = legacy_proposal(item.autonomy.proposal);
         }
-        Reply::EnqueueAdvised { item, .. } | Reply::ItemSteered { item, .. } => {
+        Reply::EnqueueAdvised { item, .. } => {
             item.autonomy.proposal = legacy_proposal(item.autonomy.proposal);
         }
         Reply::Items(items) => items.iter_mut().for_each(|item| {
@@ -255,9 +226,6 @@ fn adapt_design_types(reply: &mut Reply) {
             for stage in &mut detail.stages {
                 stage.kind = stage.kind.map(legacy_stage_kind);
             }
-        }
-        Reply::ItemStatus { item, .. } => {
-            item.autonomy.proposal = legacy_proposal(item.autonomy.proposal);
         }
         Reply::Status(status) => {
             legacy_rows(&mut status.waiting_items);

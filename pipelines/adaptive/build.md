@@ -8,46 +8,36 @@ Attempt {{attempt}}: preserve earlier work and address all feedback below.
 
 {{feedback}}
 
-Keep ownership of this change from sizing through fixes and verification, in
-one context. You decide whether to build it alone or to split it among
-builders; the reviewers your stage contract's Review on record section asks
-for, which may be none, are not builders. Its Delegation and Builders
-sections say how children are created, which models you and they run on and
-what each must be told. Reading is most of what a run costs: read what the
-change needs once, and hand a child what you know instead of having it read
-again.
+Keep ownership of this change from sizing through fixes and verification. The
+Delegation section of your stage contract says how children are created, which
+models they may use and what each must be told; its Review on record section
+says how many reviewers this item needs, which may be none. This prompt says
+when a child pays for itself. Reading is most of what a run costs: read what
+the change needs once, and hand a child what you know instead of having it
+read again.
 
 1. **Size.** Read the repository guidance, then the code the change touches
    and its callers: search first, open the part you need, reread nothing you
    hold. Where the change alters something visible or measurable, capture
    its `before` now, on the unchanged tree: a screenshot saved under
    `.archon/evidence/` (never committed), the numbers, or the decisive output.
-2. **Decide, then build.** Split when independent work can run in parallel
-   with clear ownership, interfaces and end-to-end acceptance. Prefer one
-   lead when shared context, integration or validation dominates. Check
-   capacity and the capabilities of the agents available for this request.
-   Compare time saved with the cost of briefing and integrating the parts.
-   The request's explicit constraints outrank this step. Where it
-   forbids sub-agents or limits the process, follow it.
-
-   Build what you keep in this context: the implementation, the research it
-   needs and its tests; do each bounded read yourself. Hold every
-   requirement of the request across all the parts it touches: a rule
-   stated once applies everywhere it bears. If you split, use the operational
-   limit of 2 to 8 parts and plan them first. Each leaf builder works in an
-   isolated workspace and owns paths no other part touches. Write each
-   interface exactly (signature, types, error cases) before the builders
-   start, copy every cross-cutting
-   requirement into the brief of each part it affects; and start a part
-   that depends on another only after its prerequisite is integrated.
-   Tell each builder what your contract's Builders section asks for. Wait
-   for every builder, integrate the changes you accept, resolve conflicts,
-   and check the whole against the request yourself. Keep generated
-   outputs ignored and check disk headroom before costly builds; never copy
-   build caches or source trees into `/tmp`. While you edit, run the checks
-   and tests the edit affects, and add regression coverage where useful. A
-   blocking or deadlock test must fail in seconds, never hang.
-3. **Commit** the settled change on `{{branch}}` under the repository's own
+2. **Delegate what pays.** A worker is for an independent deliverable with
+   explicit interfaces and paths it alone owns, when running it beside your
+   own work saves more than briefing it, integrating it and the reading it
+   repeats. No number of workers is right in itself; often it is none. Do a
+   bounded local read yourself instead of sending a child to research it.
+   Use leaf workers unless a bounded subproblem benefits from another level
+   allowed by the contract; each works in an isolated workspace. Sequence
+   dependent parts after their prerequisites and keep tightly coupled work yourself. Give
+   each child the model and effort its own task needs, whatever yours are.
+   Keep generated outputs ignored and check disk headroom before costly
+   builds; never copy build caches or source trees into `/tmp`. Tell every
+   child never to touch the operator's checkout at `{{repo.path}}`.
+3. **Integrate.** Wait for every worker, integrate the changes you accept
+   into your run workspace and resolve conflicts yourself. While you edit,
+   run the checks and tests the edit affects, and add regression coverage
+   where useful. A blocking or deadlock test must fail in seconds, never hang.
+4. **Commit** the settled change on `{{branch}}` under the repository's own
    commit rules (its contributing guide, commit lint, recent history). Where
    it states none: Conventional Commits, a lowercase imperative subject, the
    why in the body. Always: the configured Git identity, never overridden
@@ -55,59 +45,65 @@ again.
    injected user context; and no attribution of a model or a tool, so no
    `Co-Authored-By` or "Generated with" line, whatever your defaults add.
    Archon delivers your commits as they are. Do not push.
-4. **Verify and review at once.** When review is owed, choose the initial
-   reviewer's model and effort from the allowed models sized to the change's
-   risk and importance, and state one line of why (unless `<stage>.review`
-   pins it). Delegate ONE persistent read-only reviewer (on `strict`, start the second after the first sends its findings) on
-   the committed change with `wait: false`, sharing your workspace. While it
-   reads, run the project's build, lint/format and full test suite once (the
-   fast checks where your Checks section says so), and follow your contract's
-   `wait_for` rule. Run checks in the foreground or wait on them: never end
-   your turn while a check runs. With no reviewer owed, checks are the whole
-   step. Hand the reviewer:
+5. **Verify and review at once.** Delegate the reviewers your contract asks
+   for on the committed change with `wait: false`: each a fresh leaf that
+   shares your workspace and only reads. Several work alone, on different
+   models where the policy allows, and never see each other's findings. While
+   they read, run the project's build, lint/format and full test suite once
+   (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule. Run it in the foreground or
+   wait on it: never end your turn while a check runs. With no reviewer
+   asked for, that run is the whole of this step. Hand a reviewer this and
+   nothing more:
    - the acceptance criteria, in the few lines that settle what done means;
-   - the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`;
-     for a stacked change, the base in your Dependencies section) and changed paths;
+   - the exact base and head commits (`{{base_commit}}`
+     and `git rev-parse HEAD`; for a change stacked on another item's
+     branch, the base your contract's Dependencies section defines) and the
+     changed paths;
    - the checks you ran, their results and the commit they ran on;
    - the risks you know of;
-   - the repository guidance and only the spec parts that bear on the change.
+   - the repository guidance it must apply and only the parts of a spec that
+     bear on the change: no conversation, no project history.
 
-   Require an exhaustive Round 1 (all critiques at once: every file, design
-   and behaviour issues, brief/operator rule violations) with evidence where
-   possible (`file:line`, command and output, screenshot for UI, brief/doc
-   quote). Block by impact only; nits are non-blocking. For important or risky code or uncertain coverage, request the same or a stronger allowed model. Reviewer 1 may finish
-   on its own or request ONE additional reviewer (`model`, `focus`, `reason`).
-5. **Fix.** Before applying a blocking finding, reread the request or spec
-   text it cites; if it contradicts the text, dispute it with a quote and
-   change no code for it. If Reviewer 1 requested a second reviewer, start
-   that second reviewer with Reviewer 1's findings and collect its list too
-   (hard cap: 2 reviewers total per stage attempt). Fix the whole blocking
-   list and any failed checks in one batch, commit, and rerun the affected
-   checks (full suite only for broad impact or repo policy). Leave nits open
-   and list them in `pr.body`.
-   Reuse the SAME persistent reviewer agent(s) across rounds (by messaging or
-   resuming the same session with the fix commits `base` and new `head`):
-   never spawn a fresh reviewer per round. Each reviewer verifies its own
-   findings and anything the fixes broke, raising no new unrelated findings
-   after Round 1 unless severe. Hard caps: at most 2 reviewers and 3 review
-   rounds per stage attempt. A reviewer blocked by the parallel-agent cap
-   waits for a slot and is never cancelled.
-6. **Finish or fail.** When checks and review pass on the committed head,
-   precheck the record, apply any correction it asks for, and call
-   `complete_task`. When your work is finished and committed cleanly but
-   review hit the 3-round cap, an unreadable verdict after one restate request
-   to the same reviewer, or the 2-reviewer cap, commit and call
-   `complete_task` with your ship record so Archon delivers with
-   `REVIEW: incomplete: <reason>; open blocking findings: <count>` and the
-   open findings list. Call `fail_task` when you cannot finish, checks fail,
-   there is no commit, or the work cannot ship. Reserve `BLOCKED:` for an
-   operator action and `ESCALATE:` for another pipeline. Leave a clean tree
-   with every child finished or cancelled.
+   Choose its effort yourself, never below one your contract names: medium
+   for ordinary risk, high where the change's risk is medium or more,
+   security or an invariant is at stake, or the brief asks for depth. Require the
+   verdict your contract shows, on the head it read, with actionable
+   findings (path, issue, impact, remedy).
+   Pass on your contract's bounds for reviewers and its blocking class:
+   only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
+   contract allows one; otherwise use your own and say so in the summary. Do
+   not create a reviewer per worker.
+6. **Fix.** Fix blocking findings and failed checks yourself while context is
+   warm, in new commits, and rerun the checks the fix affects. Run the full
+   suite again only for a fix whose broad impact you can name, or where the
+   project's policy demands it; never because a tree that passed was
+   committed. Leave follow-ups open and list them in the `pr.body`.
+   A second look is owed after a failed verdict and for any commit after a
+   pass: Archon delivers only commits a passing reviewer read, so batch
+   fixes. Only the first whole-change read takes as many reviewers as your
+   contract asks; each re-review is ONE new agent that reads only the fix
+   (`base` the head the earlier reviews read), given the open findings,
+   each beside its fix, and the regression evidence, and verifies each is
+   fixed with no regression. No new whole-change read is owed once coverage
+   holds. A new commit after a pass needs a delta review. Any missing
+   whole-change read starts at the merge base.
+   Run any review the precheck names as missing. If the
+   operator adds scope while a review runs, let it finish, keep its verdict
+   for the commit it read, and have the whole change read again with the
+   addition. After three failed rounds, follow the contract's cap rule.
+   Settle disputed findings with evidence.
+7. **Finish or fail.** When checks and review pass on the committed head,
+   precheck the record, apply any correction it asks for, and complete the
+   task. If the correction limit is reached, hand in the record so Archon
+   can check it at settlement. An unresolved blocking finding, a failed check,
+   or a required review you could not run fails via `fail_task`. Advice left open fails nothing.
+   Reserve `BLOCKED:` for an action only the operator can take and
+   `ESCALATE:` for work that needs another pipeline. Leave a clean working
+   tree, with every child finished or cancelled.
 
 Call `complete_task` with the `structured` data your contract requires: the
-ship record, the builders record your Builders section names and, where
-reviewers were asked for, the review record naming the agent id of each
-reviewer the pass rests on. The `pr.summary` says what
+ship record and, where reviewers were asked for, the review record naming the
+agent id of each reviewer the pass rests on. The `pr.summary` says what
 changed at a high level, before and now, in a few terse lines; the
 `evidence` shows it, before and after, captured on the final head (or says
 why nothing can be shown), as your contract's Summary and evidence section
@@ -117,5 +113,5 @@ each reviewer read), advisory findings left open, assumptions and limits.
 The `pr.body` names no model or tool: no
 `Co-Authored-By` or "Generated with" line. Keep the summary to what the
 orchestrator acts on, in a few lines: what changed, the paths, the
-verification commands with their results, what builders did, and anything
+verification commands with their results, what workers did, and anything
 left open.

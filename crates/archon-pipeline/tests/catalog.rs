@@ -142,6 +142,7 @@ fn builtins_load_without_problems() {
             "refactor",
             "release-journey",
             "review",
+            "swarm",
         ]
     );
     let missing_dirs = CatalogSources {
@@ -153,22 +154,33 @@ fn builtins_load_without_problems() {
     assert_eq!(discovered.listing(), catalog.listing());
 }
 
-/// Stages have no time limit: no built-in pipeline sets the deprecated
-/// `timeout_minutes`, so every stage reports the default expected minutes.
+/// A stage that builds and tests the product gets room for a slow stack, and
+/// `direct`'s single agent as long as `adaptive`'s lead.
 #[test]
-fn built_in_stages_set_no_time_limit() {
+fn built_in_stages_that_build_get_room_to_finish() {
     let catalog = Catalog::builtin();
-    let names: Vec<&str> = catalog.names().collect();
-    assert!(
-        names.contains(&"direct") && names.contains(&"errand"),
-        "{names:?}"
-    );
-    for name in names {
-        let spec = catalog.get(name).expect("a built-in loads");
-        assert!(!spec.file.stages.is_empty(), "{name} has stages");
-        for stage in &spec.file.stages {
-            assert_eq!(stage.timeout_minutes, 120, "{name}/{}", stage.id);
-        }
+    let minutes = |pipeline: &str, stage: &str| {
+        let spec = catalog.get(pipeline).expect("a built-in loads");
+        let stage = spec
+            .stage(stage)
+            .unwrap_or_else(|| panic!("{pipeline}/{stage}"));
+        stage.timeout_minutes
+    };
+    assert_eq!(minutes("direct", "implement"), minutes("adaptive", "build"));
+    assert_eq!(minutes("direct", "implement"), 180);
+    assert_eq!(minutes("e2e-testing", "setup"), 120);
+    assert_eq!(minutes("swarm", "plan"), 120);
+    let builds = [
+        ("agent-testing", "plan"),
+        ("code-audit", "scope"),
+        ("refactor", "review"),
+        ("swarm", "build"),
+        ("performance", "review"),
+        ("refactor", "verify"),
+    ];
+    for (pipeline, stage) in builds {
+        let got = minutes(pipeline, stage);
+        assert!(got >= 90, "{pipeline}/{stage} has {got} minutes");
     }
 }
 
@@ -211,7 +223,7 @@ fn errand_is_a_scratch_repository_optional_report_pipeline() {
     assert_eq!(stage.kind, StageKind::Report);
     assert_eq!(stage.gate, Gate::None);
     assert_eq!(stage.fan_out, 1);
-    assert_eq!(stage.timeout_minutes, 120, "no time limit of its own");
+    assert_eq!(stage.timeout_minutes, 45);
     assert!(stage.loops_to.is_none());
 }
 
@@ -383,7 +395,7 @@ fn problems_name_the_path_and_reason() {
     ));
 }
 
-/// A name Archon retired says what replaces it, unless the operator has a
+/// A name 1.1.0 retired says what replaces it, unless the operator has a
 /// pipeline of that name of their own.
 #[test]
 fn a_retired_built_in_names_its_replacement_unless_one_of_that_name_exists() {
@@ -391,27 +403,12 @@ fn a_retired_built_in_names_its_replacement_unless_one_of_that_name_exists() {
     let catalog = dirs.discover();
     for (name, replacement) in archon_pipeline::builtin::RETIRED {
         let error = catalog.get(name).expect_err("retired").to_string();
-        assert!(error.contains("Archon removed"), "{error}");
+        assert!(error.contains("Archon 1.1.0 removed"), "{error}");
         assert!(error.ends_with(replacement), "{error}");
     }
     write_pipeline(&dirs.user, "bugfix", "the operator's own");
     let catalog = dirs.discover();
     assert_eq!(description(&catalog, "bugfix"), "the operator's own");
-}
-
-#[test]
-fn swarm_is_no_built_in_and_its_error_names_adaptive() {
-    let error = Catalog::builtin()
-        .get("swarm")
-        .expect_err("retired")
-        .to_string();
-    assert!(error.contains("adaptive"), "{error}");
-    assert!(error.contains("docs/examples/pipelines/swarm"), "{error}");
-    assert!(
-        !archon_pipeline::builtin::BUILTINS
-            .iter()
-            .any(|b| b.name == "swarm")
-    );
 }
 
 #[test]
@@ -680,20 +677,6 @@ fn direct_is_one_work_stage_that_archond_ships() {
         (0, false),
         "none by default"
     );
-}
-
-#[test]
-fn a_separate_ship_stage_still_requires_the_standard_reviewer() {
-    let mut spec = Arc::unwrap_or_clone(support::builtin("adaptive"));
-    spec.file.pipeline.ship = None;
-    let build = spec.stage("build").unwrap().clone();
-    let mut ship = build.clone();
-    ship.id = "ship".into();
-    ship.kind = StageKind::Ship;
-    spec.file.stages.push(ship);
-    let duty = spec.review_duty(&build).unwrap();
-    assert_eq!(duty.reviewers, 1);
-    assert!(!duty.may_skip);
 }
 
 /// Outcome evidence reads a review-only run's lead as the review: it fails

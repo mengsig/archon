@@ -164,16 +164,10 @@ fn only_a_proposal_gate_is_started_past() {
 }
 
 /// The planner follows an approved proposal; its workers see their own task
-/// and the item's request, never the proposal that names every part.
+/// only, never the proposal that names every part.
 #[test]
 fn a_swarm_proposal_reaches_the_planner_but_no_worker() {
-    let swarm = support::example("swarm");
-    let mut sim = gated_spec_sim(
-        &swarm,
-        ReviewLevel::Standard,
-        ProposalMode::Lavish,
-        ReportMode::Off,
-    );
+    let mut sim = gated_sim("swarm", ProposalMode::Lavish, ReportMode::Off);
     assert_eq!(spawned(&sim.start()), slots(&[("propose", 1, 0)]));
     propose(&mut sim, 1);
     let planner = sim.decide(approve(None));

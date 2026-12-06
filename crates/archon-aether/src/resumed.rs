@@ -261,7 +261,6 @@ mod tests {
         assert!(is_idle(&agent));
         for status in [
             serde_json::json!({"state": "running"}),
-            serde_json::json!({"state": "ready"}),
             serde_json::json!({"state": "waiting", "condition": {"on": "task", "id": "tsk_1"}}),
             serde_json::json!({"state": "completed"}),
         ] {

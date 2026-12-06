@@ -137,8 +137,6 @@ fn standing(
                 .get(&stage.run)
                 .is_some_and(|driver| driver.reviewers_owed(&stage.stage_id) > 0)
         {
-            // A reviewer reports a verdict, never the post of the lead it reads for.
-            refuse_unowned_post(table, store, &stage, sent, false)?;
             return Ok(Standing::Reviewer(Box::new(stage)));
         }
         let pending = binding_pending(store, agent)?;
@@ -149,10 +147,9 @@ fn standing(
         });
     };
     let contract = contract(table, &stage)?;
-    let run = store.run(&stage.run)?;
-    refuse_unowned_post(table, store, &stage, sent, contract.owed.review.is_some())?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?
     {
+        let run = store.run(&stage.run)?;
         if run.state.is_terminal() {
             return Ok(Standing::Refused);
         }
@@ -167,26 +164,6 @@ fn standing(
         .then(|| check(store, &stage, sent))
         .transpose()?;
     Ok(Standing::Checked(verdict))
-}
-
-/// Refuse a `publication` from an agent of `stage`'s run that does not hold
-/// the review its pipeline declares for a `review` item. A pipeline that
-/// declares none owns the field, so its records pass unread.
-fn refuse_unowned_post(
-    table: &RunTable,
-    store: &Store,
-    stage: &StageRun,
-    sent: &Submitted<'_>,
-    holds_review: bool,
-) -> Result<(), ArchonError> {
-    assert!(!stage.state.is_terminal(), "only a running stage submits");
-    let driver = table.drivers.get(&stage.run);
-    if holds_review || !driver.is_some_and(|driver| driver.spec().reviews_only()) {
-        return Ok(());
-    }
-    let run = store.run(&stage.run)?;
-    assert_eq!(run.id, stage.run, "the stage's own run");
-    super::review_post::refuse_unowned(store, &run, sent.structured)
 }
 
 fn records_can_pass(

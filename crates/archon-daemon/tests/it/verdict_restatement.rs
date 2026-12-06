@@ -7,7 +7,6 @@
 use crate::common;
 mod bindings;
 mod callers;
-mod carried_names;
 mod cleanup;
 mod records;
 mod replaced;
@@ -195,7 +194,7 @@ async fn restarted(h: &mut Harness) {
 /// A fail whose one blocking finding names `fault` as at fault.
 fn failing(fault: &str) -> Value {
     json!({"verdict": "fail", "findings": [
-        {"severity": "high", "blocking": true, "fault": fault, "title": "the run stopped", "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}
+        {"severity": "high", "blocking": true, "fault": fault, "title": "the run stopped"}
     ]})
 }
 

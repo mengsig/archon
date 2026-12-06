@@ -170,11 +170,11 @@ async fn change(
 pub(super) fn item_notes(reply: &Reply) {
     let item = match reply {
         Reply::Item(item) | Reply::ItemBudgetsOff(item) => item,
-        Reply::EnqueueAdvised { item, .. } | Reply::ItemSteered { item, .. } => item,
+        Reply::EnqueueAdvised { item, .. } => item,
         _ => return,
     };
-    if let Some(note) = item.supersession_note() {
-        eprintln!("note: {note}");
+    if let Some(prior) = &item.supersedes {
+        eprintln!("note: supersedes {prior}");
     }
     if let Some(check) = &item.model_plan.catalog_check {
         eprintln!("note: {}", crate::wrap::sanitize_line(&check.to_string()));
@@ -183,10 +183,6 @@ pub(super) fn item_notes(reply: &Reply) {
         reply,
         Reply::ItemBudgetsOff(_)
             | Reply::EnqueueAdvised {
-                budgets_off: true,
-                ..
-            }
-            | Reply::ItemSteered {
                 budgets_off: true,
                 ..
             }

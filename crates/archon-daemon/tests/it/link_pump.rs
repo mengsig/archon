@@ -2112,15 +2112,6 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
         ("agt_0104", ALLOWED, "low"),
         ("agt_0105", ALLOWED, "xhigh"),
     ] {
-        // Test each candidate's model/effort policy independently of the 2-reviewer cap.
-        {
-            let mut store = harness.ctx.store.lock().await;
-            for (k, _) in store.kv_prefix("review_rounds:").unwrap() {
-                store.kv_delete(&k).unwrap();
-            }
-            store.kv_delete("review_active").unwrap();
-            store.kv_delete("review_waiting").unwrap();
-        }
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
         agent["config"] = json!({"effort": effort});
@@ -2258,11 +2249,11 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
 }
 
 #[tokio::test]
-async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
+async fn standard_admits_one_reviewer_then_a_single_successor() {
     let harness = Harness::new().await;
     let repo = tempfile::tempdir().unwrap();
     let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
-    strict_review_driver(&harness, &stage).await;
+    standard_review_driver(&harness, &stage).await;
     let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
     harness.fake.set_default("cancel", Scripted::ok());
 
@@ -2272,49 +2263,10 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
         .set_default("list_agents", Scripted::reply("agents", json!([first])));
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     assert!(harness.fake.received_named("cancel").is_empty());
-
-    let early_id = "agt_0104";
-    let early = live_reviewer(&agents, early_id);
+    let extra = live_reviewer(&agents, CHILD_2);
     harness.fake.set_default(
         "list_agents",
-        Scripted::reply("agents", json!([first, early])),
-    );
-    push(
-        &harness,
-        created(early_id, STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    let early_cancels = harness.fake.received_named("cancel");
-    assert_eq!(early_cancels.len(), 1);
-    assert!(
-        early_cancels[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("initial findings")
-    );
-
-    let key = archon_core::run::review_tally_key(&stage.id);
-    let mut tally: Value = serde_json::from_str(&harness.kv(&key).await.unwrap()).unwrap();
-    tally["reports"] = json!([{
-        "agent": CHILD, "model": format!("{}/{}", ALLOWED.0, ALLOWED.1),
-        "pass": true, "head": "123abcd", "base": null, "finding_count": 1,
-        "findings": [{"description":"Check the idle transition","blocking":false,"id":null}],
-        "resolved_findings": []
-    }]);
-    harness
-        .ctx
-        .store
-        .lock()
-        .await
-        .kv_set(&key, &tally.to_string())
-        .unwrap();
-    harness.fake.set_default("trigger", Scripted::ok());
-
-    let second = live_reviewer(&agents, CHILD_2);
-    harness.fake.set_default(
-        "list_agents",
-        Scripted::reply("agents", json!([first, second])),
+        Scripted::reply("agents", json!([first, extra])),
     );
     push(
         &harness,
@@ -2322,39 +2274,33 @@ async fn strict_admits_up_to_two_reviewers_and_refuses_a_third() {
         keys::CURSOR_FLEET,
     )
     .await;
-    assert_eq!(harness.fake.received_named("cancel").len(), 1);
+    let cancels = harness.fake.received_named("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["agent"], CHILD_2);
     assert!(
-        harness
-            .fake
-            .received_named("trigger")
-            .iter()
-            .any(|message| message["agent"] == CHILD_2
-                && message["payload"]["note"]
-                    .as_str()
-                    .is_some_and(|note| note.contains("Check the idle transition")))
+        cancels[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("one reviewer per round")
     );
 
-    let third_id = "agt_0103";
-    let third = live_reviewer(&agents, third_id);
+    let mut first = first;
+    first["status"] = json!({"state": "completed"});
+    let mut extra = extra;
+    extra["status"] = json!({"state": "cancelled"});
+    let successor = "agt_0103";
+    let next = live_reviewer(&agents, successor);
     harness.fake.set_default(
         "list_agents",
-        Scripted::reply("agents", json!([first, second, third])),
+        Scripted::reply("agents", json!([first, extra, next])),
     );
     push(
         &harness,
-        created(third_id, STAGE, ALLOWED),
+        created(successor, STAGE, ALLOWED),
         keys::CURSOR_FLEET,
     )
     .await;
-    let cancels = harness.fake.received_named("cancel");
-    assert_eq!(cancels.len(), 2, "{cancels:?}");
-    assert_eq!(cancels[1]["agent"], third_id);
-    assert!(
-        cancels[1]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("reviewer cap reached")
-    );
+    assert_eq!(harness.fake.received_named("cancel").len(), 1);
     pump.abort();
 }
 
@@ -2371,19 +2317,19 @@ fn live_reviewer(agents: &Agents, id: &str) -> Value {
     agent
 }
 
-async fn strict_review_driver(harness: &Harness, stage: &StageRun) {
+async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
     use archon_core::{autonomy::ReviewLevel, model::ModelPlan};
     use archon_pipeline::{Catalog, RunDriver, template::RUN_VARIABLES};
     let catalog = Catalog::builtin();
     let mut spec = catalog.get("direct").unwrap().clone();
-    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Strict;
+    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
     let plan = ModelPlan([(stage.stage_id.clone(), vec![stage.choice.clone()])].into());
     let vars = RUN_VARIABLES
         .iter()
         .map(|key| ((*key).to_owned(), "/work".to_owned()))
         .collect();
     let driver = RunDriver::new(Arc::new(spec), plan, vars).unwrap();
-    assert_eq!(driver.reviewers_owed(&stage.stage_id), 2);
+    assert_eq!(driver.reviewers_owed(&stage.stage_id), 1);
     harness
         .ctx
         .runs

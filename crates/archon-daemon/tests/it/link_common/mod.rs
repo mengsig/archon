@@ -345,7 +345,6 @@ fn spawn_request(stage: &StageRun, workspace: &Path, node: Option<&str>) -> Spaw
         network: node.map(|_| NetworkPolicy::Allowed),
         keep: false,
         delegation_policy: None,
-        child_preamble: None,
     }
 }
 
@@ -475,11 +474,6 @@ pub async fn resumed_stage(
 
 /// A queued item of the repository at `path`, registered unless it is.
 pub async fn queued_item(ctx: &DaemonContext, path: &Path) -> QueueItemId {
-    queued_item_on(ctx, path, "direct").await
-}
-
-/// A queued item on `pipeline` of the repository at `path`, registered unless it is.
-pub async fn queued_item_on(ctx: &DaemonContext, path: &Path, pipeline: &str) -> QueueItemId {
     let mut store = ctx.store.lock().await;
     let known = store.repos().unwrap().into_iter().find(|r| r.path == path);
     let repo = known.unwrap_or_else(|| {
@@ -487,11 +481,7 @@ pub async fn queued_item_on(ctx: &DaemonContext, path: &Path, pipeline: &str) ->
         store.insert_repo(&repo).unwrap();
         repo
     });
-    let item = QueueItem {
-        pipeline: pipeline.into(),
-        ..queue_item(&repo)
-    };
-    store.insert_item(&item, None).unwrap().id
+    store.insert_item(&queue_item(&repo), None).unwrap().id
 }
 
 /// A repository at `path` with one item the operator cancelled.

@@ -32,6 +32,7 @@ macro_rules! builtin {
 
 pub const BUILTINS: &[BuiltinPipeline] = &[
     builtin!("adaptive", ["build.md"]),
+    builtin!("swarm", ["plan.md", "build.md", "integrate.md"]),
     builtin!("direct", ["implement.md"]),
     builtin!("review", ["review.md"]),
     builtin!(
@@ -55,7 +56,7 @@ pub const BUILTINS: &[BuiltinPipeline] = &[
 /// The pipeline an enqueue that names none runs: it takes every review level.
 pub const DEFAULT_PIPELINE: &str = "direct";
 
-/// Built-ins Archon removed, each with what replaces it.
+/// Built-ins 1.1.0 removed, each with what replaces it.
 pub const RETIRED: &[(&str, &str)] = &[
     ("quick-pr", "direct with review none"),
     ("default-pr-review", "direct with review standard"),
@@ -64,17 +65,13 @@ pub const RETIRED: &[(&str, &str)] = &[
         "team-pr",
         "adaptive, or docs/examples/pipelines/team-pr as a user pipeline",
     ),
-    (
-        "swarm",
-        "adaptive, whose lead can delegate independent parts, or docs/examples/pipelines/swarm as a user pipeline",
-    ),
     ("bugfix", "direct"),
     ("docs", "direct"),
     ("test-coverage", "direct"),
     ("dependency-upgrade", "direct"),
 ];
 
-/// What replaces `name` when it is a built-in Archon removed.
+/// What replaces `name` when it is a built-in 1.1.0 removed.
 pub fn retired(name: &str) -> Option<&'static str> {
     RETIRED
         .iter()

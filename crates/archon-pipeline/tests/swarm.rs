@@ -1,13 +1,11 @@
 //! Swarm plans: the schema a planner's `.archon/swarm-plan.json` keeps, and
-//! the roles and prompts it gives the example `swarm` pipeline's team stage.
+//! the roles and prompts it gives the `swarm` pipeline's team stage.
 
 use archon_core::catalog::StageKind;
 use archon_core::steer::RunEdit;
 use archon_pipeline::swarm::{self, SwarmPlan};
-use archon_pipeline::{PipelineSpec, reshape};
+use archon_pipeline::{Catalog, PipelineSpec, reshape};
 use serde_json::{Value, json};
-
-mod support;
 
 fn task(id: &str, paths: &[&str]) -> Value {
     json!({
@@ -47,7 +45,7 @@ fn assert_refused(plan: &Value, needle: &str) {
 }
 
 fn swarm_spec() -> PipelineSpec {
-    support::example("swarm")
+    Catalog::builtin().get("swarm").expect("built-in").clone()
 }
 
 #[test]
@@ -370,8 +368,8 @@ fn only_a_team_waiting_for_a_plan_takes_assigned_roles() {
 
 #[test]
 fn the_prompts_keep_the_plan_out_of_the_branch() {
-    let plan = include_str!("../../../docs/examples/pipelines/swarm/plan.md");
-    let integrate = include_str!("../../../docs/examples/pipelines/swarm/integrate.md");
+    let plan = include_str!("../../../pipelines/swarm/plan.md");
+    let integrate = include_str!("../../../pipelines/swarm/integrate.md");
     assert!(plan.contains("leave it\nuncommitted"), "{plan}");
     assert!(
         !plan.contains("git add -f"),

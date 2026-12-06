@@ -147,19 +147,6 @@ pub fn builtin(name: &str) -> Arc<PipelineSpec> {
     Arc::new(spec)
 }
 
-/// A documented example from `docs/examples/pipelines`, loaded as the user
-/// pipeline it is, never as a built-in.
-pub fn example(name: &str) -> PipelineSpec {
-    let spec = examples().get(name).expect("example exists").clone();
-    assert_eq!(spec.name(), name, "found by its name");
-    assert_eq!(spec.file.pipeline.name, name);
-    assert!(
-        matches!(spec.source, PipelineSource::User),
-        "{name} is a user pipeline"
-    );
-    spec
-}
-
 /// The built-ins under the documented example pipelines.
 fn examples() -> Catalog {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/pipelines");

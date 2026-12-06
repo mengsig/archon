@@ -177,7 +177,7 @@ async fn only_linked_orchestrator_answers_resolve_the_question_in_the_live_stage
 async fn timeout_records_the_actual_fallback_and_retries_delivery_after_restart() {
     let mut config = Config::default();
     config.limits.clarification_timeout_minutes = 7;
-    let (mut h, stage) = running(config).await;
+    let (h, stage) = running(config).await;
     let record = ask(
         &h,
         &stage,
@@ -201,119 +201,31 @@ async fn timeout_records_the_actual_fallback_and_retries_delivery_after_restart(
     );
     assert!(matches!(detail(&h, &record).await.resolution,
         Some(ClarificationResolution::Assumed { choice, .. }) if choice == record.fallback));
-    let assumed = detail(&h, &record).await;
-    h.restart();
-    archon_daemon::executor::recover(&h.ctx).await.unwrap();
-    assert_eq!(detail(&h, &record).await, assumed);
-    assert_eq!(delivered_marker(&h, &record).await, None);
+    let reopened = archon_queue::Store::open_read_only(&h.ctx.paths.store).unwrap();
+    let raw = reopened
+        .kv_get(&format!("clarification:{}", record.id))
+        .unwrap()
+        .unwrap();
+    let persisted: Clarification = serde_json::from_str(&raw).unwrap();
+    assert!(persisted.resolution.is_some());
+    assert_eq!(persisted.fallback, record.fallback);
+    drop(reopened);
     clarifications::expire(&h.ctx, record.deadline)
         .await
         .unwrap();
     clarifications::expire(&h.ctx, record.deadline)
         .await
         .unwrap();
-    let delivered = notes_naming(&h, &record);
-    assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].contains(&record.fallback));
-}
-
-#[tokio::test]
-async fn a_failed_timeout_delivery_holds_the_stall_watchdog_until_acknowledged() {
-    let mut config = Config::default();
-    config.limits.hang_minutes = 0;
-    let (h, stage) = running(config).await;
-    let mut record = ask(&h, &stage, None).await;
-    let elapsed = chrono::Duration::minutes(31);
-    record.asked_at -= elapsed;
-    record.deadline -= elapsed;
-    h.ctx
-        .store
-        .lock()
-        .await
-        .kv_set(
-            &format!("clarification:{}", record.id),
-            &serde_json::to_string(&record).unwrap(),
-        )
-        .unwrap();
-    h.ctx.activity.saw(
-        &record.agent,
-        archon_core::now() - chrono::Duration::minutes(21),
-    );
-    h.backend.set_pulse(
-        &record.agent,
-        archon_core::ports::TreePulse {
-            engine_alive: Some(false),
-            running: true,
-            ..Default::default()
-        },
-    );
-    h.backend
-        .fail_next_message(ArchonError::Unavailable("temporary disconnect".into()));
-    let pass = archon_daemon::dispatcher::dispatch_once(&h.ctx).await;
-    assert!(
-        matches!(pass, Err(ArchonError::Unavailable(error)) if error == "temporary disconnect")
-    );
-    assert_eq!(
-        h.running().await,
-        vec![stage.clone()],
-        "the asker stays live"
-    );
-    assert_eq!(delivered_marker(&h, &record).await, None);
-    assert!(notes_naming(&h, &record).is_empty());
-    assert!(matches!(detail(&h, &record).await.resolution,
-        Some(ClarificationResolution::Assumed { choice, .. }) if choice == record.fallback));
-
-    h.dispatch().await;
-    assert_eq!(delivered_marker(&h, &record).await.as_deref(), Some("true"));
-    assert_eq!(notes_naming(&h, &record).len(), 1);
-    assert!(
-        h.running().await.iter().all(|live| live.id != stage.id),
-        "the still-silent asker can be stalled after acknowledgement"
-    );
-}
-
-#[tokio::test]
-async fn immediate_fallback_is_replayed_after_losing_its_receipt_and_local_ack() {
-    let (mut h, stage) = running_alone(Config::default()).await;
-    let record = ask(&h, &stage, json_fallback()).await;
-    assert!(matches!(
-        record.resolution,
-        Some(ClarificationResolution::Assumed { .. })
-    ));
-    assert!(notes_naming(&h, &record).is_empty());
-
-    // The receipt never reached the caller before the daemon crashed.
-    h.restart();
-    archon_daemon::executor::recover(&h.ctx).await.unwrap();
-    h.dispatch().await;
-    let delivered = notes_naming(&h, &record);
-    assert_eq!(
-        delivered.len(),
-        1,
-        "recover the lost wake-up from the store"
-    );
-    assert!(delivered[0].contains(&record.fallback));
-    assert_eq!(delivered_marker(&h, &record).await.as_deref(), Some("true"));
-
-    // Restore the local state of a crash after Aether accepted the note.
-    let key = format!("clarification_delivered:{}", record.id);
-    h.ctx.store.lock().await.kv_delete(&key).unwrap();
-    h.restart();
-    archon_daemon::executor::recover(&h.ctx).await.unwrap();
-    h.dispatch().await;
-    h.dispatch().await;
-    assert_eq!(notes_naming(&h, &record), delivered);
-    assert_eq!(delivered_marker(&h, &record).await.as_deref(), Some("true"));
-    let sends = h
+    // The recorded assumption is Archon's note, never the operator's words.
+    let delivered: Vec<_> = h
         .backend
-        .message_calls()
+        .notes()
         .into_iter()
-        .filter(|call| call == &key)
-        .count();
-    assert_eq!(
-        sends, 2,
-        "retry with the same key, then stop after acknowledgement"
-    );
+        .filter(|(_, t)| t.contains(record.id.as_str()))
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].0, record.agent);
+    assert!(delivered[0].1.contains(&record.fallback));
 }
 
 #[tokio::test]
@@ -618,27 +530,52 @@ async fn one_undelivered_fallback_does_not_hold_back_the_next() {
 }
 
 /// With no orchestrator able to answer, a question costs no wait: its fallback
-/// is recorded at once, shown in the reply and queued for reliable delivery.
+/// is recorded at once, with why, and told in the reply.
 #[tokio::test]
 async fn a_question_nobody_can_answer_applies_its_fallback_at_once() {
     let (h, stage) = running(Config::default()).await;
+    let fallback = || {
+        Some(ClarificationOptions {
+            fallback: "Use JSON to match the existing API".into(),
+            proceed_directive: None,
+        })
+    };
     let quota = archon_core::ports::TreePulse {
         quota_blocked: true,
         ..Default::default()
     };
     h.backend.set_pulse(&orchestrator(), quota);
-    let blocked = ask(&h, &stage, json_fallback()).await;
+    let blocked = ask(&h, &stage, fallback()).await;
     assert!(matches!(&blocked.resolution,
         Some(ClarificationResolution::Assumed { choice, reason, .. })
             if choice == &blocked.fallback && reason.contains("spent quota")));
     h.backend.kill(&orchestrator());
-    let stopped = ask(&h, &stage, json_fallback()).await;
+    let reply = handlers::handle(
+        &h.ctx,
+        ClientKind::ArchonMcp,
+        Request::MessageOrchestrator {
+            caller: stage.aether_agent.clone(),
+            kind: MessageKind::Question,
+            text: "Which output format should we use?".into(),
+            clarification: fallback(),
+        },
+    )
+    .await
+    .unwrap();
+    let Reply::MessageReceipt {
+        clarification: Some(stopped),
+        ..
+    } = reply
+    else {
+        panic!("question receipt");
+    };
     let Some(ClarificationResolution::Assumed { reason, .. }) = &stopped.resolution else {
         panic!("applied at once: {stopped:?}");
     };
     assert!(reason.starts_with("No orchestrator can answer"), "{reason}");
     assert!(reason.contains("is not running"), "{reason}");
-    assert_eq!(detail(&h, &stopped).await, stopped, "recorded as shown");
+    assert_eq!(detail(&h, &stopped).await, *stopped, "recorded as shown");
+    // Recorded for the orchestrator and the review, and told once: in the reply.
     let asked = messages(&h).await;
     assert_eq!(
         asked
@@ -650,8 +587,7 @@ async fn a_question_nobody_can_answer_applies_its_fallback_at_once() {
     clarifications::expire(&h.ctx, archon_core::now())
         .await
         .unwrap();
-    assert_eq!(notes_naming(&h, &blocked).len(), 1);
-    assert_eq!(notes_naming(&h, &stopped).len(), 1);
+    assert!(notes_naming(&h, &stopped).is_empty());
 }
 
 /// The open question still holds the stall watchdog off its asker once the
@@ -692,7 +628,8 @@ async fn delivered_marker(h: &Harness, record: &Clarification) -> Option<String>
     h.ctx.store.lock().await.kv_get(&key).unwrap()
 }
 
-/// The receipt carries the immediate choice and dispatch sends its queued note.
+/// `record` was settled at once for `why`, its reply was its delivery, and no
+/// note repeats it.
 async fn assert_applied_at_once(h: &Harness, record: &Clarification, why: &str) {
     let Some(ClarificationResolution::Assumed { choice, reason, .. }) = &record.resolution else {
         panic!("applied at once: {record:?}");
@@ -701,14 +638,14 @@ async fn assert_applied_at_once(h: &Harness, record: &Clarification, why: &str) 
     assert!(reason.starts_with("No orchestrator can answer"), "{reason}");
     assert!(reason.contains(why), "{reason}");
     assert_eq!(detail(h, record).await, *record, "recorded as replied");
-    assert_eq!(delivered_marker(h, record).await, None);
-    clarifications::expire(&h.ctx, record.asked_at)
+    assert_eq!(delivered_marker(h, record).await.as_deref(), Some("true"));
+    clarifications::expire(&h.ctx, record.deadline)
         .await
         .unwrap();
-    assert_eq!(delivered_marker(h, record).await.as_deref(), Some("true"));
-    let delivered = notes_naming(h, record);
-    assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].contains(&record.fallback));
+    assert!(
+        notes_naming(h, record).is_empty(),
+        "told once, in the reply"
+    );
 }
 
 #[tokio::test]

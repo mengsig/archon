@@ -147,9 +147,13 @@ pub(super) fn check(
     if let Err(refusal) = unshippable_files(tree, &base)? {
         return Ok(Err(refusal));
     }
-    let diff = diff_stat(tree, &base, &commit)
-        .inspect_err(|error| tracing::warn!(%error, "delivery diff unavailable"))
-        .ok();
+    let diff = match diff_stat(tree, &base) {
+        Ok(diff) => Some(diff),
+        Err(error) => {
+            tracing::warn!(%error, "the delivered change's diff could not be read");
+            None
+        }
+    };
     Ok(Ok(Checked { commit, diff }))
 }
 
@@ -262,14 +266,10 @@ fn unshippable_files(tree: &Path, base: &str) -> Result<Result<(), String>, Arch
     )))
 }
 
-/// What the commits after `base`, a [`floor`], change up to `commit`.
-pub(super) fn diff_stat(tree: &Path, base: &str, commit: &str) -> Result<DiffStat, ArchonError> {
+/// What the commits after `base`, a [`floor`], change up to `HEAD`.
+fn diff_stat(tree: &Path, base: &str) -> Result<DiffStat, ArchonError> {
     assert!(is_floor(base), "a full ref name or a commit id");
-    assert!(
-        crate::worktree::stack::is_commit_id(commit),
-        "the checked or delivered commit"
-    );
-    let range = format!("{base}...{commit}");
+    let range = format!("{base}...HEAD");
     let raw = DaemonGit::sealed_in(tree)
         .args(["diff", "--numstat", "-z", "--no-color", range.as_str()])
         .text()?;

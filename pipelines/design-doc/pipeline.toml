@@ -14,6 +14,7 @@ notes = "Design/RFC before a large or ambiguous change. No product-code changes 
 id = "research"
 kind = "work"
 prompt = "research.md"
+timeout_minutes = 120
 effort = "high"
 nudge = "Prefer the strong tier at high effort for repository research and architectural trade-offs."
 
@@ -22,6 +23,7 @@ id = "critique"
 kind = "review"
 prompt = "critique.md"
 gate = "all_pass"
+timeout_minutes = 60
 nudge = "Use an independent critic that discovers on its own; another provider at the same tier counts."
 on_fail = { goto = "research", max_loops = 2 }
 
@@ -29,3 +31,4 @@ on_fail = { goto = "research", max_loops = 2 }
 id = "report"
 kind = "report"
 prompt = "report.md"
+timeout_minutes = 45

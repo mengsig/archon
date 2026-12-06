@@ -24,26 +24,15 @@ fn models(h: &Harness, names: &[&str]) {
 }
 
 async fn queued(h: &Harness, model: &str, daemon: bool) -> archon_core::id::QueueItemId {
-    queued_on(h, ("direct", "implement"), model, daemon).await
-}
-
-/// An item on `pipeline` whose `stage` is pinned to `model`, by the operator
-/// unless `daemon`.
-async fn queued_on(
-    h: &Harness,
-    (pipeline, stage): (&str, &str),
-    model: &str,
-    daemon: bool,
-) -> archon_core::id::QueueItemId {
     let repo = h.dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     common::init_repo(&repo);
-    let id = link_common::queued_item_on(&h.ctx, &repo, pipeline).await;
+    let id = link_common::queued_item(&h.ctx, &repo).await;
     let mut store = h.ctx.store.lock().await;
     let mut item = store.item(&id).unwrap();
     let mut plan = ModelPlan::default();
     plan.0.insert(
-        stage.into(),
+        "implement".into(),
         vec![ModelChoice::pinned(model.parse().unwrap(), Effort::Medium)],
     );
     item.model_plan = if daemon {
@@ -51,7 +40,8 @@ async fn queued_on(
         writer.filled(plan, (PlanSource::Fallback, PlanSource::Fallback));
         writer.finish(archon_core::plan_origin::Sizing::Off { policy_cap: None })
     } else {
-        let draft = serde_json::from_value(serde_json::json!({stage: [{"model": model}]})).unwrap();
+        let draft =
+            serde_json::from_value(serde_json::json!({"implement": [{"model": model}]})).unwrap();
         let mut writer = PlanWriter::new(&id, archon_core::now());
         writer.request(&draft, plan, Authority::Operator);
         writer.finish(archon_core::plan_origin::Sizing::Off { policy_cap: None })
@@ -125,27 +115,6 @@ async fn dispatch_blocks_a_removed_pin_before_creating_an_attempt() {
     let store = h.ctx.store.lock().await;
     let item = store.item(&id).unwrap();
     assert!(matches!(item.state, QueueState::Blocked { ref reason } if reason.contains("re-plan")));
-    assert!(store.runs_for_item(&id).unwrap().is_empty());
-    assert!(h.fake.received_named("create_agent").is_empty());
-}
-
-/// An item queued on the retired `swarm` whose pin also left the catalog
-/// fails naming adaptive, rather than waiting on a re-plan that cannot help.
-#[tokio::test]
-async fn a_retired_pipeline_with_a_removed_pin_fails_naming_its_replacement() {
-    let h = Harness::new().await;
-    models(&h, &["p/new"]);
-    h.connect().await;
-    let id = queued_on(&h, ("swarm", "plan"), "p/old", false).await;
-    archon_daemon::dispatcher::dispatch_once(&h.ctx)
-        .await
-        .unwrap();
-    let store = h.ctx.store.lock().await;
-    let state = store.item(&id).unwrap().state;
-    let QueueState::Failed { ref error, .. } = state else {
-        panic!("a retired pipeline cannot start: {state:?}");
-    };
-    assert!(error.contains("adaptive"), "{error}");
     assert!(store.runs_for_item(&id).unwrap().is_empty());
     assert!(h.fake.received_named("create_agent").is_empty());
 }

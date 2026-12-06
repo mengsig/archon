@@ -82,7 +82,7 @@ impl Limits {
         Some(Self { tool, check })
     }
 
-    pub(super) fn of_call(&self, call: &OpenToolCall) -> Duration {
+    fn of_call(&self, call: &OpenToolCall) -> Duration {
         match call.command.as_deref().is_some_and(is_long_check) {
             true => self.check,
             false => self.tool,
@@ -161,12 +161,7 @@ pub fn step(interrupted_at: Option<Timestamp>, hung: &Hung, now: Timestamp) -> S
     }
 }
 
-pub(super) enum Stop {
-    Repeated(String),
-    Unwoken(String),
-}
-
-/// Act on `hung`, the lead of `stage` stuck in a tool call; `Some(stop)` to
+/// Act on `hung`, the lead of `stage` stuck in a tool call; `Some(reason)` to
 /// stop the stage with.
 pub(super) async fn act(
     ctx: &DaemonContext,
@@ -174,7 +169,7 @@ pub(super) async fn act(
     lead: &AetherAgentId,
     hung: &Hung,
     now: Timestamp,
-) -> Result<Option<Stop>, ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert_eq!(stage.state, StageState::Running, "only a running stage");
     assert_eq!(stage.aether_agent.as_ref(), Some(lead), "the stage's lead");
     let marked = ctx.store.lock().await.kv_get(&key(&stage.id))?;
@@ -188,14 +183,14 @@ pub(super) async fn act(
         Step::Interrupt => interrupt(ctx, stage, lead, hung, now).await,
         // A stop whose cancel went unanswered is retried without a new message.
         Step::Stop if mark.is_some_and(|m| m.stopped) => {
-            Ok(Some(Stop::Repeated(stall::hung_again(&call, minutes))))
+            Ok(Some(stall::hung_again(&call, minutes)))
         }
         Step::Stop => {
-            tracing::warn!(stage = %stage.id, %lead, %call, minutes, "tool call hung again; checking before stopping the stage");
+            tracing::warn!(stage = %stage.id, %lead, %call, minutes, "tool call hung again; stopping the stage");
             let text = format!(
                 "Stage {} ({}): agent {lead}'s tool call {call} hung again for {minutes} min after \
-                 Archon interrupted an earlier hang. Archon will recheck before stopping the \
-                 stage as an infrastructure failure.",
+                 Archon interrupted an earlier hang; the stage is stopped and retried as an \
+                 infrastructure failure.",
                 stage.stage_id, stage.id
             );
             let interrupted_at = mark.expect("a stop follows an interrupt").interrupted_at;
@@ -204,7 +199,7 @@ pub(super) async fn act(
                 stopped: true,
             };
             tell(ctx, stage, lead, text, Some(&stopped.render())).await?;
-            Ok(Some(Stop::Repeated(stall::hung_again(&call, minutes))))
+            Ok(Some(stall::hung_again(&call, minutes)))
         }
     }
 }
@@ -267,7 +262,7 @@ async fn interrupt(
     lead: &AetherAgentId,
     hung: &Hung,
     now: Timestamp,
-) -> Result<Option<Stop>, ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert_eq!(
         stage.aether_agent.as_ref(),
         Some(lead),
@@ -308,8 +303,7 @@ async fn interrupt(
             return Err(error);
         }
         tracing::warn!(stage = %stage.id, %lead, %error, "could not wake an interrupted agent");
-        let reason = stall::hung_unwoken(&call, &error.to_string());
-        return Ok(Some(Stop::Unwoken(reason)));
+        return Ok(Some(stall::hung_unwoken(&call, &error.to_string())));
     }
     let text = format!(
         "Stage {} ({}): agent {lead}'s tool call {call} hung for {minutes} min with no outcome; \

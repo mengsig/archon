@@ -27,40 +27,6 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 const WAIT: Duration = Duration::from_secs(5);
 
-#[tokio::test]
-async fn protocol_27_accepts_the_old_restart_default_at_the_socket() {
-    use archon_core::ops::{MAX_DRAIN_SECS, UpgradeRequest};
-
-    let h = Harness::new().await;
-    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
-    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
-    let welcome = first_reply(&h.ctx.paths.socket, ClientKind::ArchonCli, 27).await;
-    assert!(
-        matches!(welcome, Ok(Reply::Welcome(ref welcome)) if
-            welcome.features.iter().any(|feature| feature == feature::RESTART_AETHER_PLAN)),
-        "the daemon advertises plan-aware steering: {welcome:?}"
-    );
-    let mut old = Client::at_version(&h.ctx.paths.socket, ClientKind::ArchonCli, 27, &[]).await;
-    let restart = |drain_secs| {
-        Request::Upgrade(UpgradeRequest {
-            archon: None,
-            aether: None,
-            drain_secs,
-            requeue: false,
-            keep_aether: true,
-        })
-    };
-    let mut feed = Vec::new();
-    let invalid = old.call(restart(MAX_DRAIN_SECS + 1), &mut feed).await;
-    assert!(matches!(invalid, Err(ref error) if error.code == ErrorCode::InvalidArgument));
-    let old_default = old.call(restart(1_800), &mut feed).await;
-    assert!(
-        matches!(old_default, Ok(Reply::UpgradeStarted { .. })),
-        "{old_default:?}"
-    );
-    serving.abort();
-}
-
 struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -295,123 +261,6 @@ async fn hello_requests_feed_and_shutdown_over_a_socket() {
 }
 
 #[tokio::test]
-async fn queue_wait_subscription_reads_backlog_with_the_writer_held() {
-    let h = Harness::new().await;
-    let item = h.enqueue("finished before waiting").await;
-    let cancel = Request::CancelItem {
-        item: item.id.clone(),
-        reason: None,
-    };
-    h.cli(cancel).await.unwrap();
-    let (listener, _lock) = server::bind(&h.ctx).expect("bind");
-    let serving = tokio::spawn(server::serve(h.ctx.clone(), listener));
-    let mut cli = Client::hello(&h.ctx.paths.socket, ClientKind::ArchonCli).await;
-    cli.call(notify("before queue wait"), &mut Vec::new())
-        .await
-        .unwrap();
-    let writer = h.ctx.store.lock().await;
-    let head = writer.last_feed_seq().unwrap();
-    assert!(head > 0, "the subscription has backlog");
-    let mut feed = Vec::new();
-    let reply = cli
-        .call(
-            Request::SubscribeFeed {
-                after: Some(head - 1),
-                verbose: true,
-            },
-            &mut feed,
-        )
-        .await;
-    assert!(
-        matches!(reply, Ok(Reply::Subscribed { last_seq, .. }) if last_seq == head),
-        "{reply:?}"
-    );
-    cli.feed_until(1, &mut feed).await;
-    assert_eq!(feed[0].seq, head);
-    let prefix = item.id.as_str()[..12].to_owned();
-    let resolved = cli
-        .call(Request::ResolveItem { prefix }, &mut feed)
-        .await
-        .unwrap();
-    assert!(matches!(resolved, Reply::Item(row) if row.id == item.id));
-    let status = cli
-        .call(
-            Request::GetItemStatus {
-                item: item.id.clone(),
-            },
-            &mut feed,
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(status, Reply::ItemStatus { item: row, failed_dependency: None } if row.id == item.id && row.state.is_terminal())
-    );
-    assert_eq!(writer.last_feed_seq().unwrap(), head);
-    drop(writer);
-    cli.call(Request::Shutdown, &mut feed).await.unwrap();
-    let stopped = tokio::time::timeout(WAIT, serving)
-        .await
-        .expect("server stops");
-    stopped.expect("no panic").expect("a clean stop");
-}
-
-#[tokio::test]
-async fn queue_wait_polling_two_terminal_items_never_advances_the_feed() {
-    use archon_core::queue::QueueState;
-
-    let h = Harness::new().await;
-    let first = h.enqueue("first cancellation").await;
-    let second = h.enqueue("second cancellation").await;
-    let live = h.enqueue("still running").await;
-    {
-        let mut store = h.ctx.store.lock().await;
-        for row in [&first, &second] {
-            store
-                .transition_item(
-                    &row.id,
-                    QueueState::Cancelled { reason: None },
-                    archon_core::now(),
-                )
-                .unwrap();
-        }
-    }
-    h.dispatch().await;
-    assert!(matches!(
-        h.state(&live.id).await,
-        QueueState::Running { .. }
-    ));
-    let head = h.ctx.store.lock().await.last_feed_seq().unwrap();
-    for _ in 0..2 {
-        for row in [&first, &second, &live] {
-            let reply = tokio::time::timeout(
-                WAIT,
-                h.cli(Request::GetItemStatus {
-                    item: row.id.clone(),
-                }),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let Reply::ItemStatus {
-                item,
-                failed_dependency,
-            } = reply
-            else {
-                panic!("unexpected reply: {reply:?}");
-            };
-            assert_eq!(item.id, row.id);
-            assert_eq!(item.state.is_terminal(), row.id != live.id);
-            assert_eq!(failed_dependency, None);
-        }
-    }
-    assert_eq!(
-        h.ctx.store.lock().await.last_feed_seq().unwrap(),
-        head,
-        "polling must leave the feed head unchanged"
-    );
-}
-
-#[tokio::test]
 async fn first_frame_must_be_hello_at_our_version() {
     let h = Harness::new().await;
     let socket = h.ctx.paths.socket.clone();
@@ -599,7 +448,6 @@ async fn enqueue_advice_is_opt_in_on_the_unix_wire() {
             Default::default(),
         );
         request.brief = "Add a transactional database migration.".into();
-        request.tags.push("risk:elevated".into());
         request.autonomy.review = Some(archon_core::autonomy::ReviewLevel::None);
         let reply = client.raw_call(Request::Enqueue(request)).await;
         assert_eq!(reply["reply"], expected, "{reply}");

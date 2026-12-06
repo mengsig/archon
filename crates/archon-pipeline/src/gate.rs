@@ -161,22 +161,15 @@ fn failed_group(
     }
 }
 
-/// Why a member that completed with `"unfinished": true` did not pass.
-const UNFINISHED_CAUSE: &str =
-    "its result says the work is unfinished (`\"unfinished\": true`), which never passes";
-/// The refusal of any owed record whose result says its work is unfinished.
-const UNFINISHED_REFUSAL: &str = "the result says its work is unfinished \
-     (`\"unfinished\": true`): finish the work, then hand in the record without it";
-
 /// The longest cause a headline quotes; the report keeps the whole text.
 const MAX_CAUSE_CHARS: usize = 200;
 
-/// Why the first member that stopped without a verdict, or completed
-/// unfinished, stopped: the first line of its error or cancel reason.
+/// Why the first member that stopped without a verdict stopped, from the
+/// first line of its error or cancel reason, so the headline says why.
 fn first_cause(stage: &StageSpec, members: &[&StageRun]) -> Option<String> {
-    let member = members.iter().find(|m| {
-        !member_passes(stage, m) && (m.state != StageState::Completed || unfinished(m))
-    })?;
+    let member = members
+        .iter()
+        .find(|m| !member_passes(stage, m) && m.state != StageState::Completed)?;
     assert!(
         member.state.is_terminal(),
         "only finished members are named"
@@ -185,8 +178,7 @@ fn first_cause(stage: &StageSpec, members: &[&StageRun]) -> Option<String> {
         StageState::Failed { error } => error.clone(),
         StageState::Cancelled => member.summary.clone().unwrap_or_default(),
         StageState::TimedOut => format!("timed out after {}", ran_for(member)),
-        StageState::Completed => UNFINISHED_CAUSE.to_owned(),
-        StageState::Spawning | StageState::Running => return None,
+        StageState::Completed | StageState::Spawning | StageState::Running => return None,
     };
     let line = why.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut cause: String = line.chars().take(MAX_CAUSE_CHARS).collect();
@@ -202,14 +194,13 @@ fn first_cause(stage: &StageSpec, members: &[&StageRun]) -> Option<String> {
 
 fn failure_counts(stage: &StageSpec, members: &[&StageRun]) -> String {
     assert!(members.iter().all(|m| m.state.is_terminal()));
-    let mut counts = [0usize; 5];
+    let mut counts = [0usize; 4];
     for member in members.iter().filter(|m| !member_passes(stage, m)) {
         let index = match member.state {
             StageState::Failed { .. } => 0,
             StageState::Cancelled => 1,
             StageState::TimedOut => 2,
-            StageState::Completed if unfinished(member) => 3,
-            StageState::Completed => 4,
+            StageState::Completed => 3,
             StageState::Spawning | StageState::Running => unreachable!("terminal members"),
         };
         counts[index] += 1;
@@ -220,13 +211,7 @@ fn failure_counts(stage: &StageSpec, members: &[&StageRun]) -> String {
     );
     counts
         .into_iter()
-        .zip([
-            "failed",
-            "cancelled",
-            "timed out",
-            "unfinished",
-            "failing verdict",
-        ])
+        .zip(["failed", "cancelled", "timed out", "failing verdict"])
         .filter(|(count, _)| *count > 0)
         .map(|(count, label)| format!("{count} {label}"))
         .collect::<Vec<_>>()
@@ -312,7 +297,6 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
         Err(Refusal {
             why: headline,
             remedy,
-            ..
         }) => {
             // A repair that still hands in no valid ship record has none to loop on.
             let spent = member.record_repair == Some(RecordRepair::Spent);
@@ -340,10 +324,6 @@ fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
 ) -> Result<Option<Evidence>, Refusal> {
-    // Whatever the record owes, unfinished work answers only to more work.
-    if crate::ship::says_unfinished(structured) {
-        return Err(Refusal::new(UNFINISHED_REFUSAL, crate::Remedy::Work));
-    }
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
@@ -419,16 +399,12 @@ fn states_failure(member: &StageRun) -> bool {
 }
 
 /// Whether a completed stage's record is broken rather than refused on its
-/// merits: it has no `structured` object, says it is `unfinished`, or its
-/// owed review names no reviewer.
+/// merits: it has no `structured` object, or its owed review names no reviewer.
 fn broken_record(structured: Option<&serde_json::Value>, owed: Owed) -> bool {
     assert!(owed != Owed::default(), "only an owing stage has a record");
     let Some(structured) = structured else {
         return true;
     };
-    if crate::ship::says_unfinished(Some(structured)) {
-        return true;
-    }
     let reviews = owed.review.is_some_and(|duty| duty.reviewers > 0);
     reviews && crate::review::names_no_reviewer(structured)
 }
@@ -437,7 +413,7 @@ fn broken_record(structured: Option<&serde_json::Value>, owed: Owed) -> bool {
 fn team_headline(stage: &StageSpec, members: &[&StageRun]) -> String {
     let outcomes: Vec<String> = members
         .iter()
-        .filter(|m| !member_passes(stage, m))
+        .filter(|m| m.state != StageState::Completed)
         .map(|m| role_outcome(stage, m))
         .collect();
     assert!(
@@ -454,7 +430,6 @@ pub(crate) fn role_outcome(stage: &StageSpec, member: &StageRun) -> String {
         .get(member.fan_index as usize)
         .expect("validated: one role per team slot");
     let how = match &member.state {
-        StageState::Completed if unfinished(member) => "handed in unfinished work",
         StageState::Completed => "completed",
         StageState::Failed { .. } => "failed",
         StageState::TimedOut => "timed out",
@@ -464,19 +439,13 @@ pub(crate) fn role_outcome(stage: &StageSpec, member: &StageRun) -> String {
     format!("role `{role}` {how}")
 }
 
-/// A slot passes when its agent completed, its result does not say it is
-/// `unfinished`, and, for gated stages, its verdict is `pass`. `unknown` counts as fail.
+/// A slot passes when its agent completed and, for gated stages, its
+/// verdict is `pass`. `unknown` counts as fail.
 pub(crate) fn member_passes(stage: &StageSpec, member: &StageRun) -> bool {
-    if member.state != StageState::Completed || unfinished(member) {
+    if member.state != StageState::Completed {
         return false;
     }
     stage.gate == Gate::None || verdict_of(member) == Verdict::Pass
-}
-
-/// Whether `member` completed with a result that says its work is not done.
-fn unfinished(member: &StageRun) -> bool {
-    member.state == StageState::Completed
-        && crate::ship::says_unfinished(member.structured.as_ref())
 }
 
 /// The persisted verdict, else the one [`Verdict::extract`] reads from the
@@ -530,10 +499,6 @@ fn member_report(stage: &StageSpec, member: &StageRun) -> String {
     let label = format!("**`{}` {}", stage.id, slot_label(stage, member.fan_index));
     let summary = member.summary.as_deref().unwrap_or_default().trim();
     match &member.state {
-        StageState::Completed if unfinished(member) => {
-            let findings = findings_text(member.structured.as_ref());
-            format!("{label}: {UNFINISHED_CAUSE}**\n\n{summary}\n{findings}")
-        }
         StageState::Completed => {
             let verdict = match (restated_over(member), verdict_of(member)) {
                 (Some(restated), _) => restated.to_owned(),

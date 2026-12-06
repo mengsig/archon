@@ -238,11 +238,9 @@ pub fn agent_is_stopped(agent: &Agent) -> bool {
 /// inspection or `running`.
 fn tree_pulse(root: &Agent, beneath: &[Agent]) -> TreePulse {
     let tree = || std::iter::once(root).chain(beneath);
-    // Known dead only when every engine of the tree is: an unreported one may run.
     let engine_alive = match tree().any(|a| a.engine_alive == Some(true)) {
         true => Some(true),
-        false if tree().all(|a| a.engine_alive == Some(false)) => Some(false),
-        false => None,
+        false => tree().find_map(|a| a.engine_alive),
     };
     let pulse = TreePulse {
         engine_alive,
@@ -471,10 +469,6 @@ pub fn stage_create_agent(request: &SpawnRequest, network: NetworkPolicy) -> Cre
         !request.leaf || request.delegation_policy.is_none(),
         "only an agent that may delegate is sent a worker policy"
     );
-    assert!(
-        !request.leaf || request.child_preamble.is_none(),
-        "only an agent that may delegate is sent a child preamble"
-    );
     CreateAgent {
         references: request.references.clone(),
         role: request.role.clone(),
@@ -502,7 +496,6 @@ pub fn stage_create_agent(request: &SpawnRequest, network: NetworkPolicy) -> Cre
             leaf: request.leaf,
             delegation_policy: request.delegation_policy.clone(),
             compaction_tokens: None,
-            child_preamble: request.child_preamble.clone(),
         }),
         approval: Some(ApprovalPolicy::none()),
         run: request.attach_run.clone(),
@@ -558,7 +551,6 @@ pub fn run_node_create_agent(request: &RunNodeRequest) -> CreateAgent {
             leaf: false,
             delegation_policy: None,
             compaction_tokens: None,
-            child_preamble: None,
         }),
         approval: Some(ApprovalPolicy::none()),
         run: request.attach_run.clone(),
@@ -721,12 +713,6 @@ async fn spawn_with(
     {
         return Err(ArchonError::Unavailable(
             "Aether lacks references required by the frozen creation request".into(),
-        ));
-    }
-    // Created without it, the lead's children would get no request at all.
-    if request.child_preamble.is_some() && !client.welcome().supports_child_preamble() {
-        return Err(ArchonError::Unavailable(
-            "Aether lacks child_preamble required by the frozen creation request".into(),
         ));
     }
     let agent = client
@@ -899,14 +885,6 @@ impl AgentBackend for AetherBackend {
         self.link.client()?.wake(agent).await.map(|_| ())
     }
 
-    async fn pause_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
-        self.link.client()?.pause_one(agent).await
-    }
-
-    async fn resume_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
-        self.link.client()?.resume(agent).await
-    }
-
     async fn archive(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
         self.link.client()?.archive(agent).await
     }
@@ -1013,15 +991,6 @@ impl AgentBackend for AetherBackend {
     async fn quota_blocked(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
         match self.link.client()?.get_agent(agent).await {
             Ok(found) => Ok(Some(is_quota_blocked(&found))),
-            Err(ArchonError::NotFound(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// One `get_agent`: a `ready` agent or a wait on anything but the inbox is no park.
-    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
-        match self.link.client()?.get_agent(agent).await {
-            Ok(found) => Ok(Some(resumed::is_idle(&found))),
             Err(ArchonError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -1274,7 +1243,6 @@ mod tests {
             network: Some(NetworkPolicy::Denied),
             keep: false,
             delegation_policy: None,
-            child_preamble: None,
         }
     }
 
@@ -1497,16 +1465,9 @@ mod tests {
         let mut child = held("agt_child", Some("agt_lead"), "running");
         child.last_event_at = Some(at(5));
         let pulse = tree_pulse(&lead, std::slice::from_ref(&child));
-        assert_eq!(pulse.engine_alive, None, "a dead lead, an unreported child");
+        assert_eq!(pulse.engine_alive, Some(false));
         assert_eq!(pulse.last_event_at, Some(at(5)));
         assert!(!pulse.held);
-
-        child.engine_alive = Some(false);
-        assert_eq!(
-            tree_pulse(&lead, std::slice::from_ref(&child)).engine_alive,
-            Some(false),
-            "every engine dead"
-        );
 
         child.engine_alive = Some(true);
         assert_eq!(

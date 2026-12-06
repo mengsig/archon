@@ -595,45 +595,33 @@ mod tests {
         );
     }
 
-    fn assert_gains_exactly_one_gate(original: &PipelineSpec) {
-        let added = augment(original).unwrap();
-        assert_eq!(
-            added.file.stages.iter().filter(|s| s.id == STAGE).count(),
-            1
-        );
-        assert_eq!(augment(&added).unwrap().file.stages, added.file.stages);
-        let at = added.stage_index(STAGE).unwrap();
-        assert!(
-            added.file.stages[at + 1..]
-                .iter()
-                .all(|s| !matches!(s.kind, StageKind::Work | StageKind::Team))
-        );
-    }
-
     #[test]
     fn built_in_work_and_validation_pipelines_gain_exactly_one_gate() {
         let catalog = crate::Catalog::builtin();
         for name in [
             "adaptive",
             "direct",
+            "swarm",
             "refactor",
             "performance",
             "e2e-strict",
             "review",
         ] {
-            assert_gains_exactly_one_gate(catalog.get(name).unwrap());
+            let original = catalog.get(name).unwrap();
+            let added = augment(original).unwrap();
+            assert_eq!(
+                added.file.stages.iter().filter(|s| s.id == STAGE).count(),
+                1
+            );
+            assert_eq!(augment(&added).unwrap().file.stages, added.file.stages);
+            let at = added.stage_index(STAGE).unwrap();
+            assert!(
+                added.file.stages[at + 1..]
+                    .iter()
+                    .all(|s| !matches!(s.kind, StageKind::Work | StageKind::Team))
+            );
         }
         assert!(augment(catalog.get("errand").unwrap()).is_err());
-    }
-
-    #[test]
-    fn the_swarm_example_gains_exactly_one_gate() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/examples/pipelines/swarm");
-        let swarm = crate::catalog::load_dir(&dir, archon_core::catalog::PipelineSource::User)
-            .expect("the swarm example loads");
-        assert!(swarm.file.stages.iter().any(|s| s.kind == StageKind::Team));
-        assert_gains_exactly_one_gate(&swarm);
     }
 
     #[test]

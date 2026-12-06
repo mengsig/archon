@@ -165,8 +165,6 @@ async fn target(
             "{id} has no run branch to refresh"
         )));
     };
-    // Refused as its fix's start would be, before anything is merged in place.
-    super::provenance::require_proven(&store, &item, &run.branch)?;
     if let Some(parent) = store.stack_parents(id)?.iter().find(|p| p.is_open()) {
         return Err(ArchonError::Invalid(format!(
             "{id} is stacked on `{}`, which restacking merges in as it moves",
@@ -881,7 +879,6 @@ mod tests {
         archon_queue::RunReview {
             head: commit.to_owned(),
             tree: "b".repeat(40),
-            allows_same_tree_commit: true,
         }
     }
 

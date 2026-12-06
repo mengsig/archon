@@ -186,7 +186,7 @@ fn adaptive_samples() -> Vec<(&'static str, Value)> {
         ),
         (
             "steer_item",
-            json!({"item": qi(), "stage_timeouts": {"implement": 180}, "note": "Use the v2 client.", "stage": "implement", "model": "codex/astra", "effort": "high", "budget_usd": 12.5, "abort_stage": true, "then": "goto", "goto": "review", "insert_stage": {"stage": "review", "from": "refactor", "after": "implement"}, "autonomy": {"merge": "auto"}, "idempotency_key": "steer-1"}),
+            json!({"item": qi(), "stage_timeouts": {"implement": 180}, "note": "Use the v2 client.", "stage": "implement", "model": "codex/astra", "effort": "high", "budget_usd": 12.5, "extend_minutes": 30, "abort_stage": true, "then": "goto", "goto": "review", "insert_stage": {"stage": "review", "from": "refactor", "after": "implement"}, "autonomy": {"merge": "auto"}, "idempotency_key": "steer-1"}),
         ),
         (
             "steer_item",
@@ -399,15 +399,10 @@ fn samples_map_every_declared_argument_and_never_operator_only_requests() {
         assert_eq!(request.is_read_only(), declared, "{tool} built {request:?}");
         exercised.extend(keys.into_iter().map(|k| (tool, k)));
     }
-    // A retired argument is declared only to be refused with why.
-    let retired = [("steer_item", "extend_minutes".to_owned())];
     for definition in definitions() {
         for property in definition.properties() {
             let key = (definition.name, property.to_owned());
-            assert!(
-                exercised.contains(&key) || retired.contains(&key),
-                "no sample uses {key:?}"
-            );
+            assert!(exercised.contains(&key), "no sample uses {key:?}");
         }
     }
 }
@@ -719,8 +714,6 @@ fn argument_errors_name_the_argument_and_the_fix() {
 
 #[test]
 fn semantic_checks_refuse_what_the_schema_cannot_express() {
-    let extend = refusal("steer_item", json!({"item": qi(), "extend_minutes": 30}));
-    assert!(extend.contains("extend_minutes is retired"), "{extend}");
     let nothing = refusal("update_item", json!({"item": qi()}));
     assert!(nothing.contains("nothing to change"), "{nothing}");
     let global_name = refusal("pause", json!({"scope": "global", "name": "web"}));
@@ -897,16 +890,7 @@ fn enqueue_and_get_item_show_the_superseded_item() {
         let text = render(tool, &Reply::Item(queued.clone()));
         assert!(text.contains(&format!("supersedes {prior}")), "{text}");
         assert!(text.contains(queued.id.as_str()), "{text}");
-        let explained =
-            text.contains("same repository and pipeline") && text.contains("nothing was cancelled");
-        assert_eq!(explained, tool == "enqueue", "{text}");
     }
-    let budgets_off = render("enqueue", &Reply::ItemBudgetsOff(queued.clone()));
-    assert!(
-        budgets_off.contains(&format!("supersedes {prior}: enqueue took it"))
-            && budgets_off.contains("nothing was cancelled"),
-        "{budgets_off}"
-    );
 }
 
 #[test]
@@ -1232,58 +1216,6 @@ fn rendered_autonomy_names_defaults_ceiling_and_directives() {
     );
 }
 
-/// `get_item` says of each dependency whether the item stacks on it or waits.
-#[test]
-fn get_item_shows_whether_each_dependency_is_stacked_on_or_waited_for() {
-    use archon_core::dependency::DependencyLink;
-    use archon_core::protocol::{ItemDetail, Reply};
-    let (stacked, waited) = (QueueItemId::new(), QueueItemId::new());
-    let mut item = item(QueueState::Queued);
-    item.dependencies = vec![stacked.clone(), waited.clone()];
-    let detail = ItemDetail {
-        acceptance: Default::default(),
-        plan_origins: Default::default(),
-        default_efforts: Default::default(),
-        worker_policies: Default::default(),
-        stage_notes: Default::default(),
-        steers: Vec::new(),
-        waiting_on: None,
-        waiting_reason: None,
-        item,
-        dependencies: vec![
-            DependencyLink::Stacks {
-                item: stacked.clone(),
-                branch: "archon/parent".into(),
-                pull_request: archon_core::pull_request::PullRequestRef::from_url(
-                    "https://github.com/o/r/pull/7",
-                ),
-                merged: true,
-                closed: false,
-            },
-            DependencyLink::Undecided {
-                item: waited.clone(),
-            },
-        ],
-        runs: vec![],
-        stages: vec![],
-        spent_usd: 0.0,
-        gates: vec![],
-        delegations: Default::default(),
-        switched_to: None,
-        merges: Vec::new(),
-        stage_warnings: Vec::new(),
-        message_caps: Vec::new(),
-        clarifications: Vec::new(),
-    };
-    let text = render("get_item", &Reply::ItemDetail(Box::new(detail)));
-    let stacks = format!("\nDependency: stacks on PR #7 ({stacked}, `archon/parent`); merged");
-    assert!(text.contains(&stacks), "{text}");
-    let waits = format!("\nDependency: waits for {waited}; whether it stacks");
-    assert!(text.contains(&waits), "{text}");
-    let start = "\nDependencies: starts from the base unless it stacks on a dependency";
-    assert!(text.contains(start), "{text}");
-}
-
 #[test]
 fn get_item_shows_recorded_reasons_next_to_choices_and_omits_missing_reasons() {
     use archon_core::protocol::{ItemDetail, Reply};
@@ -1303,7 +1235,6 @@ fn get_item_shows_recorded_reasons_next_to_choices_and_omits_missing_reasons() {
         waiting_on: None,
         waiting_reason: None,
         item,
-        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1390,7 +1321,6 @@ fn get_item_shows_the_risk_class_and_the_reason_for_each_sized_effort() {
         waiting_on: None,
         waiting_reason: None,
         item: item(QueueState::Queued),
-        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1457,7 +1387,6 @@ fn get_item_lists_the_steers_made_to_the_item() {
         waiting_on: None,
         waiting_reason: None,
         item: item(QueueState::Queued),
-        dependencies: Vec::new(),
         runs: vec![],
         stages: vec![],
         spent_usd: 0.0,
@@ -1542,7 +1471,6 @@ fn list_queue_and_get_item_expose_stable_waiting_reasons_in_text_and_json() {
                 stage_notes: Default::default(),
                 steers: Vec::new(),
                 item,
-                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,
@@ -1609,7 +1537,6 @@ fn dependency_titles_are_escaped_in_waiting_text() {
                 stage_notes: Default::default(),
                 steers: Vec::new(),
                 item,
-                dependencies: Vec::new(),
                 runs: vec![],
                 stages: vec![],
                 spent_usd: 0.0,

@@ -22,10 +22,8 @@ pub async fn run(args: QueueSteerArgs, json: bool) -> anyhow::Result<()> {
         steer,
     };
     let reply = client.request(request).await?;
-    let steered = match &reply {
-        Reply::Item(steered) | Reply::ItemBudgetsOff(steered) => steered,
-        Reply::ItemSteered { item, .. } => item.as_ref(),
-        _ => return Err(unexpected(&reply, "item")),
+    let (Reply::Item(steered) | Reply::ItemBudgetsOff(steered)) = &reply else {
+        return Err(unexpected(&reply, "item"));
     };
     super::item_notes(&reply);
     if json {
@@ -172,6 +170,8 @@ mod tests {
             "xhigh",
             "--budget-usd",
             "40",
+            "--extend",
+            "30",
             "--insert",
             "verify",
             "--from",
@@ -187,7 +187,7 @@ mod tests {
             "claude-code/claude-opus-5-5"
         );
         assert_eq!(all.effort, Some(archon_core::model::Effort::XHigh));
-        assert_eq!((all.budget_usd, all.extend_minutes), (Some(40.0), None));
+        assert_eq!((all.budget_usd, all.extend_minutes), (Some(40.0), Some(30)));
         let insert = InsertStage {
             stage: "verify".into(),
             from: Some("deep-review".into()),

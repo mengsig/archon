@@ -113,11 +113,6 @@ pub struct SpawnRequest {
     /// none, so its keyed retry sends the frame Aether first saw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_policy: Option<crate::delegation::WorkerPolicy>,
-    /// The item's request, sent as Aether's `config.child_preamble` so every
-    /// child the agent delegates starts with it. Frozen when the stage binds,
-    /// and only for an Aether that advertises it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child_preamble: Option<String>,
 }
 
 /// Heads the text of a delivery an archond before 1.6.8 left owed: it recorded no
@@ -269,8 +264,8 @@ pub struct Descendant {
 /// What Aether reports of an agent tree's pulse, for the stage watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreePulse {
-    /// `Some(true)` when any agent of the tree reports a live engine,
-    /// `Some(false)` when every one reports a dead one, else `None`.
+    /// The lead agent's `engine_alive`, or `Some(true)` when any agent of
+    /// the tree reports a live engine; `None` from an Aether that lacks it.
     pub engine_alive: Option<bool>,
     /// The latest `last_event_at` over the tree; `None` when none reports one.
     pub last_event_at: Option<Timestamp>,
@@ -422,12 +417,6 @@ pub trait AgentBackend: Send + Sync {
     /// `Err` when Aether refuses, as it does for an agent that did not fail.
     async fn wake(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
 
-    /// Pause `agent` alone (without cancelling it) while it waits for an admission slot.
-    async fn pause_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
-
-    /// Resume a paused `agent` alone once an admission slot is free.
-    async fn resume_agent(&self, agent: &AetherAgentId) -> Result<(), ArchonError>;
-
     /// Why `provider`'s engine cannot run now, as Aether's login state says
     /// it; `None` once it can. Probes an engine held for a failed login.
     async fn engine_login(&self, provider: &str) -> Result<Option<String>, ArchonError>;
@@ -497,13 +486,6 @@ pub trait AgentBackend: Send + Sync {
     /// few calls as the backend can; `None` when Aether no longer knows it.
     async fn quota_blocked(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
         Ok(self.pulse(agent).await?.map(|pulse| pulse.quota_blocked))
-    }
-
-    /// Whether `agent` itself waits on its inbox alone, with no turn running, as
-    /// Aether shows it now; `None` when Aether no longer knows `agent`. A backend
-    /// that cannot tell says it does not, so nothing is stopped on a guess.
-    async fn waits_on_inbox(&self, agent: &AetherAgentId) -> Result<Option<bool>, ArchonError> {
-        Ok(self.pulse(agent).await?.map(|_| false))
     }
 
     /// The tool call `agent`'s current turn left open; `None` when there is

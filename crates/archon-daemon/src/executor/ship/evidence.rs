@@ -41,12 +41,12 @@ struct Upload {
 }
 
 /// Upload every file `evidence` names from `source` for the pull request at
-/// `pr_url`, through the reroute's branch destination when present; each file's link, or why
-/// it could not be attached. Nothing here fails the delivery.
-pub(super) async fn host(
+/// `pr_url`; each file's link, or why it could not be attached. Nothing here
+/// fails the delivery.
+pub(crate) async fn host(
     ctx: &DaemonContext,
     repo: &Repo,
-    (source, rerouted): (Option<Source<'_>>, Option<remote::Prepared>),
+    source: Option<Source<'_>>,
     pr_url: &str,
     evidence: &Evidence,
 ) -> Hosted {
@@ -73,7 +73,7 @@ pub(super) async fn host(
     if uploads.is_empty() {
         return hosted;
     }
-    let uploaded = upload(ctx, repo, (source.item, rerouted), &uploads).await;
+    let uploaded = upload(ctx, repo, source.item, &uploads).await;
     for upload in &uploads {
         let link = match &uploaded {
             Ok((commit, origin)) => hosted_link(origin, commit, &upload.name),
@@ -109,7 +109,7 @@ fn hosted_link(origin: &str, commit: &str, name: &str) -> Result<String, String>
 async fn upload(
     ctx: &DaemonContext,
     repo: &Repo,
-    (item, rerouted): (&QueueItemId, Option<remote::Prepared>),
+    item: &QueueItemId,
     uploads: &[Upload],
 ) -> Result<(String, String), String> {
     assert!(!uploads.is_empty(), "something to upload");
@@ -129,8 +129,7 @@ async fn upload(
     assert!(is_commit_id(&committed), "a commit ready to push");
     let target = format!("{EVIDENCE_REFS}{item}/{committed}");
     let binary = &ctx.config.github.binary;
-    let at = (committed.as_str(), target.as_str());
-    match remote::push_evidence(binary, &ctx.paths.data_dir, repo, at, rerouted).await {
+    match remote::push_evidence(binary, &ctx.paths.data_dir, repo, &committed, &target).await {
         Ok(Ok(origin)) => Ok((committed, origin)),
         Ok(Err(refusal)) => Err(refusal),
         Err(error) => Err(format!("pushing `{target}` failed: {error}")),

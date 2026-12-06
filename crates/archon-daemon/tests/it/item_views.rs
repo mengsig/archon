@@ -423,7 +423,6 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
     let wait = reason(&h, &item.id, Code::DependencyWaiting).await;
     assert!(wait.message.contains("required migration"));
     assert_eq!(wait.next_action, format!("archon queue show {}", dep.id));
-    assert_eq!(polled_failure(&h, &item.id).await, None);
     h.cli(Request::CancelItem {
         item: failed.id.clone(),
         reason: None,
@@ -431,10 +430,6 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
     .await
     .unwrap();
     let wait = reason(&h, &item.id, Code::DependencyFailed).await;
-    assert_eq!(
-        polled_failure(&h, &item.id).await.as_deref(),
-        Some(wait.message.as_str())
-    );
     assert!(wait.message.contains("required schema"));
     assert_eq!(
         wait.next_action,
@@ -446,24 +441,6 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
         QueueState::Blocked { .. }
     ));
     reason(&h, &item.id, Code::DependencyFailed).await;
-    assert_eq!(polled_failure(&h, &item.id).await, Some(wait.message));
-}
-
-async fn polled_failure(h: &Harness, id: &QueueItemId) -> Option<String> {
-    let reply = h
-        .cli(Request::GetItemStatus { item: id.clone() })
-        .await
-        .unwrap();
-    let Reply::ItemStatus {
-        item,
-        failed_dependency,
-    } = reply
-    else {
-        panic!("unexpected reply: {reply:?}");
-    };
-    assert_eq!(&item.id, id);
-    assert_eq!(item.dependencies.len(), 2);
-    failed_dependency
 }
 
 #[tokio::test]
@@ -1544,18 +1521,16 @@ async fn a_review_key_no_pending_stage_owes_holds_nothing() {
             "implement".into(),
             vec![common::choice(common::MODEL, medium)],
         ),
+        (
+            "implement.review".into(),
+            vec![common::choice(HAIKU, medium)],
+        ),
         ("polish".into(), vec![common::choice(common::MODEL, medium)]),
     ]));
-    let mut item = h
+    let item = h
         .enqueue_in("reviewed-then-polished", "retire a finished reviewer", plan)
         .await
         .unwrap();
-    // Enqueue refuses a review key at level none; one stored earlier is kept.
-    item.model_plan.legacy_mut().0.insert(
-        "implement.review".into(),
-        vec![common::choice(HAIKU, medium)],
-    );
-    h.ctx.store.lock().await.update_item(&item).expect("stored");
     h.dispatch().await;
     let running = h.running().await;
     assert_eq!(running.len(), 1, "{:?}", h.state(&item.id).await);

@@ -34,9 +34,7 @@ pub(crate) async fn owed_final_read(h: &Harness, item: &QueueItemId) -> String {
     let stages = h.stages(item).await;
     let refused = stages
         .iter()
-        .find(|s| {
-            s.run == repair.run && s.stage_id == repair.stage_id && s.attempt == repair.attempt - 1
-        })
+        .find(|s| s.stage_id == repair.stage_id && s.attempt == repair.attempt - 1)
         .expect("the refused attempt is stored");
     let review = &refused.structured.as_ref().expect("a settled record")["review"];
     assert_eq!(review[OWED], json!(true), "{review}");
@@ -132,7 +130,7 @@ async fn a_final_whole_change_read_that_finds_a_blocker_still_fails() {
     h.dispatch().await;
 
     let repair = refused_then_repaired(&h, &item.id).await;
-    let blocker = json!([{"title": "data loss on retry", "path": "change.txt", "blocking": true, "citation": "the request", "probe": {"command": "cargo test", "expected": "ok", "observed": "FAILED"}}]);
+    let blocker = json!([{"title": "data loss on retry", "path": "change.txt", "blocking": true}]);
     let whole = fail(&h, &repair, &fixed["commit"], None, blocker);
     handle(&h, &whole).await;
     finish(&h, &fixed, &[agent(&delta), agent(&whole)]).await;

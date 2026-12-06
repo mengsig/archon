@@ -7,7 +7,6 @@ Every call in a repository named in `gh-down` fails.
 """
 import json
 import pathlib
-import socket
 import sys
 
 root = pathlib.Path(__file__).parent
@@ -79,10 +78,3 @@ elif args[1] == 'merge':
 else:
     raise AssertionError(args)
 state_file.write_text(json.dumps(state))
-
-gate = root / 'pr-list.sock'
-if args[:2] == ['pr', 'list'] and gate.exists():
-    with socket.socket(socket.AF_UNIX) as lookup:
-        lookup.settimeout(10)
-        lookup.connect(str(gate))
-        assert lookup.recv(1) == b'1', 'release the captured PR listing'

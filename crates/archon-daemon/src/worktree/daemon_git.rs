@@ -405,17 +405,7 @@ impl DaemonGit {
     }
 
     /// Run it with no input, killing it and all it started at the limit.
-    pub(crate) fn output(self) -> Result<Ran, ArchonError> {
-        let ran = self.output_unless(|| Ok(Ok(())))?;
-        Ok(ran.expect("a command nothing can refuse"))
-    }
-
-    /// [`Self::output`], unless `check` returns an inner `Err`. Any guard it
-    /// returns stays held through spawn and is dropped before waiting on Git.
-    pub(crate) fn output_unless<G>(
-        mut self,
-        check: impl FnOnce() -> Result<Result<G, String>, ArchonError>,
-    ) -> Result<Result<Ran, String>, ArchonError> {
+    pub(crate) fn output(mut self) -> Result<Ran, ArchonError> {
         assert!(!self.shown.is_empty(), "a git command needs arguments");
         let what = format!("git {}", self.shown.join(" "));
         // Before any git that reads the repository's config runs a hook. The
@@ -432,16 +422,7 @@ impl DaemonGit {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let guard = match check()? {
-            Ok(guard) => guard,
-            Err(why) => {
-                assert!(!why.trim().is_empty(), "a refusal says why");
-                return Ok(Err(why));
-            }
-        };
-        let spawned = self.command.spawn();
-        drop(guard);
-        let mut child = spawned.map_err(|e| {
+        let mut child = self.command.spawn().map_err(|e| {
             ArchonError::io(format!("running {what} in {}", self.place.display()), e)
         })?;
         let stdout = reader(child.stdout.take().expect("piped"), usize::MAX);
@@ -455,13 +436,13 @@ impl DaemonGit {
                 self.limit.as_secs()
             )));
         };
-        Ok(Ok(Ran {
+        Ok(Ran {
             status,
             stdout,
             stderr,
             what,
             place: self.place,
-        }))
+        })
     }
 }
 

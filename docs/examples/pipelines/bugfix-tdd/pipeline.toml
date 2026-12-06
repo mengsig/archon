@@ -22,12 +22,14 @@ notes = "For bug reports with a clear symptom. A failing test is committed befor
 id = "reproduce"
 kind = "work"
 prompt = "reproduce.md"
+timeout_minutes = 60
 nudge = "A careful model at medium effort; it only writes a test."
 
 [[stage]]
 id = "fix"
 kind = "work"
 prompt = "fix.md"
+timeout_minutes = 120
 nudge = "A strong coding model at high effort."
 
 [[stage]]
@@ -36,5 +38,6 @@ kind = "review"
 prompt = "review.md"
 fan_out = 2
 gate = "all_pass"
+timeout_minutes = 60
 nudge = "Two reviewers on different models when the allowlist permits."
 on_fail = { goto = "fix", max_loops = 2 }

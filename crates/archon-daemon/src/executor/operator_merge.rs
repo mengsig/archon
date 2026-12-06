@@ -440,37 +440,23 @@ fn settle_merged_parents(store: &mut Store, shipped: &Shipped) -> Result<(), Arc
     Ok(())
 }
 
-/// Whether `parent`'s commits the child carries are merged. A row pinned to
-/// the run it forked from counts only that run's merge, or, for a child that
-/// ships locally, its pinned head in the local base: that base is no proof of
-/// GitHub's, which the restack sweep reads. Another run proves nothing of it.
 fn parent_is_merged(
     store: &Store,
     shipped: &Shipped,
     parent: &StackParent,
 ) -> Result<bool, ArchonError> {
-    assert_eq!(parent.item, shipped.item.id, "one of the item's own rows");
-    assert!(is_commit_id(&parent.parent_sha), "a commit id");
     let mut in_ledger = false;
     for merge in store.merges_for_item(&parent.parent_item)? {
-        if !matches!(merge.state, MergeState::Merged { .. }) {
-            continue;
-        }
         // A retried parent delivers a new branch; only this branch's merge counts.
-        let pinned = parent
-            .parent_run
-            .as_ref()
-            .is_none_or(|run| &merge.run == run);
-        in_ledger = pinned && store.run(&merge.run)?.branch == parent.parent_branch;
-        if in_ledger {
+        if matches!(merge.state, MergeState::Merged { .. })
+            && store.run(&merge.run)?.branch == parent.parent_branch
+        {
+            in_ledger = true;
             break;
         }
     }
     if in_ledger {
         return Ok(true);
-    }
-    if parent.parent_run.is_some() && shipped.local_branch().is_none() {
-        return Ok(false);
     }
     let base = shipped
         .repo
@@ -484,13 +470,8 @@ fn parent_is_merged(
     let Some(base_tip) = worktree::commit_id(repo, &format!("refs/heads/{base}"))? else {
         return Ok(false);
     };
-    let tip = match parent.parent_run {
-        Some(_) => parent.parent_sha.clone(),
-        None => {
-            let branch_ref = format!("refs/heads/{}", parent.parent_branch);
-            worktree::commit_id(repo, &branch_ref)?.unwrap_or_else(|| parent.parent_sha.clone())
-        }
-    };
+    let branch_ref = format!("refs/heads/{}", parent.parent_branch);
+    let tip = worktree::commit_id(repo, &branch_ref)?.unwrap_or_else(|| parent.parent_sha.clone());
     assert!(is_commit_id(&tip), "a commit id");
     worktree::is_ancestor(repo, &tip, &base_tip)
 }
@@ -1319,10 +1300,8 @@ async fn base_holds_review(
         "only a review item passes another's pull request"
     );
     let reviewed = super::onto::ReviewedPr {
-        review: shipped.item.id.clone(),
         pr: onto.clone(),
         fork: fork.clone(),
-        lost: false,
     };
     let held = super::onto::reviewed_base(ctx, &shipped.repo, &reviewed).await?;
     Ok(held.map(|_| ()))

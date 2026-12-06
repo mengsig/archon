@@ -43,11 +43,6 @@ you ─ archon chat ─▶ archond ──▶ Aether ──▶ orchestrator agent
    request as a backlog of items.
 3. For queued work it calls `enqueue` once per unit of work, choosing a
    repository, the pipeline that fits and a model and effort for each stage.
-   An item queued for the same repository and pipeline as an unfinished or
-   failed one, with a near-identical title and a brief sharing at least 80%
-   of its words, is linked as superseding it (`supersedes`); a similar title
-   alone links nothing. The enqueue result names the matched item and why.
-   The link is advice only: nothing is cancelled by it.
 4. `archond` dispatches items as capacity allows. It creates a git worktree
    for each item and runs the pipeline's stages as Aether agents.
 5. The pipeline enforces its own review and test gates and fix loops.
@@ -80,18 +75,23 @@ Every change to a repository is an item, so the pipeline's
 gates, your ship mode, caps and autonomy ceiling apply. The orchestrator
 picks the cheapest pipeline that fits: `direct` for any change one author
 can make and check, whatever its size, where one agent does all of it,
-`adaptive` where one lead keeps its context through fixes and decides
-whether independent work can run in parallel, and a heavier one only when
-the work calls for it. How much review an item gets is a choice of
+`adaptive` where one lead that keeps its context through fixes or
+integrates independent parts saves restarts, `swarm` for a change that
+splits into three or more independent parts, and a heavier one only when
+the work clearly calls for it. How much review an item gets is a choice of
 its own, set by risk rather than size: see
 [Autonomy levels](#autonomy-levels). The orchestrator adds no review on top
 of a pipeline, and when work was split into parts it has the integrated
 result reviewed once, with a depth that follows the risk.
 
-Enqueue may return advice alongside a `direct` item explicitly tagged
-`risk:elevated` or `risk:critical`. Consider `adaptive` if a lead needs to
-coordinate fixes and verification. A list of fixes is a cue to check whether
-each part can be delivered and verified independently before separating them.
+Enqueue may return advice alongside the queued item. For `direct`, Archon
+suggests the `adaptive` pipeline when the title or brief puts a change verb near
+wording about concurrency, locking, migrations, security, or a breaking
+public format change. A risk word on its own is insufficient. For any
+pipeline, Archon suggests one item per fix when the title or brief lists
+at least two distinct numbered or bulleted fix entries, or distinct
+change labels such as `R2-3` and `R2-5`. The advice is part of the
+enqueue response only.
 
 What to know about helper agents:
 
@@ -359,9 +359,7 @@ After `[limits] clarification_timeout_minutes` (default 30), Archon records
 the fallback and delivers it to the stage, retrying delivery after disconnects.
 When no orchestrator can answer (none was created, it is not running, or it is
 blocked on a spent quota), Archon records the fallback at once with that
-reason, and the receipt tells the stage to proceed. Archon also queues a keyed
-fallback note so the stage can proceed if the receipt is lost. Pending fallback
-deliveries keep the watchdog from treating the wait as a stall.
+reason, and the receipt tells the stage to proceed.
 
 Archon writes the message to the feed itself, whole, with its stage, sender
 and kind (`archon log --item <id>`): an escalation shows in the chat as a
@@ -421,7 +419,8 @@ per stage. Add your own under `~/.config/archon/pipelines/` or
 | Pipeline | Stages | Leans toward |
 | --- | --- | --- |
 | `direct` | implement | balanced models; the default, and the cheapest path for a change one author can make and check, whatever its size: a fix, a feature, tests, docs or a dependency upgrade. One agent implements it, runs the affected checks and commits, and Archon ships. No review unless the item's `review` knob asks for one; the agent hands back work that turns out risky. See [`docs/PIPELINES.md`](PIPELINES.md#direct) |
-| `adaptive` | build (delegation enabled, holds the review) | balanced models. One lead builds alone or delegates independent work with clear ownership, interfaces, and end-to-end acceptance. The operational limits are 2 to 8 parts and up to four builders at once. Archon verifies as many reviewers as the item's `review` knob asks for (one by default). Choose by name or as a repository's `default_pipeline`. See [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
+| `adaptive` | build (delegation enabled, holds the review) | balanced models; the orchestrator's choice where one lead that keeps its context through fixes, or integrates independent parts, saves restarts. One lead builds it, delegates the parts worth splitting and has the integrated diff reviewed by as many independent reviewers as the item's `review` knob asks for (one by default); Archon ships only a build with those reviewers verified. Chosen by name or as a repository's `default_pipeline`; see [`docs/PIPELINES.md`](PIPELINES.md#adaptive) |
+| `swarm` | plan → build (team, one worker per planned task) → integrate (holds the review, back to build ×2) | a strong planner and lead, fast workers; for a change that splits into three or more parts with disjoint files. The planner commits a plan Archon checks; each worker gets only its task and the shared interfaces, and may message its peers; the lead integrates, sends failed tasks back at most twice, and has the change reviewed at the item's `review` level (one reviewer by default). See [`docs/PIPELINES.md`](PIPELINES.md#swarm) |
 | `refactor` | baseline/characterize → refactor → verify (gate, back to refactor ×3) → review (gate, back to refactor ×2) | balanced tier, independent reviewer; structure-only changes, use `direct` for behaviour changes |
 | `performance` | measure → optimize → verify (gate, back to optimize ×3) → review (gate, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan-out) → report | agents using the product as a user would |
@@ -641,7 +640,16 @@ every outcome to the feed itself and wakes the orchestrator for:
 - an item tagged `notify` (`archon queue add --tag notify`, or the
   orchestrator's own choice when it wants to act on the result);
 - an item a GitHub thread asked for, to post the result there;
-- committed work delivered with an incomplete review. The stage result and PR give the reason, open blocking count and findings. The orchestrator decides what follows;
+- a review-fix loop that has failed three rounds (commits a reviewer failed
+  with a blocking finding) in one stage attempt: Archon stops the stage with an
+  `ESCALATE:` failure that lists the open blocking findings and the last failed
+  head, which ends the run. The orchestrator decides: it continues with
+  `retry_item`, accepts the head with a `brief_append` that moves the open
+  findings to follow-ups and has it read whole again, or leaves it failed. A retry on the branch keeps the
+  earlier reviews, so its new lead reviews only the new commits once those
+  reviews make the level. Aether cannot
+  resume the lead that escalated, so the orchestrator's `brief_append` gives the
+  new lead the head and the open findings;
 - a stage agent's relay, escalation or question, a gate that opened, your
   answer to its question, feedback on a report, a budget that was reached, a
   cancelled helper.
@@ -827,17 +835,15 @@ advice (`run archon update`) when a newer release exists.
 newer Archon or Aether exists: only your own message, typed here, starts it,
 never a GitHub request or an agent. (`archon update --yes` from a shell
 does the same, and also restarts the orchestrator: with archond running it
-exits 0 only once the orchestrator, if one runs, is live in Aether in a
-generation the new version created. It names any step that did not finish.
-Ctrl-C ends the progress view at any step with exit 130. See
+exits 0 only once the orchestrator, if one runs, is in a generation the new
+version created, names the step that did not finish otherwise, and Ctrl-C ends it at any step with exit 130; see
 [Updating](install.md#updating).) A restart Archon asked for itself is
 reported in the feed as `Archon's own aetherd restarted, as planned`, not
 as an aetherd that had stopped.
 
 `/upgrade` runs the same upgrade as `archon daemon upgrade` (or
 `archon daemon restart`). Archond installs what you named with dispatch
-open, then holds new spawn, team merge and delivery claims while those
-already in flight finish, including running delivery fast checks.
+open, then holds dispatch for its own spawns, merges and deliveries.
 The wait defaults to 30 seconds. A detached helper restarts archond and
 Archon's own aetherd, which recovers stage agents on startup. The next
 archond reports the old and new versions in the feed. An expired drain
@@ -845,8 +851,7 @@ posts a blocker and releases dispatch, unless you specified `requeue`.
 Use `archon daemon restart --cancel` or `archon daemon restart --now` to
 steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
-installer's binary runs its own `<program> update` (`archon update
---no-restart`, since archond restarts the daemons itself). `archon status` shows
+installer's binary runs its own `<program> update`. `archon status` shows
 the upgrade's progress, and running against installed versions when they
 differ; `archon status --check-updates` also asks for the latest releases.
 
@@ -933,7 +938,7 @@ reference, `[image: shot.png, 14.2 KB]`, not the image. In the terminal UI
 | `archon queue cancel <id>` / `archon queue caps` | cancel an item, or show and change saved operator caps |
 | `archon queue retry <id> [--fresh] [--append "…"] [--stage-timeout <stage>=<minutes>]…` | queue a finished item again in its worktree and branch (a succeeded one delivers into its pull request again, and the retry counts against the run that passed); `--fresh` starts over from the base branch on a new branch and sets the old worktree aside, which worktree gc deletes, uncommitted work included, `worktrees.gc_after` (7 days) after the item's last run; `--append` adds guidance to the brief |
 | `archon queue refresh <id>` | merge a finished item's base branch, fetched from `origin`, into its branch: a new item resolves any conflicts, runs the checks, is reviewed from the new merge base and updates the same pull request (never a rebase or a second pull request); an item queued `onto` a pull request merges that pull request's current head instead. Work no agent needs is done in place and queues nothing: a child whose parent was squash- or rebase-merged is merged over that landing and pushed, and an `onto` item whose branch already holds the pull request's moved head freezes that head for its next ship |
-| `archon queue steer <id> [--note "…"] [--stage <stage>] [--model <provider/model>] [--effort <effort>] [--budget-usd <usd>] [--stage-timeout <stage>=<minutes>]… [--abort [--then retry\|skip] [--goto <stage>]] [--remove <stage>] [--insert <stage> [--from <pipeline>] [--after <stage>]] [--switch <pipeline>]` | change an item without cancelling it; see [steering an item](#steering-an-item) |
+| `archon queue steer <id> [--note "…"] [--stage <stage>] [--model <provider/model>] [--effort <effort>] [--budget-usd <usd>] [--extend <minutes>] [--stage-timeout <stage>=<minutes>]… [--abort [--then retry\|skip] [--goto <stage>]] [--remove <stage>] [--insert <stage> [--from <pipeline>] [--after <stage>]] [--switch <pipeline>]` | change an item without cancelling it; see [steering an item](#steering-an-item) |
 | `archon log` | the complete feed; `--item <id>` keeps one item's entries, `--kind <kind>` (repeatable) some kinds, and `--follow` keeps printing new ones. The orchestrator's replies are in `archon chat`; `--kind orchestrator` finds only those an older Archon recorded, and says so |
 | `archon merge <id> [--ignore-checks]` | merge a succeeded item's pull request at its reviewed commit; see [Merging on request](#merging-on-request). For a `ship = local` repository it fast-forwards the base branch to the item's reviewed commit and keeps the branch; refused, changing nothing, when the base moved, shares no history, or is checked out with local changes. After `archon queue refresh <id>` succeeds, it lands the refresh's reviewed commit |
 | `archon diff <id> [--full]` | show the branch, repository, base and diffstat a `ship = local` item left, and whether `archon merge` would land it now (`/diff <id>` in the chat) |
@@ -1105,8 +1110,8 @@ Give at least one change; several in one command are applied together.
 | `--note "…"` | Adds the text to the brief under a dated `## Amendment` heading and sends it to every agent working on the item now, helpers included. Later stages read it in the brief. |
 | `--model <provider/model>`, `--effort <effort>` | Changes the model or effort of `--stage` (the running stage when omitted), within the model policy. A running agent ends its turn and goes on with its work on the new model; later attempts and retries use it too. |
 | `--budget-usd <usd>` | Sets the item's budget. Running agents that carry their own cap get the difference, and the agents they delegated to are raised to it where theirs is lower. |
-| `--extend <minutes>` | Retired: stages have no time limit to extend, so it is refused with why. Archon stops a stage only after `[limits] hang_minutes` with no progress. |
-| `--stage-timeout <stage>=<minutes>` | Deprecated: records a stage's expected minutes, within `[limits] max_stage_timeout_minutes`; it stops nothing. `queue add` and `queue retry` take it too. |
+| `--extend <minutes>` | Gives the stage running now more time, up to 1440 minutes a steer, and the agents it delegated to the same deadline where theirs is earlier. |
+| `--stage-timeout <stage>=<minutes>` | Sets the timeout of a stage that has not started yet, within `[limits] max_stage_timeout_minutes`; repeat for several. `queue add` and `queue retry` take it too. |
 | `--abort` | Stops the agents of `--stage` now. The stage is then started again with a new agent, or passed over with `--then skip`, or the run continues at another stage with `--goto <stage>`. |
 | `--remove <stage>` | Takes out a stage that has not started, for this run. |
 | `--insert <stage> [--from <pipeline>] [--after <stage>]` | Adds a copy of a stage, from the item's own pipeline or another, among the stages that have not started. |
@@ -1129,8 +1134,8 @@ it met. Steers survive a daemon restart: the run goes on with the stages
 and decisions they left.
 
 An item that is not running takes what it runs next: a note, a budget, a
-stage's model (name the stage), and an insert or a switch. `--abort`
-and `--remove` need a running item. A failed item given
+stage's model (name the stage), and an insert or a switch. `--abort`,
+`--extend` and `--remove` need a running item. A failed item given
 `--insert` or `--switch` is queued again on the same branch and worktree,
 with what its failed run committed; this is how an item whose stage gave
 up with `ESCALATE:` continues on a stronger pipeline instead of starting
@@ -1155,49 +1160,13 @@ both, as in `direct → adaptive`.
 
 ### Stacked changes
 
-An item that `depends_on` an unmerged item of its own repository stacks on it
-when that item delivered a branch of its own (its own pull request, or with
-`ship = local` its branch, unless it needed no change): its branch forks from the first unmerged
-parent's, and `archond` opens its pull request against that branch. A
-dependency that delivered no branch of its own, because it needed no change,
-shipped nothing (a measurement or report), or went into another pull request
-`onto`, is only waited for: the item starts from the base, nothing of the
-dependency's is merged in, and its delivery is not held to any review that
-dependency built on. `archon queue show` and `get_item` say of each
-dependency which it is ("stacks on PR #12 …" or "waits for qi_… …"), and
-once where the item starts. That is decided when a run first starts on the
-item's branch and kept for every later run on it; a fresh retry decides
-again. A parent that delivered by pull request while the repository now
-ships locally, or locally while it now ships by pull request, refuses the
-item's start and says what to do. Several
-open parents are fine: the item stacks on all of them. One stacked on a
-passed `review` item starts from the head it passed instead, and is shown
-stacked on that pull request (see
+An item that `depends_on` an unmerged item of its own repository stacks on it:
+its branch forks from the first unmerged parent's, and `archond` opens its
+pull request against that branch. One stacked on a passed `review` item
+starts from the head it passed instead (see
 [Reviewing a contributor's pull request](#reviewing-a-contributors-pull-request)).
 Other parents are merged in. A parent's merge retargets the child PR; later parent commits are merged
 forward. Conflicts create a fix item on the child branch, visible in the queue.
-
-A branch a run started on under Archon 1.7.0 or earlier has no record of
-what it was forked from, and Archon does not guess. An ordinary retry on
-such a branch is refused when the item has a dependency in its repository,
-and so is its delivery when a `review` item is among what it may build on.
-A refresh or restack fix of such a branch is refused like the retry, and a
-delivered item stacked on a parent from then is no longer restacked or
-retargeted: Archon raises one blocker for it and leaves it as delivered,
-and `archon queue refresh` of it is refused.
-All say to run `archon queue retry <item> --fresh`, which forks a new
-branch from the dependencies as they are now and records it. Until then
-`queue show` says of such a dependency that whether the branch builds on
-its code was never recorded. An item with no dependency in its repository
-is retried on its branch as before. A refresh or restack fix that finished
-before its item was retried `--fresh` worked on the branch the item left,
-and is refused when retried, also when the fresh retry never started: retry
-the item, and refresh it again once it has delivered. A branch of the item's name that no run
-started on (an interrupted start can leave one) is likewise never adopted
-or deleted: the start is refused until you delete it, with its worktree, or
-retry `--fresh`. With `ship = local`, an item queued after a dependency
-whose pull request merged starts only when the commit it checks out holds
-that merge; otherwise the start says to update the base and retry.
 
 A parent merged on GitHub as a squash or a rebase leaves the base holding its
 content under commits of its own, which a plain merge into the child would
@@ -1255,19 +1224,6 @@ branch of its own on `origin`, so it is not refreshed and an item depending
 on it in the same repository does not start: queue that work `onto` the
 item instead.
 
-When the pull request is merged before the item ships, its work is kept:
-nothing is pushed to the merged branch, and the change is merged over the
-branch it merged into and opened as a pull request of its own from the
-item's branch, with the usual description, a line linking the merged pull
-request and a `risk:` label no lower than that pull request's. From then on
-the item is an ordinary one with that pull request, and its branch is the
-delivered merge. The item stops with a `BLOCKED:` error that keeps its
-commits on its branch and says what to do when the pull request was closed
-without being merged, retargeted to another base, merged at another head
-than the one the item was queued onto, or landed in a way Archon cannot
-prove; when the merge conflicts; or when it changes files and the
-repository has a fast check, which passed only on the unmerged change.
-
 ### Reviewing a contributor's pull request
 
 Someone else's pull request, a fork's included, gets the `review` pipeline:
@@ -1284,58 +1240,6 @@ recorded verdict too: the lead completes with `VERDICT: FAIL` and its
 findings, the item fails with them, and `archon model-evidence --pipeline
 review` counts it in the lead's pass share.
 
-**Posting the review.** When the brief asks for the review as a pull
-request comment, the lead posts it, under the engine's own approval. The
-comment names the reviewed head commit in full, so wherever it lands it
-says which commit passed. Before it posts, the lead hands Archon its
-verdict and the prepared comment through `submit_verdict`
-(`"publication": {"state": "prepared", "body": …}`). Once Archon has
-verified the review and read the pull request's head again, it keeps both
-with the frozen head, word for word; a report it cannot keep is refused
-before the post, so a refusal never costs the review. If the head moved
-off the reviewed head, `submit_verdict` tells the lead not to post, and the
-kept review is dropped. If the engine's approval, or any permission check,
-refuses the post, the lead completes with `"state": "refused"` and the
-reason the approval gave, rather than failing. The item succeeds with its
-pass on record, and its completion notice is a blocker, "Review passed,
-post refused", with that reason and how to authorize the post: allow it in
-the engine's approval and run `archon queue retry <item>`, or post the
-comment yourself, as the orchestrator's `get_stage` of the review stage
-shows it. A retry while the pull request's head is still the one the
-review passed carries that pass: its lead is asked only to post the kept
-comment, with no review to run and no one to delegate, and is credited to
-the earlier reviewers from Archon's own records. Items stacked on the
-review keep standing on the pass meanwhile, and ship nothing if the retry
-loses it, until the review passes again. Once the head has moved, the
-retry is refused: queue a new `review` item to review the new head. If the
-pull request's base branch moved since, so its change no longer starts
-where the reviewers read from, the delivery is refused and the lead posts
-nothing: `archon queue retry <item> --fresh` reviews it again from the new
-start. If the pull request was retargeted to another base branch, no retry
-can review it, as a retry keeps the base branch the item was queued with:
-queue a new `review` item. If GitHub shows no base commit for it, or its
-head shares no history with its base, nothing can review it, by a retry or
-a new item, until GitHub shows a base its head shares history with; retry
-the item then. A `--fresh` retry drops the kept review and reviews again,
-so it is refused while another item depends on a pass the review holds. A
-retry is refused with nothing queued, to be run again, when a run finishing
-meanwhile kept, changed or dropped the review the retry had weighed; a
-finish that leaves that review as it was does not refuse it on that count.
-A `--fresh` retry is refused the same way while worktree gc or a stack
-teardown, as a finish runs one, still works in the item's worktree.
-A run that fails keeps no pass its own reviewers made, and a retry whose
-lead, or a lead replaced during it, reviews again and then fails drops the
-kept one, as does one that then succeeds past its skipped review stage; a
-review that succeeded stands for the items stacked on it only on a pass its
-own run verified and did not go back on (a later attempt of the review
-stage that ended without one outdates it, and the run keeps no post for
-it), and `archon queue retry` of one that holds none reviews it again. A worker the lead delegates is not a reviewer, and its own
-failing check is not a review. If the
-lead's final report of the post cannot be read, the item still succeeds
-but its completion notice is a "Review passed, post refused or
-unconfirmed" blocker: check the pull request for the comment. Archon never
-posts the comment itself, so the approval boundary stays where it was.
-
 `archon merge`, `/merge` and `request_merge` of that item then merge the
 pull request, under the usual confirmation or `grant_merge`, only:
 
@@ -1349,7 +1253,6 @@ pull request, under the usual confirmation or `grant_merge`, only:
 - by the first method the repository allows, pinned to that head, so GitHub
   credits the contributor as the author; `merge = auto` never applies.
 
-A pass from the required reviewers, including both at strict, records `REVIEW: pass`.
 The review covers the pull request from where it forked off its base at
 review time. A base branch force-pushed back past some of its commits
 afterwards brings those commits into the merge unread; branch protection
@@ -1544,7 +1447,7 @@ risk and from what you told it, within a ceiling that only you can raise.
 
 | Knob | Values (default first) | What it changes |
 | --- | --- | --- |
-| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive` or `direct` standard starts one reviewer who can request a second, strict requires two, and none uses zero. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
+| `review` | `standard`, `strict`, `none` | how much independent checking the change gets. With no pipeline named the item runs `direct`; in `adaptive`, `direct` or `swarm` the stage agent delegates one, three or no reviewers and Archon verifies them. Any other pipeline has the level its gated stages give it, whatever its reviewer count: a gated review or test stage makes it `standard` and both make it `strict`, so `refactor` is `strict` with one reviewer |
 | `proposal` | `off`, `lavish` | `lavish`: a proposal page first, and nothing is built until you approve it |
 | `report` | `off`, `with-pr`, `before-pr` | a change report in the PR; `before-pr` waits for your approval before the PR |
 | `merge` | `manual`, `auto` | `auto`: Archon asks GitHub to merge the PR once its checks allow |

@@ -98,9 +98,9 @@ reviews of small low-risk diffs move to `low`, and inserted stages and the
 default `[review] default_effort` change as above.
 
 To keep 1.6.3's effort rules, set `effort_sizing = false` under the global
-`[models]` and restart archond. New spawns use those effort rules with the
-current guidance on review evidence and delegation. Contracts ask stages with
-a verdict, required review or ship record to call `submit_verdict` before finishing.
+`[models]` and restart archond; new spawns then get 1.6.3's effort rules,
+byte for byte. Current contracts ask stages with a verdict or required review
+or ship records to call `submit_verdict` before finishing.
 A running orchestrator keeps the prompt it was created with until
 `archon orchestrator restart`; archond refreshes it by itself only after an
 upgrade to another build. A repository config may still say `effort_sizing =
@@ -142,8 +142,8 @@ item `mechanical`, `ordinary`, `elevated` or `critical` from its tags, title,
 brief, review level and known diff size, and sets each unnamed effort from
 that class and the stage's own default. An unnamed effort that 1.6.3 filled
 with the stage default may therefore be `low` for documentation work (and, with
-`sizer_max_effort` set, `high` for work tagged `risk:elevated` or
-requiring strict review and `x_high` for work tagged `risk:critical`). An
+`sizer_max_effort` set, `high` for work that names a risk and `x_high` for
+work tagged `risk:critical`). An
 effort the plan names is kept as before. `get_item` and `archon queue show`
 list the class and the reason for every entry, and each attempt records its
 `risk_class`, `effort_source` and `effort_reasons`.

@@ -340,13 +340,6 @@ async fn member_prs(
         let Some(url) = url.filter(|u| is_plain_url(u)) else {
             continue;
         };
-        let onto = member.onto.as_deref();
-        if let Some(onto) = onto
-            && PullRequestRef::from_url(&url).as_ref() != Some(&onto.pr)
-        {
-            // A reroute becomes the member's PR when local adoption clears onto.
-            continue;
-        }
         let Some(repo) = &member.repo else {
             return Err(ArchonError::Protocol(format!(
                 "initiative member {} has no repository",
@@ -363,8 +356,8 @@ async fn member_prs(
             item: member.id.clone(),
             repo: store.repo(&crate::resolve::repo_ref(repo))?,
             branch: run.branch,
-            onto: onto.is_some(),
             url,
+            onto: member.onto.is_some(),
         });
     }
     assert!(prs.len() <= detail.members.len());

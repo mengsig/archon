@@ -9,7 +9,7 @@ use archon_core::risk::RiskLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use section::{DiffStat, Evidence, FileStat, decided_in, section};
+pub use section::{DiffStat, Evidence, FileStat, section};
 
 /// The longest evidence kept from one agent, in characters.
 const MAX_WHY_CHARS: usize = 3_000;
@@ -157,31 +157,6 @@ impl Assessment {
             self.decided
         );
         self.level = before;
-        self
-    }
-
-    /// The level of a change first meant for `merged`, a pull request labelled
-    /// `before` that merged before it shipped: it never goes lower there either,
-    /// and the decision names that pull request.
-    pub fn rerouted(mut self, merged: &str, before: Option<RiskLevel>) -> Self {
-        assert!(!merged.is_empty(), "the merged pull request is named");
-        let own = self.level;
-        let kept = before.filter(|before| *before > own);
-        let said = match kept {
-            Some(before) => format!(
-                ", labelled `{before}`, which merged before it shipped, so `{before}` stays."
-            ),
-            None => {
-                ", which merged before it shipped, so it has a pull request of its own.".to_owned()
-            }
-        };
-        self.decided = format!("{} The change was meant for {merged}{said}", self.decided);
-        self.level = kept.unwrap_or(own);
-        assert!(self.level >= own, "never lower than its own call");
-        assert!(
-            before.is_none_or(|before| self.level >= before),
-            "never lower than the merged pull request"
-        );
         self
     }
 }

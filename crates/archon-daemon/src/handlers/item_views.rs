@@ -1,9 +1,10 @@
-//! Read-only item views for the CLI: summaries, wait status and id prefixes.
+//! Read-only item views for the CLI: summaries for `archon queue list`, and
+//! the item a short id prefix names.
 
 use archon_core::error::ArchonError;
-use archon_core::id::{QueueItemId, queue_item_prefix};
+use archon_core::id::queue_item_prefix;
 use archon_core::notify::Question;
-use archon_core::protocol::{ItemQuery, ItemSummary, Reply, WaitingOn, WaitingReasonCode};
+use archon_core::protocol::{ItemQuery, ItemSummary, Reply, WaitingOn};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run;
 use archon_core::run::{GateSubject, PipelineRun, RunState, StageRun, StageState};
@@ -13,35 +14,6 @@ use crate::context::DaemonContext;
 
 /// Matches an ambiguous prefix names; one more tells there are others.
 const LISTED_MATCHES: usize = 10;
-
-/// Read a wait snapshot without clearing notifications or loading run details.
-pub(super) async fn status(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, ArchonError> {
-    let mut item = ctx.read_store().await?.item(id)?;
-    let dependency_failure = if !item.dependencies.is_empty()
-        && matches!(item.state, QueueState::Queued | QueueState::Blocked { .. })
-    {
-        // The dispatch view takes its own readers. Read the item again afterwards.
-        let waiting = super::waiting::WaitingView::read(ctx).await?;
-        let store = ctx.read_store().await?;
-        item = store.item(id)?;
-        waiting
-            .reason(&store, &item, None)?
-            .filter(|reason| reason.code == WaitingReasonCode::DependencyFailed)
-            .map(|reason| reason.message)
-    } else {
-        None
-    };
-    assert_eq!(&item.id, id, "the snapshot answers for the requested item");
-    assert!(
-        dependency_failure.is_none()
-            || matches!(item.state, QueueState::Queued | QueueState::Blocked { .. }),
-        "only queued or blocked items wait for dependencies"
-    );
-    Ok(Reply::ItemStatus {
-        item: Box::new(item),
-        failed_dependency: dependency_failure,
-    })
-}
 
 /// The listing `ListItems` gives, each item with its live stage, spend and
 /// newest PR URL. Each item takes the store lock anew, so a long listing
@@ -223,18 +195,13 @@ fn approving_word(question: &Question) -> &str {
 pub(super) async fn resolve(ctx: &DaemonContext, text: &str) -> Result<Reply, ArchonError> {
     let prefix = queue_item_prefix(text)?;
     let mut matches = ctx
-        .read_store()
-        .await?
+        .store
+        .lock()
+        .await
         .items_with_id_prefix(&prefix, LISTED_MATCHES + 1)?;
     assert!(
         matches.len() <= LISTED_MATCHES + 1,
         "the store honours the limit"
-    );
-    assert!(
-        matches
-            .iter()
-            .all(|item| item.id.as_str().starts_with(&prefix)),
-        "the store only returns matching ids"
     );
     match matches.len() {
         0 => Err(ArchonError::NotFound(format!(

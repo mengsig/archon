@@ -6,7 +6,6 @@ use archon_core::Timestamp;
 use archon_core::autonomy::AutonomyPatch;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, RepoId};
-use archon_core::intent::IntentBinding;
 use archon_core::model::{ModelPlan, ModelPlanDraft};
 use archon_core::protocol::ItemQuery;
 use archon_core::pull_request::OntoTarget;
@@ -26,8 +25,6 @@ pub struct Asked {
     pub autonomy: AutonomyPatch,
     /// Its `model_plan` as sent: routing may fill the rest otherwise on a retry.
     pub model_plan: ModelPlanDraft,
-    /// Whether enqueue inherited the effective intent from its target.
-    pub inherited_intent: bool,
 }
 
 impl Asked {
@@ -36,7 +33,6 @@ impl Asked {
         Self {
             autonomy: AutonomyPatch::from(item.autonomy),
             model_plan: item.model_plan.plan().clone().into(),
-            inherited_intent: false,
         }
     }
 }
@@ -69,7 +65,6 @@ fn request_value(item: &QueueItem, asked: &Asked) -> serde_json::Value {
     }
     if let Some(intent) = &item.intent {
         value["intent"] = serde_json::json!(intent);
-        value["inherited_intent"] = asked.inherited_intent.into();
     }
     if let Some(origin) = &item.origin {
         value["origin"] = serde_json::json!(origin);
@@ -298,45 +293,6 @@ pub(super) fn by_key(conn: &Connection, key: &str) -> Result<Option<QueueItem>, 
     Ok(Some(item))
 }
 
-/// Stored inputs needed to compare a keyed enqueue before resolving live targets or models.
-#[derive(Debug)]
-pub struct EnqueueReplay {
-    pub item: QueueItemId,
-    pub intent: Option<IntentBinding>,
-    pub legacy_plan: Option<ModelPlan>,
-}
-
-pub(super) fn enqueue_replay(
-    conn: &Connection,
-    key: &str,
-    target: Option<&OntoTarget>,
-) -> Result<Option<EnqueueReplay>, ArchonError> {
-    assert!(!key.trim().is_empty(), "a replay needs a key");
-    let Some((item, stored)) = find_by_key(conn, key)? else {
-        return Ok(None);
-    };
-    let request: serde_json::Value = from_json(&stored, "enqueue request")?;
-    let asked = request.get("onto");
-    if asked != target.map(serde_json::to_value).transpose()?.as_ref() {
-        return Err(different_request(key, &item));
-    }
-    let intent = request
-        .get("intent")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?;
-    let legacy_plan = request
-        .get("model_plan")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?;
-    Ok(Some(EnqueueReplay {
-        item,
-        intent,
-        legacy_plan,
-    }))
-}
-
 fn validate_new(item: &QueueItem, key: Option<&str>) -> Result<(), ArchonError> {
     if item.state != QueueState::Queued {
         return Err(ArchonError::Invalid(format!(
@@ -361,29 +317,22 @@ fn validate_new(item: &QueueItem, key: Option<&str>) -> Result<(), ArchonError> 
 /// `model_plan` predates `asked_plan` and matches a retry that fills it alike.
 fn check_replay(
     key: &str,
-    (first, mut stored): (&QueueItemId, serde_json::Value),
+    (first, stored): (&QueueItemId, &serde_json::Value),
     item: &QueueItem,
     mut request: serde_json::Value,
     Asked {
         autonomy: asked,
         model_plan: asked_plan,
-        ..
     }: &Asked,
 ) -> Result<(), ArchonError> {
-    let Some(stored_fields) = stored.as_object_mut() else {
+    let Some(stored_fields) = stored.as_object() else {
         return Err(ArchonError::Store(format!(
             "enqueue request of {first} is not a JSON object"
         )));
     };
-    // Earlier adoptions cached the resolved PR beside the immutable request.
-    stored_fields.remove("frozen_onto");
     let fields = request
         .as_object_mut()
         .expect("request_value builds an object");
-    // Older fingerprints compare the effective binding, without recording its source.
-    if !stored_fields.contains_key("inherited_intent") {
-        fields.remove("inherited_intent");
-    }
     if let Some(stored_plan) = stored_fields.get("model_plan") {
         assert!(
             fields.remove("asked_plan").is_some(),
@@ -404,7 +353,7 @@ fn check_replay(
             "request_value has autonomy"
         );
     }
-    if stored != request {
+    if *stored != request {
         return Err(different_request(key, first));
     }
     if legacy && !asked.is_empty() {
@@ -467,11 +416,11 @@ pub(super) fn replayed(
     if let Some(target) = target {
         assert!(
             item.onto.is_none(),
-            "a target supplied separately has no frozen pull request"
+            "a local target freezes no pull request"
         );
         request["onto"] = serde_json::json!(target);
     }
-    check_replay(key, (&first, stored), item, request, asked)?;
+    check_replay(key, (&first, &stored), item, request, asked)?;
     load(conn, &first).map(Some)
 }
 
@@ -548,7 +497,7 @@ fn insert_requested_in(
         // As the request filled it, before sizing: a fingerprint of 1.6.3 holds that plan.
         let asked_item = &*attributed(item);
         let stored: serde_json::Value = from_json(&stored, "enqueue request")?;
-        check_replay(key, (&first, stored), asked_item, request, asked)?;
+        check_replay(key, (&first, &stored), asked_item, request, asked)?;
         return load(tx, &first);
     }
     let mut stored = as_stored(item).into_owned();
@@ -621,47 +570,22 @@ fn supersedes(conn: &Connection, item: &QueueItem) -> Result<Option<QueueItemId>
     };
     let title = item.title.trim().to_lowercase();
     assert!(!title.is_empty(), "new items have a title");
-    assert!(!item.pipeline.is_empty(), "new items name a pipeline");
     let mut stmt = conn
         .prepare(
-            "SELECT id, CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END, \
-                    CASE WHEN json_valid(data) THEN json_extract(data, '$.brief') END \
-             FROM items INDEXED BY items_by_duplicate_candidate \
-             WHERE repo = ?1 AND pipeline = ?2 AND state != 'succeeded' ORDER BY seq DESC",
+            "SELECT id, CASE WHEN json_valid(data) THEN json_extract(data, '$.title') END FROM items INDEXED BY items_by_duplicate_candidate WHERE repo = ?1 AND state != 'succeeded' ORDER BY seq DESC",
         )
         .ctx("prepare near-duplicate lookup")?;
     let mut rows = stmt
-        .query([repo.as_str(), item.pipeline.as_str()])
+        .query([repo.as_str()])
         .ctx("find near-duplicate items")?;
     while let Some(row) = rows.next().ctx("read near-duplicate candidate")? {
+        let id: String = row.get(0).ctx("read candidate id")?;
         let prior: String = row.get(1).ctx("read candidate title")?;
-        if strsim::normalized_levenshtein(&title, &prior.trim().to_lowercase()) < 0.9 {
-            continue;
-        }
-        let brief: Option<String> = row.get(2).ctx("read candidate brief")?;
-        if same_substance(&item.brief, brief.as_deref().unwrap_or_default()) {
-            let id: String = row.get(0).ctx("read candidate id")?;
+        if strsim::normalized_levenshtein(&title, &prior.trim().to_lowercase()) >= 0.9 {
             return Ok(Some(QueueItemId::parse(&id)?));
         }
     }
     Ok(None)
-}
-
-/// Whether two briefs ask for the same work: they share a word, and at least
-/// 80% of their distinct words. A similar title alone never links two items.
-fn same_substance(brief: &str, prior: &str) -> bool {
-    let words = |text: &str| -> std::collections::BTreeSet<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let (ours, theirs) = (words(brief), words(prior));
-    let union = ours.union(&theirs).count();
-    let shared = ours.intersection(&theirs).count();
-    assert!(shared <= union, "an intersection is within its union");
-    // Briefs without words share no substance either.
-    shared > 0 && shared * 5 >= union * 4
 }
 
 /// `Running` names the item's live run; `Succeeded` and `Failed` name one

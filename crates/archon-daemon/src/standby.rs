@@ -93,7 +93,6 @@ fn allows(request: &Request) -> bool {
             | Request::ListItems(_)
             | Request::ListItemSummaries(_)
             | Request::GetItem { .. }
-            | Request::GetItemStatus { .. }
             | Request::ResolveItem { .. }
             | Request::RepoList
             | Request::ListPipelines { .. }

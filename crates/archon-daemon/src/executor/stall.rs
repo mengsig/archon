@@ -15,11 +15,11 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::LimitsConfig;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
-use archon_core::ports::{Descendant, TreePulse};
+use archon_core::ports::TreePulse;
 use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_queue::Store;
 
-use super::{hang_guard, hung, inspection};
+use super::{hung, inspection};
 use crate::context::DaemonContext;
 
 /// The key of a stage the watchdog is stopping, holding the reason.
@@ -35,18 +35,11 @@ const PULSE_EVERY: chrono::Duration = chrono::Duration::minutes(1);
 #[derive(Debug, Default)]
 pub struct Activity {
     agents: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
-    /// The Aether event type each agent was last heard from with, for the
-    /// hang guard's report; kept and pruned with `agents`.
-    last_kind: std::sync::Mutex<BTreeMap<AetherAgentId, String>>,
     /// When each lead's tree was last read from Aether.
     looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
     /// When each lead's tree was last read for a deadline it nears, apart
     /// from `looked` so that read never takes the watchdog's.
     deadline_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
-    /// When each guarded stage last checked a pending child deadline cap.
-    cap_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
-    /// When each lead's tree was last read by the hang guard, apart again.
-    hang_looked: std::sync::Mutex<BTreeMap<AetherAgentId, Timestamp>>,
 }
 
 impl Activity {
@@ -54,99 +47,29 @@ impl Activity {
     /// parent may be about to act on it. Any event makes the last read of
     /// its tree stale.
     pub fn saw(&self, agent: &AetherAgentId, now: Timestamp) {
-        self.record(agent, None, now);
-    }
-
-    /// [`Self::saw`] for an event of Aether type `kind`, which the hang
-    /// guard names when the tree goes quiet after it.
-    pub fn saw_event(&self, agent: &AetherAgentId, kind: &str, now: Timestamp) {
-        assert!(!kind.is_empty(), "an Aether event has a type");
-        self.record(agent, Some(kind), now);
-    }
-
-    /// Record an event of `agent` at `now`; a newer one replaces the type
-    /// of the last, which an untyped event leaves unknown.
-    fn record(&self, agent: &AetherAgentId, kind: Option<&str>, now: Timestamp) {
         self.looked.lock().expect("activity lock").remove(agent);
-        self.hang_looked
-            .lock()
-            .expect("activity lock")
-            .remove(agent);
         let mut agents = self.agents.lock().expect("activity lock");
         let at = agents.entry(agent.clone()).or_insert(now);
-        let newest = *at <= now;
         *at = (*at).max(now);
-        let mut kinds = self.last_kind.lock().expect("activity lock");
-        match (newest, kind) {
-            (true, Some(kind)) => kinds.insert(agent.clone(), kind.to_owned()),
-            (true, None) => kinds.remove(agent),
-            (false, _) => None,
-        };
-        assert!(
-            agents.get(agent).is_some_and(|at| *at >= now),
-            "never older"
-        );
     }
 
-    /// The newest event of `lead`'s tree: who, when and of which type
-    /// (`None` when only its first look is known). Starts `lead`'s silence
-    /// at `now` when it was never heard of, as [`Self::newest`] does.
-    pub(super) fn last_heard(
-        &self,
-        lead: &AetherAgentId,
-        beneath: &[AetherAgentId],
-        now: Timestamp,
-    ) -> Heard {
-        assert!(!beneath.contains(lead), "a lead is not beneath itself");
-        // One hold of the book: an event recorded meanwhile cannot split who from when.
-        let mut book = self.agents.lock().expect("activity lock");
-        book.entry(lead.clone()).or_insert(now);
-        let (agent, at) = std::iter::once(lead)
-            .chain(beneath)
-            .filter_map(|agent| book.get(agent).map(|at| (agent, *at)))
-            .max_by_key(|(_, at)| *at)
-            .expect("the lead is in the book");
-        let kinds = self.last_kind.lock().expect("activity lock");
-        let kind = kinds.get(agent).cloned();
-        drop((kinds, book));
-        Heard {
-            agent: agent.clone(),
-            at,
-            kind,
-        }
-    }
-
-    /// Forget old progress while retaining reads that still throttle a check.
-    fn prune(&self, cutoff: Timestamp, leads: &BTreeSet<&AetherAgentId>) {
+    /// Forget what was heard or read before `cutoff`: an entry that old
+    /// cannot keep any tree from stalling.
+    fn prune(&self, cutoff: Timestamp) {
         let mut agents = self.agents.lock().expect("activity lock");
-        agents.retain(|agent, at| *at >= cutoff || leads.contains(agent));
-        let mut kinds = self.last_kind.lock().expect("activity lock");
-        kinds.retain(|agent, _| agents.contains_key(agent));
-        drop(kinds);
+        agents.retain(|_, at| *at >= cutoff);
         drop(agents);
-        let read_cutoff = cutoff - PULSE_EVERY;
-        for reads in [
-            &self.looked,
-            &self.deadline_looked,
-            &self.cap_looked,
-            &self.hang_looked,
-        ] {
-            reads
-                .lock()
-                .expect("activity lock")
-                .retain(|_, at| *at >= read_cutoff);
-        }
+        let mut looked = self.looked.lock().expect("activity lock");
+        looked.retain(|_, at| *at >= cutoff);
+        drop(looked);
+        let mut deadline_looked = self.deadline_looked.lock().expect("activity lock");
+        deadline_looked.retain(|_, at| *at >= cutoff);
     }
 
     /// The newest event of `lead` and the agents `beneath` it. The first
     /// look at a lead starts its silence at `now`; an agent beneath it that
     /// was never heard of adds nothing.
-    pub(super) fn newest(
-        &self,
-        lead: &AetherAgentId,
-        beneath: &[AetherAgentId],
-        now: Timestamp,
-    ) -> Timestamp {
+    fn newest(&self, lead: &AetherAgentId, beneath: &[AetherAgentId], now: Timestamp) -> Timestamp {
         assert!(!beneath.contains(lead), "a lead is not beneath itself");
         let mut book = self.agents.lock().expect("activity lock");
         let first = *book.entry(lead.clone()).or_insert(now);
@@ -166,26 +89,6 @@ impl Activity {
     pub(super) fn may_read_deadline(&self, lead: &AetherAgentId, now: Timestamp) -> bool {
         may_look(&self.deadline_looked, lead, now)
     }
-
-    /// A pending child cap has its own read so it cannot delay a held extension.
-    pub(super) fn may_read_cap(&self, lead: &AetherAgentId, now: Timestamp) -> bool {
-        may_look(&self.cap_looked, lead, now)
-    }
-
-    /// [`Self::may_read`] for the hang guard's read of `lead`'s tree.
-    pub(super) fn may_read_hang(&self, lead: &AetherAgentId, now: Timestamp) -> bool {
-        may_look(&self.hang_looked, lead, now)
-    }
-}
-
-/// The newest event heard of an agent tree, as the hang guard reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Heard {
-    pub agent: AetherAgentId,
-    pub at: Timestamp,
-    /// Aether's event type; `None` when nothing was heard since archond
-    /// began watching the tree.
-    pub kind: Option<String>,
 }
 
 /// Whether `lead` was last looked at in `book` at least `PULSE_EVERY` before
@@ -237,7 +140,9 @@ impl Policy {
 #[derive(Debug, Clone, Copy)]
 pub struct Reading {
     pub now: Timestamp,
-    /// The newest progress event of the tree on archond's fleet stream.
+    pub last_event: Timestamp,
+    /// The newest event of the tree on archond's own stream. Unlike Aether's
+    /// `last_event_at`, a deadline archond moved does not count.
     pub heard: Timestamp,
     /// Whether any engine of the tree is alive; `None` when Aether does not
     /// report it.
@@ -285,7 +190,7 @@ pub enum Verdict {
 /// outlasts the fallback is reported.
 pub fn judge(policy: &Policy, reading: &Reading) -> Verdict {
     assert!(
-        reading.heard <= reading.now,
+        reading.last_event <= reading.now + chrono::Duration::seconds(5),
         "an event is not from the future"
     );
     assert!(
@@ -299,11 +204,16 @@ pub fn judge(policy: &Policy, reading: &Reading) -> Verdict {
     if reading.waiting {
         return Verdict::Healthy;
     }
-    let silent = (reading.now - reading.heard)
+    let silent = (reading.now - reading.last_event)
         .to_std()
         .unwrap_or(Duration::ZERO);
+    // A helper still at work may yet need the blocked agent as it stands.
+    // Aether's own clock would restart whenever a held deadline is moved.
     if reading.inspection {
-        return match silent >= policy.silence {
+        let quiet = (reading.now - reading.heard)
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        return match quiet >= policy.silence {
             true => Verdict::Inspection,
             false => Verdict::Healthy,
         };
@@ -332,7 +242,7 @@ pub fn judge(policy: &Policy, reading: &Reading) -> Verdict {
 }
 
 /// Opens every failure a stalled stage settles with.
-pub(super) const STALLED: &str = "agent stalled";
+const STALLED: &str = "agent stalled";
 
 /// The failure a stalled stage settles with.
 pub fn reason(silent: Duration, engine_known: bool) -> String {
@@ -377,365 +287,62 @@ pub(super) fn is_stall(error: &str) -> bool {
     error.starts_with(STALLED)
 }
 
-pub(super) struct Tree {
-    pub beneath: Vec<AetherAgentId>,
-    pub descendants: Vec<Descendant>,
-}
-
-impl Tree {
-    pub async fn read(ctx: &DaemonContext, lead: &AetherAgentId) -> Result<Self, ArchonError> {
-        let descendants = ctx.backend.descendants(lead).await?;
-        let beneath: Vec<_> = descendants.iter().map(|d| d.agent.clone()).collect();
-        assert!(!beneath.contains(lead), "a lead is not beneath itself");
-        Ok(Self {
-            beneath,
-            descendants,
-        })
-    }
-}
-
-enum Check {
-    Hang {
-        guard: hang_guard::Guard,
-        repeated: Option<RepeatedCall>,
-    },
-    Watchdog,
-    Inspection(Duration),
-}
-
-struct RepeatedCall {
-    id: String,
-    requested_at: Timestamp,
-}
-
-impl RepeatedCall {
-    async fn still_hung(
-        &self,
-        ctx: &DaemonContext,
-        lead: &AetherAgentId,
-        tree: &Tree,
-        guard: &hang_guard::Guard,
-        now: Timestamp,
-    ) -> Result<bool, ArchonError> {
-        assert!(!self.id.is_empty(), "the repeated call has an id");
-        let limits = guard.tool.expect("watchdog limits for a judged call");
-        let Some(pulse) = read_pulse(ctx, lead).await? else {
-            return Ok(false);
-        };
-        let heard = ctx.activity.newest(lead, &tree.beneath, now);
-        let reading = read_tree(now, heard, false, pulse);
-        let Verdict::Hung(hung) = judge_hung(ctx, &limits, lead, &reading).await? else {
-            return Ok(false);
-        };
-        Ok(hung.call.id == self.id
-            && hung.call.requested_at == self.requested_at
-            && hung.silent >= guard.window)
-    }
-}
-
-pub(super) struct Stop {
-    pub reason: String,
-    check: Check,
-}
-
-impl Stop {
-    fn for_call(stop: hung::Stop, hung: hung::Hung, guard: hang_guard::Guard) -> Self {
-        assert!(
-            hung.silent >= hung.limit,
-            "only overdue calls are judged hung"
-        );
-        let (reason, repeated) = match stop {
-            hung::Stop::Repeated(reason) => (
-                reason,
-                Some(RepeatedCall {
-                    id: hung.call.id,
-                    requested_at: hung.call.requested_at,
-                }),
-            ),
-            hung::Stop::Unwoken(reason) => (reason, None),
-        };
-        assert!(is_stall(&reason), "a hung-call stop is a stall");
-        Self {
-            reason,
-            check: Check::Hang { guard, repeated },
-        }
-    }
-
-    fn inspection(reason: String, window: Duration) -> Self {
-        assert!(is_stall(&reason), "failed recovery is a stall");
-        assert!(!window.is_zero(), "recovery follows an enabled check");
-        Self {
-            reason,
-            check: Check::Inspection(window),
-        }
-    }
-
-    /// Refresh the tree and the evidence for a stop after the scan.
-    pub async fn confirm(
-        &self,
-        ctx: &DaemonContext,
-        stage: &StageRun,
-        scanned_at: Timestamp,
-    ) -> Result<Option<Confirmation>, ArchonError> {
-        assert_eq!(stage.state, StageState::Running);
-        assert!(is_stall(&self.reason), "only a stall needs confirmation");
-        let lead = stage
-            .aether_agent
-            .as_ref()
-            .expect("a stalled stage has a lead");
-        let tree = Tree::read(ctx, lead).await?;
-        let now = archon_core::now().max(scanned_at);
-        let window = match &self.check {
-            Check::Hang { guard, repeated } => {
-                if hang_guard::vouched_for(ctx, lead).await?
-                    || hang_guard::any_call_in_progress(ctx, guard, lead, &tree.descendants, now)
-                        .await?
-                {
-                    return Ok(None);
-                }
-                if let Some(call) = repeated
-                    && !call.still_hung(ctx, lead, &tree, guard, now).await?
-                {
-                    return Ok(None);
-                }
-                guard.window
-            }
-            Check::Watchdog => {
-                let Some(window) = watchdog_window(ctx, lead, &tree, now).await? else {
-                    return Ok(None);
-                };
-                window
-            }
-            Check::Inspection(window) => {
-                let Some(pulse) = read_pulse(ctx, lead).await? else {
-                    return Ok(None);
-                };
-                if !pulse.inspection {
-                    return Ok(None);
-                }
-                *window
-            }
-        };
-        Ok(Some(Confirmation {
-            lead: lead.clone(),
-            beneath: tree.beneath,
-            cutoff: now - chrono::Duration::from_std(window).expect("minutes fit a duration"),
-        }))
-    }
-}
-
-async fn watchdog_window(
-    ctx: &DaemonContext,
-    lead: &AetherAgentId,
-    tree: &Tree,
-    now: Timestamp,
-) -> Result<Option<Duration>, ArchonError> {
-    let policy = Policy::of(&ctx.config.limits).expect("the watchdog found a stall");
-    let Some(pulse) = read_pulse(ctx, lead).await? else {
-        return Ok(None);
-    };
-    let seen = ctx.activity.newest(lead, &tree.beneath, now);
-    let Verdict::Stalled {
-        silent,
-        engine_known,
-    } = judge(&policy, &read_tree(now, seen, false, pulse))
-    else {
-        return Ok(None);
-    };
-    let window = if engine_known {
-        policy.silence
-    } else {
-        policy.fallback
-    };
-    assert!(silent >= window, "a stall has passed its window");
-    Ok(Some(window))
-}
-
-pub(super) struct Confirmation {
-    lead: AetherAgentId,
-    beneath: Vec<AetherAgentId>,
-    cutoff: Timestamp,
-}
-
-impl Confirmation {
-    /// Use the latest fleet progress after the asynchronous reads and locks.
-    pub fn still_quiet(&self, ctx: &DaemonContext, stage: &StageRun) -> bool {
-        assert_eq!(stage.state, StageState::Running);
-        stage.aether_agent.as_ref() == Some(&self.lead)
-            && ctx
-                .activity
-                .newest(&self.lead, &self.beneath, archon_core::now())
-                <= self.cutoff
-    }
-}
-
 /// The running stages of `stages` that are stalled at `now`, with the
 /// failure each settles with.
 pub(super) async fn scan(
     ctx: &DaemonContext,
     stages: &[StageRun],
     now: Timestamp,
-) -> Result<Vec<(StageRun, Stop)>, ArchonError> {
+) -> Result<Vec<(StageRunId, String)>, ArchonError> {
     {
         let mut store = ctx.store.lock().await;
         forget_settled(&mut store, INTENT_KEY_PREFIX)?;
         forget_settled(&mut store, inspection::ESCALATED_KEY_PREFIX)?;
         forget_settled(&mut store, hung::KEY_PREFIX)?;
-        forget_settled(&mut store, super::prose_turn::KEY_PREFIX)?;
         super::restatement::forget_ended(&mut store)?;
     }
-    let policy = Policy::of(&ctx.config.limits);
-    let guard = hang_guard::Guard::of(&ctx.config.limits);
-    let Some(kept) = kept_for(policy.as_ref(), guard.as_ref()) else {
+    let Some(policy) = Policy::of(&ctx.config.limits) else {
         // Off: the fleet still records events, so nothing may be kept.
-        ctx.activity.prune(now, &BTreeSet::new());
+        ctx.activity.prune(now);
         return Ok(Vec::new());
     };
-    let leads = stages
-        .iter()
-        .filter_map(|stage| stage.aether_agent.as_ref())
-        .collect();
-    ctx.activity.prune(now - kept, &leads);
-    let waiting = Waiting::read(&*ctx.store.lock().await, &leads)?;
+    let longest = policy
+        .hung
+        .map_or(policy.fallback, |h| h.check.max(policy.fallback));
+    let kept = chrono::Duration::from_std(longest * 2).expect("minutes fit a duration");
+    ctx.activity.prune(now - kept);
+    let waiting = Waiting::read(ctx).await?;
     let mut stalled = Vec::new();
     for stage in stages {
         assert_eq!(stage.state, StageState::Running, "only running stages scan");
         let Some(lead) = &stage.aether_agent else {
             continue;
         };
-        let waits = waiting.holds_stage(stage)
-            || (!waiting.items.is_empty()
-                && waiting.holds_item(&*ctx.store.lock().await, &stage.run)?);
+        let waits = waiting.holds(&stage.run, ctx, stage).await?;
         // A kept agent's turn end is read as its answer (§6.7): never cut one.
         let interruptible = stage.aether_task.is_some();
-        let verdict = match &policy {
-            Some(policy) => judge_stage(ctx, policy, lead, waits, interruptible, now).await?,
-            None => Verdict::Healthy,
-        };
-        let stop = match &guard {
-            Some(guard) => guarded(ctx, guard, stage, verdict, waits, now).await?,
-            None => act_on(ctx, stage, lead, verdict, now).await?,
-        };
-        if let Some(stop) = stop {
-            stalled.push((stage.clone(), stop));
+        match judge_stage(ctx, &policy, lead, waits, interruptible, now).await? {
+            Verdict::Stalled {
+                silent,
+                engine_known,
+            } => stalled.push((stage.id.clone(), reason(silent, engine_known))),
+            Verdict::Inspection => {
+                if let Some(refused) = inspection::clear(ctx, stage, lead, now).await? {
+                    stalled.push((stage.id.clone(), refused));
+                }
+            }
+            Verdict::HeldLong { silent } => {
+                inspection::escalate_held(ctx, stage, lead, silent).await?;
+            }
+            Verdict::Hung(hung) => {
+                if let Some(reason) = hung::act(ctx, stage, lead, &hung, now).await? {
+                    stalled.push((stage.id.clone(), reason));
+                }
+            }
+            Verdict::Healthy => {}
         }
     }
     Ok(stalled)
-}
-
-/// The failure `stage` settles with for the watchdog's `verdict` under the
-/// hang guard, which alone stops a tree for silence: a stalled tree is its to
-/// judge, and a hung call is acted on only once the tree shows no progress for
-/// its window, a stop then naming the window and the last activity.
-async fn guarded(
-    ctx: &DaemonContext,
-    guard: &hang_guard::Guard,
-    stage: &StageRun,
-    verdict: Verdict,
-    waits: bool,
-    now: Timestamp,
-) -> Result<Option<Stop>, ArchonError> {
-    let lead = stage
-        .aether_agent
-        .as_ref()
-        .expect("a scanned stage has a lead");
-    assert!(!guard.window.is_zero(), "a guard that is on has a window");
-    match verdict {
-        Verdict::Healthy | Verdict::Stalled { .. } if waits => Ok(None),
-        Verdict::Healthy | Verdict::Stalled { .. } => {
-            let reason = hang_guard::check(ctx, guard, stage, lead, now).await?;
-            Ok(reason.map(|reason| Stop {
-                reason,
-                check: Check::Hang {
-                    guard: *guard,
-                    repeated: None,
-                },
-            }))
-        }
-        Verdict::Hung(hung) => {
-            let Some(hang) = hang_guard::hung_past_window(ctx, guard, lead, &hung, now).await?
-            else {
-                return Ok(None);
-            };
-            // An interrupt recovers the stage; only a stop settles it, as a hang.
-            let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            Ok(stop.map(|stop| {
-                let mut stop = Stop::for_call(stop, hung, *guard);
-                stop.reason = hang_and_why(hang, &stop.reason);
-                stop
-            }))
-        }
-        verdict => act_on(ctx, stage, lead, verdict, now).await,
-    }
-}
-
-/// The hang guard's `hang` reason, then what the watchdog's stop `why` adds:
-/// a second hang, or a wake that failed and its cause.
-fn hang_and_why(hang: String, why: &str) -> String {
-    assert!(is_stall(&hang) && is_stall(why), "both are stalls");
-    let detail = why
-        .strip_prefix(STALLED)
-        .and_then(|rest| rest.strip_prefix(": "))
-        .expect("a stall opens with its prefix");
-    assert!(!detail.is_empty(), "a stop says why");
-    format!("{hang}; {detail}")
-}
-
-/// How long the activity book must keep an event for the watchdog and the
-/// hang guard; `None` when both are off.
-fn kept_for(
-    policy: Option<&Policy>,
-    guard: Option<&hang_guard::Guard>,
-) -> Option<chrono::Duration> {
-    let watchdog = policy.map(|p| p.hung.map_or(p.fallback, |h| h.check.max(p.fallback)));
-    let hang = guard.map(|g| g.window);
-    let longest = watchdog.into_iter().chain(hang).max()?;
-    assert!(!longest.is_zero(), "a check that is on waits for something");
-    Some(chrono::Duration::from_std(longest * 2).expect("minutes fit a duration"))
-}
-
-/// The failure `stage` settles with for the watchdog's `verdict`, acting on
-/// an inspection, a long hold or a hung call as each asks.
-async fn act_on(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    lead: &AetherAgentId,
-    verdict: Verdict,
-    now: Timestamp,
-) -> Result<Option<Stop>, ArchonError> {
-    assert_eq!(
-        stage.aether_agent.as_ref(),
-        Some(lead),
-        "the stage's own lead"
-    );
-    match verdict {
-        Verdict::Stalled {
-            silent,
-            engine_known,
-        } => Ok(Some(Stop {
-            reason: reason(silent, engine_known),
-            check: Check::Watchdog,
-        })),
-        Verdict::Inspection => {
-            let policy = Policy::of(&ctx.config.limits).expect("the watchdog read the inspection");
-            let stop = inspection::clear(ctx, stage, lead, now).await?;
-            Ok(stop.map(|reason| Stop::inspection(reason, policy.silence)))
-        }
-        Verdict::HeldLong { silent } => {
-            inspection::escalate_held(ctx, stage, lead, silent).await?;
-            Ok(None)
-        }
-        Verdict::Hung(hung) => {
-            let limits = hung::Limits::of(&ctx.config.limits).expect("the watchdog read the call");
-            let stop = hung::act(ctx, stage, lead, &hung, now).await?;
-            let guard = hang_guard::Guard {
-                window: limits.tool,
-                tool: Some(limits),
-            };
-            Ok(stop.map(|stop| Stop::for_call(stop, hung, guard)))
-        }
-        Verdict::Healthy => Ok(None),
-    }
 }
 
 /// Judge by the lead alone first, which costs no call; only a lead that
@@ -757,11 +364,23 @@ async fn judge_stage(
     if !ctx.activity.may_read(lead, now) {
         return Ok(Verdict::Healthy);
     }
-    let Some(pulse) = read_pulse(ctx, lead).await? else {
-        return Ok(Verdict::Healthy);
+    let pulse = match ctx.backend.pulse(lead).await {
+        Ok(Some(pulse)) => pulse,
+        Ok(None) => return Ok(Verdict::Healthy),
+        Err(ArchonError::Unavailable(why)) => {
+            tracing::info!(%lead, %why, "pulse unanswered; the next sweep looks again");
+            return Ok(Verdict::Healthy);
+        }
+        Err(error) => return Err(error),
     };
-    let tree = Tree::read(ctx, lead).await?;
-    let seen = ctx.activity.newest(lead, &tree.beneath, now);
+    let beneath: Vec<AetherAgentId> = ctx
+        .backend
+        .descendants(lead)
+        .await?
+        .into_iter()
+        .map(|d| d.agent)
+        .collect();
+    let seen = ctx.activity.newest(lead, &beneath, now);
     let reading = read_tree(now, seen, waiting, pulse);
     let verdict = judge(policy, &reading);
     match hung_limits {
@@ -769,19 +388,6 @@ async fn judge_stage(
             judge_hung(ctx, &limits, lead, &reading).await
         }
         _ => Ok(verdict),
-    }
-}
-
-async fn read_pulse(
-    ctx: &DaemonContext,
-    lead: &AetherAgentId,
-) -> Result<Option<TreePulse>, ArchonError> {
-    match ctx.backend.pulse(lead).await {
-        Err(ArchonError::Unavailable(why)) => {
-            tracing::info!(%lead, %why, "pulse unanswered; the next sweep looks again");
-            Ok(None)
-        }
-        answer => answer,
     }
 }
 
@@ -818,8 +424,10 @@ async fn judge_hung(
 /// The reading of a tree from archond's newest event of it, `seen`, and
 /// what Aether reports.
 fn read_tree(now: Timestamp, seen: Timestamp, waiting: bool, pulse: TreePulse) -> Reading {
+    let last_event = pulse.last_event_at.map_or(seen, |at| at.max(seen));
     Reading {
         now,
+        last_event: last_event.min(now),
         heard: seen.min(now),
         engine_alive: pulse.engine_alive,
         running: pulse.running,
@@ -843,15 +451,15 @@ pub(super) fn mark_intent(
     reason: &str,
 ) -> Result<(), ArchonError> {
     assert!(
-        is_marked_stop(reason),
-        "only the watchdog, the review round cap and a twice-parked lead mark: {reason}"
+        is_stall(reason) || is_escalation(reason),
+        "only the watchdog and the review round cap mark: {reason}"
     );
     store.kv_set(&intent_key(stage), reason)
 }
 
-/// The escalation or twice-parked stop archond marked each of `stages` for, still
-/// owed when its earlier cancel failed: no scan finds either again, unlike a stall.
-pub(super) fn owed_stops(
+/// The escalation archond stops each of `stages` for, still owed when its
+/// earlier cancel went unanswered.
+pub(super) fn owed_escalations(
     store: &Store,
     stages: &[StageRun],
 ) -> Result<Vec<(StageRunId, String)>, ArchonError> {
@@ -860,7 +468,7 @@ pub(super) fn owed_stops(
         let Some(reason) = store.kv_get(&intent_key(&stage.id))? else {
             continue;
         };
-        if is_escalation(&reason) || super::prose_turn::is_stop(&reason) {
+        if is_escalation(&reason) {
             owed.push((stage.id.clone(), reason));
         }
     }
@@ -879,12 +487,6 @@ fn is_escalation(reason: &str) -> bool {
     reason.starts_with(StageOutcome::ESCALATE_PREFIX)
 }
 
-/// Whether archond stops a stage for `reason`: a stall, an escalation, or a lead
-/// that parked twice with its task open.
-fn is_marked_stop(reason: &str) -> bool {
-    is_stall(reason) || is_escalation(reason) || super::prose_turn::is_stop(reason)
-}
-
 /// The outcome `stage` settles with. A cancel archond caused is the stall's
 /// infrastructure failure or the escalation it marked; an escalation also
 /// overrides a result the agent gave before its cancel landed, since the
@@ -898,11 +500,13 @@ pub(super) fn intended(
         return Ok(outcome);
     };
     assert!(!reason.is_empty(), "a marked stop names its reason");
-    assert!(is_marked_stop(&reason), "a mark is a known stop: {reason}");
     let infra = is_stall(&reason);
+    assert!(
+        infra || is_escalation(&reason),
+        "a mark is a stall or an escalation"
+    );
     let cancelled = matches!(outcome, StageOutcome::Cancelled { .. });
-    // Only an escalation overrides a result the agent gave before its cancel landed.
-    if !is_escalation(&reason) && !cancelled {
+    if infra && !cancelled {
         return Ok(outcome);
     }
     Ok(StageOutcome::Failed {
@@ -924,8 +528,8 @@ pub(super) fn prevailing(
         _ => reason.to_owned(),
     };
     assert!(
-        is_marked_stop(&reason),
-        "only a known stop stops a stage: {reason}"
+        is_stall(&reason) || is_escalation(&reason),
+        "only the watchdog and the review round cap stop a stage: {reason}"
     );
     Ok(reason)
 }
@@ -949,37 +553,24 @@ fn forget_settled(store: &mut Store, prefix: &str) -> Result<(), ArchonError> {
     Ok(())
 }
 
-/// Whether a question, pending fallback or gate holds the stage.
-pub(super) async fn waits_on_answer(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-) -> Result<bool, ArchonError> {
-    waits_on_answer_in(&*ctx.store.lock().await, stage)
-}
-
-pub(super) fn waits_on_answer_in(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
-    assert_eq!(
-        stage.state,
-        StageState::Running,
-        "only a running stage waits"
-    );
-    let leads = stage.aether_agent.iter().collect();
-    let waiting = Waiting::read(store, &leads)?;
-    Ok(waiting.holds_stage(stage) || waiting.holds_item(store, &stage.run)?)
-}
-
 /// The runs and items an operator gate or question holds open.
 struct Waiting {
-    /// Waiting agents may have moved on to a later attempt.
+    /// Agents with an open question: one may have moved on to a later attempt.
     askers: BTreeSet<AetherAgentId>,
     runs: BTreeSet<PipelineRunId>,
     items: BTreeSet<QueueItemId>,
 }
 
 impl Waiting {
-    fn read(store: &Store, leads: &BTreeSet<&AetherAgentId>) -> Result<Self, ArchonError> {
+    async fn read(ctx: &DaemonContext) -> Result<Self, ArchonError> {
+        let store = ctx.store.lock().await;
+        let askers = crate::clarifications::records(&store, None, true)?
+            .into_iter()
+            .filter(|r| r.deadline > archon_core::now())
+            .map(|r| r.agent)
+            .collect();
         Ok(Self {
-            askers: crate::clarifications::waiting_askers(store, leads)?,
+            askers,
             runs: store.open_gates()?.into_iter().map(|g| g.run).collect(),
             items: store
                 .questions(true)?
@@ -989,20 +580,24 @@ impl Waiting {
         })
     }
 
-    fn holds_stage(&self, stage: &StageRun) -> bool {
-        assert_eq!(stage.state, StageState::Running);
+    async fn holds(
+        &self,
+        run: &PipelineRunId,
+        ctx: &DaemonContext,
+        stage: &StageRun,
+    ) -> Result<bool, ArchonError> {
+        assert_eq!(&stage.run, run, "the stage belongs to the run asked about");
         let asked = stage
             .aether_agent
             .as_ref()
             .is_some_and(|agent| self.askers.contains(agent));
-        asked || self.runs.contains(&stage.run)
-    }
-
-    fn holds_item(&self, store: &Store, run: &PipelineRunId) -> Result<bool, ArchonError> {
+        if asked || self.runs.contains(run) {
+            return Ok(true);
+        }
         if self.items.is_empty() {
             return Ok(false);
         }
-        let item = store.run(run)?.item;
+        let item = ctx.store.lock().await.run(run)?.item;
         Ok(self.items.contains(&item))
     }
 }
@@ -1073,6 +668,7 @@ mod tests {
     fn reading(silent_min: i64, engine_alive: Option<bool>) -> Reading {
         Reading {
             now: at(silent_min),
+            last_event: at(0),
             heard: at(0),
             engine_alive,
             running: true,
@@ -1143,16 +739,10 @@ mod tests {
             ..blocked
         };
         assert_eq!(judge(&policy(), &helper_at_work), Verdict::Healthy);
-        let deadline_moved = read_tree(
-            at(20),
-            at(0),
-            false,
-            TreePulse {
-                last_event_at: Some(at(19)),
-                inspection: true,
-                ..TreePulse::default()
-            },
-        );
+        let deadline_moved = Reading {
+            last_event: at(19),
+            ..blocked
+        };
         assert_eq!(
             judge(&policy(), &deadline_moved),
             Verdict::Inspection,
@@ -1236,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn aethers_pulse_reports_engine_state_but_its_event_time_does_not_count() {
+    fn aethers_newest_event_counts_beside_archonds() {
         let pulse = TreePulse {
             engine_alive: Some(false),
             last_event_at: Some(at(15)),
@@ -1244,14 +834,8 @@ mod tests {
             ..TreePulse::default()
         };
         let r = read_tree(at(30), at(0), false, pulse);
-        assert_eq!(r.heard, at(0));
-        assert_eq!(
-            judge(&policy(), &r),
-            Verdict::Stalled {
-                silent: Duration::from_secs(1800),
-                engine_known: true
-            }
-        );
+        assert_eq!(r.last_event, at(15));
+        assert_eq!(judge(&policy(), &r), Verdict::Healthy);
         let held = read_tree(
             at(30),
             at(0),
@@ -1266,8 +850,20 @@ mod tests {
             "Aether's hold is no operator wait"
         );
         assert_eq!(judge(&policy(), &held), Verdict::Healthy);
-        let future = read_tree(at(30), at(31), false, pulse);
-        assert_eq!(future.heard, at(30), "a skewed clock is clamped to now");
+        let future = read_tree(
+            at(30),
+            at(0),
+            false,
+            TreePulse {
+                last_event_at: Some(at(31)),
+                ..pulse
+            },
+        );
+        assert_eq!(
+            future.last_event,
+            at(30),
+            "a skewed clock is clamped to now"
+        );
     }
 
     #[test]
@@ -1308,18 +904,13 @@ mod tests {
             at(10),
             "a lead never heard of starts its silence at the first look"
         );
-        book.prune(at(2), &BTreeSet::from([&lead]));
+        book.prune(at(2));
         assert_eq!(
             book.newest(&lead, std::slice::from_ref(&child), at(11)),
-            at(4),
-            "the child's recent event is kept"
+            at(11),
+            "a pruned lead is looked at anew; its pruned events are gone"
         );
-        book.prune(at(5), &BTreeSet::from([&lead]));
-        assert_eq!(
-            book.newest(&lead, &[], at(12)),
-            at(1),
-            "a live lead keeps its silence"
-        );
+        book.prune(at(5));
         assert_eq!(
             book.newest(&child, &[], at(12)),
             at(12),
@@ -1339,18 +930,5 @@ mod tests {
             book.may_read(&lead, at(31)),
             "an event makes the read stale"
         );
-    }
-
-    #[test]
-    fn a_child_cap_has_its_own_read_even_when_the_watchdog_is_off() {
-        let book = Activity::default();
-        let lead = AetherAgentId::parse("agt_01M5PSP3TDHS01R20WX39T6P5W").unwrap();
-        let before = at(30);
-        let same_minute = before + chrono::Duration::seconds(30);
-        assert!(book.may_read_cap(&lead, before));
-        assert!(book.may_read_deadline(&lead, before));
-        book.prune(same_minute, &BTreeSet::new());
-        assert!(!book.may_read_cap(&lead, same_minute));
-        assert!(book.may_read_cap(&lead, at(31)));
     }
 }

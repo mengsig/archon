@@ -1,29 +1,24 @@
 //! Queue items: enqueue, inspect, update, cancel and retry (§6.1, §7.4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::initiative::InitiativeState;
-use archon_core::intent::IntentBinding;
-use archon_core::model::{
-    Effort, ModelPlan, ModelPlanDraft, ModelReasons, REVIEWERS_KEY_SUFFIX, check_reason_lengths,
-};
+use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
 use archon_core::notify::NotificationKind;
-use archon_core::plan_origin::{Authority, CatalogCheck, PlanSource, PlanWriter, PlannedPlan};
+use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
     QueueItem, QueueState, check_enqueue, check_item_budget, check_tags, check_title,
 };
 use archon_core::repo::{Repo, ShipMode};
-use archon_core::run::PipelineRun;
 use archon_pipeline::PipelineSpec;
-use archon_pipeline::reviewer_plan::{PolicyReach, ReviewerCheck};
 use archon_pipeline::spec::MIN_ROLES;
-use archon_queue::store::{Asked, EnqueueReplay};
+use archon_queue::store::Asked;
 
 use super::budget_cost::{Budgeted, check_budget_models};
 use super::revise::{self, Ceiling};
@@ -62,6 +57,7 @@ pub(super) async fn enqueue_item(
     mut req: EnqueueRequest,
     by: Authority,
 ) -> Result<QueueItem, ArchonError> {
+    req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
     let key = req
@@ -69,24 +65,8 @@ pub(super) async fn enqueue_item(
         .as_deref()
         .filter(|k| !k.trim().is_empty());
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
-    let replay = match key {
-        Some(key) => ctx
-            .store
-            .lock()
-            .await
-            .enqueue_replay(key, target.0)?
-            .map(|r| (key, r)),
-        None => None,
-    };
-    let named_intent = req.intent.is_some();
-    let (intent, onto) = enqueue_destination(
-        ctx,
-        (&env, &resolved.spec),
-        &req,
-        replay.as_ref().map(|(_, r)| r),
-    )
-    .await?;
-    req.intent = intent;
+    let onto = enqueue_onto(ctx, &env, &resolved.spec, target, key).await?;
+    req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;
     if req.intent.is_some()
         || matches!(
             resolved.autonomy.proposal,
@@ -98,15 +78,32 @@ pub(super) async fn enqueue_item(
     let asked = Asked {
         autonomy: req.autonomy,
         model_plan: req.model_plan.clone(),
-        inherited_intent: !named_intent && req.intent.is_some(),
     };
     let mut item = unplanned_item(&req, (&env, &resolved), onto);
-    let legacy = replay.as_ref().and_then(|(_, r)| r.legacy_plan.as_ref());
-    if replay.is_none() || legacy.is_some() {
-        plan_enqueued(ctx, &req, (&env, &resolved), &mut item, by, legacy).await?;
+    let mut legacy = None;
+    if let Some(key) = key {
+        let local = local_onto(&env, target.0);
+        let replay = ctx.store.lock().await;
+        if let Some(stored) = replay.replayed_enqueue(&item, key, (&asked, local))? {
+            return Ok(stored);
+        }
+        legacy = replay.legacy_replay_plan(key)?;
     }
-    if let Some((key, replay)) = replay {
-        return required_replay(ctx, target.0, &item, (key, &asked), &replay.item).await;
+    crate::learned::prepare_routing(ctx, &item.id, &resolved, &req.tags).await?;
+    let unrouted = ItemRoute {
+        id: &item.id,
+        held: None,
+    };
+    item.routed_provider = routed_provider(ctx, &env, unrouted).await?;
+    let route = ItemRoute {
+        held: item.routed_provider.as_deref(),
+        ..unrouted
+    };
+    let scope = (&env, &resolved);
+    let (plan, replays) = keyed_plan(ctx, &req, scope, (route, by), legacy.as_ref()).await?;
+    item.model_plan = plan;
+    if let (Some(key), true) = (key, replays) {
+        return legacy_replay(ctx, (&env, target.0), &item, (key, &asked)).await;
     }
     let stored = store_enqueued(ctx, (&env, &resolved.spec), target, &item, (key, &asked)).await?;
     assert!(
@@ -115,32 +112,6 @@ pub(super) async fn enqueue_item(
     );
     ctx.dispatch.notify_one();
     Ok(stored)
-}
-
-/// Only a fresh enqueue consults the destination for an inherited intent.
-async fn enqueue_destination(
-    ctx: &DaemonContext,
-    (env, spec): (&RepoEnv, &PipelineSpec),
-    req: &EnqueueRequest,
-    replay: Option<&EnqueueReplay>,
-) -> Result<(Option<IntentBinding>, Option<OntoPullRequest>), ArchonError> {
-    let (requested, target) = (req.intent.as_ref(), req.onto.as_ref());
-    if let Some(replay) = replay {
-        let intent = if requested.is_none() && target.is_some() {
-            replay.intent.clone()
-        } else {
-            resolve_intent(ctx, requested, None).await?
-        };
-        return Ok((intent, None));
-    }
-    let intent = resolve_intent(ctx, requested, target).await?;
-    let onto = if local_onto(env, target).is_some() {
-        None
-    } else {
-        freeze_onto(ctx, env, spec, target, !req.depends_on.is_empty()).await?
-    };
-    let intent = resolve_pull_request_intent(ctx, intent.as_ref(), onto.as_ref()).await?;
-    Ok((intent, onto))
 }
 
 /// The item `req` asks for, before routing and the model plan: what a
@@ -318,6 +289,24 @@ async fn enqueue_context(
     Ok((env, resolved))
 }
 
+/// The `onto` record of an enqueue asking for `target`, with or without
+/// dependencies: the one its idempotency `key` already froze, else frozen now.
+async fn enqueue_onto(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    spec: &PipelineSpec,
+    (target, has_dependencies): (Option<&OntoTarget>, bool),
+    key: Option<&str>,
+) -> Result<Option<OntoPullRequest>, ArchonError> {
+    if local_onto(env, target).is_some() {
+        return Ok(None);
+    }
+    if let Some(frozen) = replayed_onto(ctx, key, target).await? {
+        return Ok(Some(frozen));
+    }
+    freeze_onto(ctx, env, spec, target, has_dependencies).await
+}
+
 /// The `onto` target of an enqueue into a `ship = local` repository: with no
 /// pull request to deliver into, the item works on the target item's branch.
 fn local_onto<'a>(env: &RepoEnv, target: Option<&'a OntoTarget>) -> Option<&'a OntoTarget> {
@@ -352,39 +341,28 @@ async fn store_enqueued(
     executor::onto::local::enqueue(ctx, repo, item, target, (key, asked)).await
 }
 
-/// Route and fill a new item, or compare a legacy fingerprint using its original filled plan.
-async fn plan_enqueued(
+/// The plan `req` gets, and whether it replays `legacy`, the plan a fingerprint
+/// from before `asked_plan` stored: its models skip the catalog check only when
+/// the whole filled plan is that one; any other plan is checked as any enqueue.
+async fn keyed_plan(
     ctx: &DaemonContext,
     req: &EnqueueRequest,
-    (env, resolved): (&RepoEnv, &knobs::Resolved),
-    item: &mut QueueItem,
-    by: Authority,
+    scope: (&RepoEnv, &knobs::Resolved),
+    (route, by): (ItemRoute<'_>, Authority),
     legacy: Option<&ModelPlan>,
-) -> Result<(), ArchonError> {
-    assert!(
-        item.model_plan.plan().0.is_empty(),
-        "planning an unfilled item"
-    );
-    assert!(item.routed_provider.is_none(), "routing a new item");
-    crate::learned::prepare_routing(ctx, &item.id, resolved, &req.tags).await?;
-    let unrouted = ItemRoute {
-        id: &item.id,
-        held: None,
+) -> Result<(PlannedPlan, bool), ArchonError> {
+    let Some(stored) = legacy else {
+        return Ok((
+            enqueue_plan(ctx, req, scope, (route, by), None).await?,
+            false,
+        ));
     };
-    item.routed_provider = routed_provider(ctx, env, unrouted).await?;
-    let route = ItemRoute {
-        held: item.routed_provider.as_deref(),
-        ..unrouted
-    };
-    let scope = (env, resolved);
-    let mut plan = enqueue_plan(ctx, req, scope, (route, by), legacy).await?;
-    if let Some(stored) = legacy
-        && !same_plan(ctx, plan.plan(), stored).await?
-    {
-        plan = enqueue_plan(ctx, req, scope, (route, by), None).await?;
+    let carried = enqueue_plan(ctx, req, scope, (route, by), Some(stored)).await?;
+    if same_plan(ctx, carried.plan(), stored).await? {
+        return Ok((carried, true));
     }
-    item.model_plan = plan;
-    Ok(())
+    let checked = enqueue_plan(ctx, req, scope, (route, by), None).await?;
+    Ok((checked, false))
 }
 
 /// Whether `filled` is the plan a fingerprint from before `asked_plan` stored,
@@ -407,27 +385,52 @@ async fn same_plan(
     Ok(canonical(filled) == canonical(stored))
 }
 
-/// Compare the full enqueue fingerprint and return the item with its current destination.
-async fn required_replay(
+/// The item a fingerprint from before `asked_plan` keeps under `key`, matched by
+/// `item`'s filled plan. Never an insert: that plan skipped the catalog check
+/// for the models the fingerprint holds, so it is only compared.
+async fn legacy_replay(
     ctx: &DaemonContext,
-    target: Option<&OntoTarget>,
+    (env, target): (&RepoEnv, Option<&OntoTarget>),
     item: &QueueItem,
     (key, asked): (&str, &Asked),
-    first: &QueueItemId,
 ) -> Result<QueueItem, ArchonError> {
-    let target = target.filter(|_| item.onto.is_none());
+    assert!(
+        !item.model_plan.plan().0.is_empty(),
+        "matched by its filled plan"
+    );
+    let local = local_onto(env, target);
     let stored = ctx
         .store
         .lock()
         .await
-        .replayed_enqueue(item, key, (asked, target))?;
-    let stored = stored.filter(|stored| &stored.id == first).ok_or_else(|| {
+        .replayed_enqueue(item, key, (asked, local))?;
+    let stored = stored.ok_or_else(|| {
         ArchonError::Unavailable(format!(
             "idempotency key {key:?} was released while its request was checked; send it again"
         ))
     })?;
     assert_ne!(stored.id, item.id, "a replay returns the earlier item");
     Ok(stored)
+}
+
+/// The `onto` record an earlier enqueue with idempotency `key` froze for
+/// `target`, so a replay returns that item even once the pull request moved on.
+async fn replayed_onto(
+    ctx: &DaemonContext,
+    key: Option<&str>,
+    target: Option<&OntoTarget>,
+) -> Result<Option<OntoPullRequest>, ArchonError> {
+    let (Some(key), Some(target)) = (key, target) else {
+        return Ok(None);
+    };
+    let Some(first) = ctx.store.lock().await.item_by_key(key)? else {
+        return Ok(None);
+    };
+    // Another target is no replay: freezing it and the store refuse the key.
+    Ok(first
+        .onto
+        .filter(|onto| onto.target == *target)
+        .map(|onto| *onto))
 }
 
 /// The pull request `target` names, frozen; `None` without a target. An
@@ -529,7 +532,7 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     mark_viewed(ctx, id).await?;
     let waiting = super::waiting::WaitingView::read(ctx).await?;
     let estimates = ctx.config.limits.count_estimated_cost;
-    let (default_efforts, worker_policies, workspace) = plan_defaults(ctx, id).await?;
+    let (default_efforts, worker_policies) = plan_defaults(ctx, id).await?;
     let stage_warnings = crate::inbox_health::warnings(ctx, archon_core::now(), Some(id)).await?;
     // Read before this view takes its reader: readiness runs git and takes one of its own.
     let viewed = ctx.read_store().await?.item(id)?;
@@ -566,10 +569,7 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let switched_to = executor::steer::switched_to(&store, &item)?;
     let message_caps = crate::agent_messages::caps(&store, Some(id))?;
     let stage_notes = executor::stage_note::read(&store, &stages)?;
-    let branch = run_branch(ctx, &store, &item, runs.last())?;
-    let dependencies = executor::dependency_kind::links(&store, &item, (&branch, workspace))?;
     Ok(Reply::ItemDetail(Box::new(ItemDetail {
-        dependencies,
         acceptance,
         plan_origins: item.model_plan.origins(&item.id),
         default_efforts,
@@ -592,40 +592,12 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     })))
 }
 
-type PlanDefaults = (
-    BTreeMap<String, Effort>,
-    BTreeMap<String, WorkerPolicy>,
-    Option<WorkspaceMode>,
-);
+type PlanDefaults = (BTreeMap<String, Effort>, BTreeMap<String, WorkerPolicy>);
 
-/// The branch a live or finished run checked out, or a new start would use.
-fn run_branch(
-    ctx: &DaemonContext,
-    store: &archon_queue::Store,
-    item: &QueueItem,
-    newest: Option<&PipelineRun>,
-) -> Result<String, ArchonError> {
-    if let Some(run) = newest.filter(|run| {
-        (!run.state.is_terminal() || item.state.is_terminal()) && !run.branch.is_empty()
-    }) {
-        assert_eq!(run.item, item.id, "the item's own run");
-        return Ok(run.branch.clone());
-    }
-    if let Some(fix) = store.stack_fix(&item.id)? {
-        assert!(!fix.branch.is_empty(), "a fix names its owner's branch");
-        return Ok(fix.branch);
-    }
-    let manager = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    );
-    Ok(manager.branch_name(&item.id, &item.title, item.fresh_retries))
-}
-
-/// The default effort of every key the item's plan names, the worker policy
-/// of each stage whose lead may delegate, within the model policy in force,
-/// and the pipeline's workspace; empty and `None` when its pipeline can no
-/// longer be loaded, which the plan alone already shows.
+/// The default effort of every key the item's plan names, and the worker
+/// policy of each stage whose lead may delegate, within the model policy in
+/// force; both empty when its pipeline can no longer be loaded, which the
+/// plan alone already shows.
 async fn plan_defaults(ctx: &DaemonContext, id: &QueueItemId) -> Result<PlanDefaults, ArchonError> {
     let (item, catalog) = {
         let store = ctx.read_store().await?;
@@ -662,7 +634,7 @@ async fn plan_defaults(ctx: &DaemonContext, id: &QueueItemId) -> Result<PlanDefa
             Some((stage.id.clone(), narrowed.policy))
         })
         .collect();
-    Ok((efforts, policies, Some(spec.file.pipeline.workspace)))
+    Ok((efforts, policies))
 }
 
 /// Priority, tags, budget and dependencies change any time before success;
@@ -799,16 +771,11 @@ async fn check_update_plan(
     let replaces_plan = patch.model_plan.is_some();
     let budget_changes =
         patch.budget_usd.is_some() || replaces_plan || review != current.autonomy.review;
-    if !replaces_plan {
-        check_kept_reviewers(ctx, current).await?;
-    }
     if !budget_changes && patch.model_reasons.is_none() && patch.stage_timeouts.is_empty() {
         return Ok(None);
     }
     let mut plan = None;
     let (env, base, spec) = item_pipeline(ctx, current).await?;
-    // The patch may set the review level its reviewer plan is checked at.
-    let spec = at_review_level(spec, review);
     if let Some(draft) = patch.model_plan.take() {
         let route = ItemRoute::new(current);
         let reasons = patch.model_reasons.as_ref();
@@ -831,28 +798,9 @@ async fn check_update_plan(
     Ok(plan)
 }
 
-/// The reviewers an update keeps are still within the item's model policy,
-/// which may have narrowed since they were planned; a new plan replaces them.
-async fn check_kept_reviewers(ctx: &DaemonContext, current: &QueueItem) -> Result<(), ArchonError> {
-    let plan = &current.model_plan;
-    let reviewers = plan.0.keys().any(|key| key.ends_with(REVIEWERS_KEY_SUFFIX));
-    if !reviewers {
-        return Ok(());
-    }
-    let env = RepoEnv::load(ctx, current.repo.as_ref()).await?;
-    let policy = env.resolved_policy(ctx);
-    let reach = match plan.catalog_check.as_deref() {
-        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
-        _ => PolicyReach::Full,
-    };
-    archon_pipeline::reviewer_plan::check_reviewer_policy(plan, (&policy, reach))
-}
-
 /// An update as stored, with what is owed after the run table is let go.
 pub(super) struct Stored {
     item: QueueItem,
-    /// Its model plan before the update, read in the lock that stored it.
-    before: ModelPlan,
     follow: Option<executor::FollowUp>,
     revision: Option<revise::Revision>,
     amendment: Option<String>,
@@ -875,11 +823,10 @@ async fn store_prepared(
         replaces_plan: prepared.replaces_plan,
         by: steered_by(prepared.by),
     };
-    let (item, before, follow) = store_update(ctx, table, id, update).await?;
+    let (item, follow) = store_update(ctx, table, id, update).await?;
     assert_eq!(&item.id, id, "the item updated");
     Ok(Stored {
         item,
-        before,
         follow,
         revision: prepared.revision,
         amendment,
@@ -902,14 +849,7 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
         executor::steer::follow_resized(ctx, id, follow).await;
     }
     ctx.dispatch.notify_one();
-    let running = matches!(stored.item.state, QueueState::Running { .. });
-    let adoption = match running {
-        // A running attempt keeps what an update changed; its next attempt takes it.
-        true => executor::steer::adoptions(&stored.before, stored.item.model_plan.plan(), &[]),
-        false => Vec::new(),
-    };
-    let reply = item_reply(ctx, stored.item, stored.set_budget).await;
-    super::steer::with_adoption(reply, adoption)
+    item_reply(ctx, stored.item, stored.set_budget).await
 }
 
 /// A checked update of an item, ready to store.
@@ -934,7 +874,7 @@ async fn store_update(
     table: &mut executor::RunTable,
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, ModelPlan, Option<executor::FollowUp>), ArchonError> {
+) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
     let sized = ctx
         .store
         .lock()
@@ -948,17 +888,15 @@ async fn store_update(
         None => None,
     };
     let by = update.by;
-    let (item, before, resized) = {
+    let (item, resized) = {
         let mut store = ctx.store.lock().await;
-        let before = store.item(id)?.model_plan.plan().clone();
         let (item, resized) = write_update(ctx, (&mut store, table), id, update)?;
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
-            let plans = (&before, item.model_plan.plan());
-            executor::steer::record_resized(&mut store, run, by, plans)?;
+            executor::steer::record_resized(&mut store, run, by)?;
         }
-        (item, before, resized)
+        (item, resized)
     };
     let running = |run: &archon_core::run::PipelineRun| {
         item.state
@@ -967,10 +905,10 @@ async fn store_update(
             }
     };
     let Some(run) = live.filter(|run| resized && running(run)) else {
-        return Ok((item, before, None));
+        return Ok((item, None));
     };
     let follow = executor::steer::rebuild_resized(ctx, table, run, by).await?;
-    Ok((item, before, Some(follow)))
+    Ok((item, Some(follow)))
 }
 
 /// Patch item `id` as `update` says and store it, with the caller's locks.
@@ -1302,21 +1240,15 @@ pub(super) async fn retry(
     check_reasons(&spec, retry.model_reasons.as_ref())?;
     check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
     check_runs_here(ctx, &env, &spec).await?;
-    let review_plan = executor::review_post::plan_retry(ctx, &current, retry.fresh).await?;
     let reserved = match retry.fresh {
-        true => {
-            let repo = fresh_repo(&env, &spec)?;
-            Some(reserve_fresh(ctx, repo, id, review_plan.as_ref()).await?)
-        }
+        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
         false => None,
     };
     let (item, fresh_note) = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
         let loaded = store.item(id)?;
-        check_retryable(&store, &loaded, retry.fresh)?;
-        // Before anything moves: a pass a finish kept since the plan was made refuses the retry.
-        executor::review_post::confirm_retry(&store, &loaded, review_plan.as_ref())?;
+        check_retryable(&store, &loaded)?;
         if !replaces_plan {
             let mut read = current.model_plan;
             if let Some(catalog) = store.fresh_model_catalog() {
@@ -1348,22 +1280,16 @@ pub(super) async fn retry(
         if item != loaded {
             item.updated_at = now.max(item.updated_at);
         }
-        // Decided and dropped under the lock that queues it, so no fresh retry is ever told
-        // to deliver a pass, the one planned for or one a finish kept meanwhile.
-        let dropped = executor::review_post::confirm_retry(&store, &item, review_plan.as_ref())?;
-        let mut queued = store
-            .requeue_item(&item, now, &dropped)
-            .map_err(|error| match kept {
-                Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
-                None => error,
-            })?;
+        let mut queued = store.requeue_item(&item, now).map_err(|error| match kept {
+            Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
+            None => error,
+        })?;
         note_kept_repair(ctx, &mut store, &mut queued, &repaired)?;
         (queued, fresh.map(|f| f.note))
     };
     // Queued under the table: dispatch starts it once the mark goes.
     drop(reserved);
-    let review_note = review_plan.map(|plan| plan.note);
-    for note in fresh_note.iter().chain(&review_note) {
+    if let Some(note) = &fresh_note {
         post_note(ctx, id, note).await;
     }
     if let Some(text) = &retry.brief_append {
@@ -1428,11 +1354,7 @@ fn note_kept_repair(
 
 /// A finished item whose restack fix, which works on its branch, is not
 /// still to run.
-fn check_retryable(
-    store: &archon_queue::Store,
-    item: &QueueItem,
-    fresh: bool,
-) -> Result<(), ArchonError> {
+fn check_retryable(store: &archon_queue::Store, item: &QueueItem) -> Result<(), ArchonError> {
     if !item.state.is_terminal() && !item.state.is_model_pin_block() {
         return Err(ArchonError::InvalidTransition(format!(
             "only finished or model-blocked items are retried; {} is {}",
@@ -1456,25 +1378,17 @@ fn check_retryable(
             item.id
         )));
     }
-    check_review_unstacked(store, item, fresh)
+    check_review_unstacked(store, item)
 }
 
-/// A `review` item whose pass stands, settled or kept for its post, keeps it
-/// while another item depends on it: a stack on it ships the contributor's
-/// commits on the strength of that pass. Only a retry that delivers its kept
-/// post runs again; that pass stands for the dependents meanwhile.
+/// A succeeded `review` item that another item depends on keeps its pass:
+/// a stack on it ships the contributor's commits on the strength of that pass.
 fn check_review_unstacked(
     store: &archon_queue::Store,
     item: &QueueItem,
-    fresh: bool,
 ) -> Result<(), ArchonError> {
     let reviewed = item.onto.as_deref().is_some_and(|onto| onto.review_only);
-    if !reviewed {
-        return Ok(());
-    }
-    // A review that succeeded with no pass of its own holds none to keep.
-    let stands = executor::onto::holds_pass(store, item)?;
-    if !stands && executor::review_post::kept(store, item)?.is_none() {
+    if !reviewed || !matches!(item.state, QueueState::Succeeded { .. }) {
         return Ok(());
     }
     let dependents = store.dependents(&item.id)?;
@@ -1482,9 +1396,6 @@ fn check_review_unstacked(
         return Ok(());
     };
     assert_ne!(dependent, &item.id, "no item depends on itself");
-    if executor::review_post::delivers_only(store, item, fresh)? {
-        return Ok(());
-    }
     Err(ArchonError::InvalidTransition(format!(
         "{} passed a review that {dependent} depends on, and a stack on it ships those \
          commits on the strength of that pass; queue a new `review` item onto the pull \
@@ -1514,38 +1425,18 @@ struct Reserved {
     _mark: crate::gc::Mark,
 }
 
-/// Before a fresh retry touches anything of `item`: it may be retried, and
-/// the kept review is still the one `plan` weighed.
-fn check_fresh_retry(
-    store: &archon_queue::Store,
-    item: &QueueItem,
-    plan: Option<&executor::review_post::RetryPlan>,
-) -> Result<(), ArchonError> {
-    assert!(
-        plan.is_none_or(|plan| plan.drop),
-        "a fresh retry drops the review it weighed"
-    );
-    check_retryable(store, item, true)?;
-    let dropped = executor::review_post::confirm_retry(store, item, plan)?;
-    assert_eq!(dropped.is_empty(), plan.is_none(), "dropped as planned");
-    Ok(())
-}
-
-/// Mark the item, still finished and its review `plan` still fitting, then
-/// tear down the Compose stacks in its worktree outside the run table, as
-/// Docker may take minutes; before the move, as a stack's labels name the
-/// directory it ran in.
+/// Mark the item, still finished, then tear down the Compose stacks in its
+/// worktree outside the run table, as Docker may take minutes; before the
+/// move, as a stack's labels name the directory it ran in.
 async fn reserve_fresh(
     ctx: &DaemonContext,
     repo: Repo,
     id: &QueueItemId,
-    plan: Option<&executor::review_post::RetryPlan>,
 ) -> Result<Reserved, ArchonError> {
     let mark = {
         let _table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
-        // A plan a finish outdated refuses the retry here, with nothing torn down.
-        check_fresh_retry(&store, &store.item(id)?, plan)?;
+        check_retryable(&store, &store.item(id)?)?;
         ctx.collecting.mark(id.clone()).ok_or_else(|| {
             ArchonError::Unavailable(format!(
                 "worktree gc or a stack teardown is working in the worktree of {id} right now; \
@@ -1710,24 +1601,13 @@ pub(super) async fn resolve_tiers(
     let quota = crate::quota::current(ctx, weights.as_ref()).await;
     let route = item.by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, &catalog).routed(route);
-    let named: BTreeSet<String> = draft.0.keys().cloned().collect();
     let plan = knobs::resolve_tiers(spec, draft, tiers, carried)?;
-    let reach = match catalog.not_ready_reason() {
-        Some(_) => PolicyReach::Pending,
-        None => PolicyReach::Full,
-    };
-    let check = |key: &str| match named.contains(key) {
-        true => ReviewerCheck::Named,
-        false => ReviewerCheck::Stored,
-    };
-    spec.check_reviewer_plan(&plan, (&policy, reach), check)?;
-    let used = spec.used_plan(&plan);
     if catalog.not_ready_reason().is_some() {
-        for choice in used.0.values().flatten() {
+        for choice in plan.0.values().flatten() {
             policy.check_pending_model(choice)?;
         }
     } else {
-        policy.check_plan(&used)?;
+        policy.check_plan(&plan)?;
     }
     Ok(plan)
 }
@@ -1779,25 +1659,6 @@ pub(super) async fn filled_plan(
         .checked_request_catalog(&catalog, carried)
 }
 
-/// `spec` as it runs at review `level`, as [`archon_pipeline::autonomy::augment`]
-/// sets it from an item's knobs.
-pub(crate) fn at_review_level(
-    mut spec: PipelineSpec,
-    level: archon_core::autonomy::ReviewLevel,
-) -> PipelineSpec {
-    if let Some(declared) = &mut spec.file.pipeline.review {
-        declared.level = level;
-    }
-    debug_assert!(
-        spec.file
-            .pipeline
-            .review
-            .as_ref()
-            .is_none_or(|r| r.level == level)
-    );
-    spec
-}
-
 /// Every stage has 1 to `choice_limit` choices, no unknown stage is named, and
 /// every choice passes the effective model policy.
 pub(crate) fn check_plan(
@@ -1818,14 +1679,8 @@ pub(crate) fn check_plan(
             )));
         }
     }
-    let policy = env.resolved_policy(ctx);
-    let reach = match plan.catalog_check.as_deref() {
-        Some(CatalogCheck::Deferred { .. }) => PolicyReach::Pending,
-        _ => PolicyReach::Full,
-    };
-    spec.check_reviewer_plan(plan, (&policy, reach), |_| ReviewerCheck::Stored)?;
     spec.check_plan_keys(plan)?;
-    plan.check_used_policy(&policy, |key| spec.ignores_plan_key(key))
+    plan.check_request_policy(&env.resolved_policy(ctx))
 }
 
 /// Each stage timeout names a stage of `spec` and stays within
@@ -1979,83 +1834,6 @@ mod tests {
                 .to_string()
                 .contains("changed while it was being retried")
         );
-    }
-
-    /// A cancelled `review` item of pull request #7, frozen at `head`, in `store`.
-    fn cancelled_review(store: &mut archon_queue::Store, head: &str) -> QueueItem {
-        let pr = "https://github.com/o/r/pull/7";
-        let onto = archon_core::pull_request::OntoPullRequest {
-            target: archon_core::pull_request::OntoTarget::Pr(7),
-            pr: archon_core::pull_request::PullRequestRef::from_url(pr).expect("a pull request"),
-            node_id: None,
-            head_repository: "o/r".to_owned(),
-            head_ref: "patch".to_owned(),
-            base_ref: "main".to_owned(),
-            head_sha: head.to_owned(),
-            review_only: true,
-        };
-        let item = QueueItem {
-            intent: None,
-            onto: Some(Box::new(onto)),
-            id: QueueItemId::new(),
-            repo: None,
-            pipeline: "review".to_owned(),
-            title: "review #7".to_owned(),
-            brief: "b".to_owned(),
-            priority: Default::default(),
-            dependencies: Vec::new(),
-            tags: Vec::new(),
-            model_plan: Default::default(),
-            model_reasons: None,
-            budget_usd: None,
-            stage_timeouts: Default::default(),
-            deadline: None,
-            autonomy: Default::default(),
-            origin: None,
-            supersedes: None,
-            fresh_retries: 0,
-            routed_provider: None,
-            provider_switch: None,
-            initiative: None,
-            risk: None,
-            state: QueueState::Queued,
-            created_at: archon_core::now(),
-            updated_at: archon_core::now(),
-        };
-        store.insert_item(&item, None).expect("a queued item");
-        let cancelled = QueueState::Cancelled { reason: None };
-        store
-            .transition_item(&item.id, cancelled, archon_core::now())
-            .expect("a queued item is cancelled")
-    }
-
-    #[test]
-    fn a_fresh_retry_whose_plan_went_stale_is_refused_before_it_reserves_anything() {
-        let mut store = archon_queue::Store::open_in_memory().unwrap();
-        let head = "a".repeat(40);
-        let item = cancelled_review(&mut store, &head);
-        assert!(store.dependents(&item.id).unwrap().is_empty(), "persisted");
-        check_fresh_retry(&store, &item, None).expect("nothing kept, nothing planned");
-
-        // A finish keeps a pass after the retry planned for none.
-        let kept = executor::review_post::KeptPost {
-            run: archon_core::id::PipelineRunId::new(),
-            stage: "review".to_owned(),
-            head: head.clone(),
-            fork: None,
-            reviewers: vec!["agt_reviewer".to_owned()],
-            body: format!("PASS at {head}"),
-            state: executor::review_post::PostState::Refused,
-            reason: None,
-        };
-        let key = executor::review_post::key(&item.id);
-        let raw = serde_json::to_string(&kept).unwrap();
-        store.kv_set(&key, &raw).unwrap();
-        let stale = check_fresh_retry(&store, &item, None).unwrap_err();
-
-        assert!(matches!(stale, ArchonError::Unavailable(_)), "{stale:?}");
-        assert!(stale.to_string().contains("nothing was queued"), "{stale}");
-        assert_eq!(store.kv_get(&key).unwrap(), Some(raw), "untouched");
     }
 
     fn reasons(key: &str) -> ModelReasons {

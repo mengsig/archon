@@ -7,18 +7,14 @@ use crate::common;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::{AutonomyPatch, MergeMode, ReviewLevel};
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
-use archon_core::ops::{DEFAULT_DRAIN_SECS, UpgradeRequest};
 use archon_core::outcome::{Correction, FailureClass};
 use archon_core::ports::resumed_reply_outcome;
-use archon_core::protocol::{
-    Clearable, EnqueueRequest, Reply, RepoPatch, RepoRef, Request, TiersPatch,
-};
+use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Attribution, ShipMode};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
@@ -32,104 +28,6 @@ use common::{Harness, REPO_NAME, REVIEW_MODEL, REVIEWED, REVIEWED_TOML, git, ver
 use serde_json::{Value, json};
 
 const PR_ONE: &str = "https://github.com/o/r/pull/1";
-
-#[tokio::test]
-async fn a_restart_drains_the_fast_check_and_closes_delivery_admission() {
-    let (h, gh) = delivering().await;
-    let started_check = h.dir.path().join("check-started");
-    let release = h.dir.path().join("release-check");
-    let finished = h.dir.path().join("check-finished");
-    install_held_check(&h, &started_check, &release, &finished).await;
-    let (_, run) = started(&h, "direct").await;
-    settle_changed(&h, json!({})).await;
-    wait_until(|| started_check.is_file()).await;
-    assert!(h.ctx.runs.lock().await.shipping.is_empty());
-
-    let worker = tokio::spawn(archon_daemon::ops::run(h.ctx.clone()));
-    let reply = h
-        .cli(Request::Upgrade(UpgradeRequest {
-            archon: None,
-            aether: None,
-            drain_secs: DEFAULT_DRAIN_SECS,
-            requeue: false,
-            keep_aether: true,
-        }))
-        .await;
-    assert!(
-        matches!(reply, Ok(Reply::UpgradeStarted { .. })),
-        "{reply:?}"
-    );
-    tokio::select! {
-        () = h.ctx.ops.stopping() => panic!("archond stopped during the fast check"),
-        () = wait_for_drain(&h) => {}
-    }
-    assert!(!finished.exists(), "the check still holds the drain");
-    std::fs::write(release, "").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), h.ctx.ops.stopping())
-        .await
-        .expect("a finished check releases the drain even with its verdict unread");
-
-    h.dispatch().await;
-    assert!(finished.is_file(), "the check finished before handover");
-    assert!(h.ctx.runs.lock().await.ships.contains_key(&run.id));
-    assert_eq!(
-        gh.count("pr create"),
-        0,
-        "delivery cannot claim during handover"
-    );
-    worker.abort();
-}
-
-async fn install_held_check(h: &Harness, started: &Path, release: &Path, finished: &Path) {
-    assert!(started.is_absolute() && release.is_absolute() && finished.is_absolute());
-    assert_ne!(started, finished);
-    let check = format!(
-        "touch '{}' && while [ ! -e '{}' ]; do sleep 0.02; done && touch '{}'",
-        started.display(),
-        release.display(),
-        finished.display()
-    );
-    update_repo(
-        h,
-        RepoPatch {
-            tiers: TiersPatch {
-                fast_check: Clearable::Set(check),
-                ..TiersPatch::default()
-            },
-            ..RepoPatch::default()
-        },
-    )
-    .await;
-}
-
-async fn wait_until(mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !ready() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the gate started");
-}
-
-async fn wait_for_drain(h: &Harness) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let Ok(Reply::Status(status)) = h.cli(Request::Status(Default::default())).await else {
-                panic!("the test daemon did not report status");
-            };
-            if status
-                .upgrade
-                .is_some_and(|phase| phase.contains("draining, 1 still running"))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the fast check was counted by the drain");
-}
 
 #[tokio::test]
 async fn validation_failures_refuse_delivery_without_retry() {
@@ -1151,7 +1049,7 @@ fn asking(review: ReviewLevel) -> AutonomyPatch {
 }
 
 /// The review level is the item's: `none`, `standard` and `strict` make the
-/// lead of `adaptive` owe 0, 1 and 2 reviewers, each of which Archon finds.
+/// lead of `adaptive` owe 0, 1 and 3 reviewers, each of which Archon finds.
 #[tokio::test]
 async fn the_review_level_decides_how_many_reviewers_adaptive_must_show() {
     for (level, owed, told) in [
@@ -1163,12 +1061,12 @@ async fn the_review_level_decides_how_many_reviewers_adaptive_must_show() {
         (
             ReviewLevel::Standard,
             1,
-            "reviewed by one persistent reviewer agent you delegate to",
+            "reviewed by an agent you delegate to",
         ),
         (
             ReviewLevel::Strict,
-            2,
-            "reviewed by 2 persistent reviewer agents you delegate to",
+            3,
+            "reviewed by 3 agents you delegate to",
         ),
     ] {
         let (h, gh) = delivering().await;
@@ -1206,18 +1104,72 @@ async fn the_review_level_decides_how_many_reviewers_adaptive_must_show() {
     }
 }
 
+/// A strict review whose three whole-change reads all failed: after the fix
+/// one delta pass from their head completes it, and the record names all four.
+#[tokio::test]
+async fn a_strict_review_whose_whole_reads_all_failed_ships_on_one_delta_pass() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "adaptive", asking(ReviewLevel::Strict))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.clone().unwrap();
+    let first: Vec<AetherAgentId> = (0..3)
+        .map(|_| h.backend.delegate(&agent, REVIEW_MODEL))
+        .collect();
+    let read = shipped_by(&h, &lead, "the first head", json!({})).await;
+    let failing = json!([{"title": "drops the tail", "blocking": true}]);
+    for reviewer in &first {
+        let mut verdict = verdict_on(&read, "fail");
+        verdict["findings"] = failing.clone();
+        h.backend.complete_delegated(reviewer, verdict);
+    }
+    let delta = h.backend.delegate(&agent, REVIEW_MODEL);
+    let named = [first.as_slice(), std::slice::from_ref(&delta)].concat();
+    let built = shipped_by(&h, &lead, "Built; fixed and reviewed", pass_by(&named)).await;
+    let mut verdict = verdict_on(&built, "pass");
+    verdict["base"] = verdict_on(&read, "fail")["head"].clone();
+    verdict["resolved_findings"] = json!(
+        first
+            .iter()
+            .map(|reviewer| format!("{reviewer}:1"))
+            .collect::<Vec<_>>()
+    );
+    h.backend.complete_delegated(&delta, verdict);
+    h.settle_running(|_| built.clone()).await;
+    h.dispatch().await;
+
+    let summary = succeeded(&h, &item).await;
+    assert!(summary.contains(&format!("SHIPPED: {PR_ONE}")), "{summary}");
+    let stored = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    let review = &stored.structured.as_ref().unwrap()["review"];
+    let mut found: Vec<String> = serde_json::from_value(review["reviewer_agents"].clone())
+        .unwrap_or_else(|e| panic!("{e}: {review}"));
+    found.sort();
+    let mut expected: Vec<String> = named.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(found, expected, "the answered fails and the delta pass");
+    let (_, body) = gh.created();
+    assert_eq!(
+        body.matches("(agent agt_0000000000000000000000").count(),
+        4,
+        "{body}"
+    );
+}
+
 /// Fewer reviewers than the level asks for is no review: the item fails at
 /// the lead's stage, and nothing is delivered.
 #[tokio::test]
 async fn too_few_reviewers_for_the_level_fail_the_item() {
     for (named, why) in [
         (
-            1,
-            "it names 1 reviewer(s), and this item's review level needs 2",
+            2,
+            "it names 2 reviewer(s), and this item's review level needs 3",
         ),
         (
-            2,
-            "it names reviewer agt_stranger1, which is not an agent the lead delegated to",
+            3,
+            "it names reviewer agt_stranger2, which is not an agent the lead delegated to",
         ),
     ] {
         let (h, gh) = delivering().await;
@@ -1225,7 +1177,7 @@ async fn too_few_reviewers_for_the_level_fail_the_item() {
             .await
             .unwrap();
         h.dispatch().await;
-        settle_reviewed_by(&h, 1, named).await;
+        settle_reviewed_by(&h, 2, named).await;
         let error = failed(&h, &item).await;
         assert!(
             error.contains("the review this pipeline declares is not on record"),
@@ -1265,7 +1217,7 @@ async fn a_review_of_another_tree_than_the_ship_record_fails_the_item() {
     h.settle_running(|_| recorded.clone()).await;
     h.dispatch().await;
     in_repair_turn(&h, &item, "the ship record names").await;
-    // The first attempt's review still counts for the repair, and still read another tree.
+    // The repair attempt counts only reviewers it delegated itself.
     h.settle_running(|_| recorded.clone()).await;
     h.dispatch().await;
 
@@ -1274,7 +1226,7 @@ async fn a_review_of_another_tree_than_the_ship_record_fails_the_item() {
         error.contains("the review this pipeline declares is not on record"),
         "{error}"
     );
-    assert!(error.contains("the ship record names tree"), "{error}");
+    assert!(error.contains("no review ran"), "{error}");
     assert!(gh.calls().is_empty(), "nothing is delivered");
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
 }
@@ -1821,8 +1773,8 @@ async fn every_builtin_runs_without_a_model_plan_or_a_ship_agent() {
         shipping += usize::from(by_daemon);
     }
     assert_eq!(
-        shipping, 4,
-        "adaptive, direct, refactor and performance ship"
+        shipping, 5,
+        "adaptive, direct, swarm, refactor and performance ship"
     );
 }
 
@@ -1842,12 +1794,12 @@ async fn brief_of(h: &Harness, item: &QueueItem) -> String {
 }
 
 const REPAIR_OPENING: &str = "Automatic repair (archond retries a refused record once).";
-const TOO_FEW: &str = "it names 1 reviewer(s), and this item's review level needs 2";
+const TOO_FEW: &str = "it names 2 reviewer(s), and this item's review level needs 3";
 
-/// A strict item whose lead names 1 of the 2 reviewers it owes is refused.
+/// A strict item whose lead names 2 of the 3 reviewers it owes is refused.
 async fn refused_lead(h: &Harness, strict: &QueueItem) {
     assert_eq!(h.state(&strict.id).await.kind(), "running");
-    settle_reviewed_by(h, 1, 1).await;
+    settle_reviewed_by(h, 2, 2).await;
 }
 
 #[tokio::test]
@@ -1886,7 +1838,7 @@ async fn a_refused_review_is_repaired_by_one_automatic_retry_that_passes() {
         (&second.branch, &second.workspace),
         (&first.branch, &first.workspace)
     );
-    settle_reviewed_by(&h, 2, 2).await;
+    settle_reviewed_by(&h, 3, 3).await;
     succeeded(&h, &item).await;
     let runs = h.ctx.store.lock().await.runs_for_item(&item.id).unwrap();
     assert_eq!(runs.len(), 2, "the failed run stays in the history");

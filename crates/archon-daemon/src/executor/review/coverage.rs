@@ -368,6 +368,9 @@ fn place_one(
 ) -> Result<Result<Placed, String>, ArchonError> {
     // Ids are compared as text below, so both must be full.
     assert!(is_commit_id(head), "the branch head is a full commit id");
+    if !verdict.pass && verdict.head.starts_with("unattributed-") {
+        return Ok(Err("failed without a verifiable reviewed commit".into()));
+    }
     let dir = history.dir;
     let Some(read) = worktree::commit_id(dir, &verdict.head)? else {
         return Ok(Err(format!(

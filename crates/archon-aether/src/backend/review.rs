@@ -21,7 +21,9 @@ pub(super) async fn outcome(
                 )));
             }
             match task_outcome(&record) {
-                Some(done @ StageOutcome::Completed { .. }) => Some(done),
+                Some(done @ StageOutcome::Completed { .. }) => {
+                    Some(with_assignment(done, &record.objective))
+                }
                 other => return Ok(other),
             }
         }
@@ -34,13 +36,22 @@ pub(super) async fn outcome(
         types: vec![kind.into()],
         ..Default::default()
     };
-    let Some(message) = final_message(client, query("agent.message"), agent, task).await? else {
+    let message = match final_message(client, query("agent.message"), agent, task).await {
+        Ok(message) => message,
+        Err(ArchonError::NotFound(_)) if completed.is_some() => return Ok(completed),
+        Err(error) => return Err(error),
+    };
+    let Some(message) = message else {
         return completed.map(Some).ok_or_else(|| {
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
     };
     let task_at = if completed.is_some() {
-        let events = client.latest_events_raw(query("task.completed"), 1).await?;
+        let events = match client.latest_events_raw(query("task.completed"), 1).await {
+            Ok(events) => events,
+            Err(ArchonError::NotFound(_)) => return Ok(completed),
+            Err(error) => return Err(error),
+        };
         if let Some(event) = events.first() {
             review_event_seq(event, agent, task, "task.completed")?;
             timestamp(event)
@@ -51,6 +62,23 @@ pub(super) async fn outcome(
         None
     };
     select(completed, task_at, &message).map(Some)
+}
+
+fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
+    let StageOutcome::Completed { structured, .. } = &mut result else {
+        unreachable!("only a completed task contributes review coordinates");
+    };
+    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
+        let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) else {
+            continue;
+        };
+        let data = structured.get_or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        data[key] = value.trim().into();
+    }
+    result
 }
 
 async fn final_message(

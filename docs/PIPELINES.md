@@ -411,7 +411,11 @@ In the adaptive pipeline, end the task summary or final message with
 source, preferring the task result when it cannot establish the order. The last
 verdict declaration in that source decides. A listed blocker makes a pass fail.
 An unreadable verdict gets one request for clarification from the same reviewer.
-If it still has no verdict, the round fails.
+If it still has no verdict, the round fails. An explicit FAIL stays failed even
+when all listed findings are follow-ups. An adaptive reviewer that cannot complete
+its review should report why and end with FAIL. Review task objectives carry
+`Review head: <hash>` and `Review base: <hash>` on separate lines so a bare
+decision can be attributed to its assigned diff.
 
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for

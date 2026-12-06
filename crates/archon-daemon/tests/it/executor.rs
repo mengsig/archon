@@ -2861,10 +2861,12 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let work = serde_json::json!({"summary": "implemented the parser", "files": 3});
     h.backend.complete_delegated(&builder, work);
     h.settle_running(|_| built.clone()).await;
-    let repair = owed_review(&h, &item).await;
-    assert!(
-        repair.contains("one reviewer") || repair.contains("1 reviewer"),
-        "{repair}"
+    h.dispatch().await;
+    assert!(!delivered(&h, &item).await);
+    let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(
+        stage.structured.unwrap()["review"]["unverified_missing_review"],
+        true
     );
 }
 

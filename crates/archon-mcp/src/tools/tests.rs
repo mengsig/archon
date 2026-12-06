@@ -269,11 +269,11 @@ fn submit_verdict_carries_the_result_and_its_answer_says_what_to_do_next() {
         "{restated:?}"
     );
     assert!(refusal("submit_verdict", json!({"structured": {}})).contains("summary"));
-    // `complete_task` takes an object, so nothing else is read as a result.
+    // The daemon applies the caller's record contract after binding its stage.
     for not_an_object in [json!([{"verdict": "pass"}]), json!("pass"), json!(1)] {
         let args = json!({"summary": "VERDICT: PASS", "structured": not_an_object});
-        let refused = refusal("submit_verdict", args);
-        assert!(refused.contains("`structured` is invalid"), "{refused}");
+        assert!(matches!(to_request("submit_verdict", args).unwrap(),
+            Request::SubmitVerdict {structured: Some(data), ..} if data == not_an_object));
     }
     let definition = definition("submit_verdict").expect("defined");
     assert!(!definition.read_only, "it records the one ask");

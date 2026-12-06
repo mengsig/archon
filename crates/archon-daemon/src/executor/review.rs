@@ -8,10 +8,9 @@
 
 mod adaptive;
 mod confirm;
-mod reask;
-pub(crate) use adaptive::capture_review_head;
 mod coverage;
 mod handoff;
+mod reask;
 mod record;
 pub(super) mod recovery;
 mod restate;
@@ -130,7 +129,9 @@ pub(super) async fn check_submission(
         ));
     }
     let run = ctx.store.lock().await.run(&stage.run)?;
-    if run.pipeline == "adaptive" {
+    if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|s| s.explicit_reviews)
+    {
         return adaptive::precheck(ctx, &run, stage, agent, &beneath, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
@@ -1516,17 +1517,19 @@ async fn result_of(
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
     let task = reviewer.task.as_ref().expect("picked with a task");
-    let run = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+    let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
-        store
-            .agent_run(&reviewer.parent)?
-            .map(|id| store.run(&id))
+        let stage = store.stage_run_by_agent(&reviewer.parent)?;
+        stage
+            .map(|stage| crate::executor::issuing_spawn(&store, &stage.id))
             .transpose()?
+            .flatten()
+            .is_some_and(|s| s.explicit_reviews)
     } else {
-        None
+        false
     };
-    let result = if let Some(run) = run.filter(|run| run.pipeline == "adaptive") {
-        adaptive::result(ctx, reviewer, &run).await
+    let result = if explicit {
+        adaptive::result(ctx, reviewer).await
     } else {
         ctx.backend
             .task_outcome(task)

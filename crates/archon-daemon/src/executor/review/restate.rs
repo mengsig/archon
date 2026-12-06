@@ -57,9 +57,16 @@ pub(in crate::executor) async fn reviewer_unreadable(
         return Ok(());
     };
     let beneath = ctx.backend.descendants(lead).await?;
-    let Some(child) = settled_reviewer(&beneath, lead, reviewer) else {
+    let Some(child) = reviewer_child(&beneath, lead, reviewer) else {
         return Ok(());
     };
+    if child.state == DescendantState::Live {
+        let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
+        if issued.is_some_and(|spawn| spawn.explicit_reviews) {
+            super::reask::ask_while_live(ctx, child).await?;
+        }
+        return Ok(());
+    }
     // Aether could not show the result: that is no shape a reviewer can fix.
     let Ok(outcome) = result_of(ctx, child).await? else {
         return Ok(());
@@ -123,7 +130,7 @@ async fn owing_stage(
 }
 
 /// `reviewer` as a direct child of `lead` delegated as a reviewer that ended its task.
-fn settled_reviewer<'a>(
+fn reviewer_child<'a>(
     beneath: &'a [Descendant],
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
@@ -131,8 +138,7 @@ fn settled_reviewer<'a>(
     let child = beneath
         .iter()
         .find(|d| d.agent == *reviewer && d.parent == *lead)?;
-    let settled = child.state != DescendantState::Live && child.task.is_some();
-    (settled && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
+    (child.task.is_some() && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)).then_some(child)
 }
 
 /// Send `lead` the note on `reviewer`, unless it was told about it already
@@ -426,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_settled_reviewer_child_of_the_lead_is_read() {
+    fn only_a_reviewer_child_of_the_lead_can_be_asked_or_read() {
         let id = |s: &str| AetherAgentId::parse(s).unwrap();
         let (lead, other) = (id("agt_lead"), id("agt_other"));
         let child = |agent: &str, parent: &AetherAgentId, role: &str, state| Descendant {
@@ -447,16 +453,14 @@ mod tests {
             child("agt_s", &lead, "reviewer", DescendantState::Stopped),
             child("agt_g", &other, "reviewer", DescendantState::Completed),
         ];
-        assert!(settled_reviewer(&beneath, &lead, &id("agt_r")).is_some());
+        assert!(reviewer_child(&beneath, &lead, &id("agt_r")).is_some());
         assert!(
-            settled_reviewer(&beneath, &lead, &id("agt_s")).is_some(),
+            reviewer_child(&beneath, &lead, &id("agt_s")).is_some(),
             "a failed reviewer is read"
         );
-        for not in ["agt_w", "agt_l", "agt_g", "agt_none"] {
-            assert!(
-                settled_reviewer(&beneath, &lead, &id(not)).is_none(),
-                "{not}"
-            );
+        assert!(reviewer_child(&beneath, &lead, &id("agt_l")).is_some());
+        for not in ["agt_w", "agt_g", "agt_none"] {
+            assert!(reviewer_child(&beneath, &lead, &id(not)).is_none(), "{not}");
         }
     }
 }

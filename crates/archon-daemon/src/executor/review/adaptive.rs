@@ -16,7 +16,7 @@ fn head_key(agent: &AetherAgentId) -> String {
     format!("review_delegation_head:{agent}")
 }
 
-pub(crate) async fn capture_review_head(
+async fn capture_review_head(
     ctx: &DaemonContext,
     run: &PipelineRun,
     agent: &AetherAgentId,
@@ -37,7 +37,6 @@ pub(crate) async fn capture_review_head(
 pub(super) async fn result(
     ctx: &DaemonContext,
     reviewer: &Descendant,
-    run: &PipelineRun,
 ) -> Result<Option<ReviewResult>, ArchonError> {
     let task = reviewer
         .task
@@ -64,7 +63,12 @@ pub(super) async fn result(
     let StageOutcome::Completed { ref summary, .. } = raw else {
         return Ok(Some(ReviewResult::Task(raw)));
     };
-    let raw = if explicit_verdict(summary).is_err() {
+    let request = ctx
+        .store
+        .lock()
+        .await
+        .kv_get(&reask::precheck_key(&reviewer.agent))?;
+    let raw = if explicit_verdict(summary).is_err() || request.as_deref() == Some("failed") {
         reask::once(ctx, reviewer, raw).await?
     } else {
         raw
@@ -73,8 +77,8 @@ pub(super) async fn result(
     if head.is_none()
         && matches!(&raw, StageOutcome::Completed { summary, .. } if explicit_verdict(summary) == Ok(false))
     {
-        // Recovery can see completion before delegation. A fail still blocks that round.
-        head = Some(capture_review_head(ctx, run, &reviewer.agent).await?);
+        // Keep an unattributed failed review out of commit coverage.
+        head = Some(format!("unattributed-{}", reviewer.agent));
     }
     Ok(Some(ReviewResult::Adaptive(raw, head)))
 }
@@ -88,8 +92,18 @@ pub(super) async fn precheck(
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
     let head = capture_review_head(ctx, run, agent).await?;
+    if ctx
+        .store
+        .lock()
+        .await
+        .kv_get(&reask::precheck_key(agent))?
+        .as_deref()
+        == Some("failed")
+    {
+        return reask::ask_at_precheck(ctx, agent, true).await;
+    }
     let Ok(stated) = explicit_verdict(sent.summary) else {
-        return reask::ask_at_precheck(ctx, agent).await;
+        return reask::ask_at_precheck(ctx, agent, sent.restating).await;
     };
     let ids = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
     let earlier = ids.for_reviewer(agent.as_str());

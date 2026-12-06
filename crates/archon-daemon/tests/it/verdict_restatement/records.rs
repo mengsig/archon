@@ -146,7 +146,7 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
             "verdict": "pass", "head": proposed["commit"], "findings": []
         }),
     );
-    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     assert!(matches!(
         precheck(&h, &repair, proposed.clone()).await,
         Ok(Reply::Ok)
@@ -211,7 +211,7 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         Ok(Reply::Ok)
     ));
     h.backend.complete_delegated(&reviewer, verdict);
-    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     assert!(matches!(
         precheck(&h, &lead, proposed.clone()).await,
         Ok(Reply::Ok)
@@ -245,14 +245,84 @@ async fn an_adaptive_reviewer_can_restate_once_without_a_structured_record() {
             call(Some(&reviewer), text, json!({"status":"failed"}), restating),
         )
     };
-    assert!(refusal(submit("VERDICT: PASS\nVERDICT FAIL", false).await).contains("Restate"));
+    for _ in 0..2 {
+        assert!(refusal(submit("VERDICT: PASS\nVERDICT FAIL", false).await).contains("Restate"));
+    }
     assert!(matches!(submit("VERDICT: PASS", true).await, Ok(Reply::Ok)));
     h.backend.complete_delegated_with(
         &reviewer,
         crate::common::completed("Only non-blocking findings remain.\nVERDICT: PASS"),
     );
-    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+    assert!(matches!(
+        submit("VERDICT FAIL", true).await,
+        Err(ArchonError::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_reviewer_issued_the_previous_contract_keeps_its_structured_verdict() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    let key = format!("spawn_request:{}", lead.id);
+    let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    assert!(
+        spawn
+            .as_object_mut()
+            .unwrap()
+            .remove("explicit_reviews")
+            .is_some()
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &spawn.to_string())
+        .unwrap();
+    let id = archon_core::aether_ids::AetherAgentId::parse(
+        proposed["review"]["reviewers"][0].as_str().unwrap(),
+    )
+    .unwrap();
+    h.backend.complete_delegated_with(
+        &id,
+        StageOutcome::Completed {
+            summary: "Reviewed.".into(),
+            structured: Some(json!({"verdict":"pass","head":proposed["commit"]})),
+        },
+    );
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}
+
+#[tokio::test]
+async fn an_unreadable_final_restatement_stands_at_settlement() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let submit = |restating| {
+        forwarded_reply(
+            &h,
+            &reviewer,
+            call(Some(&reviewer), "No decision.", json!({}), restating),
+        )
+    };
+    assert!(refusal(submit(false).await).contains("Restate"));
+    assert!(matches!(submit(true).await, Ok(Reply::VerdictCheck(check))
+        if check.decision == archon_core::run::CheckDecision::Final
+        && check.reading.verdict == archon_core::run::Verdict::Fail));
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "pass"));
+    let reason = refusal(precheck(&h, &lead, record(built)).await);
+    assert!(reason.contains("failed"), "{reason}");
 }
 
 #[tokio::test]

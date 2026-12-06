@@ -1010,7 +1010,7 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n";
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
-Precheck the same summary with `submit_verdict` when available so you can restate it once. \
+In the review task objective, put `Review head: <hash>` and `Review base: <hash>` on separate lines. Before completing, precheck the same summary with `submit_verdict`; use `restating: true` when answering a clarification. \
 End the task summary or final message with a single line `VERDICT: PASS` or `VERDICT: FAIL`. \
 A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance. \
 Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups. \

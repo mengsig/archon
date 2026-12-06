@@ -281,7 +281,7 @@ fn submit_verdict() -> ToolDefinition {
         object(
             json!({
                 "summary": {"type": "string", "minLength": 1, "description": "The `summary` you will finish with."},
-                "structured": {"type": "object"},
+                "structured": {},
                 "restating": {"type": "boolean", "description": "Only when asked to restate."}
             }),
             &["summary"],

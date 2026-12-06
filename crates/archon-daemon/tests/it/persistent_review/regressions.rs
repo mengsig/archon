@@ -443,7 +443,7 @@ async fn inbox_escalation_uses_the_delivery_event_order() {
         (Some(110), false, true),
         (None, true, false),
     ] {
-        let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
+        let (h, _, item, stage, workspace) = setup_shipping_adaptive().await;
         let lead = stage.aether_agent.as_ref().unwrap();
         let (first, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
         assert_eq!(refused, None);
@@ -484,10 +484,13 @@ async fn inbox_escalation_uses_the_delivery_event_order() {
             &h,
             lead,
             "ship",
-            Some(ship_with(ship, pass_by(&[first, next]))),
+            Some(ship_with(ship.clone(), pass_by(&[first.clone(), next]))),
         )
         .await;
         assert_eq!(matches!(result, Ok(Reply::Ok)), eligible, "{result:?}");
+        if legacy {
+            verify_later_attempt_can_fulfill_escalation(&h, &item, first, ship).await;
+        }
     }
 }
 
@@ -499,4 +502,32 @@ async fn remove_escalation_sequence(h: &Harness, stage: &StageRun) {
     assert_eq!(record.remove("delivered_at"), Some(json!(100)));
     assert!(record.contains_key("by"));
     store.kv_set(&key, &tally.to_string()).unwrap();
+}
+
+async fn verify_later_attempt_can_fulfill_escalation(
+    h: &Harness,
+    item: &QueueItem,
+    requester: AetherAgentId,
+    ship: Value,
+) {
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "ESCALATE: need a later independent read".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let retry = crate::capped_retry::retried(h, item, false).await;
+    let lead = retry.aether_agent.as_ref().unwrap();
+    let (reader, refusal) = admit_reviewer(h, &retry, lead, SECOND_REVIEW_MODEL).await;
+    assert_eq!(refusal, None);
+    assert_ne!(reader, requester);
+    h.backend
+        .complete_delegated(&reader, passing_verdict(&ship["commit"], None, vec![]));
+    submit_round(
+        h,
+        lead,
+        "ship",
+        ship_with(ship, pass_by(&[requester, reader])),
+    )
+    .await;
 }

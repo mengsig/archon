@@ -19,14 +19,29 @@ bounded_decimal() {
     fi
     printf '%s\n' "$value"
 }
+check_policy_parent() {
+    parent=${1%/*}
+    while :; do
+        if [ -d "$parent" ] && [ -x "$parent" ]; then
+            return
+        fi
+        if [ -e "$parent" ] || [ -L "$parent" ]; then
+            break
+        fi
+        case "$parent" in
+            . | /) break ;;
+            */*) parent=${parent%/*}; parent=${parent:-/} ;;
+            *) parent=. ;;
+        esac
+    done
+    printf 'ci-slot: cannot check for host policy at %s\n' "$1" >&2
+    exit 2
+}
+
 resolve_slots() {
     policy=$1
     if [ ! -e "$policy" ] && [ ! -L "$policy" ]; then
-        policy_dir=${policy%/*}
-        if [ -d "$policy_dir" ] && { [ ! -x "$policy_dir" ] || [ ! -r "$policy_dir" ]; }; then
-            printf 'ci-slot: cannot check for host policy at %s\n' "$policy" >&2
-            exit 2
-        fi
+        check_policy_parent "$policy"
         slots=${CI_HOST_SLOTS:-1}
         require_whole CI_HOST_SLOTS "$slots"
         printf '%s\n' "$slots"

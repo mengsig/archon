@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use archon_core::id::{FeedItemId, PipelineRunId, QueueItemId};
 use archon_core::notify::{FeedEntry, FeedItem};
 use archon_core::protocol::{
-    ClientFrame, ErrorReply, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome,
+    ClientFrame, ErrorReply, PROTOCOL_VERSION, Reply, Request, ServerFrame, Welcome, feature,
 };
 use archon_core::queue::{QueueItem, QueueState};
 use common::Env;
@@ -105,7 +105,7 @@ fn serve(
         let Ok(line) = line else { break };
         let frame: ClientFrame = serde_json::from_str(&line).unwrap();
         let reply = match frame.request {
-            Request::Hello { .. } => welcome(),
+            Request::Hello { .. } => welcome(false),
             Request::SubscribeFeed { .. } => {
                 subscribed = true;
                 Reply::Subscribed { id: 1, last_seq: 0 }
@@ -336,18 +336,52 @@ struct Script {
     /// Snapshots refused as `unavailable`, as a busy archond's timeout is.
     refused_gets: usize,
     refuse_subscribe: Option<ErrorReply>,
+    refuse_resolve_then_disconnect: bool,
+    legacy_status: bool,
     hang_up: Option<HangUp>,
 }
 
-fn welcome() -> Reply {
+fn welcome(legacy_status: bool) -> Reply {
     Reply::Welcome(Welcome {
         protocol_version: PROTOCOL_VERSION,
         daemon_version: "fixture".into(),
         pid: std::process::id(),
         min_protocol_version: PROTOCOL_VERSION,
-        features: Vec::new(),
+        features: if legacy_status {
+            Vec::new()
+        } else {
+            vec![feature::ITEM_STATUS.to_owned()]
+        },
         device: None,
     })
+}
+
+fn legacy_snapshot(row: &QueueItem) -> Reply {
+    let detail = serde_json::from_value(serde_json::json!({
+        "item": row, "runs": [], "stages": [], "spent_usd": 0
+    }))
+    .expect("legacy item detail");
+    Reply::ItemDetail(detail)
+}
+
+fn scripted_snapshot(
+    script: &Script,
+    row: &QueueItem,
+    id: &QueueItemId,
+    count: usize,
+) -> Result<Reply, ErrorReply> {
+    assert!(
+        !script.legacy_status,
+        "the legacy daemon cannot read item status"
+    );
+    assert_eq!(id, &row.id, "the waited item is polled");
+    if count <= script.refused_gets {
+        Err(ErrorReply::from(&archon_core::ArchonError::Unavailable(
+            "archond did not answer `get_item_status` within 60s".into(),
+        )))
+    } else {
+        Ok(snapshot(row.clone(), None))
+    }
 }
 
 fn answer_connection(stream: UnixStream, row: &QueueItem, script: &Script) {
@@ -355,15 +389,18 @@ fn answer_connection(stream: UnixStream, row: &QueueItem, script: &Script) {
     stream.set_read_timeout(Some(ACCEPT_LIMIT)).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut gets = 0;
-    let busy = archon_core::ArchonError::Unavailable(
-        "archond did not answer `get_item_status` within 60s".into(),
-    );
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         let frame: ClientFrame = serde_json::from_str(&line).unwrap();
+        if script.refuse_resolve_then_disconnect
+            && matches!(frame.request, Request::ResolveItem { .. })
+        {
+            refuse_resolution(&mut writer, frame.id);
+            return;
+        }
         let mut subscribed = false;
         let result = match frame.request {
-            Request::Hello { .. } => Ok(welcome()),
+            Request::Hello { .. } => Ok(welcome(script.legacy_status)),
             Request::SubscribeFeed { .. } => match &script.refuse_subscribe {
                 Some(refusal) => Err(refusal.clone()),
                 None => {
@@ -379,15 +416,14 @@ fn answer_connection(stream: UnixStream, row: &QueueItem, script: &Script) {
                 );
                 Ok(Reply::Item(row.clone()))
             }
+            Request::GetItem { item } if script.legacy_status => {
+                assert_eq!(item, row.id, "the legacy daemon reads the waited item");
+                Ok(legacy_snapshot(row))
+            }
             Request::GetItemStatus { .. } if script.hang_up == Some(HangUp::AtGet) => return,
             Request::GetItemStatus { item } => {
-                assert_eq!(item, row.id, "the waited item is polled");
                 gets += 1;
-                if gets <= script.refused_gets {
-                    Err(ErrorReply::from(&busy))
-                } else {
-                    Ok(snapshot(row.clone(), None))
-                }
+                scripted_snapshot(script, row, &item, gets)
             }
             other => panic!("unexpected request {other:?}"),
         };
@@ -402,6 +438,26 @@ fn answer_connection(stream: UnixStream, row: &QueueItem, script: &Script) {
             return;
         }
     }
+}
+
+fn refuse_resolution(writer: &mut UnixStream, id: u64) {
+    let refusal = ServerFrame::Reply {
+        id,
+        result: Err(ErrorReply::from(&archon_core::ArchonError::Recovering(
+            "prefix lookup is recovering".into(),
+        ))),
+    };
+    let closing = ServerFrame::Reply {
+        id: 0,
+        result: Err(ErrorReply::from(&archon_core::ArchonError::Unavailable(
+            "daemon stopping".into(),
+        ))),
+    };
+    let refusal = serde_json::to_string(&refusal).unwrap();
+    let closing = serde_json::to_string(&closing).unwrap();
+    writer
+        .write_all(format!("{refusal}\n{closing}\n").as_bytes())
+        .unwrap();
 }
 
 /// The next client of `listener`; a client that never comes fails the test.
@@ -457,6 +513,51 @@ fn wait_scripted(
 
 fn stderr_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn queue_wait_uses_legacy_item_details_at_startup_and_after_reconnecting() {
+    let row = item(succeeded());
+    let legacy = Script {
+        legacy_status: true,
+        ..Script::default()
+    };
+    let hang_up = Script {
+        hang_up: Some(HangUp::AtGet),
+        ..Script::default()
+    };
+    for scripts in [vec![legacy.clone()], vec![hang_up, legacy]] {
+        let out = wait_scripted(&row, row.id.as_str(), scripts, false);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["items"][0]["id"], row.id.as_str());
+        assert_eq!(response["timed_out"], false);
+    }
+}
+
+#[test]
+fn queue_wait_counts_prefix_refusals_when_the_connection_closes() {
+    let row = item(succeeded());
+    let refuse = Script {
+        refuse_resolve_then_disconnect: true,
+        ..Script::default()
+    };
+    let out = wait_scripted(
+        &row,
+        &row.id.as_str()[..12],
+        vec![refuse.clone(), refuse, Script::default()],
+        false,
+    );
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("prefix lookup is recovering; poll 1/8 failed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("prefix lookup is recovering; poll 2/8 failed"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -610,7 +711,7 @@ fn refuse_each_once(listener: UnixListener, rows: &[QueueItem]) -> usize {
     for line in BufReader::new(stream).lines() {
         let frame: ClientFrame = serde_json::from_str(&line.unwrap()).unwrap();
         let result = match frame.request {
-            Request::Hello { .. } => Ok(welcome()),
+            Request::Hello { .. } => Ok(welcome(false)),
             Request::SubscribeFeed { .. } => Ok(Reply::Subscribed { id: 1, last_seq: 0 }),
             Request::GetItemStatus { item } => {
                 let row = rows

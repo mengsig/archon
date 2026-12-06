@@ -9,7 +9,7 @@ use archon_client::{ArchonClient, FeedSubscription};
 use archon_core::ArchonError;
 use archon_core::age::Age;
 use archon_core::id::QueueItemId;
-use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_core::protocol::{ClientKind, Reply, Request, WaitingReasonCode, feature};
 use archon_core::queue::{QueueItem, QueueState};
 use tokio::time::{Instant, timeout_at};
 
@@ -159,9 +159,10 @@ async fn watch(
     for item in &items[watched.len()..] {
         let id = session
             .poll(resolution, || async {
-                views::resolve_item(&session.client, item)
+                views::resolve_item_call(&session.client, item)
                     .await
-                    .map_err(|error| session.transport_error(error))
+                    .map_err(|error| session.transport_error(error.into()))?
+                    .map_err(WatchError::Read)
             })
             .await?;
         watched.push(WatchedItem {
@@ -252,6 +253,14 @@ impl Session {
         } else {
             WatchError::Read(error)
         }
+    }
+
+    async fn read(&self, request: Request) -> Result<Reply, WatchError> {
+        self.client
+            .call(request)
+            .await
+            .map_err(|error| self.transport_error(error.into()))?
+            .map_err(|refusal| WatchError::Read(archon_client::refusal_error(refusal).into()))
     }
 
     /// Retry one read on this session while preserving its budget on reattachment.
@@ -380,12 +389,30 @@ async fn item_status(
     session: &Session,
     id: &QueueItemId,
 ) -> Result<(QueueItem, Option<String>), WatchError> {
-    let reply = session
+    if !session
         .client
-        .call(Request::GetItemStatus { item: id.clone() })
-        .await
-        .map_err(|error| session.transport_error(error.into()))?
-        .map_err(|refusal| WatchError::Read(archon_client::refusal_error(refusal).into()))?;
+        .welcome()
+        .features
+        .iter()
+        .any(|name| name == feature::ITEM_STATUS)
+    {
+        let reply = session.read(Request::GetItem { item: id.clone() }).await?;
+        let Reply::ItemDetail(detail) = reply else {
+            return Err(WatchError::Read(unexpected(&reply, "item_detail")));
+        };
+        assert_eq!(
+            &detail.item.id, id,
+            "the daemon answers for the requested item"
+        );
+        let failure = detail
+            .waiting_reason
+            .filter(|reason| reason.code == WaitingReasonCode::DependencyFailed)
+            .map(|reason| reason.message);
+        return Ok((detail.item, failure));
+    }
+    let reply = session
+        .read(Request::GetItemStatus { item: id.clone() })
+        .await?;
     let Reply::ItemStatus {
         item,
         failed_dependency,
@@ -543,7 +570,7 @@ mod tests {
                     daemon_version: "fixture".to_owned(),
                     pid: std::process::id(),
                     min_protocol_version: PROTOCOL_VERSION,
-                    features: Vec::new(),
+                    features: vec![feature::ITEM_STATUS.to_owned()],
                     device: None,
                 })),
                 (1, Request::SubscribeFeed { .. }) => Ok(Reply::Subscribed { id: 1, last_seq: 0 }),

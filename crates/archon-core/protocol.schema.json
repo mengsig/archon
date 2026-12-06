@@ -23746,7 +23746,8 @@
     "design_iterations",
     "design_unsubscribe",
     "update_handover",
-    "restart_control"
+    "restart_control",
+    "item_status"
   ],
   "min_web_protocol_version": 23,
   "protocol_version": 27,

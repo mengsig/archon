@@ -83,6 +83,24 @@ if [ "$(id -u)" -ne 0 ]; then
     [ "$status" -eq 2 ] || fail "inaccessible host policy returned $status"
     grep -Fq "$blocked_policy" "$testdir/blocked.err" || fail "inaccessible host policy error did not name $blocked_policy"
     [ ! -e "$testdir/blocked-ran" ] || fail "command ran with an inaccessible host policy"
+
+    chmod 000 "$blocked_runtime"
+    status=0
+    XDG_RUNTIME_DIR="$blocked_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
+        touch "$testdir/blocked-ran" 2>"$testdir/blocked.err" || status=$?
+    chmod 700 "$blocked_runtime"
+    [ "$status" -eq 2 ] || fail "unsearchable runtime ancestor returned $status"
+    grep -Fq "$blocked_policy" "$testdir/blocked.err" || fail "unsearchable ancestor error did not name $blocked_policy"
+    [ ! -e "$testdir/blocked-ran" ] || fail "command ran with an unsearchable ancestor"
+
+    rm "$blocked_policy"
+    chmod 300 "$blocked_runtime/heavy-ci"
+    status=0
+    XDG_RUNTIME_DIR="$blocked_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
+        true 2>"$testdir/blocked.err" || status=$?
+    chmod 700 "$blocked_runtime/heavy-ci"
+    [ "$status" -eq 0 ] || fail "searchable unlistable directory returned $status"
+    [ ! -s "$testdir/blocked.err" ] || fail "missing policy warned in searchable unlistable directory"
 fi
 
 status=0

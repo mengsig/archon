@@ -82,8 +82,10 @@ starts archond when it is not running, and says so on stderr.
 The default timeout is **30m**; override it
 with a positive whole number and `s`, `m`, `h`, `d` or `w`, e.g. `90s` or `2h`.
 The deadline covers connection, subscription and daemon requests as well as
-waiting for state changes. The command subscribes before reading state,
-reconciles state periodically and leaves notification state alone. It retries
+waiting for state changes. The command subscribes before reading state
+and reconciles state periodically. It uses the daemon's `item_status`
+feature to leave notification state alone. Older daemons are polled using
+item details, which mark the items viewed. The command retries
 `unavailable` and `recovering` errors after 1s, doubling to at most 16s,
 with a note on stderr. Each item read has its own limit of 8 consecutive
 failures, as does initial session setup. If archond is absent at startup,

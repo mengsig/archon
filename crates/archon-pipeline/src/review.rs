@@ -1450,9 +1450,8 @@ fn agree_commit(
     let other = commit_of(Some(claim))
         .ok_or_else(|| format!("its {source} names an invalid `{label}` commit"))?;
     let Some(read) = agreed.as_ref() else {
-        return Err(format!(
-            "its {source} names `{label}` {other} for a whole-change verdict"
-        ));
+        *agreed = Some(other);
+        return Ok(());
     };
     debug_assert!(read.len() >= MIN_COMMIT_CHARS && other.len() >= MIN_COMMIT_CHARS);
     if other.starts_with(read.as_str()) {
@@ -4603,6 +4602,18 @@ mod tests {
             let read = first_read(summary, Some(&structured)).unwrap();
             assert!(!read.pass, "{summary}");
         }
+    }
+
+    #[test]
+    fn structured_verdict_keeps_the_base_stated_in_its_summary() {
+        let verdict = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let summary = "Base: 1234567abcd\nVERDICT: PASS";
+        let read = first_read(summary, Some(&verdict)).unwrap();
+        assert!(read.pass);
+        assert_eq!(read.base.as_deref(), Some("1234567abcd"));
+
+        let conflicting = format!("Base: 7654321\n{summary}");
+        assert!(first_read(&conflicting, Some(&verdict)).is_err());
     }
 
     #[test]

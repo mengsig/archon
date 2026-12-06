@@ -104,7 +104,8 @@ impl Verdict {
     /// `VERDICT:` line or [`summary_json`] verdict reading other than pass,
     /// or a blocking finding in `structured` or that JSON.
     pub fn pass_disputed(summary: &str, structured: Option<&serde_json::Value>) -> bool {
-        Self::pass_disputed_beside(summary, structured, &|_| false, BlockerMentions::Dispute)
+        Self::findings_dispute(summary, structured, &|_| false)
+            || Self::words_dispute(summary, BlockerMentions::Dispute)
     }
 
     /// [`Self::pass_disputed`], reading each finding `follow_up` picks as a follow-up
@@ -117,6 +118,7 @@ impl Verdict {
     ) -> bool {
         Self::findings_dispute(summary, structured, follow_up)
             || Self::words_dispute(summary, mentions)
+            || Self::json_taken_back_reading(summary, mentions)
     }
 
     /// Whether `structured`, the summary's JSON or a wrapped summary's JSON
@@ -192,7 +194,7 @@ impl Verdict {
                         .to_ascii_lowercase()
                         .starts_with("do not merge")
             })
-            || Self::json_taken_back_reading(summary, mentions)
+            || (lines.is_none() && Self::json_taken_back_reading(summary, mentions))
     }
 
     /// An explicit non-pass still holds when the summary has competing JSON blocks.
@@ -2343,7 +2345,7 @@ mod tests {
         }
         let stage = format!("{text}\nAll tests passed after the fix.\nVERDICT: PASS");
         assert!(Verdict::json_taken_back(&stage));
-        assert_eq!(Verdict::extract(&stage, None), Verdict::Unknown);
+        assert_eq!(Verdict::extract(&stage, None), Verdict::Pass);
         let structured = json!({"verdict": "pass", "head": "abcdef1"});
         let held = format!("{text}\n\nChanges needed in the parser.");
         assert_eq!(Verdict::extract(&held, Some(&structured)), Verdict::Unknown);

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Immediate and timed clarification fallbacks use a durable, keyed note.
+  The daemon retries delivery after a lost receipt, disconnect or restart,
+  and keeps the asking stage exempt from the stall watchdog until Aether
+  acknowledges the note.
+
 ## 1.7.0
 
 Released 2026-12-02.

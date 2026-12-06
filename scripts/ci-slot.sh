@@ -19,8 +19,53 @@ bounded_decimal() {
     fi
     printf '%s\n' "$value"
 }
-slots=${CI_HOST_SLOTS:-1}
-require_whole CI_HOST_SLOTS "$slots"
+check_policy_parent() {
+    parent=${1%/*}
+    while :; do
+        if [ -d "$parent" ] && [ -x "$parent" ]; then
+            return
+        fi
+        if [ -e "$parent" ] || [ -L "$parent" ]; then
+            break
+        fi
+        case "$parent" in
+            . | /) break ;;
+            */*) parent=${parent%/*}; parent=${parent:-/} ;;
+            *) parent=. ;;
+        esac
+    done
+    printf 'ci-slot: cannot check for host policy at %s\n' "$1" >&2
+    exit 2
+}
+
+resolve_slots() {
+    policy=$1
+    if [ ! -e "$policy" ] && [ ! -L "$policy" ]; then
+        check_policy_parent "$policy"
+        slots=${CI_HOST_SLOTS:-1}
+        require_whole CI_HOST_SLOTS "$slots"
+        printf '%s\n' "$slots"
+        return
+    fi
+
+    if [ ! -f "$policy" ] ||
+        ! slots=$(LC_ALL=C awk '
+            NR != 1 || $0 !~ /^[1-9][0-9]*$/ {exit 1}
+            {print}
+            END {if (NR == 0) exit 1}
+        ' < "$policy") ||
+        ! [ "$slots" -gt 0 ] 2>/dev/null; then
+        printf 'ci-slot: %s must contain one positive whole number in shell integer range, without leading zeros\n' "$policy" >&2
+        exit 2
+    fi
+    if [ "${CI_HOST_SLOTS+x}" ] && [ "$CI_HOST_SLOTS" != "$slots" ]; then
+        printf 'ci-slot: host policy is %s slots; ignoring CI_HOST_SLOTS=%s\n' "$slots" "$CI_HOST_SLOTS" >&2
+    fi
+    printf '%s\n' "$slots"
+}
+
+dir="${XDG_RUNTIME_DIR:-/tmp}/heavy-ci"
+slots=$(resolve_slots "$dir/slots")
 min_free_gib=$(bounded_decimal CI_MIN_FREE_GIB "${CI_MIN_FREE_GIB:-6}" 1024)
 mem_wait_max_min=$(bounded_decimal CI_MEM_WAIT_MAX_MIN "${CI_MEM_WAIT_MAX_MIN:-30}" 10080)
 test_threads=${CI_TEST_THREADS:-4}
@@ -34,7 +79,6 @@ require_whole CI_SLOT_MEM_POLL_SECS "$mem_poll"
 require_whole CI_SLOT_MEM_PROGRESS_SECS "$mem_progress"
 require_whole CI_SLOT_MEM_WAIT_MAX_SECS "$mem_cap_secs"
 [ "$mem_poll" -gt 0 ] || { echo "ci-slot: CI_SLOT_MEM_POLL_SECS must be positive" >&2; exit 2; }
-dir="${XDG_RUNTIME_DIR:-/tmp}/heavy-ci"
 
 process_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
 process_alive() {

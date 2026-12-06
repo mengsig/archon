@@ -148,8 +148,10 @@ pub mod feature {
     pub const UPDATE_HANDOVER: &str = "update_handover";
     /// `steer_restart`: cancel or advance a pending restart.
     pub const RESTART_CONTROL: &str = "restart_control";
+    /// `get_item_status`: observe an item without marking it viewed.
+    pub const ITEM_STATUS: &str = "item_status";
     /// Every feature this release serves.
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -165,6 +167,7 @@ pub mod feature {
         DESIGN_UNSUBSCRIBE,
         UPDATE_HANDOVER,
         RESTART_CONTROL,
+        ITEM_STATUS,
     ];
 }
 
@@ -218,7 +221,9 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
-                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL | feature::ITEM_STATUS => {
+                    PROTOCOL_VERSION
+                }
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -404,6 +409,10 @@ pub enum Request {
     /// Like `ListItems`, each item with its live stage, spend and PR URL.
     ListItemSummaries(ItemQuery),
     GetItem {
+        item: QueueItemId,
+    },
+    /// Observe an item for queue wait without marking it viewed.
+    GetItemStatus {
         item: QueueItemId,
     },
     /// Current lifecycle of delegated descendants of this item's recorded stage agents.
@@ -1220,6 +1229,7 @@ impl Request {
             | Self::ListItems(_)
             | Self::ListItemSummaries(_)
             | Self::GetItem { .. }
+            | Self::GetItemStatus { .. }
             | Self::ItemAgentStates { .. }
             | Self::GetStage(_)
             | Self::ResolveItem { .. }
@@ -1698,6 +1708,11 @@ pub enum Reply {
         as_of: u64,
     },
     ItemDetail(Box<ItemDetail>),
+    ItemStatus {
+        item: Box<QueueItem>,
+        /// The failed or cancelled dependency that prevents the item from finishing.
+        failed_dependency: Option<String>,
+    },
     ItemAgentStates(ItemAgentStates),
     StageDetail(Box<StageDetail>),
     Catalog(CatalogListing),

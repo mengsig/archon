@@ -53,7 +53,7 @@ use crate::context::DaemonContext;
 use crate::executor::operator_merge;
 use crate::{github, integration, ops, recovery, reports, standby, supervisor, tracked};
 
-/// The protocol 24 features this archond serves, for `welcome`.
+/// The features this archond serves, for `welcome`.
 pub(crate) fn features() -> Vec<&'static str> {
     let served: Vec<&'static str> = [
         changes::FEATURES,
@@ -64,6 +64,7 @@ pub(crate) fn features() -> Vec<&'static str> {
             archon_core::protocol::feature::ENQUEUE_ADVICE,
             archon_core::protocol::feature::UPDATE_HANDOVER,
             archon_core::protocol::feature::RESTART_CONTROL,
+            archon_core::protocol::feature::ITEM_STATUS,
         ],
     ]
     .concat();
@@ -688,6 +689,7 @@ async fn handle_queue(
         Request::ApproveIntent(record) => Box::pin(intent::approve(ctx, record)).await,
         Request::ListItems(query) => items::list(ctx, &query).await,
         Request::GetItem { item } => items::get(ctx, &item).await,
+        Request::GetItemStatus { item } => item_views::status(ctx, &item).await,
         Request::GetStage(query) => stages::get(ctx, &query).await,
         Request::ListItemSummaries(query) => match query.with_as_of {
             true => changes::summaries_at(ctx, &query).await,

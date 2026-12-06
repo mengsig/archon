@@ -2437,10 +2437,9 @@ mod tests {
     }
 
     #[test]
-    fn luna_auto_completed_reviews_carry_json_in_the_summary() {
+    fn auto_completed_reviews_carry_json_in_the_summary() {
         let capture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/luna-review-results.json"))
-                .unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/review-results.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 4);
         for (review, pass) in reviews.iter().zip([true, false, true, true]) {
@@ -2456,9 +2455,9 @@ mod tests {
     }
 
     #[test]
-    fn luna_reviews_that_write_out_their_complete_task_call_are_read() {
+    fn reviews_that_write_out_their_complete_task_call_are_read() {
         let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-wrapped-review-results.json"
+            "../tests/fixtures/wrapped-review-results.json"
         ))
         .unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
@@ -2544,15 +2543,10 @@ mod tests {
         assert!(read.pass && read.head == "abcdef1");
     }
 
-    /// Every reviewer result the 1.4.11 release gate refused on Luna, as
-    /// recorded: a JSON verdict followed by a `VERDICT:` line or plain checks
-    /// now reads, and every other form stays refused.
     #[test]
-    fn luna_reviews_refused_at_the_1_4_11_gate_read_as_they_state() {
-        let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-1.4.11-gate-refusals.json"
-        ))
-        .unwrap();
+    fn gate_review_results_keep_their_expected_outcomes() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gate-refusals.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 12);
         for review in reviews {
@@ -2575,15 +2569,10 @@ mod tests {
         }
     }
 
-    /// The reviewer results the 1.4.11 re-gate refused on Luna: the verdict
-    /// word that passes with follow-ups reads, and the two shapes that are no
-    /// verdict stay refused for archond's note to the lead to answer.
     #[test]
-    fn luna_reviews_refused_at_the_1_4_11_regate_read_as_they_state() {
-        let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-1.4.11-regate-refusals.json"
-        ))
-        .unwrap();
+    fn regate_accepts_the_follow_up_verdict_and_refuses_unreadable_shapes() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/regate-refusals.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 3);
         for review in reviews {

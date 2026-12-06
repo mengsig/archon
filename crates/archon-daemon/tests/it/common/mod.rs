@@ -2195,20 +2195,7 @@ impl AgentBackend for FakeBackend {
                 infra: true,
             }));
         }
-        if let Some(answer) = state.answers.get(agent) {
-            return Ok(Some(answer.clone()));
-        }
-        if state
-            .delegated
-            .iter()
-            .any(|child| child.agent == *agent && child.state == DescendantState::Completed)
-        {
-            return Ok(Some(StageOutcome::Failed {
-                error: "the delegated agent has ended".into(),
-                infra: true,
-            }));
-        }
-        Ok(None)
+        Ok(state.answers.get(agent).cloned())
     }
 
     async fn review_model(

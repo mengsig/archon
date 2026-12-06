@@ -9,6 +9,7 @@
 mod adaptive;
 mod confirm;
 mod coverage;
+mod fresh;
 mod handoff;
 mod reask;
 mod record;
@@ -128,11 +129,10 @@ pub(super) async fn check_submission(
             "only a live reviewer can submit its verdict".into(),
         ));
     }
-    let run = ctx.store.lock().await.run(&stage.run)?;
     if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|s| s.explicit_reviews)
     {
-        return adaptive::precheck(ctx, &run, stage, agent, &beneath, sent).await;
+        return adaptive::precheck(ctx, stage, agent, &beneath, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
         return Err(ArchonError::Invalid(
@@ -356,6 +356,11 @@ async fn reviewers(
         shipped,
     )
     .await?;
+    if found.is_ok()
+        && let Some(note) = fresh::pending(&*ctx.store.lock().await, stage)?
+    {
+        return Ok(Err(Refusal::work(note)));
+    }
     let Some(refusal) = correction else {
         return Ok(found);
     };
@@ -1020,9 +1025,12 @@ fn forgotten_unkept(agent: &str) -> String {
 fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
     assert!(!head.is_empty(), "a counted fail names its head");
     assert!(report.as_ref().is_none_or(|r| r.pass == Some(false)));
-    let (listed_findings, resolved_findings) =
-        report.map_or_else(Default::default, |r| (r.findings, r.resolved_findings));
+    let (listed_findings, resolved_findings, coverage_error) = report
+        .map_or_else(Default::default, |r| {
+            (r.findings, r.resolved_findings, r.coverage_error)
+        });
     Verdict {
+        coverage_error,
         pass: false,
         head,
         base: None,
@@ -1501,13 +1509,14 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    Adaptive(StageOutcome, Option<String>),
+    Adaptive(StageOutcome),
+    Fresh(StageOutcome, String),
 }
 
 impl ReviewResult {
     fn raw(&self) -> &StageOutcome {
         match self {
-            Self::Task(raw) | Self::Adaptive(raw, _) => raw,
+            Self::Task(raw) | Self::Adaptive(raw) | Self::Fresh(raw, _) => raw,
         }
     }
 }
@@ -1520,16 +1529,18 @@ async fn result_of(
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
         let stage = store.stage_run_by_agent(&reviewer.parent)?;
-        stage
-            .map(|stage| crate::executor::issuing_spawn(&store, &stage.id))
-            .transpose()?
-            .flatten()
-            .is_some_and(|s| s.explicit_reviews)
+        if let Some(stage) = stage {
+            crate::executor::issuing_spawn(&store, &stage.id)?
+                .is_some_and(|s| s.explicit_reviews)
+                .then_some(stage)
+        } else {
+            None
+        }
     } else {
-        false
+        None
     };
-    let result = if explicit {
-        adaptive::result(ctx, reviewer).await
+    let result = if let Some(stage) = explicit {
+        adaptive::result(ctx, &stage, reviewer).await
     } else {
         ctx.backend
             .task_outcome(task)
@@ -1601,6 +1612,9 @@ fn verdict_in(
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
+    if let ReviewResult::Fresh(_, why) = outcome {
+        return Err(why.clone());
+    }
     match outcome.raw() {
         StageOutcome::Completed {
             summary,
@@ -1608,13 +1622,8 @@ fn verdict_in(
         } => {
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
-            if let ReviewResult::Adaptive(_, head) = outcome {
-                return Verdict::explicit(
-                    summary,
-                    structured.as_ref(),
-                    head.as_deref(),
-                    (&earlier, &rounds),
-                );
+            if let ReviewResult::Adaptive(_) = outcome {
+                return Verdict::explicit(summary, structured.as_ref(), (&earlier, &rounds));
             }
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
@@ -2436,6 +2445,7 @@ mod tests {
         let beneath = ["agt_r1", "agt_r2", "agt_r3"]
             .map(|id| child(id, "agt_lead", DescendantState::Completed));
         let report = |agent: &str, pass| record::Report {
+            coverage_error: None,
             agent: agent.into(),
             model: "a/review".into(),
             pass,

@@ -44,11 +44,13 @@ fn findings_records(summary: &str) -> Vec<Value> {
     let mut consumed = 0;
     for (kind, line) in markdown_lines(summary) {
         let offset = line.as_ptr() as usize - summary.as_ptr() as usize;
-        if kind == LineKind::FenceOpen {
-            json_fence = line
-                .trim_start_matches(['`', '~'])
-                .trim()
-                .eq_ignore_ascii_case("json");
+        match kind {
+            LineKind::FenceOpen => {
+                let tag = line.trim_start_matches(['`', '~']).trim();
+                json_fence = tag.is_empty() || tag.eq_ignore_ascii_case("json");
+            }
+            LineKind::FenceClose | LineKind::NestedFenceOpen => json_fence = false,
+            _ => {}
         }
         if offset < consumed
             || !(kind == LineKind::Prose || kind == LineKind::Fenced && json_fence)
@@ -60,6 +62,10 @@ fn findings_records(summary: &str) -> Vec<Value> {
             serde_json::Deserializer::from_str(&summary[offset..]).into_iter::<Value>();
         if let Some(Ok(record)) = stream.next() {
             consumed = offset + stream.byte_offset();
+            let mut record = record;
+            if archon_core::run::is_wrapper(&record) {
+                record = record["structured"].take();
+            }
             records.push(record);
         }
     }
@@ -70,7 +76,13 @@ fn coordinate(summary: &str, records: &[&Value], label: &str) -> Result<Option<S
     let lines = super::labelled_lines(summary, label).map(Value::String);
     let fields = records
         .iter()
-        .filter_map(|data| data.get(label))
+        .flat_map(|data| {
+            [
+                data.get(label),
+                data.get("assigned_range").and_then(|r| r.get(label)),
+            ]
+        })
+        .flatten()
         .filter(|v| !v.is_null())
         .cloned();
     let mut agreed = None;
@@ -92,21 +104,21 @@ fn coordinate(summary: &str, records: &[&Value], label: &str) -> Result<Option<S
     Ok(agreed)
 }
 
-pub fn stated_range(summary: &str, data: Option<&Value>) -> Result<Value, String> {
-    let objects = findings_records(summary);
-    let records: Vec<_> = objects.iter().chain(data).collect();
-    Ok(
-        serde_json::json!({"head": coordinate(summary, &records, "head")?,
-        "base": coordinate(summary, &records, "base")?}),
-    )
+pub fn stated_range(summary: &str, data: Option<&Value>) -> Value {
+    let records = findings_records(summary);
+    let records: Vec<_> = records.iter().chain(data).collect();
+    let field = |label| match coordinate(summary, &records, label) {
+        Ok(value) => serde_json::json!(value),
+        Err(why) => Value::String(why),
+    };
+    serde_json::json!({"head":field("head"), "base":field("base")})
 }
 
 impl Verdict {
-    /// Read only the chosen result. The delegation's commit supplies omitted attribution.
+    /// Read the decision independently of the evidence of which diff it covered.
     pub fn explicit(
         summary: &str,
         structured: Option<&Value>,
-        delegated_head: Option<&str>,
         (earlier, rounds): (&BTreeSet<String>, &PriorRounds),
     ) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
@@ -117,18 +129,29 @@ impl Verdict {
         {
             sources.insert(0, data);
         }
-        let commit = |label: &str| coordinate(summary, &sources, label);
-        let head = commit("head")?
-            .or_else(|| delegated_head.map(str::to_owned))
-            .ok_or("the reviewed commit is unavailable")?;
-        let base = commit("base")?;
-        let later =
-            rounds.precede(&head) || sources.iter().any(|data| answers_earlier(data, earlier));
+        let reported_head = coordinate(summary, &sources, "head");
+        let reported_base = coordinate(summary, &sources, "base");
+        let mut coverage_error = reported_head
+            .as_ref()
+            .err()
+            .or(reported_base.as_ref().err())
+            .cloned();
+        let head = reported_head.ok().flatten().unwrap_or_else(|| {
+            coverage_error.get_or_insert_with(|| "the reviewed commit is unavailable".into());
+            "unattributed".into()
+        });
+        let base = reported_base.ok().flatten();
+        let later = rounds.after_a_fail
+            || (coverage_error.is_none() && rounds.precede(&head))
+            || sources.iter().any(|data| answers_earlier(data, earlier));
         let mut listed_findings = Vec::new();
         let mut has_list = false;
         for list in sources.iter().filter_map(|s| s.get("findings")?.as_array()) {
             has_list = true;
             for value in list {
+                if super::describe(value).is_none() && !super::Said::blocks(value) {
+                    continue;
+                }
                 let mut finding = ReviewFinding::from_value(value);
                 if later && finding.blocking {
                     let known = value
@@ -141,14 +164,9 @@ impl Verdict {
             }
         }
         let resolved = sources.iter().find_map(|s| s.get("resolved_findings"));
-        Ok(Self::from_findings(
-            pass,
-            head,
-            base,
-            listed_findings,
-            has_list,
-            resolved,
-        ))
+        let mut review = Self::from_findings(pass, head, base, listed_findings, has_list, resolved);
+        review.coverage_error = coverage_error;
+        Ok(review)
     }
 }
 
@@ -160,12 +178,11 @@ mod tests {
     const HEAD: &str = "1234567890abcdef";
 
     fn read(summary: &str, data: Option<&Value>, head: Option<&str>) -> Result<Verdict, String> {
-        Verdict::explicit(
-            summary,
-            data,
-            head,
-            (&BTreeSet::new(), &PriorRounds::default()),
-        )
+        let summary = head.map_or_else(
+            || summary.to_owned(),
+            |head| format!("head: {head}\n{summary}"),
+        );
+        Verdict::explicit(&summary, data, (&BTreeSet::new(), &PriorRounds::default()))
     }
 
     #[test]
@@ -191,12 +208,38 @@ mod tests {
 
     #[test]
     fn a_delta_never_widens_to_a_whole_read() {
-        assert!(read("base: HEAD~1\nVERDICT: PASS", None, Some(HEAD)).is_err());
-        assert!(read("head: abcdef0\nhead: abcdef1\nVERDICT: PASS", None, None).is_err());
+        let review = read("base: HEAD~1\nVERDICT: PASS", None, Some(HEAD)).unwrap();
+        assert!(review.pass && review.coverage_error.is_some());
+        assert!(
+            read("head: abcdef0\nhead: abcdef1\nVERDICT: PASS", None, None)
+                .unwrap()
+                .coverage_error
+                .is_some()
+        );
         assert_eq!(
-            stated_range("base: abcdef0\nhead: abcdef1", None).unwrap(),
+            stated_range("base: abcdef0\nhead: abcdef1", None),
             json!({"base":"abcdef0","head":"abcdef1"})
         );
+    }
+
+    #[test]
+    fn findings_in_unlabelled_fences_and_completion_wrappers_count_once() {
+        let blocker = json!({"findings":[{"blocking":true,"title":"truncates the file"}]});
+        let wrapper = json!({"summary":"Reviewed", "structured":blocker});
+        for text in [
+            format!("Findings\n```\n{blocker}\n```"),
+            wrapper.to_string(),
+        ] {
+            let verdict = read(&format!("{text}\nVERDICT: PASS"), None, Some(HEAD)).unwrap();
+            assert!(!verdict.pass);
+            assert_eq!(verdict.blocking, Some(1));
+        }
+        let nested = format!(
+            "```json\n{{\"findings\":[{{}}]}}\n```\n- old input\n  ```json\n  {blocker}\n  ```\nVERDICT: PASS"
+        );
+        let verdict = read(&nested, None, Some(HEAD)).unwrap();
+        assert!(verdict.pass);
+        assert_eq!(verdict.blocking, Some(0));
     }
 
     #[test]
@@ -206,13 +249,8 @@ mod tests {
             after_a_fail: true,
             ..Default::default()
         };
-        let review = Verdict::explicit(
-            "VERDICT: FAIL",
-            Some(&data),
-            Some(HEAD),
-            (&BTreeSet::new(), &rounds),
-        )
-        .unwrap();
+        let review =
+            Verdict::explicit("VERDICT: FAIL", Some(&data), (&BTreeSet::new(), &rounds)).unwrap();
         assert!(!review.pass);
         assert_eq!(review.blocking, Some(0));
         let unmarked = json!({"findings":[{"title":"file is truncated", "path":"file.rs"}]});

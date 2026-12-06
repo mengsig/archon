@@ -41,19 +41,24 @@ pub(super) async fn ask_while_live(
     child: &Descendant,
 ) -> Result<(), ArchonError> {
     let task = child.task.as_ref().expect("a reviewer has a task");
-    if ctx
-        .store
-        .lock()
-        .await
-        .kv_get(&precheck_key(&child.agent))?
-        .is_some()
-    {
-        return Ok(());
-    }
+    let key = precheck_key(&child.agent);
     if let Some(StageOutcome::Completed { summary, .. }) =
         ctx.backend.review_outcome(&child.agent, task).await?
         && explicit_verdict(&summary).is_err()
     {
+        {
+            let mut store = ctx.store.lock().await;
+            match store.kv_get(&key)?.as_deref() {
+                Some("asked" | "failed") => return Ok(()),
+                Some("note") => {}
+                None => store.kv_set(&key, "note")?,
+                Some(other) => {
+                    return Err(ArchonError::Corrupt(format!(
+                        "unknown reviewer clarification state {other}"
+                    )));
+                }
+            }
+        }
         let key = format!("archon:review-verdict:{}:{task}", child.agent);
         match ctx.backend.send_note(&child.agent, ASK, &key).await {
             Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => (),
@@ -63,77 +68,7 @@ pub(super) async fn ask_while_live(
     Ok(())
 }
 
-pub(super) async fn once(
-    ctx: &DaemonContext,
-    reviewer: &Descendant,
-    original: StageOutcome,
-) -> Result<StageOutcome, ArchonError> {
-    let StageOutcome::Completed {
-        summary,
-        structured,
-    } = original
-    else {
-        unreachable!("only a completed review can be restated");
-    };
-    let original_range = archon_pipeline::review::stated_range(&summary, structured.as_ref())
-        .map_err(ArchonError::Invalid)?;
-    if ctx
-        .store
-        .lock()
-        .await
-        .kv_get(&precheck_key(&reviewer.agent))?
-        .is_some()
-    {
-        return Ok(failed(&original_range));
-    }
-    let task = reviewer
-        .task
-        .as_ref()
-        .expect("a completed reviewer has a task");
-    let key = format!("archon:review-verdict:{}:{task}", reviewer.agent);
-    let reply = match ctx.backend.send_note(&reviewer.agent, ASK, &key).await {
-        Ok(()) => ctx.backend.resumed_outcome(&reviewer.agent, ASK).await,
-        Err(error) => Err(error),
-    };
-    let reply = match reply {
-        Ok(Some(reply)) => reply,
-        Ok(None) => {
-            return Err(ArchonError::Unavailable(format!(
-                "waiting for reviewer {} to restate its verdict",
-                reviewer.agent
-            )));
-        }
-        Err(error @ (ArchonError::Unavailable(_) | ArchonError::Io { .. })) => return Err(error),
-        Err(error) if error.is_store() => return Err(error),
-        Err(error) => {
-            tracing::warn!(agent = %reviewer.agent, %error, "reviewer could not restate its decision");
-            return Ok(failed(&original_range));
-        }
-    };
-    if let StageOutcome::Completed {
-        summary,
-        structured: restated,
-    } = reply
-        && explicit_verdict(&summary).is_ok()
-    {
-        let coordinates = &original_range;
-        let mut record = restated
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        for label in ["head", "base"] {
-            if let Some(value) = coordinates.get(label) {
-                record.entry(label).or_insert_with(|| value.clone());
-            }
-        }
-        return Ok(StageOutcome::Completed {
-            summary,
-            structured: Some(Value::Object(record)),
-        });
-    }
-    Ok(failed(&original_range))
-}
-
-fn failed(range: &Value) -> StageOutcome {
+pub(super) fn failed(range: &Value) -> StageOutcome {
     let mut record = range.clone();
     record["findings"] = json!([{"blocking": true, "title": "Reviewer did not provide a readable verdict after one request.", "failure_scenario":"No decision after restatement."}]);
     StageOutcome::Completed {

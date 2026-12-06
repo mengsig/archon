@@ -1300,6 +1300,7 @@ impl Fail {
         assert!(!self.agent.is_empty() && !self.head.is_empty());
         assert!(!self.findings.is_empty());
         Report {
+            coverage_error: None,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1738,6 +1739,7 @@ mod tests {
         );
         assert!(tally.owes_reread(&old) && tally.owes_reread(&other));
         let blocking = Verdict {
+            coverage_error: None,
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,

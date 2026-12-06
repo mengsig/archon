@@ -635,7 +635,7 @@ fn leading_json(summary: &str) -> Option<(serde_json::Value, &str)> {
 }
 
 /// Whether `data` is the `complete_task` arguments `{summary, structured}`.
-fn is_wrapper(data: &serde_json::Value) -> bool {
+pub fn is_wrapper(data: &serde_json::Value) -> bool {
     data.get("verdict").is_none()
         && data
             .get("summary")

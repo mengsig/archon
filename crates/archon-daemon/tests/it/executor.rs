@@ -3107,11 +3107,12 @@ async fn an_earlier_reviewer_aether_cannot_show_leaves_the_named_delta_refused()
     let error = refused_review(&h, &item).await;
     assert!(error.contains(late.as_str()), "{error}");
     assert!(
-        crate::review_rounds::read_tally(&h, &lead).await["fails"]
-            .as_array()
-            .unwrap()
+        h.backend
+            .notes()
             .iter()
-            .any(|f| f["agent"] == late.as_str())
+            .any(|(to, text)| to == &lead_agent(&lead)
+                && text.contains(late.as_str())
+                && text.contains("one fresh reviewer"))
     );
 }
 

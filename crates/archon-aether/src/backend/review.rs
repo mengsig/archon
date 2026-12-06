@@ -76,7 +76,11 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
         if !data.is_object() {
             *data = json!({});
         }
-        data[key] = value.trim().into();
+        if data[key].is_null() {
+            data[key] = value.trim().into();
+        } else if data[key].as_str() != Some(value.trim()) {
+            data["assigned_range"][key] = value.trim().into();
+        }
     }
     result
 }
@@ -134,7 +138,7 @@ fn select(
         }
         attribution = structured
             .as_ref()
-            .map(|data| json!({"head": data.get("head"), "base": data.get("base")}));
+            .map(|data| json!({"head": data.get("head"), "base": data.get("base"), "assigned_range":data.get("assigned_range")}));
     }
     let blocks = message["kind"]["content"]
         .as_array()
@@ -157,6 +161,28 @@ fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reviewed_range_is_never_replaced_by_the_assigned_range() {
+        let review = StageOutcome::Completed {
+            summary: "VERDICT: PASS".into(),
+            structured: Some(json!({"head":"aaaaaaa","base":"bbbbbbb"})),
+        };
+        let assigned = "Review head: ccccccc\nReview base: ddddddd";
+        let StageOutcome::Completed {
+            structured: Some(data),
+            ..
+        } = with_assignment(review, assigned)
+        else {
+            panic!("completed review")
+        };
+        assert_eq!(data["head"], "aaaaaaa");
+        assert_eq!(data["base"], "bbbbbbb");
+        assert_eq!(
+            data["assigned_range"],
+            json!({"head":"ccccccc","base":"ddddddd"})
+        );
+    }
 
     #[test]
     fn later_text_wins_and_the_task_wins_unproven_order() {

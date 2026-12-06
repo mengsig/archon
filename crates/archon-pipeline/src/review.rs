@@ -69,6 +69,8 @@ pub struct Reviewer {
 /// A reviewer's own verdict, from the JSON result of its task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
+    /// A readable decision whose reported diff could not be established.
+    pub coverage_error: Option<String>,
     pub pass: bool,
     /// The commit it read the change at.
     pub head: String,
@@ -487,6 +489,7 @@ impl Verdict {
             .collect();
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
+            coverage_error: None,
             pass: pass && blocking_findings.is_empty(),
             head,
             base,
@@ -2149,6 +2152,7 @@ mod tests {
     fn what_each_reviewer_returned_is_recorded_and_shown() {
         let mut result = json!({"review": {"verdict": "pass"}});
         let read = Verdict {
+            coverage_error: None,
             pass: false,
             head: HEAD.into(),
             base: None,

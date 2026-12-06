@@ -764,14 +764,34 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
             .unwrap();
     }
     let notes = h.backend.notes();
-    assert_eq!(notes.iter().filter(|(to, _)| to == &unreadable).count(), 1);
-    let tally = read_tally(&h, &lead).await;
     assert!(
-        tally["fails"]
-            .as_array()
-            .unwrap()
+        notes.iter().all(|(to, _)| to != &unreadable),
+        "Aether already completed the reviewer"
+    );
+    let note = notes
+        .iter()
+        .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+        .collect::<Vec<_>>();
+    assert_eq!(note.len(), 1);
+    assert!(note[0].1.contains(first["commit"].as_str().unwrap()));
+    let failures = read_tally(&h, &lead).await;
+    assert_eq!(failures["fails"].as_array().unwrap().len(), 1);
+    let fresh = h.backend.delegate(&lead_id, REVIEW_MODEL);
+    h.backend
+        .complete_delegated_with(&fresh, crate::common::completed("Still no verdict"));
+    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &fresh)
+        .await
+        .unwrap();
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(tally["fails"][1]["agent"], fresh.as_str());
+    assert_eq!(tally["fails"][1]["head"], first["commit"]);
+    assert_eq!(
+        h.backend
+            .notes()
             .iter()
-            .any(|f| f["agent"] == unreadable.as_str())
+            .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+            .count(),
+        1
     );
 }
 

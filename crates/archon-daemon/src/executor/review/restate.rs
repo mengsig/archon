@@ -71,6 +71,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Ok(outcome) = result_of(ctx, child).await? else {
         return Ok(());
     };
+    if matches!(outcome, super::ReviewResult::Fresh(..)) {
+        return Ok(());
+    }
     if let Some(why) = task_failed(outcome.raw()) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }

@@ -406,6 +406,10 @@ pub enum Request {
     GetItem {
         item: QueueItemId,
     },
+    /// Observe an item for queue wait without marking it viewed.
+    GetItemStatus {
+        item: QueueItemId,
+    },
     /// Current lifecycle of delegated descendants of this item's recorded stage agents.
     ItemAgentStates {
         item: QueueItemId,
@@ -1220,6 +1224,7 @@ impl Request {
             | Self::ListItems(_)
             | Self::ListItemSummaries(_)
             | Self::GetItem { .. }
+            | Self::GetItemStatus { .. }
             | Self::ItemAgentStates { .. }
             | Self::GetStage(_)
             | Self::ResolveItem { .. }
@@ -1698,6 +1703,11 @@ pub enum Reply {
         as_of: u64,
     },
     ItemDetail(Box<ItemDetail>),
+    ItemStatus {
+        item: Box<QueueItem>,
+        /// The failed or cancelled dependency that prevents the item from finishing.
+        failed_dependency: Option<String>,
+    },
     ItemAgentStates(ItemAgentStates),
     StageDetail(Box<StageDetail>),
     Catalog(CatalogListing),

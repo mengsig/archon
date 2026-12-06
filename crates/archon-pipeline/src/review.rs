@@ -1422,6 +1422,18 @@ mod tests {
     }
 
     #[test]
+    fn list_fence_examples_preserve_leading_json_verdicts() {
+        let example = "\n\n- ```text\n    clean\n    ```";
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let fail =
+            json!({"verdict": "fail", "head": HEAD, "findings": [{"title": "Build crashes"}]});
+
+        assert!(first_read(&format!("{pass}{example}"), None).unwrap().pass);
+        let error = first_read(&format!("{fail}{example}"), Some(&pass)).unwrap_err();
+        assert!(error.contains("or JSON verdict does not"), "{error}");
+    }
+
+    #[test]
     fn a_fenced_verdict_contradicting_the_final_line_is_refused() {
         let text = format!(
             "```json\n{{\"verdict\": \"pass\", \"head\": \"{HEAD}\"}}\n```\nhead: {HEAD}\nVERDICT: FAIL"

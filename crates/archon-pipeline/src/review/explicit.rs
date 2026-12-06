@@ -1,11 +1,13 @@
 //! The adaptive reviewer states its decision on one explicit line.
 
-use super::{LineKind, ReviewFinding, Value, Verdict, commit_of, markdown_lines};
+use archon_core::run::markdown_lines_with_list_fences;
+
+use super::{LineKind, ReviewFinding, Value, Verdict, commit_of};
 
 const REQUIRED: &str = "end the review with VERDICT: PASS or VERDICT: FAIL on its own line";
 
 pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
-    let line = markdown_lines(summary)
+    let line = markdown_lines_with_list_fences(summary)
         .filter(|(kind, _)| *kind == LineKind::Prose)
         .map(|(_, line)| line.trim_end())
         .filter(|line| declaration(line))
@@ -18,14 +20,28 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
 }
 
 fn declaration(line: &str) -> bool {
-    const MARKUP: [char; 3] = ['*', '_', '`'];
-    let Some((label, rest)) = line.trim_start_matches(MARKUP).split_at_checked(7) else {
+    let bare = line.trim_start_matches(['*', '_', '`']);
+    let markup = &line[..line.len() - bare.len()];
+    let (text, after_markup) = if markup.is_empty() {
+        (line, "")
+    } else {
+        let Some(wrapped) = bare.split_once(markup) else {
+            return false;
+        };
+        wrapped
+    };
+    let Some((label, rest)) = text.split_at_checked(7) else {
         return false;
     };
     if !label.eq_ignore_ascii_case("verdict") || rest.starts_with(char::is_alphanumeric) {
         return false;
     }
-    let rest = rest.trim_start_matches(MARKUP).trim_start();
+    let rest = rest.trim_start();
+    if !after_markup.is_empty() {
+        return !markup.starts_with('`')
+            && (matches!(rest, ":" | "=")
+                || (rest.is_empty() && after_markup.trim_start().starts_with([':', '='])));
+    }
     if rest.is_empty() || rest.starts_with([':', '=']) {
         return true;
     }
@@ -35,10 +51,14 @@ fn declaration(line: &str) -> bool {
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(decision.len()),
     );
-    let status = word.eq_ignore_ascii_case("PASS")
-        || word.eq_ignore_ascii_case("FAIL")
-        || (word.len() > 1 && word.bytes().all(|b| b.is_ascii_uppercase()));
-    status && !suffix.trim_start().starts_with(char::is_alphanumeric)
+    let decision = word.eq_ignore_ascii_case("PASS") || word.eq_ignore_ascii_case("FAIL");
+    let standalone =
+        !word.is_empty() && suffix.trim_start().trim_matches(['.', '!', '?']).is_empty();
+    if label == "VERDICT" {
+        standalone || decision
+    } else {
+        standalone && decision
+    }
 }
 
 pub fn explicit_blocker(data: &Value) -> bool {
@@ -130,7 +150,10 @@ mod tests {
             "VERDICT: PASS\nVERDICT = UNDECIDED",
             "VERDICT: PASS\nVERDICT =",
             "VERDICT: PASS\nVERDICT PENDING",
+            "VERDICT: PASS\nVERDICT pending",
+            "VERDICT: PASS\nVERDICT FAIL because the build crashes.",
             "VERDICT: PASS\n**VERDICT: FAIL**",
+            "VERDICT: PASS\n**VERDICT:** FAIL",
             "VERDICT: PASS\nVERDICT: unclear",
             "VERDICT: pass",
             "> VERDICT: PASS",
@@ -144,6 +167,16 @@ mod tests {
             Ok(false)
         );
         assert_eq!(explicit_verdict("VERDICT: FAIL\nVERDICT: PASS"), Ok(true));
+        for advice in [
+            "`VERDICT: FAIL` is the expected output in the negative test, which passed.",
+            "`VERDICT:` is the required prefix.",
+            "Verdict ID: review-123",
+        ] {
+            assert_eq!(
+                explicit_verdict(&format!("VERDICT: PASS\n\n{advice}")),
+                Ok(true)
+            );
+        }
         assert_eq!(
             explicit_verdict(
                 "VERDICT: PASS\n\nVerdict PASS and FAIL are the labels covered by the new test."

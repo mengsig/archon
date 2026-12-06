@@ -715,9 +715,18 @@ struct Scan {
 /// Each line of `text` with its kind. A marker indented under four columns
 /// opens a fence, and only a bare run of its character, at least as long, closes it.
 pub fn markdown_lines(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
+    scan_markdown_lines(text, false)
+}
+
+/// Also recognizes fences that open directly after a list item marker.
+pub fn markdown_lines_with_list_fences(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
+    scan_markdown_lines(text, true)
+}
+
+fn scan_markdown_lines(text: &str, list_fences: bool) -> impl Iterator<Item = (LineKind, &str)> {
     use LineKind::{FenceOpen, Fenced, NestedFenceOpen, Quote};
-    text.lines().scan(Scan::default(), |scan, line| {
-        let kind = line_kind(scan, line);
+    text.lines().scan(Scan::default(), move |scan, line| {
+        let kind = line_kind(scan, line, list_fences);
         debug_assert_eq!(
             scan.fence.is_some(),
             matches!(kind, FenceOpen | NestedFenceOpen | Fenced)
@@ -727,7 +736,7 @@ pub fn markdown_lines(text: &str) -> impl Iterator<Item = (LineKind, &str)> {
     })
 }
 
-fn line_kind(scan: &mut Scan, line: &str) -> LineKind {
+fn line_kind(scan: &mut Scan, line: &str, list_fences: bool) -> LineKind {
     let start = line.trim_start();
     let columns = indent_columns(line);
     if let Some((open, list_column)) = scan.fence {
@@ -742,6 +751,9 @@ fn line_kind(scan: &mut Scan, line: &str) -> LineKind {
     }
     if columns < 4 {
         scan.fence = fence_marker(start).map(|open| (open, 0)).or_else(|| {
+            if !list_fences {
+                return None;
+            }
             let marker = list_marker_len(start)?;
             let body = &start[marker + 1..];
             let padding = indent_columns(body);

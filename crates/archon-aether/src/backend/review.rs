@@ -79,6 +79,9 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
         if data[key].is_null() {
             data[key] = value.trim().into();
         } else if data[key].as_str() != Some(value.trim()) {
+            if !data["assigned_range"].is_object() {
+                data["assigned_range"] = json!({});
+            }
             data["assigned_range"][key] = value.trim().into();
         }
     }
@@ -166,7 +169,7 @@ mod tests {
     fn a_reviewed_range_is_never_replaced_by_the_assigned_range() {
         let review = StageOutcome::Completed {
             summary: "VERDICT: PASS".into(),
-            structured: Some(json!({"head":"aaaaaaa","base":"bbbbbbb"})),
+            structured: Some(json!({"head":"aaaaaaa","base":"bbbbbbb","assigned_range":"legacy"})),
         };
         let assigned = "Review head: ccccccc\nReview base: ddddddd";
         let StageOutcome::Completed {

@@ -1265,13 +1265,17 @@ pub(super) struct Tally {
 
 impl Tally {
     pub(super) fn terminal_unreadable_owner(&self) -> bool {
-        self.admitted_reviewers.first().is_some_and(|owner| {
-            matches!(
-                self.uncounted.get(owner),
-                Some(UncountedRead::Unreadable(_))
-            ) || (self.ended_reviewers.contains(owner)
-                && !self.reports.iter().any(|r| &r.agent == owner))
-        })
+        self.admitted_reviewers
+            .first()
+            .is_some_and(|owner| self.ended_without_verdict(owner))
+    }
+
+    fn ended_without_verdict(&self, agent: &str) -> bool {
+        matches!(
+            self.uncounted.get(agent),
+            Some(UncountedRead::Unreadable(_))
+        ) || (self.ended_reviewers.contains(agent)
+            && !self.reports.iter().any(|report| report.agent == agent))
     }
 
     fn reviewer_slots_spent(&self) -> bool {
@@ -1280,6 +1284,10 @@ impl Tally {
                 .admitted_reviewers
                 .iter()
                 .all(|agent| self.read.contains(agent) || self.ended_reviewers.contains(agent))
+            && self
+                .admitted_reviewers
+                .iter()
+                .any(|agent| self.ended_without_verdict(agent))
     }
 
     fn terminal_objection(&self, agent: &AetherAgentId) -> bool {

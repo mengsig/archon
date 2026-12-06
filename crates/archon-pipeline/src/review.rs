@@ -1,6 +1,9 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod explicit;
+pub use explicit::explicit_verdict;
+
 use std::collections::BTreeSet;
 
 use archon_core::run::{
@@ -1207,16 +1210,19 @@ mod tests {
     }
 
     const ONE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 1,
         may_skip: false,
         records_verdict: false,
     };
     const ONE_OR_SKIP: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 1,
         may_skip: true,
         records_verdict: false,
     };
     const THREE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 3,
         may_skip: false,
         records_verdict: false,

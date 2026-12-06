@@ -68,7 +68,13 @@ read again.
    for ordinary risk, high where the change's risk is medium or more,
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy).
+   findings (path, issue, impact, remedy). Give it these instructions verbatim:
+
+   End the task summary or final message with a single line `VERDICT: PASS` or `VERDICT: FAIL`.
+   A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance.
+   Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups.
+   Re-reviews check the fixes and their regressions, leaving unchanged code alone.
+
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary. Do

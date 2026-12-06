@@ -70,6 +70,21 @@ await_waiting() {
     done
 }
 
+if [ "$(id -u)" -ne 0 ]; then
+    blocked_runtime="$testdir/blocked"
+    mkdir -p "$blocked_runtime/heavy-ci"
+    blocked_policy="$blocked_runtime/heavy-ci/slots"
+    printf '2\n' > "$blocked_policy"
+    chmod 000 "$blocked_runtime/heavy-ci"
+    status=0
+    XDG_RUNTIME_DIR="$blocked_runtime" CI_HOST_SLOTS=0 timeout 5 "$shell" "$slot" \
+        touch "$testdir/blocked-ran" 2>"$testdir/blocked.err" || status=$?
+    chmod 700 "$blocked_runtime/heavy-ci"
+    [ "$status" -eq 2 ] || fail "inaccessible host policy returned $status"
+    grep -Fq "$blocked_policy" "$testdir/blocked.err" || fail "inaccessible host policy error did not name $blocked_policy"
+    [ ! -e "$testdir/blocked-ran" ] || fail "command ran with an inaccessible host policy"
+fi
+
 status=0
 CI_HOST_SLOTS=1 "$shell" "$slot" "$shell" -c 'exit 3' || status=$?
 [ "$status" -eq 3 ] || fail "the command's exit status $status is not passed on"

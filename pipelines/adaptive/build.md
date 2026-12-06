@@ -11,8 +11,7 @@ Attempt {{attempt}}: preserve earlier work and address all feedback below.
 Keep ownership of this change from sizing through fixes and verification. The
 Delegation section of your stage contract says how children are created, which
 models they may use and what each must be told; its Review on record section
-says how many reviewers this item needs, which may be none. This prompt says
-when a child pays for itself. Reading is most of what a run costs: read what
+says how many reviewers this item needs, which may be none. Reading is most of what a run costs: read what
 the change needs once, and hand a child what you know instead of having it
 read again.
 
@@ -68,7 +67,14 @@ read again.
    for ordinary risk, high where the change's risk is medium or more,
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy).
+   findings (path, issue, impact, remedy). Give it these instructions verbatim:
+
+   Assign `Review head: <hash>` and `Review base: <hash>` on separate objective lines. Report `head` and `base` in the structured result.
+   The final non-empty line of the summary or final message must be exactly `VERDICT: PASS` or `VERDICT: FAIL`. Ask once if unreadable. If unreachable, use one fresh reviewer on the same head this round. A second unreadable verdict fails the round.
+   List blockers in the structured `findings` array with `"blocking": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance.
+   Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups.
+   Re-review only the fixes and regressions they cause.
+
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary. Do

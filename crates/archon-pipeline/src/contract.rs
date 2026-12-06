@@ -689,11 +689,16 @@ fn review_rules(duty: ReviewDuty) -> String {
             "with a blocking finding open, call `fail_task` and say which.",
         ),
     };
+    let verdict = if duty.explicit_verdict {
+        ADAPTIVE_REVIEWER_ENDING
+    } else {
+        STRUCTURED_REVIEWER_ENDING
+    };
     let rules = format!(
         "\n## Review on record\n\n\
          - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}{follow_ups}\
+         {REVIEWER_VERDICT_RULES}{verdict}{FINDING_RULES}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
@@ -996,11 +1001,22 @@ const REVIEWER_VERDICT_RULES: &str = "\
 never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
-```\n\n\
+```\n\n";
+
+const STRUCTURED_REVIEWER_ENDING: &str = "\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
 `\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
 for no round. A pass lists only follow-ups. Ask it to check its verdict with \
-`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
+`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n";
+
+const ADAPTIVE_REVIEWER_ENDING: &str = "\
+Put `Review head: <hash>` and `Review base: <hash>` on separate task objective lines. Precheck the summary with `submit_verdict`, using `restating: true` for clarification. \
+The final non-empty line of the summary or final message must be exactly `VERDICT: PASS` or `VERDICT: FAIL`. Ask once if unreadable. If unreachable, use one fresh reviewer on the same head this round. A second unreadable verdict fails the round. \
+List blockers in the structured `findings` array with `\"blocking\": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance. \
+Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups. \
+Re-review only the fixes and regressions they cause.\n\n";
+
+const FINDING_RULES: &str = "\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
 `false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
@@ -2206,6 +2222,7 @@ mod tests {
     fn owing(reviewers: u32, may_skip: bool) -> Owed {
         Owed {
             review: Some(ReviewDuty {
+                explicit_verdict: false,
                 reviewers,
                 may_skip,
                 records_verdict: false,

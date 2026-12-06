@@ -747,20 +747,53 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &helper)
         .await
         .unwrap();
+    assert_eq!(
+        findings_notes(&h).len(),
+        1,
+        "no findings note for the helper"
+    );
     let unreadable = h.backend.delegate(&lead_id, REVIEW_MODEL);
     let outcome = StageOutcome::Completed {
         summary: "complete_task:\n  verdict: pass\n  findings: []".into(),
-        structured: None,
+        structured: Some(json!({"base":42})),
     };
     h.backend.complete_delegated_with(&unreadable, outcome);
-    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+    for _ in 0..2 {
+        archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+            .await
+            .unwrap();
+    }
+    let notes = h.backend.notes();
+    assert!(
+        notes.iter().all(|(to, _)| to != &unreadable),
+        "Aether already completed the reviewer"
+    );
+    let note = notes
+        .iter()
+        .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+        .collect::<Vec<_>>();
+    assert_eq!(note.len(), 1);
+    assert!(note[0].1.contains(first["commit"].as_str().unwrap()));
+    let failures = read_tally(&h, &lead).await;
+    assert_eq!(failures["fails"].as_array().unwrap().len(), 1);
+    let fresh = h.backend.delegate(&lead_id, REVIEW_MODEL);
+    h.backend.complete_delegated_with(
+        &fresh,
+        crate::common::completed("base: opaque\nStill no verdict"),
+    );
+    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &fresh)
         .await
         .unwrap();
-    assert_eq!(findings_notes(&h).len(), 1, "no copy for another child");
-    let restated = format!("cannot count reviewer {unreadable}");
-    assert!(
-        h.backend.notes().iter().any(|(_, n)| n.contains(&restated)),
-        "the unreadable reviewer is restated instead"
+    let tally = read_tally(&h, &lead).await;
+    assert_eq!(tally["fails"][1]["agent"], fresh.as_str());
+    assert_eq!(tally["fails"][1]["head"], first["commit"]);
+    assert_eq!(
+        h.backend
+            .notes()
+            .iter()
+            .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+            .count(),
+        1
     );
 }
 

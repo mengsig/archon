@@ -2577,6 +2577,16 @@ pub(crate) async fn adaptive_item(h: &Harness) -> archon_core::queue::QueueItem 
     planned_item(h, "adaptive", &["build"]).await
 }
 
+/// A custom build-and-ship pipeline keeps its structured reviewer contract.
+pub(crate) async fn structured_review_item(h: &Harness) -> archon_core::queue::QueueItem {
+    add_origin(h);
+    let pipeline = include_str!("../../../../pipelines/adaptive/pipeline.toml")
+        .replace("name = \"adaptive\"", "name = \"structured-review\"")
+        .replace("prompt = \"build.md\"", "prompt = \"implement.md\"");
+    h.add_pipeline("structured-review", &pipeline);
+    planned_item(h, "structured-review", &["build"]).await
+}
+
 /// A lead that delegates and holds the review, then an agent that ships:
 /// what a pipeline of the user's own may still declare.
 const LED_THEN_SHIPPED: &str = r#"[pipeline]
@@ -2842,16 +2852,22 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0);
-    let builder = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    let builder = h
+        .backend
+        .delegate_as(&lead_agent(&lead), REVIEW_MODEL, "worker");
     let mut named = pass_by(std::slice::from_ref(&builder));
     named["review"]["reviewer_model"] = REVIEW_MODEL.into();
     let built = shipped_by(&h, &lead, "Built with a helper", named).await;
     let work = serde_json::json!({"summary": "implemented the parser", "files": 3});
     h.backend.complete_delegated(&builder, work);
     h.settle_running(|_| built.clone()).await;
-    let error = refused_review(&h, &item).await;
-    assert!(error.contains(&format!("reviewer {builder}")), "{error}");
-    assert!(error.contains("no readable verdict"), "{error}");
+    h.dispatch().await;
+    assert!(!delivered(&h, &item).await);
+    let stage = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(
+        stage.structured.unwrap()["review"]["unverified_missing_review"],
+        true
+    );
 }
 
 /// Codex can finish with JSON text that Aether stores only as the summary.
@@ -2859,7 +2875,7 @@ async fn a_completed_builder_named_as_the_reviewer_is_no_review() {
 async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
     for verdict in ["pass", "fail", "missing", "stale"] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let reviewer = h.backend.delegate(&lead_agent(&lead), "codex/gpt-6-luna");
         let named = pass_by(std::slice::from_ref(&reviewer));
@@ -2909,7 +2925,7 @@ async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
         held,
     ] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let reviewer = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
         let named = pass_by(std::slice::from_ref(&reviewer));
@@ -3089,11 +3105,14 @@ async fn an_earlier_reviewer_aether_cannot_show_leaves_the_named_delta_refused()
         .unreadable_delegated(&late, "internal: database is locked");
     h.settle_running(|_| fixed.clone()).await;
     let error = refused_review(&h, &item).await;
-    let unshown = format!("reviewer {late} of this attempt, which the record leaves out");
-    assert!(error.contains(&unshown), "{error}");
+    assert!(error.contains(late.as_str()), "{error}");
     assert!(
-        error.contains("has a result Aether could not show"),
-        "{error}"
+        h.backend
+            .notes()
+            .iter()
+            .any(|(to, text)| to == &lead_agent(&lead)
+                && text.contains(late.as_str())
+                && text.contains("one fresh reviewer"))
     );
 }
 
@@ -3430,11 +3449,8 @@ async fn an_absent_reviewer_id_is_refused_with_the_lead_s_reviewer_ids() {
     let built = build_naming(&h, "agt_unrelatedname", &[(&prose, None)]).await;
     h.settle_running(|_| built.clone()).await;
     let error = refused_review(&h, &item).await;
-    assert!(
-        error.contains(&format!("{prose} on {REVIEW_MODEL}")),
-        "{error}"
-    );
-    assert!(error.contains("agt_unrelatedname"), "{error}");
+    assert!(error.contains(prose.as_str()), "{error}");
+    assert!(error.contains("fail"), "{error}");
 }
 
 /// A corrected id changes nothing about coverage: a reviewer that read some
@@ -4011,6 +4027,7 @@ fn review_round_event(h: &Harness, lead: &StageRun, n: usize) -> AetherEvent {
 fn round_fail(n: usize) -> serde_json::Value {
     let finding = serde_json::json!({
         "severity": "high",
+        "blocking": true,
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
     });
@@ -4091,7 +4108,7 @@ async fn the_third_failing_review_round_stops_the_stage_and_escalates() {
 #[tokio::test]
 async fn a_fail_an_earlier_archond_could_not_read_counts_as_a_round_after_the_upgrade() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unread = h.backend.delegate(&lead_id, REVIEW_MODEL);
@@ -4147,7 +4164,7 @@ fn settled_event(
 #[tokio::test]
 async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_the_upgrade() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let first = h.running().await.remove(0);
     let agent = lead_agent(&first);
     h.backend.fail_agent(&agent);
@@ -4272,7 +4289,7 @@ const YAML_VERDICT: &str = "complete_task:\n  verdict: pass\n  head: 51fb6147\n 
 #[tokio::test]
 async fn an_unreadable_reviewer_result_goes_back_to_the_lead_once() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
@@ -4320,7 +4337,7 @@ async fn an_unreadable_reviewer_result_goes_back_to_the_lead_once() {
 #[tokio::test]
 async fn a_lead_that_names_the_unreadable_reviewer_is_still_refused() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
@@ -4340,7 +4357,7 @@ async fn a_lead_that_names_the_unreadable_reviewer_is_still_refused() {
 #[tokio::test]
 async fn unreadable_reviewer_notes_are_bounded_and_only_for_reviewers() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let worker = h.backend.delegate_as(&lead_id, REVIEW_MODEL, "worker");
@@ -4369,7 +4386,7 @@ async fn unreadable_reviewer_notes_are_bounded_and_only_for_reviewers() {
 #[tokio::test]
 async fn an_unanswered_note_is_resent_without_an_interrupt() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
@@ -4407,7 +4424,7 @@ async fn noted_unreadable(h: &Harness, lead: &AetherAgentId) -> bool {
 #[tokio::test]
 async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let first = h.running().await.remove(0);
     let lead = lead_agent(&first);
     h.backend.fail_agent(&lead);
@@ -4426,7 +4443,7 @@ async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer
     assert!(!noted_unreadable(&h, &lead).await, "a resumed attempt");
 
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let mut ended = h.running().await.remove(0);
     ended.state = StageState::Cancelled;
     ended.finished_at = Some(archon_core::now());
@@ -4447,7 +4464,7 @@ async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer
     );
 
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let fresh = h.running().await.remove(0);
     assert!(
         noted_unreadable(&h, &lead_agent(&fresh)).await,

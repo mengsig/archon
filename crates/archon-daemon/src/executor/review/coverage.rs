@@ -368,6 +368,12 @@ fn place_one(
 ) -> Result<Result<Placed, String>, ArchonError> {
     // Ids are compared as text below, so both must be full.
     assert!(is_commit_id(head), "the branch head is a full commit id");
+    if let Some(why) = &verdict.coverage_error {
+        return Ok(Err(format!(
+            "{} with unverified coverage: {why}",
+            if verdict.pass { "passed" } else { "failed" }
+        )));
+    }
     let dir = history.dir;
     let Some(read) = worktree::commit_id(dir, &verdict.head)? else {
         return Ok(Err(format!(
@@ -2159,6 +2165,7 @@ mod tests {
         git(&repo, &["merge", "-q", "--no-edit", &upstream]);
         let head = git(&repo, &["rev-parse", "HEAD"]);
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(upstream.clone()),
@@ -2224,6 +2231,7 @@ mod tests {
         let head = git(&repo, &["rev-parse", "HEAD"]);
         assert_ne!(fork, upstream, "the base moved");
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(from.clone()),
@@ -2258,6 +2266,7 @@ mod tests {
         let first = commit(&repo, "change1.txt");
         let head = commit(&repo, "change2.txt");
         let verdict = |base: &str| Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(base.to_owned()),
@@ -2304,6 +2313,7 @@ mod tests {
     /// The base the placed read of `head` from `from` keeps, for a run on `main`.
     fn kept_base(repo: &Path, onto: Option<&str>, head: &str, from: &str) -> Option<String> {
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.to_owned(),
             base: Some(from.to_owned()),

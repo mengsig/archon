@@ -146,7 +146,7 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
             "verdict": "pass", "head": proposed["commit"], "findings": []
         }),
     );
-    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     assert!(matches!(
         precheck(&h, &repair, proposed.clone()).await,
         Ok(Reply::Ok)
@@ -177,31 +177,41 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "findings": [{"title": "Check a boundary case in follow-up", "blocking": true}]
     });
     let submit = |verdict| {
-        let request = call(Some(&reviewer), "Reviewed.", verdict, false);
+        let request = call(
+            Some(&reviewer),
+            "Only non-blocking findings remain.\nVERDICT: PASS",
+            verdict,
+            false,
+        );
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             forwarded_reply(&h, &reviewer, request),
         )
     };
+    for metadata in [
+        json!(["legacy"]),
+        json!({"status": "failed", "findings": null}),
+    ] {
+        assert!(matches!(submit(metadata).await.unwrap(), Ok(Reply::Ok)));
+    }
     let why = refusal(submit(verdict.clone()).await.unwrap());
-    assert!(
-        why.contains("pass and lists open blocking findings"),
-        "{why}"
-    );
+    assert!(why.contains("lists a blocking finding"), "{why}");
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
     verdict["findings"][0]
         .as_object_mut()
         .unwrap()
         .remove("blocking");
-    let unclassified = refusal(submit(verdict.clone()).await.unwrap());
-    assert_eq!(unclassified, why);
+    assert!(matches!(
+        submit(verdict.clone()).await.unwrap(),
+        Ok(Reply::Ok)
+    ));
     verdict["findings"][0]["blocking"] = json!(false);
     assert!(matches!(
         submit(verdict.clone()).await.unwrap(),
         Ok(Reply::Ok)
     ));
     h.backend.complete_delegated(&reviewer, verdict);
-    proposed["review"] = pass_by(&[reviewer])["review"].clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
     assert!(matches!(
         precheck(&h, &lead, proposed.clone()).await,
         Ok(Reply::Ok)
@@ -211,6 +221,201 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         h.state(&item.id).await,
         QueueState::Succeeded { .. }
     ));
+}
+
+#[tokio::test]
+async fn an_adaptive_reviewer_can_restate_once_without_a_structured_record() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let mut proposed = change(&workspace);
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let submit = |text, restating| {
+        forwarded_reply(
+            &h,
+            &reviewer,
+            call(Some(&reviewer), text, json!({"status":"failed"}), restating),
+        )
+    };
+    for _ in 0..2 {
+        assert!(refusal(submit("VERDICT: PASS\nVERDICT FAIL", false).await).contains("Restate"));
+    }
+    assert!(matches!(submit("VERDICT: PASS", true).await, Ok(Reply::Ok)));
+    proposed["review"] = pass_by(std::slice::from_ref(&reviewer))["review"].clone();
+    h.backend.complete_delegated_with(
+        &reviewer,
+        crate::common::completed(&format!(
+            "head: {}\nVERDICT: PASS",
+            proposed["commit"].as_str().unwrap()
+        )),
+    );
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(why.contains("passed with unverified coverage"), "{why}");
+    assert!(matches!(
+        submit("VERDICT FAIL", true).await,
+        Err(ArchonError::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_reviewer_issued_the_previous_contract_keeps_its_structured_verdict() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    let key = format!("spawn_request:{}", lead.id);
+    let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    assert!(
+        spawn
+            .as_object_mut()
+            .unwrap()
+            .remove("explicit_reviews")
+            .is_some()
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &spawn.to_string())
+        .unwrap();
+    let id = archon_core::aether_ids::AetherAgentId::parse(
+        proposed["review"]["reviewers"][0].as_str().unwrap(),
+    )
+    .unwrap();
+    h.backend.complete_delegated_with(
+        &id,
+        StageOutcome::Completed {
+            summary: "Reviewed.".into(),
+            structured: Some(json!({"verdict":"pass","head":proposed["commit"]})),
+        },
+    );
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+}
+
+#[tokio::test]
+async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let original = h.backend.delegate(parent, REVIEW_MODEL);
+    let parallel = h.backend.delegate(parent, REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
+    h.backend
+        .complete_delegated_with(&original, crate::common::completed("Done."));
+    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+        .await
+        .unwrap();
+    h.backend
+        .complete_delegated(&parallel, verdict_on(&built, "pass"));
+    let mut proposed = record(built.clone());
+    proposed["review"] = pass_by(std::slice::from_ref(&parallel))["review"].clone();
+    let reason = refusal(precheck(&h, &lead, proposed).await);
+    assert!(reason.contains("fresh reviewer"), "{reason}");
+    let fresh = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend
+        .complete_delegated(&fresh, verdict_on(&built, "pass"));
+    let mut proposed = record(built);
+    proposed["review"] = pass_by(std::slice::from_ref(&fresh))["review"].clone();
+    assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
+    assert!(
+        crate::review_rounds::read_tally(&h, &lead).await["fails"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[tokio::test]
+async fn a_live_clarification_only_allows_replacement_when_unanswered() {
+    for (answered, missing_result) in [(false, false), (true, false), (false, true)] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let parent = lead.aether_agent.as_ref().unwrap();
+        let original = h.backend.delegate(parent, REVIEW_MODEL);
+        let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
+        let meta = verdict_on(&built, "pass");
+        let range = json!({"head":meta["head"]});
+        h.backend.settle_delegated_task(&original, range.clone());
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+        assert!(
+            h.backend
+                .notes()
+                .iter()
+                .any(|(to, text)| to == &original && text.contains("Restate your decision"))
+        );
+        let summary = if answered {
+            "I still cannot decide."
+        } else {
+            "reviewed"
+        };
+        h.backend.complete_delegated_with(
+            &original,
+            StageOutcome::Completed {
+                summary: summary.into(),
+                structured: Some(range),
+            },
+        );
+        if missing_result {
+            h.backend
+                .unreadable_delegated(&original, "review result unavailable after disconnection");
+        }
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.backend
+                .notes()
+                .iter()
+                .any(|(to, text)| to == parent && text.contains("one fresh reviewer")),
+            !answered
+        );
+        let fresh = h.backend.delegate(parent, REVIEW_MODEL);
+        h.backend.complete_delegated(&fresh, meta);
+        let mut proposed = record(built);
+        proposed["review"] = pass_by(&[fresh])["review"].clone();
+        let result = precheck(&h, &lead, proposed).await;
+        assert_eq!(matches!(result, Ok(Reply::Ok)), !answered, "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_final_restatement_stands_at_settlement() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&reviewer))).await;
+    h.ctx
+        .store
+        .lock()
+        .await
+        .record_delegated(&reviewer, parent, &REVIEW_MODEL.parse().unwrap(), None)
+        .unwrap();
+    let submit = |restating| {
+        forwarded_reply(
+            &h,
+            &reviewer,
+            call(Some(&reviewer), "No decision.", json!({}), restating),
+        )
+    };
+    assert!(refusal(submit(false).await).contains("Restate"));
+    assert!(matches!(submit(true).await, Ok(Reply::VerdictCheck(check))
+        if check.decision == archon_core::run::CheckDecision::Final
+        && check.reading.verdict == archon_core::run::Verdict::Fail));
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "pass"));
+    let reason = refusal(precheck(&h, &lead, record(built)).await);
+    assert!(reason.contains("failed"), "{reason}");
 }
 
 #[tokio::test]
@@ -625,6 +830,36 @@ async fn an_unknown_id_whose_stand_ins_fail_is_never_counted() {
 }
 
 #[tokio::test]
+async fn an_unknown_id_cannot_use_a_worker_as_a_reviewer() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let stopped = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend
+        .stop_delegated(&stopped, StageOutcome::Cancelled { reason: None });
+    let worker = h.backend.delegate_as(parent, REVIEW_MODEL, "worker");
+    let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&worker))).await;
+    h.backend.complete_delegated_with(
+        &worker,
+        StageOutcome::Completed {
+            summary: "Work done.".into(),
+            structured: Some(verdict_on(&built, "pass")),
+        },
+    );
+    let mut proposed = record(built);
+    proposed["review"]["reviewers"] = json!(["agt_nobody"]);
+
+    let told = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(told.contains("only 0 completed reviewer(s)"), "{told}");
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.run(&item.id).await.state,
+        RunState::Failed { .. }
+    ));
+}
+
+#[tokio::test]
 async fn an_unknown_id_whose_stand_in_cannot_be_read_is_never_counted() {
     let h = Harness::new().await;
     let (_, lead, mut proposed) = reviewed_lead(&h).await;
@@ -633,7 +868,10 @@ async fn an_unknown_id_whose_stand_in_cannot_be_read_is_never_counted() {
         h.backend
             .fail_next_outcome(ArchonError::Forbidden("no such task".into()));
         let told = refusal(precheck(&h, &lead, proposed.clone()).await);
-        assert!(told.contains("Aether could not show"), "{told}");
+        assert!(
+            told.contains("readable verdict") || told.contains("fresh reviewer"),
+            "{told}"
+        );
         assert!(!told.contains("correction"), "{told}");
     }
 }

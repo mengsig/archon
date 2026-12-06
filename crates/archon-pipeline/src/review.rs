@@ -1,6 +1,9 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod explicit;
+pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
+
 use std::collections::BTreeSet;
 
 use archon_core::run::{
@@ -66,6 +69,8 @@ pub struct Reviewer {
 /// A reviewer's own verdict, from the JSON result of its task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
+    /// A readable decision whose reported diff could not be established.
+    pub coverage_error: Option<String>,
     pub pass: bool,
     /// The commit it read the change at.
     pub head: String,
@@ -455,21 +460,41 @@ impl Verdict {
             .flatten()
             .map(ReviewFinding::from_value)
             .collect();
+        let read = Self::from_findings(
+            pass,
+            head,
+            base,
+            listed_findings,
+            listed.is_some(),
+            resolved,
+        );
+        if pass && !read.pass {
+            return Err("its verdict passes but lists a blocking finding".to_owned());
+        }
+        Ok(read)
+    }
+
+    fn from_findings(
+        pass: bool,
+        head: String,
+        base: Option<String>,
+        listed_findings: Vec<ReviewFinding>,
+        has_list: bool,
+        resolved: Option<&Value>,
+    ) -> Self {
         let blocking_findings: Vec<_> = listed_findings
             .iter()
             .filter(|f| f.blocking)
             .map(|f| f.description.clone())
             .collect();
-        if pass && !blocking_findings.is_empty() {
-            return Err("its verdict passes but lists a blocking finding".to_owned());
-        }
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
-            pass,
+            coverage_error: None,
+            pass: pass && blocking_findings.is_empty(),
             head,
             base,
-            findings: listed.map(Vec::len),
-            blocking: listed.map(|_| blocking_findings.len()),
+            findings: has_list.then_some(listed_findings.len()),
+            blocking: has_list.then_some(blocking_findings.len()),
             blocking_findings,
             listed_findings,
             resolved_findings,
@@ -483,7 +508,7 @@ impl Verdict {
             read.findings.unwrap_or(0),
             "one description per listed finding"
         );
-        Ok(read)
+        read
     }
 }
 
@@ -1207,16 +1232,19 @@ mod tests {
     }
 
     const ONE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 1,
         may_skip: false,
         records_verdict: false,
     };
     const ONE_OR_SKIP: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 1,
         may_skip: true,
         records_verdict: false,
     };
     const THREE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
         reviewers: 3,
         may_skip: false,
         records_verdict: false,
@@ -1391,6 +1419,18 @@ mod tests {
         let read = first_read(&line, None).unwrap();
         assert!(read.pass && read.head == HEAD && read.base.as_deref() == Some("1234567abc"));
         assert_eq!(read.findings, None);
+    }
+
+    #[test]
+    fn list_fence_examples_preserve_leading_json_verdicts() {
+        let example = "\n\n- ```text\n    clean\n    ```";
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let fail =
+            json!({"verdict": "fail", "head": HEAD, "findings": [{"title": "Build crashes"}]});
+
+        assert!(first_read(&format!("{pass}{example}"), None).unwrap().pass);
+        let error = first_read(&format!("{fail}{example}"), Some(&pass)).unwrap_err();
+        assert!(error.contains("or JSON verdict does not"), "{error}");
     }
 
     #[test]
@@ -2124,6 +2164,7 @@ mod tests {
     fn what_each_reviewer_returned_is_recorded_and_shown() {
         let mut result = json!({"review": {"verdict": "pass"}});
         let read = Verdict {
+            coverage_error: None,
             pass: false,
             head: HEAD.into(),
             base: None,

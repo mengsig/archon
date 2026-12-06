@@ -523,14 +523,20 @@ async fn await_cited(
     if unread.is_empty() {
         return Ok(());
     }
-    let Ok(StageOutcome::Completed {
+    let Ok(review) = result_of(ctx, child).await? else {
+        return Ok(());
+    };
+    let StageOutcome::Completed {
         summary,
         structured,
-    }) = result_of(ctx, child).await?
+    } = review.raw()
     else {
         return Ok(());
     };
-    let said = format!("{summary}\n{}", structured.unwrap_or_default());
+    let said = format!(
+        "{summary}\n{}",
+        structured.as_ref().unwrap_or(&serde_json::Value::Null)
+    );
     let handed_on = record::prior_findings(&*ctx.store.lock().await, stage)?;
     let cited = unread.into_iter().find(|d| {
         let id = format!("{}:", d.agent);
@@ -1294,6 +1300,7 @@ impl Fail {
         assert!(!self.agent.is_empty() && !self.head.is_empty());
         assert!(!self.findings.is_empty());
         Report {
+            coverage_error: None,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1732,6 +1739,7 @@ mod tests {
         );
         assert!(tally.owes_reread(&old) && tally.owes_reread(&other));
         let blocking = Verdict {
+            coverage_error: None,
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,

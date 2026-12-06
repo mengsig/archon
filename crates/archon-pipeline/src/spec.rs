@@ -105,6 +105,8 @@ pub fn reviewers(level: ReviewLevel) -> u32 {
 /// What the stage holding a run's review must put on record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewDuty {
+    /// Adaptive reviewers state their verdict in the final text.
+    pub explicit_verdict: bool,
     /// Independent reviewers that must pass the change; none at level `none`.
     pub reviewers: u32,
     /// Whether a reasoned `skipped` stands in for the one reviewer: only where
@@ -409,6 +411,7 @@ impl PipelineSpec {
         let reviewers = reviewers(review.level);
         let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
         let duty = ReviewDuty {
+            explicit_verdict: self.name() == "adaptive",
             reviewers,
             may_skip: ship_agent && reviewers == 1,
             // At level `none` nothing is reviewed, so there is no verdict to record.

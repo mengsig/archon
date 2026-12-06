@@ -112,6 +112,8 @@ pub(crate) struct StoredSpawn {
     /// stored the spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_reviewers: Option<Vec<ModelChoice>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_reviews: bool,
     /// What a woken agent is retuned to before its findings: its slot held to
     /// the stored plan and the policy's cap, where that differs from what it
     /// ran. `None` when it runs on as it is, or 1.6.3 stored the spawn.
@@ -1162,6 +1164,7 @@ fn reserve_one(
         deadline_warned: false,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
+        explicit_reviews: target.run.pipeline == "adaptive",
         wake_retune,
         review_findings: None,
         item_deadline: target.item.deadline,

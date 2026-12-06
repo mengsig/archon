@@ -633,6 +633,7 @@ mod tests {
         let owed = Owed {
             ship_record: true,
             review: Some(crate::spec::ReviewDuty {
+                explicit_verdict: false,
                 reviewers: 1,
                 may_skip: false,
                 records_verdict: false,

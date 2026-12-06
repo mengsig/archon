@@ -20,6 +20,8 @@ pub(super) use previous::{prior_findings, same_run_blockers};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_error: Option<String>,
     pub agent: String,
     pub model: String,
     pub pass: Option<bool>,
@@ -41,6 +43,7 @@ impl Report {
         assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
         Self {
+            coverage_error: verdict.coverage_error.clone(),
             agent: child.agent.to_string(),
             model: child.model.to_string(),
             pass: Some(verdict.pass),
@@ -70,6 +73,7 @@ impl Report {
             "blocking findings are among those counted"
         );
         Some(Verdict {
+            coverage_error: self.coverage_error.clone(),
             pass,
             head,
             base: self.base.clone(),
@@ -105,6 +109,7 @@ impl Report {
             .or_else(|| summary.as_ref().and_then(ReviewFinding::listed));
         let model = stage.current_choice();
         Some(Self {
+            coverage_error: None,
             agent,
             model: model.model.to_string(),
             pass,

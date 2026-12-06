@@ -714,6 +714,8 @@ impl AgentSettings {
 pub struct Task {
     pub id: AetherTaskId,
     #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
     pub owner: Option<AetherAgentId>,
     pub status: TaskStatus,
     pub run: AetherRunId,

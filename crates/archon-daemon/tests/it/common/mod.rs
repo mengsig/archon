@@ -791,6 +791,15 @@ pub fn plan() -> ModelPlan {
     ModelPlan(stages)
 }
 
+fn reviewer_summary(structured: &serde_json::Value) -> String {
+    match structured["verdict"].as_str() {
+        Some("pass") => "VERDICT: PASS",
+        Some("fail") => "VERDICT: FAIL",
+        _ => "reviewed",
+    }
+    .to_owned()
+}
+
 pub fn completed(summary: &str) -> StageOutcome {
     StageOutcome::Completed {
         summary: summary.into(),
@@ -1513,7 +1522,7 @@ impl FakeBackend {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: "reviewed".into(),
+                summary: reviewer_summary(&structured),
                 structured: Some(structured),
             },
         );
@@ -1535,7 +1544,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: "reviewed".into(),
+            summary: reviewer_summary(&structured),
             structured: Some(structured),
         };
         state.settle(task, outcome);

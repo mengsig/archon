@@ -406,6 +406,24 @@ delta:
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
+In the adaptive pipeline, end the task summary or final message with
+`VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
+source, preferring the task result when it cannot establish the order. Only the
+last non-empty line of that source is read for a verdict. After trimming
+surrounding whitespace, it must match one of the two lines exactly, including
+case. A pass fails when the structured `findings` array contains an entry with
+`"blocking": true`. Findings in prose or code examples are ignored.
+An unreadable verdict gets one request for clarification from the same reviewer.
+If the reviewer answers without a verdict, the round fails. If it cannot answer,
+the lead delegates one fresh reviewer on the same head within the same round.
+An unreadable replacement fails the round. An explicit FAIL stays failed even
+when all listed findings are follow-ups. An adaptive reviewer that cannot complete
+its review should report why and end with FAIL. Review task objectives carry
+`Review head: <hash>` and `Review base: <hash>` on separate lines so a bare
+decision can be attributed to its assigned diff. Report the range actually read in the
+structured result’s `head` and `base` fields. If the two ranges disagree or
+neither is available, Archon records the decision with unverified coverage.
+
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
 correctness bugs, security or safety issues, failing or missing tests for
 changed behaviour, and broken documented behaviour; a brief may narrow or
@@ -414,20 +432,20 @@ extend the class. The rest are follow-ups the lead lists in its summary and
 marked `"blocking": true` is refused. A `fail` always fails, whatever its
 findings, but only its blocking ones (a finding with no mark among them)
 count as a review round.
-A `verdict` (or `result`, `status`) that is exactly
+In pipelines using structured verdicts, a `verdict` (or `result`, `status`) that is exactly
 `approve_with_nonblocking_finding(s)` or `pass_with_nonblocking_finding(s)`
 reads as `pass`, with every rule of a pass: it needs its `head`, and a
 blocking finding beside it refuses it. A `VERDICT:` line or prose saying so
 is not read.
 
-When a reviewer the lead delegated with role `reviewer` completes with a
+For pipelines using structured verdicts, when a delegated reviewer completes with a
 result that is no verdict Archon reads, archond interrupts the lead's turn
 and sends it one note: why the result does not count, and the exact shape a
 new reviewer must return, for the lead to delegate in its place (a finished
 agent cannot be asked again). Each reviewer gets one note and a stage
 attempt at most two; the gate still judges the record as before.
 
-For providers that auto-complete a task from final text, Archon also accepts
+For those pipelines, when a provider auto-completes a task from final text, Archon also accepts
 this object as the entire `summary` when `structured` states no verdict, or the
 `complete_task` arguments `{"summary": "...", "structured": {...}}` written
 out as that summary, or this object opening the summary on lines of its own

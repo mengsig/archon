@@ -228,7 +228,7 @@ pub(super) async fn verify(
         && archon_pipeline::ship::no_change_reason(Some(&structured)).is_none();
     let found = if count > 0 && (adaptive || named.is_some()) {
         let ids = named.as_deref().unwrap_or_default();
-        let source = recovery::source(ctx, stage, ids).await?;
+        let source = recovery::source(ctx, stage, (!adaptive).then_some(ids)).await?;
         let source = source.as_ref().unwrap_or(stage);
         let selection = if adaptive {
             Selection::Settled
@@ -1224,19 +1224,16 @@ async fn settled_choice<'a>(
 ) -> Result<Result<Chosen<'a>, Refusal>, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(owed > 0);
-    if beneath
-        .iter()
-        .any(|child| child.parent == *lead && child.state == DescendantState::Live)
-    {
+    if confirm::reviewers(lead, beneath).any(|child| child.state == DescendantState::Live) {
         return Ok(Err(Refusal::work(
-            "wait for all delegated agents before recording the review",
+            "wait for all delegated reviewers before recording the review",
         )));
     }
     let store = ctx.store.lock().await;
     let earlier = rounds::load_from(&store, &stage.id)?
         .earlier
         .unwrap_or_default();
-    let workspace = store.run(&stage.run)?.workspace;
+    let run = store.run(&stage.run)?;
     drop(store);
     let completed: Vec<_> = confirm::reviewers(lead, beneath)
         .filter(|child| child.state == DescendantState::Completed && child.task.is_some())
@@ -1248,13 +1245,11 @@ async fn settled_choice<'a>(
         Err(why) => return Ok(Err(Refusal::work(why))),
     };
     if reads.len() > 1 {
-        let mut usable = Vec::new();
-        for (agent, verdict) in reads {
-            if !verdict.pass || crate::worktree::commit_id(&workspace, &verdict.head)?.is_some() {
-                usable.push((agent, verdict));
-            }
-        }
-        reads = usable;
+        let base = match resolved_base(ctx, &run).await? {
+            Ok(resolved) => resolved,
+            Err(why) => return Ok(Err(Refusal::work(why))),
+        };
+        reads = place_settled_reads(&run.workspace, &base, reads)?;
     }
     if reads.len() < owed as usize {
         return Ok(Err(Refusal::work(format!(
@@ -1273,6 +1268,28 @@ async fn settled_choice<'a>(
         verdicts: reads,
         corrections: Vec::new(),
     }))
+}
+
+/// An unusable PASS contributes no coverage. Keep every FAIL for the gate to judge.
+fn place_settled_reads(
+    workspace: &std::path::Path,
+    base: &Resolved,
+    reads: Vec<Read>,
+) -> Result<Vec<Read>, ArchonError> {
+    let Some(head) = worktree::commit_id(workspace, "HEAD")? else {
+        return Ok(reads);
+    };
+    let forks = coverage::fork_points(workspace, base.range(), &head)?;
+    let mut history = History::new(workspace);
+    let mut usable = Vec::new();
+    for (agent, verdict) in reads {
+        if !verdict.pass
+            || coverage::place_one(&mut history, &head, &forks, &agent, &verdict)?.is_ok()
+        {
+            usable.push((agent, verdict));
+        }
+    }
+    Ok(usable)
 }
 
 /// The lead's completed children whose results are verdicts, with those verdicts,
@@ -1879,11 +1896,7 @@ async fn holding(
     let carried = carried.to_vec();
     let workspace = run.workspace.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        let base = Base {
-            branch: &resolved.branch,
-            onto_head: resolved.onto_head.as_deref(),
-            merged_from: resolved.merged_from.as_deref(),
-        };
+        let base = resolved.range();
         let read = Verdicts {
             named: &verdicts,
             earlier: earlier.as_deref().unwrap_or_default(),
@@ -1942,11 +1955,7 @@ async fn open_list(
     };
     let workspace = run.workspace.clone();
     let open = tokio::task::spawn_blocking(move || {
-        let base = Base {
-            branch: &resolved.branch,
-            onto_head: resolved.onto_head.as_deref(),
-            merged_from: resolved.merged_from.as_deref(),
-        };
+        let base = resolved.range();
         coverage::note_blockers(&mut History::new(&workspace), base, &attempt, &carried)
     });
     open.await
@@ -1960,6 +1969,16 @@ struct Resolved {
     merged_from: Option<String>,
     fork: Option<String>,
     reviewed_pr: Option<OntoPullRequest>,
+}
+
+impl Resolved {
+    fn range(&self) -> Base<'_> {
+        Base {
+            branch: &self.branch,
+            onto_head: self.onto_head.as_deref(),
+            merged_from: self.merged_from.as_deref(),
+        }
+    }
 }
 
 /// The base `run`'s review reads from, or why a reviewed pull request's fork is not trusted.
@@ -2011,11 +2030,7 @@ async fn missing_review(
             return Ok("Commit the change before delegating its review".to_owned());
         };
         let resolved = resolved.map_err(ArchonError::Invalid)?;
-        let base = Base {
-            branch: &resolved.branch,
-            onto_head: resolved.onto_head.as_deref(),
-            merged_from: resolved.merged_from.as_deref(),
-        };
+        let base = resolved.range();
         whole_review_step(
             &workspace,
             base,

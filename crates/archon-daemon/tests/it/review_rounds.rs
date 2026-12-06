@@ -770,7 +770,9 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     );
     let note = notes
         .iter()
-        .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+        .filter(|(to, text)| {
+            to == &lead_id && text.contains("one fresh reviewer for the same diff")
+        })
         .collect::<Vec<_>>();
     assert_eq!(note.len(), 1);
     assert!(note[0].1.contains(first["commit"].as_str().unwrap()));
@@ -791,7 +793,8 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
         h.backend
             .notes()
             .iter()
-            .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+            .filter(|(to, text)| to == &lead_id
+                && text.contains("one fresh reviewer for the same diff"))
             .count(),
         1
     );

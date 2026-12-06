@@ -361,7 +361,7 @@ fn base_starts(dir: &Path, base: Base, head: &str) -> Result<Vec<String>, Archon
 
 /// `agent`'s verdict with its head and base as full commit ids, the base
 /// dropped when it is at or before the fork: such a reviewer read the whole change.
-fn place_one(
+pub(super) fn place_one(
     history: &mut History,
     head: &str,
     forks: &[String],

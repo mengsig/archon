@@ -3894,7 +3894,7 @@ async fn archond_delivers_only_once_the_leads_helpers_have_ended() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0).aether_agent.unwrap();
-    let helper = h.backend.delegate(&lead, MODEL);
+    let helper = h.backend.delegate_as(&lead, MODEL, "worker");
     settle_reviewed(&h, "Built; reviewed").await;
     h.dispatch().await;
     h.dispatch().await;
@@ -4646,7 +4646,7 @@ async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
 #[tokio::test]
 async fn a_completion_with_a_reviewer_result_not_readable_yet_is_retried() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;

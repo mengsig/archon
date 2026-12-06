@@ -377,7 +377,8 @@ async fn a_live_clarification_only_allows_replacement_when_unanswered() {
             h.backend
                 .notes()
                 .iter()
-                .any(|(to, text)| to == parent && text.contains("one fresh reviewer")),
+                .any(|(to, text)| to == parent
+                    && text.contains("one fresh reviewer for the same diff")),
             !answered
         );
         let fresh = h.backend.delegate(parent, REVIEW_MODEL);
@@ -522,7 +523,7 @@ async fn handoff_repairs_a_stop_that_reports_completed_work() {
 
 async fn repaired_handoff(error: &str, prechecked: bool) {
     let h = Harness::new().await;
-    let (item, lead, proposed) = reviewed_lead(&h).await;
+    let (item, lead, mut proposed) = reviewed_lead(&h).await;
     if prechecked {
         assert!(refusal(precheck(&h, &lead, untitled(&proposed)).await).contains("pr.title"));
     }
@@ -533,6 +534,9 @@ async fn repaired_handoff(error: &str, prechecked: bool) {
     let repair = only_running(&h, "build").await;
     assert_eq!(repair.attempt, lead.attempt + 1);
     assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
+    if prechecked {
+        proposed.as_object_mut().unwrap().remove("review");
+    }
     assert!(matches!(
         precheck(&h, &repair, proposed.clone()).await,
         Ok(Reply::Ok)
@@ -1198,5 +1202,42 @@ async fn a_corrected_saved_delta_passes_without_a_reviewer_list_or_fix_trailer()
     assert_eq!(
         saved["review_rounds"]["findings"][id]["resolved_in"]["number"],
         3
+    );
+}
+
+#[tokio::test]
+async fn an_unplaceable_earlier_pass_cannot_invalidate_a_whole_final_pass() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    for base in [json!(42), json!("ffffffffffffffffffffffffffffffffffffffff")] {
+        let old = h.backend.delegate(parent, REVIEW_MODEL);
+        h.backend.complete_delegated(
+            &old,
+            json!({"verdict":"pass", "head":first["commit"], "base":base}),
+        );
+    }
+    let proposed = change(&workspace);
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict":"pass", "head":proposed["commit"]}),
+    );
+    assert!(matches!(
+        precheck(&h, &lead, proposed.clone()).await,
+        Ok(Reply::Ok)
+    ));
+    settle(&h, SUMMARY, proposed).await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert_eq!(
+        saved.structured.unwrap()["review"]["reviewer_agents"],
+        json!([reviewer])
     );
 }

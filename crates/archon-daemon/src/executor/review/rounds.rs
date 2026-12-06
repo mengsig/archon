@@ -230,6 +230,7 @@ async fn accept_live_verdict(
             &verdict.head,
             req.clone(),
             inbox.and_then(|(_, at)| at),
+            inbox.is_none(),
         );
     }
     if let Some((seq, _)) = inbox {
@@ -1155,34 +1156,36 @@ pub(super) struct EscalationRecord {
     existing_children: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivered_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    complete_snapshot: bool,
 }
 
 impl EscalationRecord {
-    pub(super) fn created_after_request(
+    pub(super) fn accepts_reader(
         &self,
         store: &archon_queue::Store,
         agent: &str,
+        later_attempt: bool,
+        tally: &Tally,
     ) -> Result<bool, ArchonError> {
-        let Some(at) = self.delivered_at else {
-            return Ok(true);
-        };
-        store.delegated_after(&AetherAgentId::parse(agent)?, at)
-    }
-
-    pub(super) fn accepts_reader(
-        &self,
-        agent: &str,
-        (later_attempt, reports): (bool, &[Report]),
-    ) -> bool {
         assert!(!self.by.is_empty());
         assert!(!agent.is_empty());
         if self.by == agent || self.existing_children.iter().any(|id| id == agent) {
-            return false;
+            return Ok(false);
         }
-        // Older journals can prove the requester was the only child only from its report.
-        later_attempt
-            || !self.existing_children.is_empty()
-            || reports
+        if let Some(at) = self.delivered_at {
+            return store.delegated_after(&AetherAgentId::parse(agent)?, at);
+        }
+        if later_attempt || self.complete_snapshot {
+            return Ok(true);
+        }
+        // An old inbox record may list only children with known creation sequences.
+        if tally.last_inbox.is_some() {
+            return Ok(false);
+        }
+        Ok(!self.existing_children.is_empty()
+            || tally
+                .reports
                 .iter()
                 .find(|report| {
                     report.agent == self.by
@@ -1193,7 +1196,7 @@ impl EscalationRecord {
                                 .is_some_and(|reviewed| same_commit(head, reviewed))
                         })
                 })
-                .is_some_and(|report| report.seen == Some(1))
+                .is_some_and(|report| report.seen == Some(1)))
     }
 }
 
@@ -1398,6 +1401,7 @@ impl Tally {
             head,
             request,
             None,
+            true,
         );
     }
 
@@ -1408,6 +1412,7 @@ impl Tally {
         head: &str,
         request: EscalationRequest,
         delivered_at: Option<u64>,
+        complete_snapshot: bool,
     ) {
         let by = child.agent.to_string();
         if self.escalations.iter().any(|e| e.by == by) {
@@ -1422,6 +1427,7 @@ impl Tally {
             request,
             existing_children,
             delivered_at,
+            complete_snapshot,
         });
     }
 

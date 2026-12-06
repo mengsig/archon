@@ -438,7 +438,11 @@ async fn replay_retries_undelivered_findings_and_escalation() {
 
 #[tokio::test]
 async fn inbox_escalation_uses_the_delivery_event_order() {
-    for created in [90, 110] {
+    for (created, legacy, eligible) in [
+        (Some(90), false, false),
+        (Some(110), false, true),
+        (None, true, false),
+    ] {
         let (h, _, _, stage, workspace) = setup_shipping_adaptive().await;
         let lead = stage.aether_agent.as_ref().unwrap();
         let (first, refused) = admit_reviewer(&h, &stage, lead, REVIEW_MODEL).await;
@@ -448,14 +452,25 @@ async fn inbox_escalation_uses_the_delivery_event_order() {
         pass["escalate"] = json!({"model":SECOND_REVIEW_MODEL,"focus":"boundary","reason":"risk"});
         let next = h.backend.delegate(lead, SECOND_REVIEW_MODEL);
         let model = SECOND_REVIEW_MODEL.parse().unwrap();
-        h.ctx
-            .store
-            .lock()
-            .await
-            .record_delegation_event(&next, lead, &model, created)
-            .unwrap();
+        {
+            let mut store = h.ctx.store.lock().await;
+            if let Some(created) = created {
+                store
+                    .record_delegation_event(&next, lead, &model, created)
+                    .unwrap();
+            } else {
+                store.record_delegated(&next, lead, &model, None).unwrap();
+            }
+        }
+        if legacy {
+            h.backend
+                .complete_delegated(&next, passing_verdict(&ship["commit"], None, vec![]));
+        }
         let event = verdict_event(100, lead, &first, &pass);
         crate::review_rounds::handle(&h, &event).await;
+        if legacy {
+            remove_escalation_sequence(&h, &stage).await;
+        }
         assert_eq!(
             executor::on_reviewer_created(&h.ctx, &stage, lead, &next, Some(&model))
                 .await
@@ -472,10 +487,16 @@ async fn inbox_escalation_uses_the_delivery_event_order() {
             Some(ship_with(ship, pass_by(&[first, next]))),
         )
         .await;
-        assert_eq!(
-            matches!(result, Ok(Reply::Ok)),
-            created > event.seq,
-            "{result:?}"
-        );
+        assert_eq!(matches!(result, Ok(Reply::Ok)), eligible, "{result:?}");
     }
+}
+
+async fn remove_escalation_sequence(h: &Harness, stage: &StageRun) {
+    let key = archon_core::run::review_tally_key(&stage.id);
+    let mut store = h.ctx.store.lock().await;
+    let mut tally: Value = serde_json::from_str(&store.kv_get(&key).unwrap().unwrap()).unwrap();
+    let record = tally["escalations"][0].as_object_mut().unwrap();
+    assert_eq!(record.remove("delivered_at"), Some(json!(100)));
+    assert!(record.contains_key("by"));
+    store.kv_set(&key, &tally.to_string()).unwrap();
 }

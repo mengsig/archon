@@ -579,7 +579,7 @@ fn unfulfilled_escalation(
     let mut admitted_since = BTreeSet::new();
     for stage in std::iter::once(source).chain(previous.iter().rev()) {
         let tally = rounds::load_from(store, &stage.id)?;
-        for escalation in tally.escalations {
+        for escalation in &tally.escalations {
             let requested: ModelRef =
                 escalation.request.model.parse().map_err(|err| {
                     ArchonError::Corrupt(format!("stored escalation model: {err}"))
@@ -589,7 +589,6 @@ fn unfulfilled_escalation(
             for reviewer in &pass.reviewers {
                 let later = admitted_since.contains(&reviewer.agent);
                 let eligible = (later || tally.admitted_reviewers.contains(&reviewer.agent))
-                    && escalation.accepts_reader(&reviewer.agent, (later, &tally.reports))
                     && pass.reads_whole(&reviewer.agent)
                     && pass
                         .reads
@@ -598,7 +597,7 @@ fn unfulfilled_escalation(
                     && reviewer.model.parse::<ModelRef>().is_ok_and(|model| {
                         catalog.canonical_alias(&model) == catalog.canonical_alias(&requested)
                     });
-                if eligible && escalation.created_after_request(store, &reviewer.agent)? {
+                if eligible && escalation.accepts_reader(store, &reviewer.agent, later, &tally)? {
                     secondary = true;
                     break;
                 }

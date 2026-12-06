@@ -4027,6 +4027,7 @@ fn review_round_event(h: &Harness, lead: &StageRun, n: usize) -> AetherEvent {
 fn round_fail(n: usize) -> serde_json::Value {
     let finding = serde_json::json!({
         "severity": "high",
+        "blocking": true,
         "title": format!("finding {n}"),
         "failure_scenario": format!("input {n} panics"),
     });

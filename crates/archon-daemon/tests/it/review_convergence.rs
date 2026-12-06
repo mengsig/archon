@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::deadline::stop_at_deadline;
-use crate::executor::adaptive_item;
+use crate::executor::{adaptive_item, structured_review_item};
 use crate::review_rounds::{
     Fixes, Loop, fail, findings_notes, finish, handle, read_tally, reporter,
 };
@@ -217,9 +217,9 @@ async fn assert_rejects_fix(case: RejectedFix) {
 /// did until the stage timed out. The gaps become follow-ups: the defect the
 /// second round found is fixed, the third round passes and the change ships.
 #[tokio::test]
-async fn successive_new_test_gaps_converge_as_follow_ups() {
+async fn structured_reviews_reclassify_successive_new_test_gaps_as_follow_ups() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
@@ -887,8 +887,15 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     handle(&h, &later).await;
 
     let tally = read_tally(&h, &lead).await;
-    assert_eq!(rounds(&tally), 1, "{tally}");
-    assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
+    assert_eq!(rounds(&tally), 2, "{tally}");
+    assert_eq!(
+        tally["reports"][0]["agent"],
+        earlier.agent.unwrap().as_str()
+    );
+    assert_eq!(
+        tally["reports"][1]["pass"], false,
+        "the explicit blocker contradicts PASS: {tally}"
+    );
 }
 
 /// Only its event names such a lead's capping reviewer, still listed live then:

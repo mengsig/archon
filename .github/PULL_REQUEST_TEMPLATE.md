@@ -12,7 +12,8 @@
 
 ## Checklist
 
-- [ ] `make ci` passes locally (format, clippy, rustdoc, tests).
+- [ ] `make pr-test` passes locally (format, clippy, unit tests); a pull
+      request into `main` also passes `make release-test`.
 - [ ] New behaviour and bug fixes come with tests.
 - [ ] Documentation is updated where behaviour changed.
 - [ ] For a large change, an issue agreed on the direction first.

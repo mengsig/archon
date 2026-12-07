@@ -85,10 +85,13 @@ archon setup
 ```
 
 ```sh
-make ci      # fmt check, clippy -D warnings, rustdoc -D warnings, tests
+make pr-test       # pull-request tier: fmt check, clippy -D warnings, unit tests
+make release-test  # release tier (alias `make ci`): fmt check, lint, rustdoc, all tests
 ```
 
-`make ci` holds a host-wide CI slot while it runs. The slot count comes from
+Every change runs the pull-request tier; the release tier runs before `next`
+is released into `main` (see "Check tiers" in
+[CONTRIBUTING.md](../CONTRIBUTING.md)). Each holds a host-wide CI slot while it runs. The slot count comes from
 `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` when present, otherwise from
 `CI_HOST_SLOTS` (default 1). Archon and Aether share the slots, limiting how
 many full runs load the host at once. In the slot it waits for free memory
@@ -102,7 +105,7 @@ same tree, so retrying an unchanged change does not rerun it. Only a pass
 whose worktree still held the checked tree afterwards is reused; a changed
 tree or command, or a restart of archond, runs it again.
 
-`make lint`, and so `make ci`, also checks `install.sh` and the scripts in
+`make lint`, and so `make release-test`, also checks `install.sh` and the scripts in
 `scripts/`, and needs [ShellCheck](https://www.shellcheck.net/) installed. The installer's tests
 run it under `dash` when there is one, else under `sh`; `ARCHON_TEST_SH`
 names another shell.

@@ -50,8 +50,9 @@ restricts delegation. A brief saying “no sub-agents” forbids work helpers.
    for on the committed change with `wait: false`: each a fresh leaf that
    reads the committed change. Give reviewers who may make trivial commits isolated workspaces. Several work alone, on different
    models where the policy allows, and never see each other's findings. While
-   they read, run the project's build, lint/format and full test suite once
-   (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule. Run it in the foreground or
+   they read, run the project's build, lint/format and pull-request test
+   tier once, never its release tier (the fast checks where your Checks
+   section says so), and follow your contract's `wait_for` rule. Run it in the foreground or
    wait on it: never end your turn while a check runs. With no reviewer
    asked for, that run is the whole of this step. Hand a reviewer this and
    nothing more:
@@ -60,7 +61,8 @@ restricts delegation. A brief saying “no sub-agents” forbids work helpers.
      and `git rev-parse HEAD`; for a change stacked on another item's
      branch, the base your contract's Dependencies section defines) and the
      changed paths;
-   - the checks you ran, their results and the commit they ran on;
+   - the checks you ran, their results and the commit they ran on, which
+     the reviewer reads and does not rerun;
    - the risks you know of;
    - the repository guidance it must apply and only the parts of a spec that
      bear on the change: no conversation, no project history.
@@ -82,8 +84,8 @@ restricts delegation. A brief saying “no sub-agents” forbids work helpers.
    contract allows one; otherwise use your own and say so in the summary. Do
    not create a reviewer per worker.
 6. **Fix.** Fix blocking findings and failed checks yourself while context is
-   warm, in new commits, and rerun the checks the fix affects. Run the full
-   suite again only for a fix whose broad impact you can name, or where the
+   warm, in new commits, and rerun the checks the fix affects. Run the
+   pull-request tier again only for a fix whose broad impact you can name, or where the
    project's policy demands it; never because a tree that passed was
    committed. Leave follow-ups open and list them in the `pr.body`.
    A second look is owed after a failed verdict and for any commit after a

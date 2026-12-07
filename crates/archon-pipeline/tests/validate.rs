@@ -828,7 +828,8 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
         "never see each other's findings",
-        "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
+        "pull-request test tier once, never its release tier (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
+        "which the reviewer reads and does not rerun",
         "With no reviewer asked for, that run is the whole of this step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
@@ -976,6 +977,11 @@ fn direct_escalates_on_risk_not_size() {
     let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
     assert!(prompt.contains("Size alone is no risk"), "{prompt}");
+    assert!(
+        prompt.contains("Run the pull-request checks, not the release tier"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("checks for reviewers to read, not rerun"), "{prompt}");
     assert!(
         prompt.contains("the verdict your contract shows"),
         "{prompt}"

@@ -42,14 +42,18 @@ env:
   # compile and link faster and the cache stays small.
   CARGO_PROFILE_DEV_DEBUG: 0
 
-# The Makefile is the single source of truth for the check list and for
-# CARGO_BUILD_JOBS. Together the two jobs run what `make ci` runs, split so
-# that the check build (clippy, rustdoc) and the test build run in parallel
-# and each keeps its own cache.
+# The Makefile is the single source of truth for the check lists and for
+# CARGO_BUILD_JOBS. Two tiers (see "Check tiers" in CONTRIBUTING.md):
+# - `pr` runs `make pr-checks` for pull requests into `next` and pushes to it;
+# - `lint` and `test` together run what `make release-test` runs, for `main`,
+#   pull requests into `main` (releases) and manual runs. They are split so
+#   that the check build (clippy, rustdoc) and the test build run in parallel
+#   and each keeps its own cache.
 jobs:
-  lint:
+  pr:
+    if: github.base_ref == 'next' || github.ref == 'refs/heads/next'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,14 +69,33 @@ jobs:
         with:
           # Pull requests restore main's cache and never write one.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest@0.9.148
+      - name: make pr-checks
+        run: make pr-checks
+
+  lint:
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: make fmt-check lint doc
         run: make fmt-check lint doc
 
-  # Deliberately skipped for pull requests into `next`, which stay light;
-  # every push to `next` and every pull request into `main` runs it. See
-  # "CI on the release branch" in CONTRIBUTING.md.
   test:
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
+    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -89,7 +112,7 @@ jobs:
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.148
-      # The same tests as `make test`, run in parallel across test binaries.
+      # The same tests as `make test-all`, run in parallel across test binaries.
       - name: make test-nextest
         run: make test-nextest
 

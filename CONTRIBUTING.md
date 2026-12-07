@@ -25,17 +25,35 @@ git clone https://github.com/mengsig/archon
 cd archon
 make build   # cargo build --workspace
 make fmt     # cargo fmt --all
-make ci      # fmt check, clippy -D warnings, rustdoc -D warnings, all tests
+make pr-test       # pull-request tier: fmt check, clippy -D warnings, unit tests
+make release-test  # release tier: fmt check, lint, rustdoc -D warnings, all tests
 ```
 
-`make ci` is what GitHub CI checks on every pull request into `main` that
-changes code, and it must pass before a change merges. The Makefile caps parallel jobs with
-`CARGO_BUILD_JOBS=4`; override it on the command line if you have cores to
-spare (`make ci CARGO_BUILD_JOBS=16`). CI runs the tests through
-[cargo-nextest](https://nexte.st/) (`make test-nextest`) because it is faster;
-it is optional locally.
+### Check tiers
 
-A passing `make ci` holds for any later commit with the same tree
+- **Pull-request tier**, `make pr-test`: every change and every merge into
+  `next`. The format check, clippy over all targets (so integration tests
+  still compile), and `make test`: the unit tests in each crate's `src/`,
+  through [cargo-nextest](https://nexte.st/) when it is installed.
+- **Release tier**, `make release-test` (`make ci` is an alias): today's full
+  check, before `next` is released into `main`. It adds the shell script
+  lint and tests, rustdoc, and the whole suite (`make test-all`): every
+  integration test under a crate's `tests/`, the doctests and the
+  benchmark's tests. These are the slow tests: process-spawning, end-to-end,
+  packaging and fake-server tests.
+
+So a test that must run on every change goes in `src/` as a unit test; one
+that spawns processes, builds release packages or drives a whole daemon goes
+under `tests/`. GitHub CI runs the pull-request tier for pull requests into
+`next` and pushes to it, and the release tier (`make fmt-check lint doc` and
+`make test-nextest`) for `main`, pull requests into `main` and manual runs.
+The release tier must pass before anything reaches `main`.
+
+The Makefile caps parallel jobs with `CARGO_BUILD_JOBS=4`; override it on
+the command line if you have cores to spare (`make release-test
+CARGO_BUILD_JOBS=16`).
+
+A passing `make release-test` holds for any later commit with the same tree
 (`git rev-parse HEAD^{tree}`). After it passed, a change touching only prose
 or raster images that no build or test loads (`*.md`, `*.markdown`, `*.rst`,
 `*.adoc`, `CHANGELOG*`, PNG, JPEG, GIF, WebP) needs only the link check
@@ -43,12 +61,12 @@ or raster images that no build or test loads (`*.md`, `*.markdown`, `*.rst`,
 (`cargo test -p archon --test release_scripts`, which packs `LICENSE` and
 `THIRD-PARTY-NOTICES`). Pipeline prompts (`pipelines/`,
 `docs/examples/pipelines/`), scripts and JavaScript under `docs/assets/`, and
-any file another test reads keep the full `make ci`: `docs_consistency`,
+any file another test reads keep the full `make release-test`: `docs_consistency`,
 `docs_troubleshooting`, `upgrade_notes` and `release_check` read
 `README.md`, `CHANGELOG.md` and several pages of `docs/`.
 
-`make ci` also shares the host with other heavy CI runs, such as Aether's
-`make ci` and every Archon stage's: it first takes one of the host-wide
+`make pr-test` and `make release-test` share the host with other heavy CI
+runs, such as Aether's `make ci` and every Archon stage's: each first takes one of the host-wide
 slots, a `flock` on
 `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slot-<i>.lock` for `i` in `0..N-1`.
 Set `N` for the host in `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots`.
@@ -58,9 +76,10 @@ files fail the command. If `CI_HOST_SLOTS` differs from the file, the file
 wins and the wrapper prints a warning. With no file, `CI_HOST_SLOTS` sets
 the count and defaults to 1.
 When all are taken it says once that it waits, and waits until one frees.
-The slot is released when `make ci` ends, whether it passes, fails or is
-interrupted. With no policy file, `CI_HOST_SLOTS=0 make ci` skips the slots.
-`make ci-checks` runs the same checks without one. Without `flock` (util-linux) it runs
+The slot is released when the command ends, whether it passes, fails or is
+interrupted. With no policy file, `CI_HOST_SLOTS=0 make pr-test` skips the slots.
+`make pr-checks` and `make release-checks` (alias `make ci-checks`) run the
+same checks without one. Without `flock` (util-linux) it runs
 without a slot and says so. GitHub CI runs one job per runner and is
 unaffected.
 
@@ -94,25 +113,18 @@ and `crates/archon/tests/remote.rs` also cover pairing and listener authority.
 ### CI on the release branch
 
 Maintainers gather fixes on `next` and release it to `main` in one pull
-request. A pull request into `next` runs only the `lint` job (format,
-clippy and rustdoc); the `test` job is skipped on purpose. The suite runs
-anyway on every push to `next`, so after each merge, and again on the pull
-request from `next` into `main`, which must pass before anything reaches
-`main`.
+request. A pull request into `next`, and every push to it, runs only the
+pull-request tier. The release tier runs on the pull request from `next`
+into `main`, which must pass before anything reaches `main`.
 
-The trade-off: a merge into `next` can break the tests, which the push run
-reports within minutes and before any release. In exchange each fix merges
-without a full suite run, the slowest job CI has, and `next` is tested
-once per merge rather than once per pull request update. So before you
-open a pull request into `next`, run the fast checks through the slot:
-`cargo fmt --all -- --check`, clippy, and the tests of the crates you
-touched (`sh scripts/ci-slot.sh cargo test -p <crate>`). Run the full
-`make ci` for the pull request from `next` into `main`, when you prepare a
-release, or when a change's brief asks for it. Fix a red push run on `next`
-before you merge anything else. Archon's stage agents follow the same rule:
-an item whose pull request is for an integration branch is told to run fast
-checks, and its reviewers read that evidence rather than rerun the full
-suite.
+The trade-off: a merge into `next` can break an integration test, which the
+release pull request finds before any release. In exchange each fix merges
+after a few minutes of checks rather than the whole suite. So before you
+open a pull request into `next`, run `make pr-test`. Run `make
+release-test` for the pull request from `next` into `main`, when you prepare
+a release, or when a change's brief asks for it. Archon's stage agents
+follow the same rule: they run the pull-request tier, and their reviewers
+read that evidence rather than rerun it.
 
 More on the layout, the benchmark and local installs is in
 [`docs/development.md`](docs/development.md).
@@ -172,7 +184,7 @@ Fork the repository, work on a branch, and open a pull request against
   `Fixes #<n>` when there is one.
 - **Tests.** New behaviour and bug fixes come with tests. Say how you
   verified the change.
-- **Green CI.** `make ci` passes. The first workflow run of a new
+- **Green CI.** `make pr-test` passes. The first workflow run of a new
   contributor waits for a maintainer to approve it.
 - **Review.** A maintainer looks at every pull request and is the one who
   merges it. Expect questions and requested changes; push follow-up commits

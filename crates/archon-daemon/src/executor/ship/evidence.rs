@@ -7,12 +7,14 @@
 //! a private repository shows it to whoever may read the repository. A file
 //! that cannot be attached is told in the section, and the delivery goes on.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
+use archon_core::pull_request::PullRequestRef;
 use archon_core::repo::{Repo, github_slug};
+use archon_core::run::PipelineRun;
 use archon_pipeline::evidence::{Evidence, FILE_ROOTS, Hosted};
 
 use super::remote;
@@ -103,6 +105,75 @@ fn hosted_link(origin: &str, commit: &str, name: &str) -> Result<String, String>
     Ok(format!(
         "https://github.com/{slug}/blob/{commit}/{name}?raw=true"
     ))
+}
+
+pub(super) async fn host_findings(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    run: &PipelineRun,
+    pr: &PullRequestRef,
+    text: String,
+) -> Result<String, ArchonError> {
+    assert!(!text.is_empty());
+    assert!(repo.path.is_absolute());
+    let dir = ctx.paths.data_dir.clone();
+    let scratch = tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        Ok::<_, std::io::Error>(file)
+    })
+    .await
+    .map_err(|e| ArchonError::io("write full review findings task", std::io::Error::other(e)))?
+    .map_err(|e| ArchonError::io("write full review findings", e))?;
+    let name = "review-findings.txt";
+    let files = [Upload {
+        named: name.into(),
+        file: scratch.path().to_owned(),
+        name: name.into(),
+    }];
+    let link = match upload(ctx, repo, &run.item, &files).await {
+        Ok((commit, origin)) if crate::worktree::stack::is_local(&origin) => Ok(format!(
+            "https://{}/{}/blob/{commit}/{name}",
+            pr.host, pr.repository
+        )),
+        Ok((commit, origin)) => hosted_link(&origin, &commit, name),
+        Err(error) => Err(error),
+    };
+    match link {
+        Ok(url) => Ok(format!("[Full finding list]({url})")),
+        Err(error) => {
+            tracing::warn!(run = %run.id, %error, "keeping review findings in item artifacts");
+            store_findings(ctx, run, scratch).await
+        }
+    }
+}
+
+async fn store_findings(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    file: tempfile::NamedTempFile,
+) -> Result<String, ArchonError> {
+    let root = ctx.paths.artifacts();
+    let limits = ctx.config.artifacts.clone();
+    let name = format!("review-findings-{}.txt", run.id);
+    let item = run.item.clone();
+    tokio::task::spawn_blocking(move || {
+        let source = file
+            .path()
+            .parent()
+            .expect("the temporary file has a parent");
+        let path = file
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the generated temporary filename is UTF-8");
+        crate::artifacts::publish(&root, &item, source, path, Some(&name), &limits)?;
+        Ok(format!(
+            "Full finding list for Archon item `{item}` is in artifact `{name}`."
+        ))
+    })
+    .await
+    .map_err(|e| ArchonError::io("store full review findings task", std::io::Error::other(e)))?
 }
 
 /// Commit `uploads` and push the commit; its id and destination, or why not.

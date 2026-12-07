@@ -1095,6 +1095,7 @@ async fn a_wrong_tree_beside_fresh_reviews_over_a_carried_fail_is_counted() {
 async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers() {
     use crate::review_rounds::{handle, reporter};
     let h = Harness::new().await;
+    let gh = crate::common::delivery::FakeGh::install(&h);
     let item = strict_item(&h).await;
     let lead = only_running(&h, "build").await;
     let workspace = h.run(&item.id).await.workspace;
@@ -1143,8 +1144,10 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     settle(&h, SUMMARY, third).await;
     assert!(matches!(
         h.state(&item.id).await,
-        QueueState::Succeeded { .. }
+        QueueState::Running { .. }
     ));
+    assert!(gh.is_draft(1));
+    assert_eq!(only_running(&h, "build").await.attempt, 2);
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert!(
         saved.structured.unwrap()["review"]["archon_cap_note"]

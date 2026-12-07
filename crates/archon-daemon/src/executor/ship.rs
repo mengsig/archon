@@ -12,6 +12,7 @@ mod existing;
 mod gate;
 mod pr_checks;
 pub(crate) mod remote;
+mod review_cap;
 pub(crate) mod risk;
 
 use archon_core::catalog::StageKind;

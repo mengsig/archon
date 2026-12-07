@@ -99,6 +99,244 @@ async fn listed_pr_wins_over_create_validation_failure() {
     assert_eq!(gh.count("pr create"), 1);
 }
 
+#[tokio::test]
+async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, false, &["tighten the help text".into()]).await;
+    gh.lose_next_create_reply();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    gh.lose_next_review_reply();
+    retry_cap_delivery(&mut h, &run).await;
+    assert!(gh.is_draft(1), "{:?}", gh.calls());
+    assert!(gh.review_entry("issue-1").contains("tighten the help text"));
+    assert_eq!(gh.count("pr ready"), 0);
+    retry_cap_delivery(&mut h, &run).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr create"), 1);
+    assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
+    assert_eq!(
+        gh.pr_labels(1)
+            .1
+            .matches("https://github.com/o/r/issues/2")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_markers() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, false, &["update the documentation".into()]).await;
+    let marker = format!("<!-- archon:review-cap-draft:{} -->", run.id);
+    let manual =
+        format!("{marker}\n\n> {marker}\n\n```html\n{marker}\n```\n\n<pre>\n{marker}\n</pre>");
+    let padding = "x".repeat(65_536 - manual.chars().count() - 2);
+    gh.open(&run.branch, "main");
+    gh.draft(7, true);
+    gh.label_pr(7, &[], &format!("{manual}\n\n{padding}"));
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(gh.count("pr create"), 0);
+    assert_eq!(gh.count("pr ready"), 0);
+    assert!(gh.is_draft(7), "{:?}", gh.calls());
+    let body = gh.pr_labels(7).1;
+    assert!(body.contains("https://github.com/o/r/issues/2"));
+    assert!(body.contains(&marker));
+}
+
+#[tokio::test]
+async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let titles = (0..45)
+        .map(|i| format!("drops the tail {i}: {}", "x".repeat(100)))
+        .collect::<Vec<_>>();
+    let built = capped_review(&h, &run, true, &titles).await;
+    let head = built["commit"].clone();
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &[], &"x".repeat(65_536));
+    gh.lose_next_blocker_note_reply();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(7), "{:?}", gh.calls());
+    assert!(
+        h.running().await.is_empty(),
+        "fix starts only after publishing the note"
+    );
+    let origin = origin_of(&h);
+    let first = gh.pr_labels(7).1;
+    let initial = full_review_findings(&origin, &first);
+    retry_cap_delivery(&mut h, &run).await;
+    let body = gh.pr_labels(7).1;
+    assert_eq!(body.matches("## Review blockers").count(), 1);
+    assert!(body.contains("drops the tail") && initial.contains("drops the tail 44"));
+    assert_eq!(full_review_findings(&origin, &body), initial);
+    let refs = git(&origin, &["for-each-ref", "refs/archon/evidence/"]);
+    assert_eq!(refs.lines().count(), 1);
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":head, "verdict":"fail",
+        "findings":[{"title":"second blocker", "blocking":true}]}),
+    );
+    settle_with(&h, built).await;
+    assert!(failed(&h, &item).await.contains("/pull/7"));
+    assert!(h.running().await.is_empty());
+    assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
+    assert!(gh.is_draft(7));
+    assert_eq!(gh.count("pr ready"), 1, "only the conversion to draft");
+    let body = gh.pr_labels(7).1;
+    assert_eq!(body.matches("## Review blockers").count(), 1);
+    assert!(
+        body.contains("drops the tail")
+            && full_review_findings(&origin, &body).contains("second blocker")
+    );
+}
+
+#[tokio::test]
+async fn capped_blocker_note_publishes_when_origin_rejects_evidence_refs() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let origin = origin_of(&h);
+    git(
+        &origin,
+        &["config", "receive.hideRefs", "refs/archon/evidence/"],
+    );
+    let titles = (0..45)
+        .map(|i| format!("finding {i}: {}", "x".repeat(100)))
+        .collect::<Vec<_>>();
+    let built = capped_review(&h, &run, true, &titles).await;
+    settle_with(&h, built).await;
+
+    assert!(gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 0);
+    let body = gh.pr_labels(1).1;
+    assert!(body.contains("## Review blockers"));
+    let artifact = format!("review-findings-{}.txt", run.id);
+    assert!(body.contains(&artifact));
+    let full = std::fs::read_to_string(
+        h.ctx
+            .paths
+            .artifacts()
+            .join(item.id.as_str())
+            .join(artifact),
+    )
+    .unwrap();
+    assert!(full.contains("finding 44"));
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
+}
+
+fn full_review_findings(origin: &Path, body: &str) -> String {
+    let commit = body
+        .split_once("/blob/")
+        .unwrap()
+        .1
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(commit.len(), 40);
+    let text = git(origin, &["show", &format!("{commit}:review-findings.txt")]);
+    assert!(!text.is_empty());
+    text
+}
+
+#[tokio::test]
+async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    let base = built["commit"].clone();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    let body = gh.pr_labels(1).1;
+    let padding = "x".repeat(65_536 - body.chars().count() - 2);
+    gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[]}),
+    );
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 1);
+    assert!(!gh.pr_labels(1).1.contains("## Review blockers"));
+    assert!(h.notices(NotificationKind::Blocker).await.is_empty());
+}
+
+async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &[String]) -> Value {
+    let lead = h.running().await.pop().unwrap();
+    for round in 1..=3 {
+        let built = change(&run.workspace);
+        let findings = if round == 3 {
+            Value::Array(
+                titles
+                    .iter()
+                    .map(|title| json!({"title":title, "blocking":blocking}))
+                    .collect(),
+            )
+        } else {
+            json!([])
+        };
+        let verdict = if round == 3 && blocking {
+            "fail"
+        } else {
+            "pass"
+        };
+        cap_read(
+            h,
+            &lead,
+            json!({"head":built["commit"], "verdict":verdict, "findings":findings}),
+        );
+        if round == 3 {
+            return built;
+        }
+    }
+    unreachable!("the cap is three reads")
+}
+
+fn cap_read(h: &Harness, stage: &StageRun, result: Value) {
+    let reviewer = h
+        .backend
+        .delegate(stage.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    h.backend.complete_delegated(&reviewer, result);
+}
+
+async fn retry_cap_delivery(h: &mut Harness, run: &PipelineRun) {
+    let key = format!("ship_retry:{}", run.id);
+    assert!(h.kv(&key).await.is_some(), "the delivery is held for retry");
+    let due = json!({"failures":1, "next_at":"2000-01-01T00:00:00Z"});
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &due.to_string())
+        .unwrap();
+    h.restart();
+    executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
+}
+
 /// A harness whose repository has an `origin` and whose `gh` keeps the pull
 /// requests archond opens.
 async fn delivering() -> (Harness, FakeGh) {

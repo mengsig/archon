@@ -43,8 +43,10 @@ const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
 const CAP_NOTE: &str = "archon_cap_note";
-const ARCHON_KEYS: [&str; 14] = [
+const CAP_FINDINGS: &str = "archon_cap_findings";
+const ARCHON_KEYS: [&str; 15] = [
     CAP_NOTE,
+    CAP_FINDINGS,
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -1064,11 +1066,51 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
     !agents.any(|agent| !one_line(agent).is_empty())
 }
 
+/// Findings carried by the daemon's ordinary delivery path at the cap.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapFindings {
+    pub blockers: Vec<String>,
+    pub follow_ups: Vec<String>,
+    pub fix_round: bool,
+}
+
+impl CapFindings {
+    pub fn read(structured: Option<&Value>) -> Option<Self> {
+        serde_json::from_value(structured?.get("review")?.get(CAP_FINDINGS)?.clone()).ok()
+    }
+}
+
+/// The preceding draft delivery that calls for one fix round.
+pub fn cap_draft(stage: &archon_core::run::StageRun) -> Option<(&str, CapFindings)> {
+    let data = stage.structured.as_ref()?;
+    let url = data.get("pr_url")?.as_str()?;
+    let cap = CapFindings::read(Some(data))?;
+    (stage.state == archon_core::run::StageState::Completed
+        && !cap.fix_round
+        && !cap.blockers.is_empty())
+    .then_some((url, cap))
+}
+
+pub fn previous_cap_draft<'a>(
+    stages: &'a [archon_core::run::StageRun],
+    stage: &archon_core::run::StageRun,
+) -> Option<(&'a str, &'a Value, CapFindings)> {
+    stages.iter().rev().find_map(|previous| {
+        (previous.stage_id == stage.stage_id
+            && previous.fan_index == stage.fan_index
+            && previous.attempt.checked_add(1) == Some(stage.attempt))
+        .then_some(())?;
+        let (url, cap) = cap_draft(previous)?;
+        Some((url, previous.structured.as_ref()?, cap))
+    })
+}
+
 /// Record the daemon's cap decision for the normal ship-record gate.
-pub fn record_cap(structured: &mut Value, note: String) {
+pub fn record_cap(structured: &mut Value, note: String, findings: CapFindings) {
     assert!(structured.is_object());
     assert!(!note.is_empty());
-    structured["review"] = serde_json::json!({ "verdict": "fail", (CAP_NOTE): note });
+    structured["review"] =
+        serde_json::json!({ "verdict": "fail", (CAP_NOTE): note, (CAP_FINDINGS): findings });
 }
 
 /// Put Archon's finding on a result's review, replacing whatever its agent

@@ -981,7 +981,10 @@ fn direct_escalates_on_risk_not_size() {
         prompt.contains("Run the pull-request checks, not the release tier"),
         "{prompt}"
     );
-    assert!(prompt.contains("checks for reviewers to read, not rerun"), "{prompt}");
+    assert!(
+        prompt.contains("checks for reviewers to read, not rerun"),
+        "{prompt}"
+    );
     assert!(
         prompt.contains("the verdict your contract shows"),
         "{prompt}"

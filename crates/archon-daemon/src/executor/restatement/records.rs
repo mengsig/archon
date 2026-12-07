@@ -52,6 +52,9 @@ impl RecordCheck {
             tracing::info!(stage = %stage.id, %told, "record refused before completion");
             return Err(ArchonError::Invalid(told));
         }
+        if explicit_review {
+            corrections::take_review_request(&mut store, &stage, &head, None)?;
+        }
         if self.contract.verdict {
             return check(&mut store, &stage, sent).map(Reply::VerdictCheck);
         }

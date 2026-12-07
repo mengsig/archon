@@ -182,7 +182,7 @@ enum Checked {
     /// The passes hold for the branch at this head, a review item's change
     /// read from this fork.
     Held(Held, String, Option<String>),
-    Refused(String),
+    Refused(Refusal),
     /// Too few settled verdicts remain after dropping unusable passes.
     TooFewSettled(usize, u32),
     /// Every fail is answered and only whole-change coverage or a pass of the final
@@ -194,6 +194,12 @@ enum Checked {
     /// A named delta read needs an anchor, and the earlier reviewers were not
     /// read: why it is refused if none anchors it.
     Unanchored(String),
+}
+
+impl Checked {
+    fn refused(why: impl Into<String>) -> Self {
+        Self::Refused(Refusal::work(why))
+    }
 }
 
 /// `outcome` with Archon's own finding on the review pass it claims, for a
@@ -687,11 +693,12 @@ async fn conclude(
             let found = found(ctx, (&picked, carried), (held, head), verdicts, corrections).await?;
             Ok(Found { fork, ..found })
         }
-        Checked::Refused(why) if !corrections.is_empty() => Err(Refusal::work(format!(
-            "{why} ({})",
-            lead_children(beneath, lead)
-        ))),
-        Checked::Refused(why) => Err(Refusal::work(why)),
+        Checked::Refused(mut refusal) => {
+            if !corrections.is_empty() {
+                refusal.why = format!("{} ({})", refusal.why, lead_children(beneath, lead));
+            }
+            Err(refusal)
+        }
         Checked::TooFewSettled(count, owed) => Err(too_few_settled(count, owed, beneath, lead)),
         Checked::Owed(why) => Err(Refusal::new(why, Remedy::FinalReview)),
         Checked::Misrecorded(why) => Err(Refusal::new(why, Remedy::Rewrite)),
@@ -719,7 +726,7 @@ async fn check_chosen(
     );
     let left_out = match left_out_fails(ctx, (stage, recorded), beneath, &chosen.picked).await? {
         Ok(left_out) => left_out,
-        Err(why) => return Ok(Checked::Refused(why)),
+        Err(why) => return Ok(Checked::refused(why)),
     };
     let adaptive = super::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|spawn| spawn.explicit_reviews);
@@ -746,7 +753,7 @@ async fn check_chosen(
     let earlier = match earlier_reads(ctx, (stage, recorded), lead, beneath, &chosen.picked).await?
     {
         Ok(earlier) => earlier,
-        Err(why) => return Ok(Checked::Refused(format!("{stray}: {why}"))),
+        Err(why) => return Ok(Checked::refused(format!("{stray}: {why}"))),
     };
     holding(
         ctx,
@@ -1949,7 +1956,7 @@ async fn holding(
     );
     let resolved = match resolved_base(ctx, run).await? {
         Ok(resolved) => resolved,
-        Err(why) => return Ok(Checked::Refused(why)),
+        Err(why) => return Ok(Checked::refused(why)),
     };
     // A review item reads a frozen pull request whole: `earlier_leads` carries it nothing.
     assert!(
@@ -2163,11 +2170,11 @@ fn on_branch(
     if resolved.fork.is_some()
         && let Some(why) = unbased_pass(verdicts, earlier)
     {
-        return Ok(Checked::Refused(why));
+        return Ok(Checked::refused(why));
     }
     let Some(head) = head else {
-        return Ok(Checked::Refused(
-            "the run's workspace has no commit to review".into(),
+        return Ok(Checked::refused(
+            "the run's workspace has no commit to review",
         ));
     };
     let forks = match forks {
@@ -2182,10 +2189,10 @@ fn on_branch(
     };
     let placed = match coverage::place_at(&mut history, (&head, &forks), read, passes)? {
         Ok(placed) => placed,
-        Err(why) => return Ok(Checked::Refused(why)),
+        Err(why) => return Ok(Checked::refused(why)),
     };
     if let Some(why) = moved_off(resolved.reviewed_pr.as_ref(), &head) {
-        return Ok(Checked::Refused(why));
+        return Ok(Checked::refused(why));
     }
     if earlier.is_none()
         && let Some(stray) = coverage::unanchored_named(&mut history, &placed)?
@@ -2204,10 +2211,11 @@ fn judge_coverage(
 ) -> Result<Checked, ArchonError> {
     assert!(is_commit_id(&head));
     assert!(owed > 0);
-    let why = match coverage::counted(history, placed, &head, owed)? {
+    let mut refusal = match coverage::counted(history, placed, &head, owed)? {
         Ok(held) => return Ok(Checked::Held(held, head, resolved.fork.clone())),
-        Err(why) => why,
+        Err(refusal) => refusal,
     };
+    let why = &refusal.why;
     if coverage::one_read_settles(history, placed, &head, owed)? {
         let step = final_review_step(&head, forks, placed);
         return Ok(Checked::Owed(format!("{why}. {step}")));
@@ -2224,10 +2232,11 @@ fn judge_coverage(
     } else {
         String::new()
     };
-    Ok(Checked::Refused(match step.is_empty() {
-        true => why,
-        false => format!("{why}. {step}"),
-    }))
+    if !step.is_empty() {
+        refusal.why = format!("{why}. {step}");
+        refusal.remedy = Remedy::ReviewWork;
+    }
+    Ok(Checked::Refused(refusal))
 }
 
 /// What settles a review that owes one more read: exactly one reviewer of the whole
@@ -2289,9 +2298,13 @@ async fn beside_tree(
         (checked, Ok(())) => checked,
         (Checked::Held(..), Err(why)) => Checked::Misrecorded(why),
         // Said first and briefly: the record keeps one line of a bounded length.
-        (Checked::Refused(why), Err(_)) => Checked::Refused(format!(
-            "the ship record names another tree than the branch head's, and {why}"
-        )),
+        (Checked::Refused(mut refusal), Err(_)) => {
+            refusal.why = format!(
+                "the ship record names another tree than the branch head's, and {}",
+                refusal.why
+            );
+            Checked::Refused(refusal)
+        }
         (Checked::Owed(why), Err(_)) => Checked::Owed(format!(
             "the ship record names another tree than the branch head's, and {why}"
         )),

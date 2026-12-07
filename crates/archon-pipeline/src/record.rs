@@ -7,6 +7,8 @@ pub enum Remedy {
     Rewrite,
     /// It takes more than words, such as a review, a commit or waiting.
     Work,
+    /// Another reviewer can address the missing evidence or dispositions.
+    ReviewWork,
     /// No required reviewer ran. The lead needs its review step.
     MissingReview,
     /// Every fail on record is answered and only whole-change coverage or a

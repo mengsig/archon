@@ -96,9 +96,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 repeat.contains("The required work is unchanged"),
                 "{repeat}"
             );
-            let whole = h
-                .backend
-                .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+            let whole = super::delta::admitted_reviewer(&h, &lead).await;
             h.backend.complete_delegated(
                 &whole,
                 json!({"verdict": "pass", "head": proposed["commit"], "findings":[]}),

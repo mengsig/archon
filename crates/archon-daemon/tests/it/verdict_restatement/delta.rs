@@ -128,7 +128,19 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
     );
     assert!(why.contains("mcp__aether__delegate"), "{why}");
 
-    let fake = connect_aether_for_delegations(&fixed.h).await;
+    let replacement = admitted_reviewer(&fixed.h, &fixed.lead).await;
+    let parent = fixed.lead.aether_agent.as_ref().unwrap();
+    let mut pass = fixed.pass();
+    pass["resolved_findings"] = json!([closure(&fixed.id, &fixed.delivery["commit"])]);
+    fixed.h.backend.complete_delegated(&replacement, pass);
+    archon_daemon::executor::reviewer_settled(&fixed.h.ctx, parent, &replacement)
+        .await
+        .unwrap();
+    fixed.ship(replacement).await;
+}
+
+pub(super) async fn admitted_reviewer(h: &Harness, lead: &StageRun) -> AetherAgentId {
+    let fake = connect_aether_for_delegations(h).await;
     fake.set_default(
         "get_agent",
         Scripted::reply(
@@ -137,8 +149,8 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
         ),
     );
     fake.set_default("cancel", Scripted::ok());
-    let parent = fixed.lead.aether_agent.as_ref().unwrap();
-    let request = fixed.h.backend.requests().into_iter().next().unwrap();
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let request = h.backend.requests().into_iter().last().unwrap();
     let model = request
         .delegation_policy
         .unwrap()
@@ -146,7 +158,7 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
         .into_iter()
         .next()
         .expect("the stage contract names a reviewer model");
-    let replacement = fixed.h.backend.delegate(parent, &model.to_string());
+    let replacement = h.backend.delegate(parent, &model.to_string());
     let event = AetherEvent {
         seq: 10,
         at: archon_core::now(),
@@ -159,15 +171,38 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
             name: "replacement".into(),
         },
     };
-    handle(&fixed.h, &event).await;
+    handle(h, &event).await;
     let cancels = fake.received_named("cancel");
     assert!(cancels.is_empty(), "{cancels:?}");
 
-    let mut pass = fixed.pass();
-    pass["resolved_findings"] = json!([closure(&fixed.id, &fixed.delivery["commit"])]);
-    fixed.h.backend.complete_delegated(&replacement, pass);
-    archon_daemon::executor::reviewer_settled(&fixed.h.ctx, parent, &replacement)
-        .await
-        .unwrap();
-    fixed.ship(replacement).await;
+    replacement
+}
+
+#[tokio::test]
+async fn a_retry_can_delegate_the_reviewer_precheck_requests_for_a_carried_finding() {
+    use crate::capped_retry::{first_run_escalates, retried};
+
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let first = first_run_escalates(&h, &item).await;
+    let id = format!("{}:1", first.reviewers[0]);
+    let lead = retried(&h, &item, false).await;
+    let workspace = h.run(&item.id).await.workspace;
+    let fixed = change(&workspace);
+    let mut pass = json!({
+        "verdict": "pass", "head": fixed["commit"], "base": first.head, "findings": []
+    });
+    let incomplete = reporter(&h, &lead, pass.clone());
+    handle(&h, &incomplete).await;
+    let mut proposed = fixed.clone();
+    proposed["review"] = pass_by(&[incomplete.agent.unwrap()])["review"].clone();
+    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(why.contains(&id) && why.contains("the fix delta"), "{why}");
+
+    let replacement = admitted_reviewer(&h, &lead).await;
+    pass["resolved_findings"] = json!([closure(&id, &fixed["commit"])]);
+    h.backend.complete_delegated(&replacement, pass);
+    proposed["review"] = pass_by(&[replacement])["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
 }

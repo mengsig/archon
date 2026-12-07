@@ -348,15 +348,8 @@ pub(super) fn acceptance_body(body: &str, readiness: &str) -> String {
     const START: &str = "<!-- archon:acceptance -->";
     const END: &str = "<!-- /archon:acceptance -->";
     let section = format!("{START}\n{readiness}\n{END}");
-    if let Some(start) = body.find(START)
-        && let Some(end) = body[start..].find(END)
-    {
-        return format!(
-            "{}{}{}",
-            &body[..start],
-            section,
-            &body[start + end + END.len()..]
-        );
+    if let Some((start, end)) = layout::owned_span(body, START, END) {
+        return format!("{}{section}{}", &body[..start], &body[end..]);
     }
     format!("{body}\n\n{section}")
 }
@@ -367,6 +360,23 @@ mod tests {
 
     fn named(names: &[&str]) -> Vec<Named> {
         names.iter().map(|n| Named { name: (*n).into() }).collect()
+    }
+
+    #[test]
+    fn acceptance_replaces_only_the_generated_section() {
+        let example = "```html\n<!-- archon:acceptance -->\nKeep the release criteria\n<!-- /archon:acceptance -->\n```";
+        let first = acceptance_body(example, "Pending");
+        assert_eq!(
+            first,
+            format!(
+                "{example}\n\n<!-- archon:acceptance -->\nPending\n<!-- /archon:acceptance -->"
+            )
+        );
+        let body = format!("{first}\n\nOperator tail");
+        assert_eq!(
+            acceptance_body(&body, "Passed"),
+            body.replace("Pending", "Passed")
+        );
     }
 
     #[test]

@@ -162,6 +162,43 @@ async fn the_cap_never_readies_a_fourth_unreviewed_head() {
 }
 
 #[tokio::test]
+async fn a_fourth_completed_review_cannot_authorize_delivery() {
+    for forget_first in [false, true] {
+        let h = Harness::new().await;
+        let gh = FakeGh::install(&h);
+        let item = crate::executor::adaptive_item(&h).await;
+        let run = h.run(&item.id).await;
+        let lead = h.running().await.remove(0);
+        let agent = lead.aether_agent.as_ref().unwrap();
+        capped_review(&h, &run, false, &[]).await;
+        if forget_first {
+            let readers = h.ctx.backend.descendants(agent).await.unwrap();
+            executor::reviewer_settled(&h.ctx, agent, &readers[2].agent)
+                .await
+                .unwrap();
+            h.backend.forget_delegated(&readers[0].agent);
+        }
+        let fourth = change(&run.workspace);
+        cap_read(
+            &h,
+            &lead,
+            json!({"head":fourth["commit"], "verdict":"pass", "findings":[]}),
+        );
+        settle_with(&h, fourth).await;
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .run_review(&run.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_head() {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);

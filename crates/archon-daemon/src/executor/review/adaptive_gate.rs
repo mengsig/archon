@@ -27,7 +27,7 @@ pub(crate) async fn adaptive_reviewer_slot(
         return Ok((!reads.is_empty() || live > 0)
             .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
     }
-    let state = adaptive_state::decide(&run.workspace, &head, &reads)?;
+    let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
     if state.heads >= REVIEW_ROUND_CAP {
         return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
     }
@@ -134,6 +134,35 @@ pub(super) enum Delivery {
     Draft,
 }
 
+async fn delivery_reads(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    found: &Finding,
+) -> Result<Vec<Read>, ArchonError> {
+    let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+    let unlisted = tally
+        .reports
+        .iter()
+        .any(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent));
+    if let Ok(verified) = found
+        && !unlisted
+    {
+        return Ok(verified.reads.clone());
+    }
+    let mut reads = adaptive_reads(ctx, stage, beneath).await?;
+    if unlisted {
+        let order: BTreeMap<_, _> = tally
+            .reports
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.agent.as_str(), i))
+            .collect();
+        reads.sort_by_key(|(agent, _)| order.get(agent.as_str()).copied().unwrap_or(usize::MAX));
+    }
+    Ok(reads)
+}
+
 pub(super) async fn record_delivery(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -143,14 +172,17 @@ pub(super) async fn record_delivery(
     found: &mut Finding,
     record: &mut serde_json::Value,
 ) -> Result<Delivery, ArchonError> {
-    let reads = match found {
-        Ok(verified) => verified.reads.clone(),
-        Err(_) => adaptive_reads(ctx, stage, beneath).await?,
-    };
+    let reads = delivery_reads(ctx, stage, beneath, found).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
-    let decision = adaptive_state::decide(&run.workspace, &head, &reads)?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
+    let limit = if prior.is_some() { 1 } else { REVIEW_ROUND_CAP };
+    let decision = adaptive_state::decide(&run.workspace, &head, &reads, limit)?;
+    if decision.outside_limit {
+        *found = Err(Refusal::work(
+            "The branch head is outside the permitted review rounds.",
+        ));
+    }
     let capped = prior.is_some() || decision.heads >= REVIEW_ROUND_CAP;
     let heads = decision.heads;
     let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
@@ -204,7 +236,9 @@ fn delivery_findings(
     if let Some((_, prior, _)) = prior {
         let base = prior["commit"].as_str().expect("checked draft commit");
         cap.fix_round = true;
-        if let Some(resolved) = confirmed_fixes(workspace, head, base, reads)? {
+        if !decision.outside_limit
+            && let Some(resolved) = confirmed_fixes(workspace, head, base, reads)?
+        {
             cap.blockers.retain(|entry| {
                 !entry
                     .split_once(": ")

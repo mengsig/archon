@@ -98,7 +98,7 @@ fn without_owned(body: &str) -> String {
 /// The byte span of the first section between `start` and `end` in `body`:
 /// the first end-marker line with a start-marker line before it, and the
 /// nearest such start, so a stray marker never takes the text around it.
-fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+pub fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
     let starts = marker_lines(body, start);
     marker_lines(body, end)
         .into_iter()

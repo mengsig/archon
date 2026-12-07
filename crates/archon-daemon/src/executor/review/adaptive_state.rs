@@ -11,6 +11,7 @@ use crate::worktree;
 
 pub(super) struct Decision {
     pub heads: usize,
+    pub outside_limit: bool,
     pub passed: bool,
     pub open: BTreeMap<String, ReviewFinding>,
 }
@@ -19,12 +20,17 @@ pub(super) fn decide(
     workspace: &Path,
     head: &str,
     reads: &[Read],
+    limit: usize,
 ) -> Result<Decision, ArchonError> {
+    assert!(limit > 0);
     let mut history = super::History::new(workspace);
     let mut heads = BTreeSet::new();
     let mut retained = Vec::new();
     for (agent, verdict) in reads.iter().filter(|(_, r)| r.coverage_error.is_none()) {
         if let Some(commit) = worktree::commit_id(workspace, &verdict.head)? {
+            if heads.len() == limit && !heads.contains(&commit) {
+                continue;
+            }
             heads.insert(commit.clone());
             if history.holds(&commit, head)? {
                 retained.push((agent, verdict, commit));
@@ -59,6 +65,7 @@ pub(super) fn decide(
     }
     Ok(Decision {
         heads: heads.len(),
+        outside_limit: heads.len() == limit && !heads.contains(head),
         passed: passed && !open.values().any(|f| f.blocking),
         open,
     })
@@ -137,12 +144,12 @@ mod tests {
                 json!([{"id":"agt_a:1","head":head,"evidence":"empty input test passed"}]),
             ),
         ];
-        let decision = decide(repo, &head, &reads).unwrap();
+        let decision = decide(repo, &head, &reads, 3).unwrap();
         assert_eq!(decision.heads, 3);
         assert!(!decision.passed);
         assert_eq!(decision.open.len(), 2);
         reads[2] = read("c", &head, true, json!([]), json!([]));
-        let omitted = decide(repo, &head, &reads).unwrap();
+        let omitted = decide(repo, &head, &reads, 3).unwrap();
         assert!(!omitted.passed);
         assert!(omitted.open["agt_a:1"].blocking);
         reads[2] = read(
@@ -152,7 +159,7 @@ mod tests {
             json!([]),
             json!([{"id":"agt_a:1","head":head,"evidence":"empty input test passed"}]),
         );
-        let corrected = decide(repo, &head, &reads).unwrap();
+        let corrected = decide(repo, &head, &reads, 3).unwrap();
         assert!(corrected.passed);
         assert!(!corrected.open.contains_key("agt_a:1"));
         assert!(corrected.open.contains_key("agt_a:2"));

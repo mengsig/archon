@@ -40,7 +40,7 @@ pub(super) async fn count(
         .iter()
         .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
         .collect();
-    let state = adaptive_state::decide(&workspace, &head, &reads)?;
+    let state = adaptive_state::decide(&workspace, &head, &reads, REVIEW_ROUND_CAP)?;
     let Some(reviewer) = super::owed_note(&tally, trigger)? else {
         return Ok(());
     };

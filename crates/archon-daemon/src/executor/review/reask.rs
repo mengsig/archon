@@ -5,7 +5,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::{Verdict, explicit_verdict, stated_range};
+use archon_pipeline::review::{Verdict, explicit_decision, explicit_record, stated_range};
 use base64::prelude::{BASE64_STANDARD_NO_PAD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use super::ReviewResult;
 use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
-const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
+const ASK: &str = "Restate your decision for the same review: end your final message with exactly VERDICT: PASS or VERDICT: FAIL, nothing after it, and put your findings in the record. List blockers in structured findings with blocking: true and write FAIL if any exist.";
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
@@ -33,7 +33,7 @@ pub(super) async fn checked(
     summary: &str,
     data: Option<&Value>,
 ) -> Result<Result<(Verdict, bool), String>, ArchonError> {
-    let range = stated_range(data);
+    let range = stated_range(summary, data);
     if !evidenced_contract(ctx, stage).await? {
         return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
     }
@@ -41,11 +41,12 @@ pub(super) async fn checked(
         Ok(later) => later,
         Err(reason) => return Ok(Err(reason)),
     };
+    let record = explicit_record(summary, data);
     let parsed = Verdict::explicit_round(summary, data, later).and_then(|verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
-        let Some(list) = data.and_then(|s| s["findings"].as_array()) else {
+        let Some(list) = record.as_ref().and_then(|s| s["findings"].as_array()) else {
             return Err("include a findings array (empty for zero findings)".into());
         };
         if verdict.listed_findings.len() != list.len() || (!verdict.pass && list.is_empty()) {
@@ -66,7 +67,7 @@ pub(super) async fn precheck(
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
-    if !verdict.pass && explicit_verdict(sent.summary) == Ok(true) {
+    if !verdict.pass && explicit_decision(sent.summary, sent.structured) == Ok(true) {
         return Err(ArchonError::Invalid("This pass lists a blocking finding. Call `submit_verdict` again with the corrected verdict.".into()));
     }
     Ok(Reply::Ok)

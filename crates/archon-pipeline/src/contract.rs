@@ -1029,7 +1029,7 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
 Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
-End the summary with exactly `VERDICT: PASS` or `VERDICT: FAIL`. Include the findings array, empty for zero findings. \
+End the final message with the line `VERDICT: PASS` or `VERDICT: FAIL`, nothing after it. Include the findings array, empty for zero findings. \
 Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, \
 request one replacement on the same diff. A format slip spends no round.\n\n";
 

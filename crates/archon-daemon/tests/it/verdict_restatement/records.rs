@@ -15,7 +15,11 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
-async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, ArchonError> {
+pub(super) async fn precheck(
+    h: &Harness,
+    lead: &StageRun,
+    record: Value,
+) -> Result<Reply, ArchonError> {
     let agent = lead
         .aether_agent
         .as_ref()
@@ -29,7 +33,7 @@ async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, 
     .expect("precheck returns without waiting on a daemon lock")
 }
 
-fn record(outcome: StageOutcome) -> Value {
+pub(super) fn record(outcome: StageOutcome) -> Value {
     let StageOutcome::Completed {
         structured: Some(record),
         ..
@@ -41,7 +45,7 @@ fn record(outcome: StageOutcome) -> Value {
     record
 }
 
-fn refusal(reply: Result<Reply, ArchonError>) -> String {
+pub(super) fn refusal(reply: Result<Reply, ArchonError>) -> String {
     match reply {
         Err(ArchonError::Invalid(why)) => why,
         other => panic!("expected a record refusal, got {other:?}"),
@@ -179,18 +183,14 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "verdict": "pass", "head": proposed["commit"],
         "findings": [crate::common::delivery::blocker("retry loses pending write")]
     });
-    let submit = |verdict| {
-        let request = call(
-            Some(&reviewer),
-            "Only non-blocking findings remain.\nVERDICT: PASS",
-            verdict,
-            false,
-        );
+    let submit_as = |summary, verdict| {
+        let request = call(Some(&reviewer), summary, verdict, false);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             forwarded_reply(&h, &reviewer, request),
         )
     };
+    let submit = |verdict| submit_as("Only non-blocking findings remain.\nVERDICT: PASS", verdict);
     for metadata in [
         json!(["legacy"]),
         json!({"status": "failed", "findings": null}),
@@ -200,6 +200,12 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let why = refusal(submit(verdict.clone()).await.unwrap());
     assert!(why.contains("lists a blocking finding"), "{why}");
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
+    let recorded_only = submit_as("Reviewed every changed file.", verdict.clone());
+    let why = refusal(recorded_only.await.unwrap());
+    assert!(
+        why.contains("lists a blocking finding"),
+        "a recorded pass: {why}"
+    );
     verdict["findings"][0]
         .as_object_mut()
         .unwrap()

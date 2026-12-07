@@ -34,9 +34,9 @@ pub(super) async fn result(
             (None, None)
         }
     };
-    if let Some(summary) = summary
+    if let Some(text) = summary.as_deref()
         && let Ok((verdict, evidenced)) =
-            reask::checked(ctx, stage, &summary, structured.as_ref()).await?
+            reask::checked(ctx, stage, text, structured.as_ref()).await?
     {
         if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
             .await?
@@ -46,14 +46,17 @@ pub(super) async fn result(
             )));
         }
         let outcome = StageOutcome::Completed {
-            summary,
+            summary: text.to_owned(),
             structured,
         };
         return Ok(Some(ReviewResult::VerifiedRound(
             outcome, verdict, evidenced,
         )));
     }
-    let mut range = archon_pipeline::review::stated_range(structured.as_ref());
+    let mut range = archon_pipeline::review::stated_range(
+        summary.as_deref().unwrap_or(""),
+        structured.as_ref(),
+    );
     if let Some(data) = &structured {
         for key in ["head", "base"] {
             if let Some(assigned) = data["assigned_range"][key].as_str() {

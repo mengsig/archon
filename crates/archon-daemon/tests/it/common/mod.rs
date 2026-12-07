@@ -1531,6 +1531,15 @@ impl FakeBackend {
     /// The delegated `agent`'s task completed with `structured`, while Aether
     /// still lists the agent live, as it does until its `agent.completed`.
     pub fn settle_delegated_task(&self, agent: &AetherAgentId, structured: serde_json::Value) {
+        let outcome = StageOutcome::Completed {
+            summary: reviewer_summary(&structured),
+            structured: Some(structured),
+        };
+        self.settle_delegated_task_with(agent, outcome);
+    }
+
+    /// [`Self::settle_delegated_task`] with the whole `outcome` Aether recorded.
+    pub fn settle_delegated_task_with(&self, agent: &AetherAgentId, outcome: StageOutcome) {
         let mut state = self.state();
         let delegated = state.delegated.iter().find(|d| d.agent == *agent);
         let delegated = delegated.expect("a delegated agent");
@@ -1543,10 +1552,6 @@ impl FakeBackend {
             .task
             .clone()
             .expect("a delegated agent has a task");
-        let outcome = StageOutcome::Completed {
-            summary: reviewer_summary(&structured),
-            structured: Some(structured),
-        };
         state.settle(task, outcome);
     }
 

@@ -24,6 +24,23 @@ pub(super) fn owned_body(run: &PipelineRun, body: &str) -> String {
     fit(&owner(run), body)
 }
 
+fn owner_key(run: &PipelineRun, pr: &PullRequest) -> String {
+    format!("review-cap-draft:{}:{}", run.id, pr.url)
+}
+
+// Creation can lose its reply. Capture Archon's first line before any body layout rewrites it.
+pub(super) async fn remember_draft(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    pr: &PullRequest,
+) -> Result<(), ArchonError> {
+    assert!(pr.is_open());
+    if pr.is_draft && pr.body.lines().next() == Some(owner(run).as_str()) {
+        ctx.store.lock().await.kv_set(&owner_key(run, pr), "1")?;
+    }
+    Ok(())
+}
+
 pub(super) async fn draft_branch(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -53,7 +70,7 @@ pub(super) async fn draft(
         )));
     }
     if pr.is_draft {
-        return Ok(());
+        return remember_draft(ctx, run, pr).await;
     }
     let github = GitHub {
         binary: &ctx.config.github.binary,
@@ -70,7 +87,10 @@ pub(super) async fn draft(
             pr.url
         )));
     }
-    Ok(())
+    ctx.store
+        .lock()
+        .await
+        .kv_set(&owner_key(run, &observed), "1")
 }
 
 pub(super) async fn publish(
@@ -118,7 +138,8 @@ pub(super) async fn publish(
         body = fit(&format!("{marker}\n{note}\n{end}"), &body);
     }
     github.edit(&pr, &body).await?;
-    let owned = prose_line(&body, &owner(run)).is_some();
+    let key = owner_key(run, &pr);
+    let owned = ctx.store.lock().await.kv_get(&key)?.as_deref() == Some("1");
     if pr.is_draft && owned && !keep_draft && !has_blockers(cap) {
         gh::text(github.binary, repo, &["pr", "ready", &pr.url]).await?;
         pr.is_draft = false;
@@ -126,6 +147,7 @@ pub(super) async fn publish(
     if owned && !pr.is_draft {
         body = without(&body, &owner(run), &owner(run));
         github.edit(&pr, &body).await?;
+        ctx.store.lock().await.kv_delete(&key)?;
     }
     pr.body = body;
     Ok(pr)
@@ -139,11 +161,11 @@ struct GitHub<'a> {
 impl GitHub<'_> {
     async fn edit(&self, pr: &PullRequest, body: &str) -> Result<(), ArchonError> {
         assert!(pr.is_open());
-        assert!(body.chars().count() <= MAX_BODY_CHARS || body == pr.body);
         let args = ["pr", "edit", &pr.url, "--body-file", "-"];
         if pr.body != body {
+            let body = bounded_body(body, MAX_BODY_CHARS);
             gh::succeeded(
-                gh::run(self.binary, self.repo, &args, Some(body)).await?,
+                gh::run(self.binary, self.repo, &args, Some(&body)).await?,
                 "gh pr edit",
             )?;
         }
@@ -290,13 +312,16 @@ fn fit(prefix: &str, body: &str) -> String {
     assert!(!prefix.is_empty());
     assert!(prefix.chars().count() + 2 < MAX_BODY_CHARS);
     let budget = MAX_BODY_CHARS - prefix.chars().count() - 2;
-    let body = body.trim();
-    let body = if body.chars().count() > budget {
+    format!("{prefix}\n\n{}", bounded_body(body.trim(), budget))
+}
+
+fn bounded_body(body: &str, budget: usize) -> String {
+    assert!(budget > 0);
+    if body.chars().count() > budget {
         format!("{}…", body.chars().take(budget - 1).collect::<String>())
     } else {
         body.to_owned()
-    };
-    format!("{prefix}\n\n{body}")
+    }
 }
 
 fn prose_line(body: &str, marker: &str) -> Option<usize> {

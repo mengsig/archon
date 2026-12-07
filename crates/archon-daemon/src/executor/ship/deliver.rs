@@ -386,6 +386,9 @@ async fn open_for_delivery(
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
+    if managed {
+        review_cap::remember_draft(ctx, run, &pr).await?;
+    }
     let url = pr.url.clone();
     let against = format!("`{base}`");
     let risk = label(ctx, claimed, repo, &url, checked, against, false).await?;

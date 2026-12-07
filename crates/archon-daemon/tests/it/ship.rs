@@ -132,13 +132,11 @@ async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_marker
     let run = h.run(&item.id).await;
     let built = capped_review(&h, &run, false, &["update the documentation".into()]).await;
     let marker = format!("<!-- archon:review-cap-draft:{} -->", run.id);
-    let manual = format!(
-        "> {marker}\n\n```html\n{marker}\n```\n\n{}",
-        "x".repeat(65_400)
-    );
+    let manual = format!("> {marker}\n\n```html\n{marker}\n```\n\n<pre>\n{marker}\n</pre>");
+    let padding = "x".repeat(65_536 - manual.chars().count() - 2);
     gh.open(&run.branch, "main");
     gh.draft(7, true);
-    gh.label_pr(7, &[], &manual);
+    gh.label_pr(7, &[], &format!("{manual}\n\n{padding}"));
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains("/pull/7"));
     assert_eq!(gh.count("pr ready"), 0);
@@ -207,6 +205,10 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
     let base = built["commit"].clone();
     settle_with(&h, built).await;
     assert!(gh.is_draft(1));
+    let body = gh.pr_labels(1).1;
+    let padding = "x".repeat(65_536 - body.chars().count() - 2);
+    gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
     let fix = h.running().await.pop().unwrap();
     assert_eq!(fix.attempt, 2);
     let built = change(&run.workspace);

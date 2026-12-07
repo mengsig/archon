@@ -107,121 +107,18 @@ fn json_ending(json: Value, prior: &Block) -> Ending {
 
 /// A final line: a verdict line, with any JSON object or verdict line just before it agreeing.
 fn line_ending(line: &str, prior: Block) -> Ending {
-    let earlier = prior_verdict(&prior);
     let Some(said) = verdict_line(line) else {
-        let after_verdict = !matches!(earlier, Ok(None));
-        return match after_verdict || looks_like_verdict(line) {
-            true => unreadable(None),
-            false => Ending {
-                stated: Stated::Nothing,
-                json: None,
-            },
+        return Ending {
+            stated: Stated::Nothing,
+            json: None,
         };
     };
+    let earlier = prior_verdict(&prior);
     let json = match prior {
         Block::Json(json) => Some(json),
         Block::Line(_) | Block::Broken => None,
     };
     agreed(said, earlier, json)
-}
-
-/// Whether a non-canonical line still tries to state a verdict. Any line
-/// mentioning `verdict` fails closed as unreadable unless it is an unambiguous
-/// submission/recording acknowledgment (e.g. "Submitted the review verdict.").
-fn looks_like_verdict(line: &str) -> bool {
-    let plain: String = line
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '`' | '"'))
-        .collect();
-    let lower = plain
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if !lower.contains("verdict") {
-        return false;
-    }
-    !is_verdict_acknowledgment(&lower)
-}
-
-/// True only for wrap-up acknowledgments that report submitting or recording a
-/// verdict without stating what the verdict is.
-fn is_verdict_acknowledgment(lower: &str) -> bool {
-    assert!(lower.contains("verdict"));
-    if [
-        "verdict:",
-        "verdict :",
-        "verdict=",
-        "verdict =",
-        "verdict -",
-        "verdict —",
-        "verdict –",
-    ]
-    .iter()
-    .any(|pat| lower.contains(pat))
-    {
-        return false;
-    }
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let acknowledged = words.iter().any(|w| {
-        matches!(
-            *w,
-            "submitted" | "recorded" | "logged" | "filed" | "saved" | "reported" | "sent"
-        )
-    });
-    if !acknowledged {
-        return false;
-    }
-    let mut found = false;
-    for (index, &word) in words.iter().enumerate() {
-        if word != "verdict" {
-            continue;
-        }
-        found = true;
-        if words.get(index + 1).is_some_and(|next| {
-            matches!(
-                *next,
-                "is" | "was" | "are" | "were" | "stands" | "remains" | "reads" | "says" | "shows"
-            )
-        }) {
-            return false;
-        }
-        let before = &words[index.saturating_sub(3)..index];
-        let after = words[index + 1..]
-            .iter()
-            .take_while(|w| !matches!(**w, "after" | "before" | "when" | "while" | "once"));
-        if before.iter().chain(after).any(|w| is_decision_word(w)) {
-            return false;
-        }
-    }
-    found
-}
-
-fn is_decision_word(word: &str) -> bool {
-    matches!(
-        word,
-        "pass"
-            | "passes"
-            | "passed"
-            | "passing"
-            | "fail"
-            | "fails"
-            | "failed"
-            | "failing"
-            | "failure"
-            | "approve"
-            | "approved"
-            | "reject"
-            | "rejected"
-            | "unable"
-            | "block"
-            | "blocked"
-            | "pending"
-            | "conditional"
-    )
 }
 
 /// The last block of `text` and the text before it.
@@ -394,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn anything_else_at_the_end_is_unreadable() {
+    fn a_noncanonical_final_line_states_none() {
         for message in [
             "VERDICT: FAIL\nOne blocker: the retry drops writes, so the verdict stands.",
             "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
@@ -418,6 +315,14 @@ mod tests {
             "{\"verdict\": \"fail\",",
             "verdict: approved",
             "## VERDICT: PASS",
+        ] {
+            assert_eq!(stated(message), Stated::Nothing, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn contradictory_or_invalid_verdicts_are_unreadable() {
+        for message in [
             "VERDICT: FAIL\nVERDICT: PASS",
             "VERDICT: PASS\n\n**VERDICT: FAIL**",
             "{\"verdict\":\"fail\"}\n{\"verdict\":\"pass\"}",

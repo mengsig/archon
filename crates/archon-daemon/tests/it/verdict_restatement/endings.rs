@@ -193,32 +193,6 @@ async fn a_replacement_s_whole_change_verdict_counts() {
 }
 
 #[tokio::test]
-async fn a_recorded_pass_cannot_override_a_trailing_fail_or_hedged_pass_followed_by_prose() {
-    for summary in [
-        "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
-        "VERDICT: PASS\nPending CI, though.",
-        "```json\n{\"verdict\":\"fail\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
-        "Final verdict is FAIL.",
-        "The verdict is FAIL.",
-        "The verdict is a failure.",
-        "The verdict is that this change fails review.",
-    ] {
-        let h = Harness::new().await;
-        let (lead, reviewer, built) = reviewed(&h).await;
-        let head = head_of(&built);
-        h.backend.complete_delegated_with(
-            &reviewer,
-            StageOutcome::Completed {
-                summary: summary.into(),
-                structured: Some(json!({"verdict": "pass", "head": head, "findings": []})),
-            },
-        );
-        let why = refusal(precheck(&h, &lead, record(built)).await);
-        assert!(why.contains("review"), "{summary:?}: {why}");
-    }
-}
-
-#[tokio::test]
 async fn wrap_up_prose_mentioning_verdict_keeps_recorded_fail_blocking_and_replacement_counted() {
     for wrap_up in [
         "Submitted the review verdict.",

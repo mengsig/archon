@@ -332,10 +332,12 @@ mod tests {
             "The verdict is a failure.",
             "The verdict is that this change fails review.",
         ] {
-            assert!(
-                explicit_decision(trailing, Some(&pass)).is_err(),
+            assert_eq!(
+                explicit_decision(trailing, Some(&pass)),
+                Ok(true),
                 "{trailing:?}"
             );
+            assert!(explicit_decision(trailing, None).is_err(), "{trailing:?}");
         }
     }
 

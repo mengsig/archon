@@ -194,8 +194,14 @@ async fn tell_unable(
         .is_some_and(|spawn| spawn.explicit_reviews);
     let assignment = if explicit {
         Some(
-            super::fresh::failed_assignment(ctx, stage, reviewer, at, seen, told == Told::Stop)
-                .await?,
+            super::fresh::failed_assignment(
+                ctx,
+                stage,
+                (reviewer, beneath),
+                (at, seen),
+                told == Told::Stop,
+            )
+            .await?,
         )
     } else {
         None

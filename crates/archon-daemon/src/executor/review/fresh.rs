@@ -2,7 +2,7 @@
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
-use archon_core::ports::Descendant;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,17 @@ fn replacement_slot<'a>(
     Ok(index.map(|i| &mut list[i]))
 }
 
+/// Where `child` stands among its lead's own children, oldest first.
+fn position(child: &Descendant, beneath: &[Descendant]) -> Result<usize, ArchonError> {
+    let children = own_children(&child.parent, beneath);
+    let at = children.iter().position(|id| **id == child.agent);
+    let at = at.ok_or_else(|| {
+        ArchonError::Unavailable(format!("reviewer {} is no longer listed", child.agent))
+    })?;
+    assert!(at < children.len(), "a listed child has a place");
+    Ok(at)
+}
+
 pub(super) async fn readable(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -160,16 +171,20 @@ pub(super) async fn readable(
     base: Option<&str>,
 ) -> Result<bool, ArchonError> {
     assert!(!head.is_empty());
-    if read(&*ctx.store.lock().await, stage)?.is_empty() {
+    let list = read(&*ctx.store.lock().await, stage)?;
+    if list.is_empty() {
         return Ok(true);
     }
-    let beneath = ctx.backend.descendants(&child.parent).await?;
-    let at = own_children(&child.parent, &beneath)
+    // A replay after a failed note finds the request this reviewer's answer spent.
+    let agent = child.agent.as_str();
+    if list
         .iter()
-        .position(|id| **id == child.agent);
-    let at = at.ok_or_else(|| {
-        ArchonError::Unavailable(format!("reviewer {} is no longer listed", child.agent))
-    })?;
+        .any(|r| r.exhausted && r.admitted.iter().any(|id| id == agent))
+    {
+        tell_spent(ctx, stage, &child.parent).await?;
+    }
+    let beneath = ctx.backend.descendants(&child.parent).await?;
+    let at = position(child, &beneath)?;
     let whole = WholeBases::load(ctx, stage, head).await?;
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
@@ -203,8 +218,13 @@ pub(super) async fn readable(
         let covers = r.covers(head, base, &whole)?;
         r.reader = Some(child.agent.to_string());
         r.exhausted = !covers;
-        spend_settled(&mut list);
+        admit_spawned(&mut list, (child, at), &beneath);
+        let spent = spend_settled(&mut list);
         save(&mut store, stage, &list)?;
+        drop(store);
+        if spent {
+            tell_spent(ctx, stage, &child.parent).await?;
+        }
         return Ok(covers);
     }
     Ok(true)
@@ -258,12 +278,7 @@ pub(super) async fn unreachable(
     range: Value,
 ) -> Result<ReviewResult, ArchonError> {
     let beneath = ctx.backend.descendants(&child.parent).await?;
-    let at = own_children(&child.parent, &beneath)
-        .iter()
-        .position(|id| **id == child.agent)
-        .ok_or_else(|| {
-            ArchonError::Unavailable(format!("reviewer {} is no longer listed", child.agent))
-        })?;
+    let at = position(child, &beneath)?;
     let seen = match seen_when_settled(ctx, child, &beneath).await {
         Ok(seen) => seen,
         Err(ArchonError::NotFound(_)) => own_children(&child.parent, &beneath).len(),
@@ -271,7 +286,7 @@ pub(super) async fn unreachable(
     };
     assert!(at < seen, "the original reader existed when it settled");
     let range = repair_range(ctx, stage, &range).await?;
-    let instruction = replacement_note(ctx, stage, child, (at, seen), range).await?;
+    let instruction = replacement_note(ctx, stage, (child, &beneath), (at, seen), range).await?;
     let key = if instruction == EXHAUSTED {
         format!("archon:fresh-review-exhausted:{}", stage.id)
     } else {
@@ -291,15 +306,14 @@ pub(super) async fn unreachable(
 pub(super) async fn failed_assignment(
     ctx: &DaemonContext,
     stage: &StageRun,
-    child: &Descendant,
-    at: usize,
-    seen: usize,
+    (child, beneath): (&Descendant, &[Descendant]),
+    (at, seen): (usize, usize),
     stop: bool,
 ) -> Result<String, ArchonError> {
     let task = child.task.as_ref().expect("a failed reviewer had a task");
     let assignment = ctx.backend.review_assignment(task).await?;
     let range = repair_range(ctx, stage, &assignment).await?;
-    let note = replacement_note(ctx, stage, child, (at, seen), range).await?;
+    let note = replacement_note(ctx, stage, (child, beneath), (at, seen), range).await?;
     if stop && note != EXHAUSTED && !is_spare(&note) {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
@@ -397,41 +411,102 @@ pub(super) async fn withdrawn(
     stage: &StageRun,
     child: &Descendant,
 ) -> Result<(), ArchonError> {
-    let agent = child.agent.as_str();
-    let spent = {
-        let mut store = ctx.store.lock().await;
-        let mut list = read(&store, stage)?;
-        if list.iter().any(|r| r.exhausted) {
-            return Ok(());
-        }
-        let mut changed = false;
-        for r in list.iter_mut().filter(|r| r.reader.is_none()) {
-            let before = r.admitted.len();
-            r.admitted.retain(|id| id != agent);
-            r.unread.retain(|id| id != agent);
-            changed |= r.admitted.len() != before;
-        }
-        if !changed {
-            return Ok(());
-        }
-        let spent = spend_settled(&mut list);
-        save(&mut store, stage, &list)?;
-        spent
-    };
-    if !spent {
+    let beneath = ctx.backend.descendants(&child.parent).await?;
+    let (changed, spent) = withdraw(&mut read(&*ctx.store.lock().await, stage)?, child, &beneath);
+    if !changed {
         return Ok(());
     }
+    // Told before it is saved: a replay after a failed note withdraws, and tells, again.
+    if spent {
+        tell_spent(ctx, stage, &child.parent).await?;
+    }
+    let mut store = ctx.store.lock().await;
+    let mut list = read(&store, stage)?;
+    if withdraw(&mut list, child, &beneath).0 {
+        save(&mut store, stage, &list)?;
+    }
+    Ok(())
+}
+
+/// Withdraw `child` from the open requests it was admitted to; whether that changed any, and
+/// whether it spent one.
+fn withdraw(list: &mut [Replacement], child: &Descendant, beneath: &[Descendant]) -> (bool, bool) {
+    if list.iter().any(|r| r.exhausted) {
+        return (false, true);
+    }
+    admit_spawned(list, (child, usize::MAX), beneath);
+    let agent = child.agent.as_str();
+    let mut changed = false;
+    for r in list.iter_mut().filter(|r| r.reader.is_none()) {
+        let before = r.admitted.len();
+        r.admitted.retain(|id| id != agent);
+        r.unread.retain(|id| id != agent);
+        changed |= r.admitted.len() != before;
+    }
+    assert!(
+        list.iter()
+            .all(|r| !r.admitted.iter().any(|id| id == agent) || r.reader.is_some()),
+        "a withdrawn reviewer waits on no open request"
+    );
+    (changed, changed && spend_settled(list))
+}
+
+/// Tell `lead` its replacement slot is spent, under the one key every such note shares.
+async fn tell_spent(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> Result<(), ArchonError> {
     let key = format!("archon:fresh-review-exhausted:{}", stage.id);
-    match ctx.backend.send_note(&child.parent, EXHAUSTED, &key).await {
+    match ctx.backend.send_note(lead, EXHAUSTED, &key).await {
         Ok(()) | Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => Ok(()),
         Err(error) => Err(error),
     }
 }
 
+/// Admit to each open request the reviewers its lead spawned since it opened that may still
+/// answer, and `child`, settling `at`-th, when it is one: a queued creation check must not
+/// leave a request spent while such a reviewer runs. Whether any was admitted.
+fn admit_spawned(
+    list: &mut [Replacement],
+    (child, at): (&Descendant, usize),
+    beneath: &[Descendant],
+) -> bool {
+    let children: Vec<&Descendant> = beneath
+        .iter()
+        .filter(|d| d.parent == child.parent)
+        .collect();
+    assert!(
+        at == usize::MAX || children.get(at).is_some_and(|d| d.agent == child.agent),
+        "the settling reviewer is its lead's `at`-th child"
+    );
+    let mut changed = false;
+    for r in list
+        .iter_mut()
+        .filter(|r| r.reader.is_none() && !r.exhausted)
+    {
+        let may_answer = |(i, d): &(usize, &&Descendant)| {
+            let running = d.state != DescendantState::Stopped || *i == at;
+            running && d.role.eq_ignore_ascii_case("reviewer") && d.agent.as_str() != r.original
+        };
+        for (_, d) in children.iter().enumerate().skip(r.seen).filter(may_answer) {
+            if !r.admitted.iter().any(|id| id == d.agent.as_str()) {
+                r.admitted.push(d.agent.to_string());
+                changed = true;
+            }
+        }
+        assert!(
+            r.admitted.iter().all(|id| *id != r.original),
+            "an original reviewer never waits on its own replacement"
+        );
+    }
+    changed
+}
+
 async fn replacement_note(
     ctx: &DaemonContext,
     stage: &StageRun,
-    child: &Descendant,
+    (child, beneath): (&Descendant, &[Descendant]),
     (at, seen): (usize, usize),
     (head, base): (String, Option<String>),
 ) -> Result<String, ArchonError> {
@@ -442,6 +517,7 @@ async fn replacement_note(
         if list.iter().any(|r| r.exhausted) {
             return Ok(EXHAUSTED.to_owned());
         }
+        admit_spawned(&mut list, (child, at), beneath);
         if let Some(r) = list.iter().find(|r| r.original == child.agent.as_str()) {
             r.instruction()
         } else if let Some(r) = list

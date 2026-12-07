@@ -604,3 +604,80 @@ async fn cancelling_the_last_admitted_sibling_spends_the_slot_of_an_unreadable_s
         "no admitted reviewer can answer: {asked:?}"
     );
 }
+
+#[tokio::test]
+async fn a_sibling_settled_before_a_replacements_creation_check_waits_for_it() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let fake = watched(&h).await;
+    let delivery = replacement_requested(&h, &lead).await;
+    let head = delivery["commit"].clone();
+    let base = git(&h.repo, &["rev-parse", "main"]);
+
+    // The pump lags: the first's settlement is handled before the second's creation.
+    let first = spawned(&h, &lead, 11).await;
+    let (second, created) = delegated(&h, &lead, 12);
+    completes(&h, &lead, &first, unreadable(&head)).await;
+    let asked = asked_for_replacement(&h);
+    assert!(asked.iter().any(|n| n.contains("not counted")), "{asked:?}");
+    assert!(
+        asked.iter().all(|n| !n.contains("INFRASTRUCTURE")),
+        "{asked:?}"
+    );
+    handle(&h, &created).await;
+    let cancels = fake.received_named("cancel");
+    assert!(cancels.is_empty(), "the second runs: {cancels:?}");
+
+    completes(&h, &lead, &second, whole_pass(&head, &base)).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&second))["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_replayed_cancellation_resends_the_stop_note_that_failed() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let delivery = replacement_requested(&h, &lead).await;
+    let first = spawned(&h, &lead, 11).await;
+    let second = spawned(&h, &lead, 12).await;
+    completes(&h, &lead, &first, unreadable(&delivery["commit"])).await;
+
+    let reason = Some("the lead stopped it".to_owned());
+    let cancelled = StageOutcome::Cancelled {
+        reason: reason.clone(),
+    };
+    h.backend.stop_delegated(&second, cancelled);
+    let event = AetherEvent {
+        seq: 13,
+        at: archon_core::now(),
+        agent: Some(second.clone()),
+        task: None,
+        parent: lead.aether_agent.clone(),
+        run: None,
+        kind: EventKind::TaskCancelled { reason },
+    };
+    let down = archon_core::error::ArchonError::Unavailable("aetherd restarting".into());
+    h.backend.fail_next_message(down);
+    let first_try = archon_daemon::pump::handle_fleet_event(&h.ctx, &event).await;
+    assert!(
+        first_try.is_err(),
+        "the failed note is retried: {first_try:?}"
+    );
+    let told = asked_for_replacement(&h);
+    assert!(
+        told.iter().all(|n| !n.contains("INFRASTRUCTURE")),
+        "{told:?}"
+    );
+
+    handle(&h, &event).await;
+    let told = asked_for_replacement(&h);
+    assert!(
+        told.iter().any(|n| n.contains("INFRASTRUCTURE")),
+        "the replay tells the lead: {told:?}"
+    );
+}

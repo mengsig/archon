@@ -29,7 +29,7 @@ Attempt {{attempt}}: build on what the branch already holds.
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
 6. When review is required, delegate with `wait: false` on committed changes:
-   base (`{{base_commit}}`) and head commits,
+   the base (`{{base_commit}}`) and head commits,
    changed paths, checks and the verdict your contract shows.
    First read the change against the brief. Later verify open IDs and trivial
    commits in the fix delta, then glance over the whole change for newly evidenced

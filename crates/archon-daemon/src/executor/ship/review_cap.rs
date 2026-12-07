@@ -1,3 +1,5 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use archon_core::error::ArchonError;
@@ -151,7 +153,14 @@ pub(super) async fn publish(
         String::new()
     };
     if !note.is_empty() {
-        body = fit(&format!("{marker}\n{note}\n{end}"), &body);
+        let section = format!("{marker}\n{note}\n{end}");
+        if has_blockers(cap) {
+            body = fit(&section, &body);
+        } else if section.chars().count() + 2 + body.chars().count() <= MAX_BODY_CHARS {
+            body = format!("{section}\n\n{body}");
+        } else {
+            github.comment(run, &pr, &note).await?;
+        }
     }
     github.edit(&pr, &body).await?;
     let key = owner_key(run, &pr);
@@ -200,9 +209,8 @@ impl GitHub<'_> {
         assert!(pr.is_open());
         let args = ["pr", "edit", &pr.url, "--body-file", "-"];
         if pr.body != body {
-            let body = bounded_body(body, MAX_BODY_CHARS);
             gh::succeeded(
-                gh::run(self.binary, self.repo, &args, Some(&body)).await?,
+                gh::run(self.binary, self.repo, &args, Some(body)).await?,
                 "gh pr edit",
             )?;
         }
@@ -233,6 +241,28 @@ impl GitHub<'_> {
             serde_json::json!({"title": title, "body": body}),
         )
         .await
+    }
+
+    async fn comment(
+        &self,
+        run: &PipelineRun,
+        pr: &PullRequest,
+        note: &str,
+    ) -> Result<(), ArchonError> {
+        let endpoint = format!(
+            "repos/{}/issues/{}/comments",
+            pr.identity().repository,
+            pr.number
+        );
+        let marker = format!(
+            "<!-- archon:review-cap:{}-comment:{} -->",
+            run.id,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(note.as_bytes()))
+        );
+        let payload = serde_json::json!({"body":format!("{marker}\n\n{note}")});
+        self.ensure(&pr.identity().host, &endpoint, &endpoint, &marker, payload)
+            .await?;
+        Ok(())
     }
 
     async fn ensure(

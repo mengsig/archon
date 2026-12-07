@@ -1332,3 +1332,36 @@ async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
         1
     );
 }
+
+#[tokio::test]
+async fn unreadable_replacement_with_missing_base_exhausts_one_assignment() {
+    use crate::review_rounds::{handle, read_tally, reporter};
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let head = change(&workspace);
+    for record in [
+        json!({"head":head["commit"], "base":first["commit"], "verdict":"pass"}),
+        json!({"head":head["commit"], "verdict":"pass"}),
+    ] {
+        let reader = reporter(&h, &lead, record);
+        handle(&h, &reader).await;
+    }
+    let notes = h.backend.notes();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|(_, note)| note.contains("one fresh reviewer"))
+            .count(),
+        1
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|(_, note)| note.contains("REVIEWER INFRASTRUCTURE"))
+    );
+    let tally = read_tally(&h, &lead).await;
+    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
+}

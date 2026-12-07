@@ -222,7 +222,7 @@ async fn replacement_note(
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = requested(&mut list, child, at, &head, base.as_deref()) {
+        } else if let Some(r) = list.iter_mut().find(|r| r.reader.is_none() && at >= r.seen) {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;

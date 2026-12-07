@@ -60,6 +60,7 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     exit 0
 fi
 if [ "$1 $2 $4 $5" = "pr view --json labels,body" ]; then
+    [ ! -f "$state/unreadable-labels" ] || exit 1
     n="${3##*/}"
     touch "$state/labels-$n" "$state/body-$n"
     python3 -c 'import json,sys; print(json.dumps({"labels": [{"name": l} for l in open(sys.argv[1]).read().splitlines()], "body": open(sys.argv[2]).read()}))' "$state/labels-$n" "$state/body-$n"
@@ -336,6 +337,10 @@ impl FakeGh {
 
     pub fn is_draft(&self, number: u64) -> bool {
         self.state.join(format!("draft-{number}")).exists()
+    }
+
+    pub fn refuse_label_view(&self) {
+        std::fs::write(self.state.join("unreadable-labels"), "").unwrap();
     }
 
     pub fn review_entry(&self, name: &str) -> String {

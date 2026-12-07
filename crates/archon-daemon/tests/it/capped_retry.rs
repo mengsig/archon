@@ -225,7 +225,10 @@ async fn a_fresh_retry_owes_the_whole_review_again() {
     let lead = retried(&h, &item, true).await;
     one_delta_pass(&h, &lead, &first.head, None).await;
     let error = refused(&h, &item).await;
-    assert!(error.contains("only 1 completed reviewer"), "{error}");
+    assert!(
+        error.contains("only 0 completed reviewer(s) returned a readable verdict"),
+        "{error}"
+    );
 }
 
 /// The new lead rewrote the reviewed commit away: the first run's reads are of

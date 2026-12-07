@@ -855,6 +855,7 @@ async fn carry_lead(
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(earlier));
     let records = CarriedRecords {
+        first_read: carried.reads.len(),
         led: led.collect(),
         attempts,
         in_order: led_in_order(stages),
@@ -887,6 +888,7 @@ async fn carry_lead(
 /// What an earlier lead's results are read beside: the attempts it ran, oldest
 /// first, the finding IDs recorded for each, and whether leads ran [in order](led_in_order).
 struct CarriedRecords<'a> {
+    first_read: usize,
     led: Vec<&'a StageRun>,
     attempts: Vec<RecordedIds>,
     in_order: bool,
@@ -905,6 +907,7 @@ async fn carried_read(
         led,
         attempts,
         in_order,
+        first_read,
     } = records;
     assert_eq!(led.len(), attempts.len(), "one record per attempt led");
     assert!(
@@ -913,12 +916,20 @@ async fn carried_read(
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let outcome = match result_of(ctx, child).await? {
+    let mut outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
     let unread = RecordedIds::default();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
+    let source_reads = before[*first_read..].iter().filter(|(agent, _)| {
+        recorded.is_none_or(|this| {
+            RecordedIds::reading(attempts, agent).is_some_and(|other| std::ptr::eq(this, other))
+        })
+    });
+    if let Err(why) = outcome.after_reads(source_reads) {
+        return Ok(Err(why));
+    }
     // A result no tallied attempt read, or of leads out of order, settles nothing.
     let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
         let mut ran = led.iter().zip(attempts);
@@ -1630,7 +1641,7 @@ enum ReviewResult {
 
 impl ReviewResult {
     /// Parallel readers of the first head share its whole-change review policy.
-    fn after_reads(&mut self, prior: &[Read]) -> Result<(), String> {
+    fn after_reads<'a>(&mut self, prior: impl IntoIterator<Item = &'a Read>) -> Result<(), String> {
         if let Self::VerifiedRound(
             StageOutcome::Completed {
                 summary,
@@ -1639,7 +1650,7 @@ impl ReviewResult {
             verdict,
             true,
         ) = self
-            && prior.iter().any(|(_, r)| {
+            && prior.into_iter().any(|(_, r)| {
                 r.coverage_error.is_none() && !rounds::same_commit(&r.head, &verdict.head)
             })
         {

@@ -194,6 +194,30 @@ async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_h
 }
 
 #[tokio::test]
+async fn a_long_operator_body_survives_ordinary_advisory_publication() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.remove(0);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &lead,
+        json!({"head":built["commit"],"verdict":"pass","findings":[{"title":"clarify example","blocking":false}]}),
+    );
+    let original = format!("{}\nOperator acceptance criteria", "x".repeat(60_000));
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &[], &original);
+    gh.refuse_label_view();
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(gh.pr_labels(7).1, original);
+    assert!(gh.review_entry("issue-1").contains("clarify example"));
+    assert!(gh.review_entry("issue-2").contains("/issues/2"));
+}
+
+#[tokio::test]
 async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_markers() {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);
@@ -213,7 +237,12 @@ async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_marker
     assert_eq!(gh.count("pr ready"), 0);
     assert!(gh.is_draft(7), "{:?}", gh.calls());
     let body = gh.pr_labels(7).1;
-    assert!(body.contains("https://github.com/o/r/issues/2"));
+    assert!(
+        body.contains("https://github.com/o/r/issues/2")
+            || gh
+                .review_entry("issue-2")
+                .contains("https://github.com/o/r/issues/2")
+    );
     assert!(body.contains(&marker));
 }
 
@@ -384,10 +413,14 @@ async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &
                     })
                     .collect(),
             )
+        } else if round == 2 && blocking {
+            let mut advisory = common::delivery::blocker("bounded retry");
+            advisory.as_object_mut().unwrap().remove("severity");
+            json!([advisory])
         } else {
             json!([])
         };
-        let verdict = if round == 3 && blocking {
+        let verdict = if round >= 2 && blocking {
             "fail"
         } else {
             "pass"
@@ -1580,8 +1613,14 @@ async fn a_verdict_on_an_amended_commit_is_superseded_by_a_review_of_the_amend()
             summary: "Built; amended; reviewed".into(),
             structured: Some(amended),
         };
-        h.backend
-            .complete_delegated(&second, verdict_on(&amended, "pass"));
+        let mut verified = verdict_on(&amended, "pass");
+        if first_verdict == "fail" {
+            verified["resolved_findings"] = json!([common::delivery::closure(
+                &format!("{first}:1"),
+                &verified["head"]
+            )]);
+        }
+        h.backend.complete_delegated(&second, verified);
         h.settle_running(|_| amended.clone()).await;
         h.dispatch().await;
 

@@ -44,14 +44,16 @@ env:
 
 # The Makefile is the single source of truth for the check lists and for
 # CARGO_BUILD_JOBS. Two tiers (see "Check tiers" in CONTRIBUTING.md):
-# - `pr` runs `make pr-checks` for pull requests into `next` and pushes to it;
-# - `lint` and `test` together run what `make release-test` runs, for `main`,
-#   pull requests into `main` (releases) and manual runs. They are split so
-#   that the check build (clippy, rustdoc) and the test build run in parallel
-#   and each keeps its own cache.
+# - `pr` runs `make pr-checks` for pull requests into `next`;
+# - `lint` and `test` together run what `make release-test` runs, for every
+#   other event: pushes to `next` and `main`, pull requests into `main`
+#   (releases) and manual runs. archond's integration check and `archon
+#   promote` read the push run on `next` as the full check, so it keeps the
+#   release tier. The two are split so that the check build (clippy, rustdoc)
+#   and the test build run in parallel and each keeps its own cache.
 jobs:
   pr:
-    if: github.base_ref == 'next' || github.ref == 'refs/heads/next'
+    if: github.event_name == 'pull_request' && github.base_ref == 'next'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -67,8 +69,9 @@ jobs:
           cargo clippy --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Pull requests restore main's cache and never write one.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores the `test` job's cache from main; never writes one.
+          shared-key: test
+          save-if: false
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.148
@@ -76,7 +79,7 @@ jobs:
         run: make pr-checks
 
   lint:
-    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'pull_request' || github.base_ref != 'next'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -90,12 +93,13 @@ jobs:
           cargo clippy --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Pull requests restore main's cache and never write one.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: make fmt-check lint doc
         run: make fmt-check lint doc
 
   test:
-    if: github.base_ref == 'main' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'pull_request' || github.base_ref != 'next'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

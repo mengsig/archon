@@ -45,9 +45,9 @@ make release-test  # release tier: fmt check, lint, rustdoc -D warnings, all tes
 So a test that must run on every change goes in `src/` as a unit test; one
 that spawns processes, builds release packages or drives a whole daemon goes
 under `tests/`. GitHub CI runs the pull-request tier for pull requests into
-`next` and pushes to it, and the release tier (`make fmt-check lint doc` and
-`make test-nextest`) for `main`, pull requests into `main` and manual runs.
-The release tier must pass before anything reaches `main`.
+`next`, and the release tier (`make fmt-check lint doc` and `make
+test-nextest`) for pushes to `next` and `main`, pull requests into `main` and
+manual runs. The release tier must pass before anything reaches `main`.
 
 The Makefile caps parallel jobs with `CARGO_BUILD_JOBS=4`; override it on
 the command line if you have cores to spare (`make release-test
@@ -113,12 +113,14 @@ and `crates/archon/tests/remote.rs` also cover pairing and listener authority.
 ### CI on the release branch
 
 Maintainers gather fixes on `next` and release it to `main` in one pull
-request. A pull request into `next`, and every push to it, runs only the
-pull-request tier. The release tier runs on the pull request from `next`
-into `main`, which must pass before anything reaches `main`.
+request. A pull request into `next` runs only the pull-request tier. The
+release tier runs on every push to `next`, so after each merge, and again on
+the pull request from `next` into `main`, which must pass before anything
+reaches `main`. archond's integration check and `archon promote` read the
+push run on `next` as the full check.
 
 The trade-off: a merge into `next` can break an integration test, which the
-release pull request finds before any release. In exchange each fix merges
+push run reports before any release. In exchange each fix merges
 after a few minutes of checks rather than the whole suite. So before you
 open a pull request into `next`, run `make pr-test`. Run `make
 release-test` for the pull request from `next` into `main`, when you prepare
@@ -184,7 +186,8 @@ Fork the repository, work on a branch, and open a pull request against
   `Fixes #<n>` when there is one.
 - **Tests.** New behaviour and bug fixes come with tests. Say how you
   verified the change.
-- **Green CI.** `make pr-test` passes. The first workflow run of a new
+- **Green CI.** `make pr-test` passes, and `make release-test` for a pull
+  request into `main`. The first workflow run of a new
   contributor waits for a maintainer to approve it.
 - **Review.** A maintainer looks at every pull request and is the one who
   merges it. Expect questions and requested changes; push follow-up commits

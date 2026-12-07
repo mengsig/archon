@@ -1542,8 +1542,8 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
 - **Review, beside the checks.** It delegates the reviewers the item's
   review level asks for (none, one, or three working alone) on the
   committed change: each a fresh child reviewing the assigned head, preferably on a different
-  allowed model. It runs the full build, lint and test suite once while
-  they read. A reviewer is handed the acceptance criteria, the exact base
+  allowed model. It runs the build, lint and pull-request test tier once
+  while they read, never the release tier. A reviewer is handed the acceptance criteria, the exact base
   and head commits, the changed paths, the checks with their results and
   the known risks, not the conversation. Its effort is the lead's choice,
   never below the effort its contract names: medium for ordinary risk,
@@ -1552,7 +1552,7 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   effort is a default instead and its effort rubric decides, the lead stating the reason
   for a move in one line in its result.
 - **Fixes.** Blocking findings are fixed in new commits and the affected
-  checks rerun; the full suite runs again only for a fix with broad impact
+  checks rerun; the pull-request tier runs again only for a fix with broad impact
   or where the project's policy demands it. A second look, by new children
   at the new head, is owed after a failed verdict, and after a pass only
   when a later commit changes the reviewed head. Give the next reviewer the

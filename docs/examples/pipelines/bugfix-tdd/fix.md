@@ -21,8 +21,8 @@ Work in `{{workspace}}` on branch `{{branch}}`. This is attempt {{attempt}}.
 1. Find the root cause. Do not only silence the symptom.
 2. Fix it with the smallest correct change, in the style of the surrounding
    code. Do not change the reproduction test's expectations.
-3. Run the reproduction test (it must pass now) and the project's full check
-   suite. Fix anything you broke.
+3. Run the reproduction test (it must pass now) and the project's
+   pull-request checks, not its release tier. Fix anything you broke.
 4. If there is review feedback above, address every finding, or explain in
    your summary why a finding is wrong.
 5. Commit with a conventional message, for example `fix: <what>`. Do not push.

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::only_running;
 use super::records::{precheck, refusal};
 use crate::common::delivery::{blocker, change, closure, pass_by, record};
-use crate::common::{Harness, REVIEW_MODEL, connect_aether_for_delegations, git};
+use crate::common::{Harness, connect_aether_for_delegations, git};
 use crate::executor::adaptive_item;
 use crate::review_rounds::{fail, finish, handle, reporter};
 
@@ -138,7 +138,15 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
     );
     fake.set_default("cancel", Scripted::ok());
     let parent = fixed.lead.aether_agent.as_ref().unwrap();
-    let replacement = fixed.h.backend.delegate(parent, REVIEW_MODEL);
+    let request = fixed.h.backend.requests().into_iter().next().unwrap();
+    let model = request
+        .delegation_policy
+        .unwrap()
+        .exempt_models
+        .into_iter()
+        .next()
+        .expect("the stage contract names a reviewer model");
+    let replacement = fixed.h.backend.delegate(parent, &model.to_string());
     let event = AetherEvent {
         seq: 10,
         at: archon_core::now(),
@@ -147,7 +155,7 @@ async fn a_replacement_requested_by_precheck_can_run_and_ship() {
         parent: Some(parent.clone()),
         run: None,
         kind: EventKind::AgentCreated {
-            model: REVIEW_MODEL.parse().unwrap(),
+            model,
             name: "replacement".into(),
         },
     };

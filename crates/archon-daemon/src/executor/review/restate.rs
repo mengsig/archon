@@ -79,7 +79,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     }
     // A reviewer stopped otherwise (cancelled, out of budget) was stopped on purpose.
     if child.state != DescendantState::Completed {
-        return Ok(());
+        return super::fresh::withdrawn(ctx, &stage, child).await;
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);

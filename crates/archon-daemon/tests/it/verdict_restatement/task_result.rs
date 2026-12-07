@@ -66,6 +66,13 @@ async fn watched(h: &Harness) -> FakeAether {
 
 /// A reviewer the lead delegates on the contract's model, announced as Aether creates it.
 async fn spawned(h: &Harness, lead: &StageRun, seq: u64) -> AetherAgentId {
+    let (reviewer, created) = delegated(h, lead, seq);
+    handle(h, &created).await;
+    reviewer
+}
+
+/// A reviewer the lead delegates on the contract's model, and its creation event, not yet handled.
+fn delegated(h: &Harness, lead: &StageRun, seq: u64) -> (AetherAgentId, AetherEvent) {
     let parent = lead.aether_agent.as_ref().unwrap();
     let request = h.backend.requests().into_iter().last().unwrap();
     let policy = request.delegation_policy.expect("a delegation policy");
@@ -84,8 +91,7 @@ async fn spawned(h: &Harness, lead: &StageRun, seq: u64) -> AetherAgentId {
             name: "reviewer".into(),
         },
     };
-    handle(h, &created).await;
-    reviewer
+    (reviewer, created)
 }
 
 /// Each reviewer task Aether serves: its owner, its result and the wrap-up message after it.
@@ -291,17 +297,17 @@ async fn replacements_spawned_while_one_is_requested_are_admitted_and_the_passin
         "a requested replacement runs: {cancels:?}"
     );
 
-    // Both settle before Archon handles either; the unreadable one's event comes first.
+    // The unreadable first settles, then the passing second, before Archon handles either.
     let spare = StageOutcome::Completed {
         summary: "Done.".into(),
         structured: Some(json!({"head": head})),
     };
     let pass = whole_pass(&head, &base);
-    h.backend.complete_delegated_with(&first, pass.clone());
-    h.backend.complete_delegated_with(&second, spare.clone());
-    handle(&h, &task_completed(&lead, &second, &spare)).await;
-    handle(&h, &task_completed(&lead, &first, &pass)).await;
-    proposed["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    h.backend.complete_delegated_with(&first, spare.clone());
+    h.backend.complete_delegated_with(&second, pass.clone());
+    handle(&h, &task_completed(&lead, &first, &spare)).await;
+    handle(&h, &task_completed(&lead, &second, &pass)).await;
+    proposed["review"] = pass_by(std::slice::from_ref(&second))["review"].clone();
     let reply = precheck(&h, &lead, proposed).await;
     assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
     let notes = h.backend.notes();
@@ -443,7 +449,7 @@ async fn a_live_builder_does_not_keep_an_unreadable_lone_replacement_pending() {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
-    let _aether = watched(&h).await;
+    let fake = watched(&h).await;
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let delivery = change(&workspace);
     let unreadable = StageOutcome::Completed {
@@ -461,7 +467,33 @@ async fn a_live_builder_does_not_keep_an_unreadable_lone_replacement_pending() {
     let builder = h
         .backend
         .delegate_as(parent, crate::common::MODEL, "builder");
-    let only = spawned(&h, &lead, 11).await;
+    let id = builder.to_string();
+    fake.set_responder(
+        "get_agent",
+        Arc::new(move |frame: &Value| {
+            let role = if frame["id"] == id.as_str() {
+                "builder"
+            } else {
+                "reviewer"
+            };
+            let agent = json!({"role": role, "config":{"effort":"medium"}});
+            Scripted::reply("agent", agent)
+        }),
+    );
+    let created = AetherEvent {
+        seq: 11,
+        at: archon_core::now(),
+        agent: Some(builder.clone()),
+        task: None,
+        parent: Some(parent.clone()),
+        run: None,
+        kind: EventKind::AgentCreated {
+            model: crate::common::MODEL.parse().unwrap(),
+            name: "builder".into(),
+        },
+    };
+    handle(&h, &created).await;
+    let only = spawned(&h, &lead, 12).await;
     completes(&h, &lead, &only, unreadable).await;
 
     let asked = asked_for_replacement(&h);
@@ -473,5 +505,102 @@ async fn a_live_builder_does_not_keep_an_unreadable_lone_replacement_pending() {
     assert!(
         asked.iter().any(|n| n.contains("INFRASTRUCTURE")),
         "the lone replacement spent the slot: {asked:?}"
+    );
+}
+
+/// A lead whose only reviewer was unreadable, so one replacement is requested: the delivery.
+async fn replacement_requested(h: &Harness, lead: &StageRun) -> Value {
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let delivery = change(&workspace);
+    let original = spawned(h, lead, 10).await;
+    completes(h, lead, &original, unreadable(&delivery["commit"])).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&original))["review"].clone();
+    assert!(precheck(h, lead, proposed).await.is_err());
+    assert!(
+        asked_for_replacement(h)
+            .iter()
+            .any(|n| n.contains("Delegate one fresh reviewer")),
+        "one replacement is asked for"
+    );
+    delivery
+}
+
+fn unreadable(head: &Value) -> StageOutcome {
+    StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(json!({"head": head})),
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_created_after_its_admitted_sibling_settled_unreadable_is_admitted() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let fake = watched(&h).await;
+    let delivery = replacement_requested(&h, &lead).await;
+    let head = delivery["commit"].clone();
+    let base = git(&h.repo, &["rev-parse", "main"]);
+
+    let first = spawned(&h, &lead, 11).await;
+    let (second, created) = delegated(&h, &lead, 12);
+    let spare = unreadable(&head);
+    h.backend.complete_delegated_with(&first, spare.clone());
+    // Aether lists the first as completed when the second's creation is handled.
+    handle(&h, &created).await;
+    let cancels = fake.received_named("cancel");
+    assert!(cancels.is_empty(), "the second is admitted: {cancels:?}");
+    handle(&h, &task_completed(&lead, &first, &spare)).await;
+
+    completes(&h, &lead, &second, whole_pass(&head, &base)).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&second))["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+    let asked = asked_for_replacement(&h);
+    assert!(
+        asked.iter().all(|n| !n.contains("INFRASTRUCTURE")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_the_last_admitted_sibling_spends_the_slot_of_an_unreadable_spare() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let delivery = replacement_requested(&h, &lead).await;
+
+    let first = spawned(&h, &lead, 11).await;
+    let second = spawned(&h, &lead, 12).await;
+    completes(&h, &lead, &first, unreadable(&delivery["commit"])).await;
+    let asked = asked_for_replacement(&h);
+    assert!(asked.iter().any(|n| n.contains("not counted")), "{asked:?}");
+    assert!(
+        asked.iter().all(|n| !n.contains("INFRASTRUCTURE")),
+        "{asked:?}"
+    );
+
+    let reason = Some("the lead stopped it".to_owned());
+    let cancelled = StageOutcome::Cancelled {
+        reason: reason.clone(),
+    };
+    h.backend.stop_delegated(&second, cancelled);
+    let event = AetherEvent {
+        seq: 13,
+        at: archon_core::now(),
+        agent: Some(second.clone()),
+        task: None,
+        parent: lead.aether_agent.clone(),
+        run: None,
+        kind: EventKind::TaskCancelled { reason },
+    };
+    handle(&h, &event).await;
+    let asked = asked_for_replacement(&h);
+    assert!(
+        asked.iter().any(|n| n.contains("INFRASTRUCTURE")),
+        "no admitted reviewer can answer: {asked:?}"
     );
 }

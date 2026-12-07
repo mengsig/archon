@@ -187,7 +187,7 @@ async fn a_retry_can_delegate_the_reviewer_precheck_requests_for_a_carried_findi
     let first = first_run_escalates(&h, &item).await;
     let id = format!("{}:1", first.reviewers[0]);
     let lead = retried(&h, &item, false).await;
-    let workspace = h.run(&item.id).await.workspace;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let fixed = change(&workspace);
     let mut pass = json!({
         "verdict": "pass", "head": fixed["commit"], "base": first.head, "findings": []

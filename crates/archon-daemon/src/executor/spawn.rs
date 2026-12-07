@@ -114,6 +114,8 @@ pub(crate) struct StoredSpawn {
     pub issued_reviewers: Option<Vec<ModelChoice>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit_reviews: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidenced_reviews: bool,
     /// What a woken agent is retuned to before its findings: its slot held to
     /// the stored plan and the policy's cap, where that differs from what it
     /// ran. `None` when it runs on as it is, or 1.6.3 stored the spawn.
@@ -1165,6 +1167,8 @@ fn reserve_one(
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
         explicit_reviews: plan.reviewers.is_some()
+            && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline),
+        evidenced_reviews: plan.reviewers.is_some()
             && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline),
         wake_retune,
         review_findings: None,

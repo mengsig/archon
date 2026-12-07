@@ -20,14 +20,27 @@ pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
 }
 
+async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
+    Ok(
+        crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+            .is_some_and(|spawn| spawn.evidenced_reviews),
+    )
+}
+
 pub(super) async fn checked(
     ctx: &DaemonContext,
     stage: &StageRun,
     summary: &str,
     data: Option<&Value>,
-) -> Result<Result<Verdict, String>, ArchonError> {
+) -> Result<Result<(Verdict, bool), String>, ArchonError> {
     let range = stated_range(data);
-    let later = super::adaptive_gate::is_fix_delta(ctx, stage, &range).await?;
+    if !evidenced_contract(ctx, stage).await? {
+        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
+    }
+    let later = match super::adaptive_gate::is_fix_delta(ctx, stage, &range).await? {
+        Ok(later) => later,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let parsed = Verdict::explicit_round(summary, data, later).and_then(|verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
@@ -42,7 +55,7 @@ pub(super) async fn checked(
         }
         Ok(verdict)
     });
-    Ok(parsed)
+    Ok(parsed.map(|v| (v, true)))
 }
 
 pub(super) async fn precheck(
@@ -50,7 +63,7 @@ pub(super) async fn precheck(
     stage: &StageRun,
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
-    let verdict = checked(ctx, stage, sent.summary, sent.structured)
+    let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
     if !verdict.pass && explicit_verdict(sent.summary) == Ok(true) {

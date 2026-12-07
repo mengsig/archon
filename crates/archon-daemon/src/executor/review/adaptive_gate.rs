@@ -52,36 +52,44 @@ pub(super) async fn is_fix_delta(
     ctx: &DaemonContext,
     stage: &StageRun,
     range: &serde_json::Value,
-) -> Result<bool, ArchonError> {
-    let (Some(base), Some(head)) = (range["base"].as_str(), range["head"].as_str()) else {
-        return Ok(false);
-    };
-    if ![base, head]
-        .into_iter()
-        .all(|sha| (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Ok(false);
-    }
+) -> Result<Result<bool, String>, ArchonError> {
     let run = ctx.store.lock().await.run(&stage.run)?;
-    let Some(head) = worktree::commit_id(&run.workspace, head)? else {
-        return Ok(false);
+    let resolve = |key: &str| -> Result<Option<String>, ArchonError> {
+        let Some(sha) = range[key]
+            .as_str()
+            .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(None);
+        };
+        worktree::commit_id(&run.workspace, sha)
     };
-    let Some(base) = worktree::commit_id(&run.workspace, base)? else {
-        return Ok(false);
+    let Some(head) = resolve("head")? else {
+        return Ok(Err("the reviewed head does not resolve".into()));
     };
+    if range["base"].is_null() {
+        return Ok(Ok(false));
+    }
+    let Some(base) = resolve("base")? else {
+        return Ok(Err("the review base does not resolve".into()));
+    };
+    let mut history = History::new(&run.workspace);
+    if base == head || !history.holds(&base, &head)? {
+        return Ok(Err(
+            "the review base must be a strict ancestor of the head".into()
+        ));
+    }
     let resolved = base_of(ctx, &run).await?;
     let starts = Base {
         branch: &resolved.branch,
         onto_head: resolved.onto_head.as_deref(),
         merged_from: resolved.merged_from.as_deref(),
     };
-    let mut history = History::new(&run.workspace);
     for fork in coverage::fork_points(&run.workspace, starts, &head)? {
         if history.holds(&base, &fork)? {
-            return Ok(false);
+            return Ok(Ok(false));
         }
     }
-    Ok(base != head && history.holds(&base, &head)?)
+    Ok(Ok(true))
 }
 
 pub(super) async fn adaptive_reads(
@@ -106,7 +114,7 @@ pub(super) async fn adaptive_reads(
             result.after_reads(&reads).map_err(ArchonError::Protocol)?;
         }
         match result {
-            Some(ReviewResult::VerifiedRound(_, verdict)) => {
+            Some(ReviewResult::VerifiedRound(_, verdict, _)) => {
                 reads.push((child.agent.to_string(), verdict));
             }
             None => {
@@ -121,6 +129,11 @@ pub(super) async fn adaptive_reads(
     Ok(reads)
 }
 
+pub(super) enum Delivery {
+    Ordinary(Option<review::CapFindings>),
+    Draft,
+}
+
 pub(super) async fn record_delivery(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -129,7 +142,7 @@ pub(super) async fn record_delivery(
     shipped: Option<&str>,
     found: &mut Finding,
     record: &mut serde_json::Value,
-) -> Result<bool, ArchonError> {
+) -> Result<Delivery, ArchonError> {
     let reads = match found {
         Ok(verified) => verified.reads.clone(),
         Err(_) => adaptive_reads(ctx, stage, beneath).await?,
@@ -159,25 +172,22 @@ pub(super) async fn record_delivery(
         }
     }
     if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
-        return Ok(false);
+        return Ok(Delivery::Ordinary(None));
     }
-    if !capped {
-        if found.is_ok() && !append_follow_ups(record, &cap.follow_ups) {
-            record_findings(record, heads, cap);
-            return Ok(true);
-        }
-        return Ok(false);
+    if found.is_ok() && cap.blockers.is_empty() {
+        let publish = cap.fix_round || !cap.follow_ups.is_empty();
+        return Ok(Delivery::Ordinary(publish.then_some(cap)));
+    }
+    if !capped || cap.blockers.is_empty() {
+        return Ok(Delivery::Ordinary(None));
     }
     if let Some(tree) = shipped
         && coverage::holds_tree(&run.workspace, &head, tree)?.is_err()
     {
-        return Ok(false);
-    }
-    if found.is_ok() && !cap.fix_round && cap.blockers.is_empty() && cap.follow_ups.is_empty() {
-        return Ok(false);
+        return Ok(Delivery::Ordinary(None));
     }
     record_findings(record, heads, cap);
-    Ok(true)
+    Ok(Delivery::Draft)
 }
 
 fn delivery_findings(
@@ -240,31 +250,6 @@ fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::Ca
     );
 }
 
-fn append_follow_ups(record: &mut serde_json::Value, findings: &[String]) -> bool {
-    let Some(body) = record["pr"]["body"].as_str() else {
-        return true;
-    };
-    if body.trim().is_empty() || findings.is_empty() {
-        return true;
-    }
-    let new: Vec<_> = findings
-        .iter()
-        .filter(|entry| !body.contains(entry.as_str()))
-        .collect();
-    if !new.is_empty() {
-        let lines = new
-            .into_iter()
-            .map(|entry| format!("- {entry}"))
-            .collect::<Vec<_>>();
-        let body = format!("{body}\n\n## Review follow-ups\n\n{}", lines.join("\n"));
-        if body.chars().count() > archon_pipeline::ship::MAX_BODY_CHARS / 2 {
-            return false;
-        }
-        record["pr"]["body"] = body.into();
-    }
-    true
-}
-
 fn confirmed_fixes<'a>(
     workspace: &std::path::Path,
     head: &str,
@@ -273,9 +258,15 @@ fn confirmed_fixes<'a>(
 ) -> Result<Option<&'a [String]>, ArchonError> {
     assert!(is_commit_id(head) && is_commit_id(base));
     assert!(workspace.is_absolute());
-    let [(_, verdict)] = reads else {
+    let mut current = reads
+        .iter()
+        .filter(|(_, read)| rounds::same_commit(&read.head, head));
+    let Some((_, verdict)) = current.next() else {
         return Ok(None);
     };
+    if current.next().is_some() {
+        return Ok(None);
+    }
     let same_range = verdict.coverage_error.is_none()
         && rounds::same_commit(&verdict.head, head)
         && verdict

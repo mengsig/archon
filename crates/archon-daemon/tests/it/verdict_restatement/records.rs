@@ -97,7 +97,7 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
             h.backend.complete_delegated(
                 &whole,
-                json!({"verdict": "pass", "head": proposed["commit"]}),
+                json!({"verdict": "pass", "head": proposed["commit"], "findings":[]}),
             );
             assert!(matches!(
                 precheck(&h, &lead, proposed.clone()).await,
@@ -163,6 +163,7 @@ async fn a_verdict_with_no_review_runs_the_missing_step_in_the_repair_turn() {
 #[tokio::test]
 async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let h = Harness::new().await;
+    crate::common::delivery::FakeGh::install(&h);
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let parent = lead.aether_agent.as_ref().unwrap();
@@ -1098,7 +1099,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
         let peer = reporter(
             &h,
             &lead,
-            json!({"head":first["commit"], "verdict":"fail", "findings":[{"blocking":true,"title":"first blocker"}]}),
+            json!({"head":first["commit"], "verdict":"fail", "findings":[crate::common::delivery::blocker("first blocker")]}),
         );
         handle(&h, &peer).await;
     }
@@ -1114,7 +1115,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let middle = reporter(
         &h,
         &lead,
-        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"second blocker"}]}),
+        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("second blocker")]}),
     );
     handle(&h, &middle).await;
     assert!(cap_notes().is_empty());
@@ -1122,14 +1123,23 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let last = reporter(
         &h,
         &lead,
-        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"third blocker"}]}),
+        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("third blocker")]}),
     );
     handle(&h, &last).await;
     handle(&h, &last).await;
     let notes = cap_notes();
     assert_eq!(notes.len(), 1, "{notes:?}");
+    let path = notes[0]
+        .1
+        .split_once("descriptions in `")
+        .unwrap()
+        .1
+        .split('`')
+        .next()
+        .unwrap();
+    let evidence = std::fs::read_to_string(workspace.join(path)).unwrap();
     for blocker in ["first blocker", "second blocker", "third blocker"] {
-        assert!(notes[0].1.contains(blocker), "{}", notes[0].1);
+        assert!(evidence.contains(blocker), "{evidence}");
     }
     assert!(matches!(
         precheck(&h, &lead, third.clone()).await,
@@ -1144,10 +1154,11 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     assert_eq!(only_running(&h, "build").await.attempt, 2);
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert!(
-        saved.structured.unwrap()["review"]["archon_cap_note"]
-            .as_str()
+        saved.structured.unwrap()["review"]["archon_cap_findings"]["blockers"]
+            .as_array()
             .unwrap()
-            .contains("third blocker")
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("third blocker"))
     );
 }
 
@@ -1162,7 +1173,7 @@ async fn a_corrected_saved_delta_passes_without_a_reviewer_list_or_fix_trailer()
     let fail = reporter(
         &h,
         &lead,
-        json!({"head":first["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"invalid input accepted"}]}),
+        json!({"head":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("invalid input accepted")]}),
     );
     handle(&h, &fail).await;
     let id = format!("{}:1", fail.agent.unwrap());
@@ -1180,7 +1191,7 @@ async fn a_corrected_saved_delta_passes_without_a_reviewer_list_or_fix_trailer()
         json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[{"blocking":true,"title":"still open", "id":id}]}),
     );
     handle(&h, &later).await;
-    h.backend.complete_delegated(later.agent.as_ref().unwrap(), json!({"head":third["commit"],"base":second["commit"], "verdict":"pass","resolved_findings":[id]}));
+    h.backend.complete_delegated(later.agent.as_ref().unwrap(), json!({"head":third["commit"],"base":second["commit"], "verdict":"pass","resolved_findings":[crate::common::delivery::closure(&id,&third["commit"])],"findings":[]}));
     let mut proposed = third;
     proposed["review"] = json!({"reviewers":[later.task], "verdict":"fail"});
     assert!(matches!(
@@ -1203,25 +1214,30 @@ async fn a_corrected_saved_delta_passes_without_a_reviewer_list_or_fix_trailer()
 }
 
 #[tokio::test]
-async fn an_unplaceable_earlier_pass_cannot_invalidate_a_whole_final_pass() {
+async fn a_repaired_earlier_record_allows_a_whole_final_pass() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let parent = lead.aether_agent.as_ref().unwrap();
     let workspace = h.run(&item.id).await.workspace;
     let first = change(&workspace);
-    for base in [json!(42), json!("ffffffffffffffffffffffffffffffffffffffff")] {
-        let old = h.backend.delegate(parent, REVIEW_MODEL);
-        h.backend.complete_delegated(
-            &old,
-            json!({"verdict":"pass", "head":first["commit"], "base":base}),
-        );
-    }
+    let old = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &old,
+        json!({"verdict":"pass", "head":first["commit"], "base":42,"findings":[]}),
+    );
+    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &old)
+        .await
+        .unwrap();
+    h.backend.complete_delegated(
+        &old,
+        json!({"verdict":"pass", "head":first["commit"],"findings":[]}),
+    );
     let proposed = change(&workspace);
     let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
     h.backend.complete_delegated(
         &reviewer,
-        json!({"verdict":"pass", "head":proposed["commit"]}),
+        json!({"verdict":"pass", "head":proposed["commit"],"findings":[]}),
     );
     assert!(matches!(
         precheck(&h, &lead, proposed.clone()).await,
@@ -1233,8 +1249,86 @@ async fn an_unplaceable_earlier_pass_cannot_invalidate_a_whole_final_pass() {
         QueueState::Succeeded { .. }
     ));
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
+    assert!(
+        saved.structured.unwrap()["review"]["reviewer_agents"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(reviewer))
+    );
+}
+
+#[tokio::test]
+async fn old_evidence_contract_retains_an_inflight_blocker() {
+    let h = Harness::new().await;
+    let (_, lead, proposed) = reviewed_lead(&h).await;
+    let key = format!("spawn_request:{}", lead.id);
+    let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    assert!(
+        spawn
+            .as_object_mut()
+            .unwrap()
+            .remove("evidenced_reviews")
+            .is_some()
+    );
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &spawn.to_string())
+        .unwrap();
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    h.backend.complete_delegated(&reviewer, json!({"verdict":"fail","head":proposed["commit"],"findings":[{"blocking":true,"title":"drops pending writes"}]}));
+    let error = refusal(precheck(&h, &lead, proposed).await);
+    assert!(
+        error.contains("drops pending writes") || error.contains(&format!("{reviewer} failed")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
+    use crate::review_rounds::{handle, read_tally, reporter};
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let second = change(&workspace);
+    let moved = change(&workspace);
+    let malformed = reporter(
+        &h,
+        &lead,
+        json!({"head":moved["commit"],"base":first["commit"],"assigned_range":{"head":second["commit"]},"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &malformed).await;
+    let notes = h.backend.notes();
+    let note = &notes
+        .iter()
+        .find(|(_, note)| note.contains("fresh reviewer"))
+        .unwrap()
+        .1;
+    assert!(note.contains(second["commit"].as_str().unwrap()));
+    assert!(note.contains(first["commit"].as_str().unwrap()));
+    let unrelated = reporter(
+        &h,
+        &lead,
+        json!({"head":second["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &unrelated).await;
+    let tally = read_tally(&h, &lead).await;
+    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
+    h.backend.complete_delegated(
+        unrelated.agent.as_ref().unwrap(),
+        json!({"head":second["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &unrelated).await;
     assert_eq!(
-        saved.structured.unwrap()["review"]["reviewer_agents"],
-        json!([reviewer])
+        read_tally(&h, &lead).await["reports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 }

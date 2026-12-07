@@ -14,6 +14,8 @@ use crate::context::DaemonContext;
 struct Replacement {
     original: String,
     head: String,
+    #[serde(default)]
+    base: Option<String>,
     seen: usize,
     reader: Option<String>,
     #[serde(default)]
@@ -21,10 +23,21 @@ struct Replacement {
 }
 
 impl Replacement {
+    fn covers(&self, head: &str, base: Option<&str>) -> bool {
+        same_commit(&self.head, head)
+            && match (self.base.as_deref(), base) {
+                (Some(expected), Some(actual)) => same_commit(expected, actual),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     fn instruction(&self) -> String {
         format!(
-            "Reviewer {} has no readable verdict and cannot clarify. Delegate one fresh reviewer for the same diff at {} in this round. Name the fresh reviewer in the review record. If the replacement cannot supply a record, report reviewer infrastructure failure.",
-            self.original, self.head
+            "Reviewer {} has no readable verdict and cannot clarify. Delegate one fresh reviewer for the same diff at {} in this round (diff base: {}). Name the fresh reviewer in the review record. If the replacement cannot supply a record, report reviewer infrastructure failure.",
+            self.original,
+            self.head,
+            self.base.as_deref().unwrap_or("whole change")
         )
     }
 }
@@ -62,11 +75,12 @@ fn requested<'a>(
     child: &Descendant,
     at: usize,
     head: &str,
+    base: Option<&str>,
 ) -> Option<&'a mut Replacement> {
     list.iter_mut().find(|r| {
         r.reader.is_none()
             && at >= r.seen
-            && same_commit(&r.head, head)
+            && r.covers(head, base)
             && r.original != child.agent.as_str()
     })
 }
@@ -76,47 +90,83 @@ pub(super) async fn readable(
     stage: &StageRun,
     child: &Descendant,
     head: &str,
-) -> Result<(), ArchonError> {
+    base: Option<&str>,
+) -> Result<bool, ArchonError> {
     if pending(&*ctx.store.lock().await, stage)?.is_none() {
-        return Ok(());
+        return Ok(true);
     }
     assert!(!head.is_empty());
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = own_children(&child.parent, &beneath)
         .iter()
         .position(|id| **id == child.agent);
-    let Some(at) = at else { return Ok(()) };
+    let Some(at) = at else { return Ok(true) };
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
     if let Some(request) = list.iter_mut().find(|r| {
         (r.original == child.agent.as_str() || r.reader.as_deref() == Some(child.agent.as_str()))
-            && same_commit(&r.head, head)
+            && r.covers(head, base)
     }) {
         request.reader = Some(child.agent.to_string());
         request.exhausted = false;
-        return save(&mut store, stage, &list);
+        save(&mut store, stage, &list)?;
+        return Ok(true);
     }
-    if let Some(r) = requested(&mut list, child, at, head) {
+    if let Some(r) = requested(&mut list, child, at, head, base) {
         r.reader = Some(child.agent.to_string());
         save(&mut store, stage, &list)?;
+        return Ok(true);
     }
-    Ok(())
+    if let Some(r) = list.iter_mut().find(|r| r.reader.is_none() && at >= r.seen) {
+        r.reader = Some(child.agent.to_string());
+        r.exhausted = true;
+        save(&mut store, stage, &list)?;
+        return Ok(false);
+    }
+    Ok(!list.iter().any(|r| {
+        r.exhausted && at >= r.seen || r.original == child.agent.as_str() && !r.covers(head, base)
+    }))
 }
 
-async fn requested_head(
+async fn repair_range(
     ctx: &DaemonContext,
     stage: &StageRun,
     range: &Value,
-) -> Result<String, ArchonError> {
-    if let Some(head) = range["head"]
-        .as_str()
-        .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Ok(head.to_owned());
-    }
-    // A new assignment can target the current head even when the old review has no attribution.
+) -> Result<(String, Option<String>), ArchonError> {
     let run = ctx.store.lock().await.run(&stage.run)?;
-    crate::executor::restatement::corrections::head_of(&run.workspace).await
+    let resolve = |value: &Value| -> Result<Option<String>, ArchonError> {
+        let Some(sha) = value
+            .as_str()
+            .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(None);
+        };
+        crate::worktree::commit_id(&run.workspace, sha)
+    };
+    let head = match resolve(&range["head"])? {
+        Some(head) => head,
+        None => crate::executor::restatement::corrections::head_of(&run.workspace).await?,
+    };
+    let mut history = super::History::new(&run.workspace);
+    if let Some(base) = resolve(&range["base"])?
+        && base != head
+        && history.holds(&base, &head)?
+    {
+        return Ok((head, Some(base)));
+    }
+    if !range["base"].is_null() {
+        let tally = super::rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+        for report in tally.reports.iter().rev() {
+            if let Some(previous) = report.verdict()
+                && let Some(base) = crate::worktree::commit_id(&run.workspace, &previous.head)?
+                && base != head
+                && history.holds(&base, &head)?
+            {
+                return Ok((head, Some(base)));
+            }
+        }
+    }
+    Ok((head, None))
 }
 
 pub(super) async fn unreachable(
@@ -138,8 +188,8 @@ pub(super) async fn unreachable(
         Err(error) => return Err(error),
     };
     assert!(at < seen, "the original reader existed when it settled");
-    let head = requested_head(ctx, stage, &range).await?;
-    let instruction = replacement_note(ctx, stage, child, at, seen, head).await?;
+    let range = repair_range(ctx, stage, &range).await?;
+    let instruction = replacement_note(ctx, stage, child, at, seen, range).await?;
     let key = format!("archon:fresh-review:{}:{}", stage.id, child.agent);
     match ctx
         .backend
@@ -158,7 +208,7 @@ async fn replacement_note(
     child: &Descendant,
     at: usize,
     seen: usize,
-    head: String,
+    (head, base): (String, Option<String>),
 ) -> Result<String, ArchonError> {
     let instruction = {
         let mut store = ctx.store.lock().await;
@@ -172,7 +222,7 @@ async fn replacement_note(
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = requested(&mut list, child, at, &head) {
+        } else if let Some(r) = requested(&mut list, child, at, &head, base.as_deref()) {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;
@@ -181,6 +231,7 @@ async fn replacement_note(
             let request = Replacement {
                 original: child.agent.to_string(),
                 head,
+                base,
                 seen,
                 reader: None,
                 exhausted: false,

@@ -117,6 +117,19 @@ impl Verdict {
         structured: Option<&Value>,
         later: bool,
     ) -> Result<Self, String> {
+        Self::parse_explicit(summary, structured, Some(later))
+    }
+
+    /// Preserve the contract of reviews issued before the evidence fields were introduced.
+    pub fn legacy_explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+        Self::parse_explicit(summary, structured, None)
+    }
+
+    fn parse_explicit(
+        summary: &str,
+        structured: Option<&Value>,
+        later: Option<bool>,
+    ) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
         let reported_head = coordinate(structured, "head");
         let reported_base = coordinate(structured, "base");
@@ -134,10 +147,21 @@ impl Verdict {
         let findings: Vec<_> = list
             .into_iter()
             .flatten()
-            .filter_map(|f| finding(f, later))
+            .filter_map(|value| {
+                let mut f = finding(value, later.unwrap_or(false))?;
+                if later.is_none() {
+                    f.blocking = blocking_flag(value) == Some(true);
+                }
+                Some(f)
+            })
             .collect();
-        let effective_pass = pass || (!findings.is_empty() && findings.iter().all(|f| !f.blocking));
-        let resolved = resolutions(structured, &head);
+        let effective_pass = pass
+            || (later.is_some() && !findings.is_empty() && findings.iter().all(|f| !f.blocking));
+        let resolved = if later.is_some() {
+            resolutions(structured, &head)
+        } else {
+            ReviewFinding::resolved(structured.and_then(|s| s.get("resolved_findings")))
+        };
         let mut review =
             Self::from_findings(effective_pass, head, base, findings, list.is_some(), None);
         review.trivial_commits = super::trivial_commits(structured)?;

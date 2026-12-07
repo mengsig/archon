@@ -501,12 +501,29 @@ known sibling sites grouped under the same invariant. Incomplete evidence,
 style, extra hardening, unmeasured performance and work beyond the brief go
 to the follow-up list.
 
+A first-round finding can use this record. Each sibling is a repository-relative
+file and line for another occurrence of the same failure.
+
+```json
+{
+  "title": "An empty retry discards the pending write",
+  "blocking": true,
+  "category": "correctness",
+  "failure_scenario": "A retry runs before the replacement record arrives.",
+  "path": "src/retry.rs",
+  "line": 41,
+  "trace": "pending write -> retry with no record -> queue cleared",
+  "suggested_patch": "Keep the write pending until a replacement is available.",
+  "siblings": ["src/recovery.rs:18"]
+}
+```
+
 Later rounds verify the delta since the last reviewed head. The reviewer gets
 each open ID with its original evidence. A resolution names the ID and reviewed
 commit and gives code or test evidence. Missing evidence keeps the finding
 open. The reviewer then glances over the whole change. A new major defect can
 block, including on unchanged code, when evidence shows a concrete failure and
-material impact. Other new observations go to the pull request or follow-up issue.
+material impact. Other new observations go to a follow-up issue linked in the pull request.
 
 Reviewers may commit behaviour-neutral typo, documentation or formatting fixes
 in isolation. They list their commits in `trivial_commits` and report the head

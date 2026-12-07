@@ -29,11 +29,11 @@ Attempt {{attempt}}: build on what the branch already holds.
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
 6. When review is required, delegate with `wait: false` on committed changes:
-   the base (`{{base_commit}}`) and head commits,
-   changed paths, the checks you ran and the verdict your contract shows.
+   base (`{{base_commit}}`) and head commits,
+   changed paths, checks and the verdict your contract shows.
    First read the change against the brief. Later verify open IDs and trivial
    commits in the fix delta, then glance over the whole change for newly evidenced
-   major defects. Follow the contract's evidence and record repair rules.
+   major defects. Paste the contract's reviewer evidence fields and round rules.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

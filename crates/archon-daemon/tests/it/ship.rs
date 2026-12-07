@@ -107,6 +107,7 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
     let run = h.run(&item.id).await;
     let built = capped_review(&h, &run, false, &["tighten the help text".into()]).await;
     gh.lose_next_create_reply();
+    let head = built["commit"].as_str().unwrap().to_owned();
     settle_with(&h, built).await;
     assert!(gh.is_draft(1));
     gh.lose_next_review_reply();
@@ -116,6 +117,15 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
     assert_eq!(gh.count("pr ready"), 0);
     retry_cap_delivery(&mut h, &run).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    let verified = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .run_review(&run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.head, head);
     assert!(!gh.is_draft(1));
     assert_eq!(gh.count("pr create"), 1);
     assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
@@ -125,6 +135,61 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
             .matches("https://github.com/o/r/issues/2")
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn the_cap_never_readies_a_fourth_unreviewed_head() {
+    for titles in [vec![], vec!["extra note".into()]] {
+        let h = Harness::new().await;
+        let gh = FakeGh::install(&h);
+        let item = crate::executor::adaptive_item(&h).await;
+        let run = h.run(&item.id).await;
+        capped_review(&h, &run, false, &titles).await;
+        let fourth = change(&run.workspace);
+        settle_with(&h, fourth).await;
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .run_review(&run.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_head() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.remove(0);
+    let mut built = change(&run.workspace);
+    built["pr"]["body"] = "x".repeat(31000).into();
+    cap_read(
+        &h,
+        &lead,
+        json!({"head":built["commit"],"verdict":"pass","findings":[{"blocking":false,"title":"clarify the example"}]}),
+    );
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &[], "Operator context");
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert!(gh.review_entry("issue-1").contains("clarify the example"));
+    let body = gh.pr_labels(7).1;
+    assert!(body.contains("Operator context") && body.contains("/issues/2"));
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&run.id)
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -285,6 +350,16 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
         json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(id, &built["commit"])]}),
     );
     settle_with(&h, built).await;
+    let saved = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
+    assert!(
+        matches!(
+            h.state(&item.id).await,
+            archon_core::queue::QueueState::Succeeded { .. }
+        ),
+        "{:?} {:?}",
+        saved.state,
+        saved.structured
+    );
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
     assert!(!gh.is_draft(1));
     assert_eq!(gh.count("pr ready"), 1);
@@ -1682,8 +1757,19 @@ async fn direct_delta_delivers_a_new_nit_as_a_follow_up() {
     built["review"] = json!({"verdict":"fail"});
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
-    assert!(gh.created().1.contains("rename unchanged helper"));
-    assert_eq!(gh.count("pr ready"), 0);
+    assert!(
+        gh.review_entry("issue-1")
+            .contains("rename unchanged helper")
+    );
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&lead.run)
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// A stage that finds the work needs another shape hands the item back: it

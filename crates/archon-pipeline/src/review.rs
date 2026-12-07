@@ -1129,6 +1129,13 @@ pub fn previous_cap_draft<'a>(
     })
 }
 
+/// Attach advisory delivery to a verified pass without changing its status or coverage.
+pub fn record_publication(structured: &mut Value, findings: CapFindings) {
+    assert!(findings.blockers.is_empty());
+    assert!(structured["review"][REVIEWER_AGENTS].is_array());
+    structured["review"][CAP_FINDINGS] = serde_json::json!(findings);
+}
+
 /// Record the daemon's cap decision for the normal ship-record gate.
 pub fn record_cap(structured: &mut Value, note: String, findings: CapFindings) {
     assert!(structured.is_object());

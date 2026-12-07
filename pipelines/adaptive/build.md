@@ -67,12 +67,11 @@ read again.
    for ordinary risk, high where the change's risk is medium or more,
    security or an invariant is at stake, or the brief asks for depth. Require the
    verdict your contract shows, on the head it read, with actionable
-   findings (path, issue, impact, remedy). Give it these instructions verbatim:
+   findings (path, issue, impact, remedy). Paste the contract's reviewer evidence fields and round rules into every assignment, followed by these instructions:
 
    Assign `Review head: <hash>` and `Review base: <hash>` on separate objective lines. Report `head` and `base` in the structured result.
    End with the exact verdict line and supply the findings array. In round one
-   review the whole change against the brief. Apply the evidence and blocker
-   rules in the contract. Return every finding together with its sibling sites.
+   review the whole change against the brief. Return every finding together with its sibling sites.
    List any behaviour-neutral typo, documentation or formatting commits.
    Repair a missing or malformed record on the same head.
 

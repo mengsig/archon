@@ -35,16 +35,32 @@ pub(super) async fn result(
         }
     };
     if let Some(summary) = summary
-        && let Ok(verdict) = reask::checked(ctx, stage, &summary, structured.as_ref()).await?
+        && let Ok((verdict, evidenced)) =
+            reask::checked(ctx, stage, &summary, structured.as_ref()).await?
     {
-        super::fresh::readable(ctx, stage, reviewer, &verdict.head).await?;
+        if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
+            .await?
+        {
+            return Ok(Some(reask::unreadable(
+                "The replacement must cover the original assigned diff.",
+            )));
+        }
         let outcome = StageOutcome::Completed {
             summary,
             structured,
         };
-        return Ok(Some(ReviewResult::VerifiedRound(outcome, verdict)));
+        return Ok(Some(ReviewResult::VerifiedRound(
+            outcome, verdict, evidenced,
+        )));
     }
-    let range = archon_pipeline::review::stated_range(structured.as_ref());
+    let mut range = archon_pipeline::review::stated_range(structured.as_ref());
+    if let Some(data) = &structured {
+        for key in ["head", "base"] {
+            if let Some(assigned) = data["assigned_range"][key].as_str() {
+                range[key] = assigned.into();
+            }
+        }
+    }
     super::fresh::unreachable(ctx, stage, reviewer, range)
         .await
         .map(Some)

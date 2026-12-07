@@ -644,14 +644,9 @@ fn delegate_all(many: u32, records_verdict: bool) -> String {
     rule
 }
 
-/// What the stage holding its run's review does and records, for `duty`.
-fn review_rules(duty: ReviewDuty) -> String {
-    assert!(
-        !duty.may_skip || duty.reviewers == 1,
-        "a skip stands in for one reviewer"
-    );
-    let (who, named) = match duty.reviewers {
-        0 => return NO_REVIEW_RULES.to_owned(),
+fn reviewer_roster(duty: ReviewDuty) -> (String, String) {
+    match duty.reviewers {
+        0 => unreachable!("the stage owes review"),
         1 => (
             "an agent you delegate to that wrote none of it".to_owned(),
             "\"<agent id>\"".to_owned(),
@@ -667,11 +662,20 @@ fn review_rules(duty: ReviewDuty) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-    };
-    let skip = match duty.may_skip {
-        true => REVIEW_SKIP_RULE,
-        false => "",
-    };
+    }
+}
+
+/// What the stage holding its run's review does and records, for `duty`.
+fn review_rules(duty: ReviewDuty) -> String {
+    assert!(
+        !duty.may_skip || duty.reviewers == 1,
+        "a skip stands in for one reviewer"
+    );
+    if duty.reviewers == 0 {
+        return NO_REVIEW_RULES.to_owned();
+    }
+    let (who, named) = reviewer_roster(duty);
+    let skip = if duty.may_skip { REVIEW_SKIP_RULE } else { "" };
     // A review-only lead changes nothing: its findings are its verdict, never fixed.
     let (follow_ups, rests_on, rounds, coverage, open) = match duty.records_verdict {
         true => (
@@ -699,20 +703,14 @@ fn review_rules(duty: ReviewDuty) -> String {
     } else {
         (CONFIRMATION_RULE, open)
     };
-    let findings = if duty.explicit_verdict {
-        "- List follow-ups in your summary"
+    let (findings, rounds, verdict) = if duty.explicit_verdict {
+        (
+            "- List follow-ups in your summary",
+            EVIDENCE_ROUNDS,
+            ADAPTIVE_REVIEWER_ENDING,
+        )
     } else {
-        FINDING_RULES
-    };
-    let rounds = if duty.explicit_verdict {
-        EVIDENCE_ROUNDS
-    } else {
-        rounds
-    };
-    let verdict = if duty.explicit_verdict {
-        ADAPTIVE_REVIEWER_ENDING
-    } else {
-        STRUCTURED_REVIEWER_ENDING
+        (FINDING_RULES, rounds, STRUCTURED_REVIEWER_ENDING)
     };
     let rules = format!(
         "\n## Review on record\n\n\
@@ -1036,10 +1034,10 @@ Precheck the record. Repair a malformed or missing record on the same head. If t
 request one replacement on the same diff. A format slip spends no round.\n\n";
 
 const EVIDENCE_ROUNDS: &str = "\
-- In round one read the whole change against the brief. Group known sibling sites under one invariant. \
-Each blocker gives `blocking: true`, a category (correctness, safety, security, data-loss, brief, or operator-rule \
+- Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. \
+Each blocker gives `blocking: true`, a `category` (correctness, safety, security, data-loss, brief, or operator-rule \
 for an operator rule cited by the brief), reachable `failure_scenario`, `path`, positive `line`, failing `probe` \
-(command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of sites, empty when none). \
+(command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of `path:line` strings, empty when none). \
 Style, extra hardening, unmeasured performance, beyond-brief work and incomplete blocker evidence are follow-ups.\n\
 - Reviewers may commit behaviour-neutral corrections to typos, docs or formatting in an isolated workspace. \
 List the full hashes in `trivial_commits` and report the original assigned head. Integrate accepted corrections \

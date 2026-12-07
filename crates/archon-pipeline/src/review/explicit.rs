@@ -257,13 +257,14 @@ impl Verdict {
             .collect();
         let effective_pass = pass
             || (later.is_some() && !findings.is_empty() && findings.iter().all(|f| !f.blocking));
+        let mut review =
+            Self::from_findings(effective_pass, head, base, findings, list.is_some(), None);
+        // Only a declared pass that still passes with its findings waives closure evidence.
         let resolved = if later.is_some() {
-            resolutions(structured, &head, pass)
+            resolutions(structured, &review.head, pass && review.pass)
         } else {
             ReviewFinding::resolved(structured.and_then(|s| s.get("resolved_findings")))
         };
-        let mut review =
-            Self::from_findings(effective_pass, head, base, findings, list.is_some(), None);
         review.trivial_commits = super::trivial_commits(structured)?;
         review.resolved_findings = resolved;
         review.coverage_error = coverage_error;
@@ -578,6 +579,14 @@ VERDICT: PASS"#;
         assert!(
             review.resolved_findings.is_empty(),
             "a fail's closure states evidence"
+        );
+        let mut blocked = named.clone();
+        blocked["findings"] = json!([major()]);
+        let review = Verdict::explicit_round(summary, Some(&blocked), true).unwrap();
+        assert!(!review.pass, "an evidenced blocker fails the declared pass");
+        assert!(
+            review.resolved_findings.is_empty(),
+            "so its closure states evidence"
         );
         failed["resolved_findings"][0]["evidence"] = json!("The retry test keeps the write.");
         let review = Verdict::explicit_round("Delta.", Some(&failed), true).unwrap();

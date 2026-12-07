@@ -1,20 +1,27 @@
-//! The most common review sequence, read only from Aether task results: a
-//! first reviewer fails with findings and no `verdict`, the lead fixes it, and
-//! a delta reviewer passes, naming the finding it resolved. Neither read spends
+//! The most common review sequence, read from Aether task results by the production
+//! backend: a first reviewer fails with findings and no `verdict`, the lead fixes it,
+//! and a delta reviewer passes, naming the finding it resolved. Neither read spends
 //! the replacement budget, and a requested replacement is admitted as it spawns.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use archon_aether::AetherLink;
+use archon_aether::backend::AetherBackend;
+use archon_aether::client::AetherClient;
 use archon_aether::events::{AetherEvent, EventKind};
-use archon_aether::fake::{FakeAether, Scripted};
+use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_aether::wire::TaskResult;
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::config::ModelsConfig;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
 use serde_json::{Value, json};
 
 use super::only_running;
-use super::records::precheck;
+use super::records::{precheck, refusal};
 use crate::common::delivery::{blocker, change, pass_by, record};
-use crate::common::{Harness, connect_aether_for_delegations, git};
+use crate::common::{Harness, REVIEW_MODEL, connect_aether_for_delegations, git};
 use crate::executor::adaptive_item;
 use crate::review_rounds::handle;
 
@@ -81,6 +88,83 @@ async fn spawned(h: &Harness, lead: &StageRun, seq: u64) -> AetherAgentId {
     reviewer
 }
 
+/// Each reviewer task Aether serves: its owner, its result and the wrap-up message after it.
+type Served = Arc<Mutex<BTreeMap<String, (String, StageOutcome, String)>>>;
+
+/// An aetherd serving the `served` reviewer tasks, read by the production Aether backend.
+async fn serve_reviews(h: &Harness) -> (FakeAether, Served) {
+    let aether = FakeAether::start(&h.dir.path().join("reviews.sock"))
+        .await
+        .unwrap();
+    let served: Served = Arc::default();
+    let tasks = served.clone();
+    aether.set_responder(
+        "get_task",
+        Arc::new(move |frame: &Value| {
+            let id = frame["id"].as_str().expect("a task id");
+            let tasks = tasks.lock().unwrap();
+            let (owner, outcome, _) = tasks.get(id).expect("a served reviewer task");
+            let StageOutcome::Completed {
+                summary,
+                structured,
+            } = outcome
+            else {
+                panic!("a completed review");
+            };
+            let result = json!({"summary": summary, "structured": structured, "artifacts": []});
+            let status = json!({"state": "completed", "result": result});
+            Scripted::reply("task", fake::task(id, Some(owner), fake::FAKE_RUN, status))
+        }),
+    );
+    let events = served.clone();
+    aether.set_responder(
+        "get_events",
+        Arc::new(move |frame: &Value| {
+            let query = &frame["query"];
+            let id = query["task"].as_str().expect("a task-scoped query");
+            let (owner, _, wrap_up) = events.lock().unwrap().get(id).cloned().unwrap();
+            let message = query["types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("agent.message"));
+            let (seq, kind) = match message {
+                true => (
+                    9,
+                    json!({"type":"agent.message", "role":"assistant",
+                    "content":[{"type":"text","text": wrap_up}]}),
+                ),
+                false => (
+                    8,
+                    json!({"type":"task.completed", "result":{"summary":"settled"}}),
+                ),
+            };
+            let mut event = fake::event(Some(&owner), Some(id), kind);
+            event["seq"] = seq.into();
+            event["at"] = "2026-12-07T12:00:00Z".into();
+            Scripted::reply("events", json!([event]))
+        }),
+    );
+    let link = Arc::new(AetherLink::new());
+    let client = AetherClient::connect(&aether.endpoint()).await.unwrap();
+    link.replace(Some(Arc::new(client))).unwrap();
+    let reader = AetherBackend::new(link, ModelsConfig::default().policy());
+    h.backend.read_reviews_through(Arc::new(reader));
+    (aether, served)
+}
+
+/// `reviewer` completes its task with `outcome`, then ends its turn with `wrap_up`.
+async fn served(
+    h: &Harness,
+    (lead, served): (&StageRun, &Served),
+    reviewer: &AetherAgentId,
+    (outcome, wrap_up): (StageOutcome, &str),
+) {
+    let task = h.backend.task_of(reviewer);
+    let entry = (reviewer.to_string(), outcome.clone(), wrap_up.to_owned());
+    served.lock().unwrap().insert(task.to_string(), entry);
+    completes(h, lead, reviewer, outcome).await;
+}
+
 async fn completes(h: &Harness, lead: &StageRun, reviewer: &AetherAgentId, outcome: StageOutcome) {
     h.backend.complete_delegated_with(reviewer, outcome.clone());
     handle(h, &task_completed(lead, reviewer, &outcome)).await;
@@ -99,6 +183,7 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
     let item = adaptive_item(&h).await.id;
     let lead = only_running(&h, "build").await;
     let fake = watched(&h).await;
+    let (aether, reviews) = serve_reviews(&h).await;
     let workspace = h.run(&item).await.workspace;
     let base = change(&workspace)["commit"].clone();
 
@@ -108,7 +193,8 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
         summary: "FAIL review of the change: retry loses pending writes.".into(),
         structured: Some(json!({"head": base, "findings": [finding]})),
     };
-    completes(&h, &lead, &first, failed).await;
+    let wrap_up = "Submitted the review.";
+    served(&h, (&lead, &reviews), &first, (failed, wrap_up)).await;
     let id = format!("{first}:1");
 
     std::fs::write(workspace.join("change.txt"), "preserve pending writes\n").unwrap();
@@ -130,7 +216,13 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
             "resolved_findings": [{"id": id, "head": fixed}],
         })),
     };
-    completes(&h, &lead, &delta, passed).await;
+    served(
+        &h,
+        (&lead, &reviews),
+        &delta,
+        (passed, "Final verdict PASS."),
+    )
+    .await;
 
     let mut proposed = delivery.clone();
     proposed["review"] = pass_by(&[first, delta])["review"].clone();
@@ -143,6 +235,8 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
     );
     let cancels = fake.received_named("cancel");
     assert!(cancels.is_empty(), "{cancels:?}");
+    let read = aether.received_named("get_task").len();
+    assert!(read >= 2, "Aether's backend read both results: {read}");
 }
 
 fn whole_pass(head: &Value, base: &str) -> StageOutcome {
@@ -154,7 +248,7 @@ fn whole_pass(head: &Value, base: &str) -> StageOutcome {
 }
 
 #[tokio::test]
-async fn replacements_spawned_while_one_is_requested_are_admitted_and_count() {
+async fn replacements_spawned_while_one_is_requested_are_admitted_and_the_passing_one_counts() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await.id;
     let lead = only_running(&h, "build").await;
@@ -192,8 +286,13 @@ async fn replacements_spawned_while_one_is_requested_are_admitted_and_count() {
         "a requested replacement runs: {cancels:?}"
     );
 
+    // The second settles unreadable while the requested first still runs.
+    let spare = StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(json!({"head": head})),
+    };
+    completes(&h, &lead, &second, spare).await;
     completes(&h, &lead, &first, whole_pass(&head, &base)).await;
-    completes(&h, &lead, &second, whole_pass(&head, &base)).await;
     proposed["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
     let reply = precheck(&h, &lead, proposed).await;
     assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
@@ -204,4 +303,27 @@ async fn replacements_spawned_while_one_is_requested_are_admitted_and_count() {
             .all(|(_, note)| !note.contains("INFRASTRUCTURE")),
         "{notes:?}"
     );
+}
+
+#[tokio::test]
+async fn naming_a_stopped_reviewer_while_another_runs_asks_to_wait() {
+    let h = Harness::new().await;
+    let item = crate::executor::led_item(&h).await.id;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.clone().unwrap();
+    let workspace = h.run(&item).await.workspace;
+    let delivery = change(&workspace);
+
+    let stopped = h.backend.delegate(&parent, REVIEW_MODEL);
+    let cancelled = StageOutcome::Failed {
+        error: "cost budget reached".into(),
+        infra: false,
+    };
+    h.backend.stop_delegated(&stopped, cancelled);
+    h.backend.delegate(&parent, REVIEW_MODEL);
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&stopped))["review"].clone();
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(why.contains("wait for all delegated reviewers"), "{why}");
+    assert!(!why.contains("mcp__aether__delegate"), "{why}");
 }

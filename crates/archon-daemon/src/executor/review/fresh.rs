@@ -1,7 +1,8 @@
 //! One replacement for an unreachable reviewer, on the same commit and in the same round.
 
+use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
-use archon_core::ports::Descendant;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
@@ -264,7 +265,7 @@ pub(super) async fn unreachable(
     };
     assert!(at < seen, "the original reader existed when it settled");
     let range = repair_range(ctx, stage, &range).await?;
-    let instruction = replacement_note(ctx, stage, child, at, seen, range).await?;
+    let instruction = replacement_note(ctx, stage, (child, &beneath), (at, seen), range).await?;
     let key = if instruction == EXHAUSTED {
         format!("archon:fresh-review-exhausted:{}", stage.id)
     } else {
@@ -284,22 +285,22 @@ pub(super) async fn unreachable(
 pub(super) async fn failed_assignment(
     ctx: &DaemonContext,
     stage: &StageRun,
-    child: &Descendant,
-    at: usize,
-    seen: usize,
+    (child, beneath): (&Descendant, &[Descendant]),
+    (at, seen): (usize, usize),
     stop: bool,
 ) -> Result<String, ArchonError> {
     let task = child.task.as_ref().expect("a failed reviewer had a task");
     let assignment = ctx.backend.review_assignment(task).await?;
     let range = repair_range(ctx, stage, &assignment).await?;
-    let note = replacement_note(ctx, stage, child, at, seen, range).await?;
+    let note = replacement_note(ctx, stage, (child, beneath), (at, seen), range).await?;
     if stop && note != EXHAUSTED {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
-        let original = list
-            .iter_mut()
-            .find(|r| r.original == child.agent.as_str())
-            .expect("the failed assignment was recorded");
+        let original = list.iter_mut().find(|r| r.original == child.agent.as_str());
+        // None: the slot it would fill waits on a reviewer still running.
+        let Some(original) = original else {
+            return Ok(note);
+        };
         original.exhausted = true;
         save(&mut store, stage, &list)?;
         return Ok(EXHAUSTED.to_owned());
@@ -307,12 +308,54 @@ pub(super) async fn failed_assignment(
     Ok(note)
 }
 
+/// The slot for this diff that a readable replacement answered before the spare reviewer at
+/// `at` settled unreadable: it was admitted for the same request and owes nothing more.
+fn answered_slot(
+    list: &[Replacement],
+    at: usize,
+    (head, base): (&str, Option<&str>),
+    whole: &WholeBases,
+) -> Result<bool, ArchonError> {
+    for r in list {
+        let answered = r.reader.is_some() && !r.exhausted && at >= r.seen;
+        if answered && r.covers(head, base, whole)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What the lead is told of a spare replacement's unreadable read; the same on every read.
+fn spare_note(child: &Descendant) -> String {
+    format!(
+        "Reviewer {} has no readable verdict and is not counted: another replacement covers its diff.",
+        child.agent
+    )
+}
+
+/// Whether a child of `child`'s lead other than `child`, created `from`-th or later, still runs.
+fn another_live(beneath: &[Descendant], child: &Descendant, from: usize) -> bool {
+    let children = own_children(&child.parent, beneath);
+    assert!(
+        children.contains(&&child.agent),
+        "the reviewer is among its lead's children"
+    );
+    let live = |id: &AetherAgentId| {
+        beneath
+            .iter()
+            .any(|d| d.agent == *id && d.state == DescendantState::Live)
+    };
+    children
+        .into_iter()
+        .skip(from)
+        .any(|id| *id != child.agent && live(id))
+}
+
 async fn replacement_note(
     ctx: &DaemonContext,
     stage: &StageRun,
-    child: &Descendant,
-    at: usize,
-    seen: usize,
+    (child, beneath): (&Descendant, &[Descendant]),
+    (at, seen): (usize, usize),
     (head, base): (String, Option<String>),
 ) -> Result<String, ArchonError> {
     let whole = WholeBases::load(ctx, stage, &head).await?;
@@ -332,10 +375,16 @@ async fn replacement_note(
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
         } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref(), &whole)? {
+            // A requested replacement still running keeps the slot: this read spends nothing.
+            if another_live(beneath, child, r.seen) {
+                return Ok(spare_note(child));
+            }
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
+        } else if answered_slot(&list, at, (&head, base.as_deref()), &whole)? {
+            return Ok(spare_note(child));
         } else {
             let request = Replacement {
                 original: child.agent.to_string(),

@@ -425,14 +425,15 @@ must list the same findings as the record when both list them. A record with
 no `verdict` and no verdict at the message's end that marks a finding
 `"blocking": true` is a fail; a pass that omits `findings` lists none. A
 passing delta resolves each ID its `resolved_findings` names at its head; a
-fail's resolution must also give its `evidence`. Every
+fail's resolution, or a pass's that keeps a blocker, must also give its `evidence`. Every
 head and base named in the record or that JSON must be the assigned ones.
 An unreadable reviewer still running is asked once to restate its verdict.
-Report the actual head, base and findings array. Put `Review head: <hash>` and
+Report the actual head, base and findings array (a pass may omit an empty one). Put `Review head: <hash>` and
 `Review base: <hash>` on separate task objective lines to bind the assigned
 range. Repair conflicting coordinates, missing records and format slips on
 the same head. An unreachable reviewer gets one replacement, and Archon
-admits every reviewer spawned while it is requested. An unreadable
+admits every reviewer spawned while it is requested; an unreadable one is
+not counted while another of them runs or after one answered. An unreadable
 replacement is an infrastructure problem and spends no review round.
 
 For other pipelines, the structured verdict contract applies.

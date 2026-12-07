@@ -1,5 +1,3 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use archon_core::error::ArchonError;
@@ -159,7 +157,7 @@ pub(super) async fn publish(
         } else if section.chars().count() + 2 + body.chars().count() <= MAX_BODY_CHARS {
             body = format!("{section}\n\n{body}");
         } else {
-            github.comment(run, &pr, &note).await?;
+            link_from_comment(ctx, run, &pr, &note).await?;
         }
     }
     github.edit(&pr, &body).await?;
@@ -178,6 +176,42 @@ pub(super) async fn publish(
     }
     pr.body = body;
     Ok(pr)
+}
+
+async fn link_from_comment(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    pr: &PullRequest,
+    note: &str,
+) -> Result<(), ArchonError> {
+    use crate::github::outbox;
+    use archon_core::id::OutboxToken;
+    use archon_core::protocol::{GithubKind, GithubRef};
+    use archon_queue::store::{OutboxIntent, OutboxPurpose};
+
+    let target = pr.identity();
+    if target.host != archon_core::repo::GH_HOST {
+        // The issue already links back to the PR on hosts outside the comment outbox.
+        return Ok(());
+    }
+    let token = OutboxToken::new();
+    let body = format!("{note}\n\n{}", outbox::marker(&token));
+    let intent = OutboxIntent {
+        token,
+        purpose: OutboxPurpose::Ship,
+        item: Some(run.item.clone()),
+        run: Some(run.id.clone()),
+        body,
+        target: GithubRef {
+            host: target.host,
+            repo: target.repository,
+            number: target.number,
+            kind: GithubKind::PullRequest,
+        },
+    };
+    let deadline = tokio::time::Instant::now() + archon_core::github::REPLY_BUDGET;
+    outbox::send(&ctx.store, &ctx.config.github.binary, intent, deadline).await?;
+    Ok(())
 }
 
 struct GitHub<'a> {
@@ -241,28 +275,6 @@ impl GitHub<'_> {
             serde_json::json!({"title": title, "body": body}),
         )
         .await
-    }
-
-    async fn comment(
-        &self,
-        run: &PipelineRun,
-        pr: &PullRequest,
-        note: &str,
-    ) -> Result<(), ArchonError> {
-        let endpoint = format!(
-            "repos/{}/issues/{}/comments",
-            pr.identity().repository,
-            pr.number
-        );
-        let marker = format!(
-            "<!-- archon:review-cap:{}-comment:{} -->",
-            run.id,
-            URL_SAFE_NO_PAD.encode(Sha256::digest(note.as_bytes()))
-        );
-        let payload = serde_json::json!({"body":format!("{marker}\n\n{note}")});
-        self.ensure(&pr.identity().host, &endpoint, &endpoint, &marker, payload)
-            .await?;
-        Ok(())
     }
 
     async fn ensure(

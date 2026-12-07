@@ -237,8 +237,11 @@ else:
     if (s/"lose-review-reply").exists():
         (s/"lose-review-reply").unlink()
         sys.exit("HTTP 502: Bad Gateway")
-    print(url)
-' "$state" "$4" "$7"
+    if sys.argv[4].endswith("/comments"):
+        print(json.dumps(dict(id=42,html_url="https://github.com/o/r/pull/7#issuecomment-42")))
+    else:
+        print(url)
+' "$state" "$4" "$7" "$6"
         exit $?
         ;;
     esac

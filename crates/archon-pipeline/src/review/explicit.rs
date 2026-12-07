@@ -63,7 +63,9 @@ fn same_findings(structured: Option<&Value>, json: Option<&Value>) -> Result<(),
     let Some(findings) = listed.get("findings") else {
         return Ok(());
     };
-    match record.get("findings") == Some(findings) {
+    // A record that omits `findings` lists none, as an empty array does.
+    let none = Value::Array(Vec::new());
+    match record.get("findings").unwrap_or(&none) == findings {
         true => Ok(()),
         false => Err(format!(
             "the record's findings differ from those in the message's final JSON; {REQUIRED}"
@@ -572,6 +574,15 @@ VERDICT: PASS"#;
         let review = Verdict::explicit_round(summary, Some(&named), true).unwrap();
         assert!(review.pass);
         assert_eq!(review.resolved_findings, vec![id.to_owned()]);
+        let wrap_up = json!({"verdict":"PASS","head":HEAD,"base":"abcdef0","findings":[]});
+        let review = Verdict::explicit_round(&wrap_up.to_string(), Some(&named), true).unwrap();
+        assert!(review.pass, "an empty findings list matches an omitted one");
+        assert_eq!(review.resolved_findings, vec![id.to_owned()]);
+        let listed = json!({"verdict":"PASS","head":HEAD,"findings":[major()]});
+        assert!(
+            Verdict::explicit_round(&listed.to_string(), Some(&named), true).is_err(),
+            "a final JSON listing a finding the record omits still disagrees"
+        );
         let mut failed = named.clone();
         failed["verdict"] = json!("fail");
         failed["findings"] = json!([{"title":"still drops writes","blocking":true}]);

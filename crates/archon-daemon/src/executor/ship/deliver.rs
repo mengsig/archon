@@ -233,7 +233,7 @@ fn delivery_cap(
 }
 
 /// The repository of `run`'s item; `None` once it is unregistered.
-pub(super) fn repo_of(store: &Store, run: &PipelineRun) -> Result<Option<Repo>, ArchonError> {
+fn repo_of(store: &Store, run: &PipelineRun) -> Result<Option<Repo>, ArchonError> {
     let Some(repo) = store.item(&run.item)?.repo else {
         return Ok(None);
     };
@@ -315,7 +315,7 @@ async fn carry_out(
     let Some(repo) = claimed.repo.clone() else {
         return refused("the item's repository is no longer registered with Archon".into());
     };
-    review_cap::reconcile_ready(ctx, &repo, run).await?;
+    review_cap::reconcile_ready(ctx, run).await?;
     let pushes = pushes(&claimed.vars)?;
     let (base, draft) = {
         let store = ctx.store.lock().await;

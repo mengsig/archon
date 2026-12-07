@@ -165,6 +165,15 @@ fn pending_ready(run: &PipelineRun) -> String {
     format!("{PENDING_READY_PREFIX}{}", run.id)
 }
 
+/// A ready request not yet confirmed. It holds the repository's access itself,
+/// so neither repository removal nor history retention can strand it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingReady {
+    url: String,
+    commit: String,
+    repo: Repo,
+}
+
 /// Resolves the readiness requests finished runs left unconfirmed, whatever
 /// their delivery retries: a moved head never stays ready after the run ends.
 pub(in crate::executor) async fn reconcile_finished_ready(
@@ -173,9 +182,9 @@ pub(in crate::executor) async fn reconcile_finished_ready(
     let pending = ctx.store.lock().await.kv_prefix(PENDING_READY_PREFIX)?;
     let mut first_error = None;
     for (key, _) in pending {
-        let resolved = match finished_owner(ctx, &key).await {
-            Ok(Some((run, repo))) => reconcile_ready(ctx, &repo, &run).await,
-            Ok(None) => Ok(()),
+        let resolved = match owner_finished(ctx, &key).await {
+            Ok(true) => resolve_pending(ctx, &key).await,
+            Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
         match resolved {
@@ -190,57 +199,56 @@ pub(in crate::executor) async fn reconcile_finished_ready(
     first_error.map_or(Ok(()), Err)
 }
 
-/// The finished run behind the readiness record `key` and its repository;
-/// `None` while the run lives, as its own delivery resolves the record.
-async fn finished_owner(
-    ctx: &DaemonContext,
-    key: &str,
-) -> Result<Option<(PipelineRun, Repo)>, ArchonError> {
+/// Whether the run behind the readiness record `key` ended, or was pruned,
+/// with no delivery of it still in flight; a live delivery owns its record.
+async fn owner_finished(ctx: &DaemonContext, key: &str) -> Result<bool, ArchonError> {
     let raw = key
         .strip_prefix(PENDING_READY_PREFIX)
         .expect("listed by its prefix");
     let id = archon_core::id::PipelineRunId::parse(raw)
         .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
-    let store = ctx.store.lock().await;
-    let run = store.run(&id)?;
-    if !run.state.is_terminal() {
-        return Ok(None);
-    }
-    let Some(repo) = super::deliver::repo_of(&store, &run)? else {
-        return Err(ArchonError::Unavailable(format!(
-            "cannot check the readiness {} left: its repository is no longer registered",
-            run.id
-        )));
+    let terminal = match ctx.store.lock().await.run(&id) {
+        Ok(run) => run.state.is_terminal(),
+        Err(ArchonError::NotFound(_)) => true,
+        Err(error) => return Err(error),
     };
-    assert_eq!(run.id, id, "the record names the run it was read for");
-    Ok(Some((run, repo)))
+    // Read after the state: a finished run starts no delivery, so one in flight began earlier.
+    Ok(terminal && !ctx.runs.lock().await.shipping.contains(&id))
 }
 
 pub(super) async fn reconcile_ready(
     ctx: &DaemonContext,
-    repo: &Repo,
     run: &PipelineRun,
 ) -> Result<(), ArchonError> {
-    let key = pending_ready(run);
-    let Some(raw) = ctx.store.lock().await.kv_get(&key)? else {
+    resolve_pending(ctx, &pending_ready(run)).await
+}
+
+/// Returns the pull request of the record under `key` to draft when its head
+/// is not the reviewed commit, then drops the record unless it was rewritten.
+async fn resolve_pending(ctx: &DaemonContext, key: &str) -> Result<(), ArchonError> {
+    assert!(key.starts_with(PENDING_READY_PREFIX));
+    let Some(raw) = ctx.store.lock().await.kv_get(key)? else {
         return Ok(());
     };
-    let (url, commit): (String, String) = serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("pending readiness for {}: {e}", run.id)))?;
-    if archon_core::pull_request::PullRequestRef::from_url(&url).is_none()
-        || !crate::worktree::stack::is_commit_id(&commit)
+    let pending: PendingReady =
+        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+    if archon_core::pull_request::PullRequestRef::from_url(&pending.url).is_none()
+        || !crate::worktree::stack::is_commit_id(&pending.commit)
     {
-        return Err(ArchonError::Corrupt(format!(
-            "invalid pending readiness for {}",
-            run.id
-        )));
+        return Err(ArchonError::Corrupt(format!("kv {key}: invalid readiness")));
     }
     let github = GitHub {
         binary: &ctx.config.github.binary,
-        repo,
+        repo: &pending.repo,
     };
-    github.restore_draft_if_moved(&url, &commit).await?;
-    ctx.store.lock().await.kv_delete(&key)
+    github
+        .restore_draft_if_moved(&pending.url, &pending.commit)
+        .await?;
+    let mut store = ctx.store.lock().await;
+    if store.kv_get(key)?.as_deref() == Some(raw.as_str()) {
+        store.kv_delete(key)?;
+    }
+    Ok(())
 }
 
 async fn post_run_note(
@@ -396,10 +404,13 @@ impl GitHub<'_> {
             return Ok(current);
         }
         let key = pending_ready(run);
-        ctx.store
-            .lock()
-            .await
-            .kv_set(&key, &serde_json::to_string(&(url, reviewed_commit))?)?;
+        let pending = PendingReady {
+            url: url.to_owned(),
+            commit: reviewed_commit.to_owned(),
+            repo: self.repo.clone(),
+        };
+        let recorded = serde_json::to_string(&pending)?;
+        ctx.store.lock().await.kv_set(&key, &recorded)?;
         let sent = gh::text(self.binary, self.repo, &["pr", "ready", url]).await;
         let observed = self.reviewed_head(url, reviewed_commit).await?;
         ctx.store.lock().await.kv_delete(&key)?;

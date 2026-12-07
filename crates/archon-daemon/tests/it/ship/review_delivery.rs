@@ -224,6 +224,7 @@ async fn a_lost_ready_reply_on_the_final_attempt_is_reconciled_after_the_run_end
         .unwrap();
     gh.lose_moved_ready_reply(&run.branch);
     gh.move_head_when_marking_ready(&other, true);
+    let reviewed = built["commit"].clone();
     settle_with(&h, built).await;
 
     let pending = format!("review-cap-pending-ready:{}", run.id);
@@ -242,4 +243,54 @@ async fn a_lost_ready_reply_on_the_final_attempt_is_reconciled_after_the_run_end
         .collect();
     assert_eq!(readiness.len(), 2, "{readiness:?}");
     assert!(readiness[1].ends_with("--undo"), "{readiness:?}");
+    owners_lifecycle_cannot_strand_readiness(&h, &gh, &run, &reviewed).await;
+}
+
+/// A readiness record of a finished run waits for a delivery still in flight,
+/// and needs neither its repository's registration nor the run's history.
+async fn owners_lifecycle_cannot_strand_readiness(
+    h: &Harness,
+    gh: &FakeGh,
+    run: &PipelineRun,
+    reviewed: &Value,
+) {
+    let repo_id = h.ctx.store.lock().await.item(&run.item).unwrap().repo;
+    let repos = h.ctx.store.lock().await.repos().unwrap();
+    let repo = repos.into_iter().find(|r| Some(&r.id) == repo_id.as_ref());
+    let record =
+        json!({"url":"https://github.com/o/r/pull/1", "commit":reviewed, "repo":repo.unwrap()});
+    let owned = format!("review-cap-pending-ready:{}", run.id);
+    let pruned = format!(
+        "review-cap-pending-ready:{}",
+        archon_core::id::PipelineRunId::new()
+    );
+    ready_at_moved_head(h, gh, &owned, &record).await;
+    h.ctx.runs.lock().await.shipping.insert(run.id.clone());
+    h.dispatch().await;
+    assert!(!gh.is_draft(1), "an in-flight delivery owns its record");
+    assert!(h.kv(&owned).await.is_some());
+    h.ctx.runs.lock().await.shipping.remove(&run.id);
+
+    let removed = repo_id.unwrap();
+    h.ctx.store.lock().await.remove_repo(&removed).unwrap();
+    h.dispatch().await;
+    assert!(
+        gh.is_draft(1),
+        "an unregistered repository: {:?}",
+        gh.calls()
+    );
+    assert!(h.kv(&owned).await.is_none());
+
+    ready_at_moved_head(h, gh, &pruned, &record).await;
+    h.dispatch().await;
+    assert!(gh.is_draft(1), "a pruned run: {:?}", gh.calls());
+    assert!(h.kv(&pruned).await.is_none());
+}
+
+/// Leaves PR 1 ready at its moved head with `record` pending under `key`.
+async fn ready_at_moved_head(h: &Harness, gh: &FakeGh, key: &str, record: &Value) {
+    assert!(gh.is_draft(1), "the earlier record was resolved");
+    gh.draft(1, false);
+    let mut store = h.ctx.store.lock().await;
+    store.kv_set(key, &record.to_string()).unwrap();
 }

@@ -596,10 +596,11 @@ and findings available to the operator and prevent landing the change.
 Before marking its draft ready, Archon re-reads the pull request head and
 checks it against the reviewed commit. It checks the head again after the
 ready request and restores the draft if the head moved during that request.
-Archon records each ready request before sending it. If the reply and the
-re-read are both lost, the next delivery attempt, or the daemon's sweep once
-the run has ended, restores the draft when the head differs from the reviewed
-commit.
+Archon records each ready request, with the repository access it needs,
+before sending it. If the reply and the re-read are both lost, the next
+delivery attempt, or the daemon's sweep once the run has ended and no delivery
+of it is in flight, restores the draft when the head differs from the reviewed
+commit. Removing the repository or pruning the run does not cancel that check.
 If blockers remain, Archon leaves the draft with its findings and notifies the
 operator. Drafts the operator opened stay drafts.
 If the repository rejects the evidence ref, Archon stores the full list in the item

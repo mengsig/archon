@@ -94,11 +94,10 @@ acted on is resolved when you steer or finish the item; `clear_notifications` re
 what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.
 
-**Steering.** `steer_item` blames no model; once a run delivers, only its
-`note` reaches it. One failed with `ESCALATE:` does not fit its
-pipeline: do not retry it; `switch_pipeline` or `insert_stage` revives it on
-its branch. A stop at the review-round cap is the exception: its error lists
-your choices.
+**Steering.** `steer_item` blames no model. After delivery only `note` applies.
+Direct and adaptive stages start their required reviewers. “No sub-agents”
+and “stop delegating” restrict work helpers. Revive `ESCALATE:` with
+`switch_pipeline` or `insert_stage`. At the review cap follow the error.
 
 **Stacking.** An item that `depends_on` an unmerged one of its repository
 stacks on its branch and pull request. Queue a chain at once; wait for no

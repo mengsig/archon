@@ -10,6 +10,7 @@ description = "Rust client for the Aether daemon protocol and the AgentBackend i
 
 [dependencies]
 archon-core = { workspace = true }
+archon-pipeline = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }

@@ -37,7 +37,7 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. End the summary with exactly `VERDICT: PASS` or `VERDICT: FAIL`. Include the findings array, empty for zero findings. Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, request one replacement on the same diff. A format slip spends no round.
+Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. End the final message with the line `VERDICT: PASS` or `VERDICT: FAIL`, nothing after it. Include the findings array, empty for zero findings. Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, request one replacement on the same diff. A format slip spends no round.
 
 - List follow-ups in your summary and `pr.body`.
 - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` (`wait_for` takes `tsk_…` IDs). Name each reviewer the pass rests on, a failed one whose findings you fixed included:

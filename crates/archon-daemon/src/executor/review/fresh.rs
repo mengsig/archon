@@ -23,12 +23,14 @@ struct Replacement {
 }
 
 impl Replacement {
+    /// Whether a read of `head` from `base` is this diff. With no base known
+    /// (a whole-change read), any base the replacement states is its own diff.
     fn covers(&self, head: &str, base: Option<&str>) -> bool {
         same_commit(&self.head, head)
             && match (self.base.as_deref(), base) {
                 (Some(expected), Some(actual)) => same_commit(expected, actual),
-                (None, None) => true,
-                _ => false,
+                (Some(_), None) => false,
+                (None, _) => true,
             }
     }
 

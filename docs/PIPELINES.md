@@ -406,10 +406,18 @@ delta:
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-In the adaptive and direct pipelines, end the task summary or final message
-with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
-source, preferring the task result when it cannot establish the order. The
-last non-empty line must match exactly after trimming surrounding whitespace.
+In the adaptive and direct pipelines, a reviewer ends its final message with
+the line `VERDICT: PASS` or `VERDICT: FAIL`. Archon uses the later of the task
+result and the last message, preferring the task result when it cannot
+establish the order, and reads only its end: trailing whitespace and one
+closing code fence are ignored, and the end must be that line (markdown
+emphasis, case and a leading `Review` ignored) or one top-level JSON object
+with a `verdict` of `pass` or `fail`. A verdict followed by more text, a
+conditional verdict or two verdicts is unreadable. The structured record's
+`verdict`, when present, decides, and the message's end must not contradict
+it; a JSON end serves as the record when the reviewer recorded none. Every
+head and base named in the record or that JSON must be the assigned ones.
+An unreadable reviewer still running is asked once to restate its verdict.
 Report the actual head, base and findings array. Put `Review head: <hash>` and
 `Review base: <hash>` on separate task objective lines to bind the assigned
 range. Repair conflicting coordinates, missing records and format slips on

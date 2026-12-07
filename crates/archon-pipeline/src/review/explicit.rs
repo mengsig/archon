@@ -1,15 +1,49 @@
-//! The adaptive reviewer's final non-empty line states its decision.
+//! The adaptive reviewer's decision: its record's `verdict`, or else the end
+//! of its final message, which [`ending`] reads; the two must not disagree.
+
+mod ending;
 
 use super::{ReviewFinding, Value, Verdict, commit_of};
 
-const REQUIRED: &str = "the final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL";
+const REQUIRED: &str = "end your final message with exactly VERDICT: PASS or VERDICT: FAIL";
 
-pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
-    match summary.trim_end().lines().next_back().map(str::trim) {
-        Some("VERDICT: PASS") => Ok(true),
-        Some("VERDICT: FAIL") => Ok(false),
-        _ => Err(REQUIRED.to_owned()),
+/// The decision the end of `message` states, by itself.
+pub fn explicit_verdict(message: &str) -> Result<bool, String> {
+    ending::read(message)
+        .map(|end| end.pass)
+        .ok_or_else(|| REQUIRED.to_owned())
+}
+
+/// The reviewer's decision: its record's `verdict` when it states one, which
+/// the end of `message` must not contradict; else what that end states.
+pub fn explicit_decision(message: &str, structured: Option<&Value>) -> Result<bool, String> {
+    let end = ending::read(message).map(|end| end.pass);
+    let Some(word) = structured.and_then(|s| s.get("verdict")) else {
+        return end.ok_or_else(|| REQUIRED.to_owned());
+    };
+    let recorded = ending::decision_word(word)
+        .ok_or_else(|| format!("the record's verdict {word} is not \"pass\" or \"fail\""))?;
+    match end {
+        Some(said) if said != recorded => Err(format!(
+            "the record's verdict {word} disagrees with the message's final verdict; {REQUIRED}"
+        )),
+        _ => Ok(recorded),
     }
+}
+
+/// The review record: the reviewer's `structured` when it states a verdict or
+/// findings, else the JSON object its final message ends with, else `structured`.
+pub fn explicit_record(message: &str, structured: Option<&Value>) -> Option<Value> {
+    let states = |data: &Value| data.get("verdict").is_some() || data.get("findings").is_some();
+    if let Some(record) = structured.filter(|data| states(data)) {
+        return Some(record.clone());
+    }
+    let json = ending::read(message).and_then(|end| end.json);
+    debug_assert!(
+        json.as_ref().is_none_or(states),
+        "a final JSON states a verdict"
+    );
+    json.or_else(|| structured.cloned())
 }
 
 pub fn explicit_blocker(data: &Value) -> bool {
@@ -82,24 +116,45 @@ fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
         .collect()
 }
 
-fn coordinate(data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
-    let Some(data) = data else { return Ok(None) };
-    let parse = |value: &Value| {
-        if value.is_null() {
-            return Ok(None);
+/// The commit every source names as `label`, from its own field or its
+/// `assigned_range`; `Err` when two name different commits.
+fn coordinate(sources: &[&Value], label: &str) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    for data in sources {
+        for value in [&data[label], &data["assigned_range"][label]] {
+            if value.is_null() {
+                continue;
+            }
+            let commit = commit_of(Some(value))
+                .ok_or_else(|| format!("review coverage has an unresolved {label} {value}"))?;
+            super::same_commit(
+                label,
+                found.as_ref(),
+                Some(commit.clone()),
+                "assigned range",
+            )?;
+            if found
+                .as_ref()
+                .is_none_or(|known| commit.len() > known.len())
+            {
+                found = Some(commit);
+            }
         }
-        commit_of(Some(value))
-            .map(Some)
-            .ok_or_else(|| format!("review coverage has an unresolved {label} {value}"))
-    };
-    let reported = parse(&data[label])?;
-    let assigned = parse(&data["assigned_range"][label])?;
-    super::same_commit(label, reported.as_ref(), assigned.clone(), "assigned range")?;
-    Ok(reported.into_iter().chain(assigned).max_by_key(String::len))
+    }
+    debug_assert!(found.as_ref().is_none_or(|c| !c.is_empty()));
+    Ok(found)
 }
 
-pub fn stated_range(data: Option<&Value>) -> Value {
-    let field = |label| match coordinate(data, label) {
+/// The sources that may name the reviewed range: the record and the final JSON.
+fn range_sources<'a>(structured: Option<&'a Value>, json: Option<&'a Value>) -> Vec<&'a Value> {
+    structured.into_iter().chain(json).collect()
+}
+
+/// The head and base the review states, or why they cannot be read.
+pub fn stated_range(message: &str, structured: Option<&Value>) -> Value {
+    let json = ending::read(message).and_then(|end| end.json);
+    let sources = range_sources(structured, json.as_ref());
+    let field = |label| match coordinate(&sources, label) {
         Ok(value) => serde_json::json!(value),
         Err(why) => Value::String(why),
     };
@@ -130,9 +185,11 @@ impl Verdict {
         structured: Option<&Value>,
         later: Option<bool>,
     ) -> Result<Self, String> {
-        let pass = explicit_verdict(summary)?;
-        let reported_head = coordinate(structured, "head");
-        let reported_base = coordinate(structured, "base");
+        let pass = explicit_decision(summary, structured)?;
+        let json = ending::read(summary).and_then(|end| end.json);
+        let sources = range_sources(structured, json.as_ref());
+        let reported_head = coordinate(&sources, "head");
+        let reported_base = coordinate(&sources, "base");
         let mut coverage_error = reported_head
             .as_ref()
             .err()
@@ -143,6 +200,8 @@ impl Verdict {
             "unattributed".into()
         });
         let base = reported_base.ok().flatten();
+        let record = explicit_record(summary, structured);
+        let structured = record.as_ref();
         let list = structured.and_then(|s| s.get("findings")?.as_array());
         let findings: Vec<_> = list
             .into_iter()
@@ -179,26 +238,84 @@ mod tests {
     const HEAD: &str = "1234567890abcdef";
 
     #[test]
-    fn only_the_final_non_empty_line_decides() {
+    fn only_the_end_of_the_message_decides() {
         for (text, expected) in [
             ("VERDICT: PASS", Some(true)),
-            ("VERDICT: FAIL", Some(false)),
-            ("Notes\r\n \tVERDICT: PASS \r\n\n", Some(true)),
+            ("**VERDICT: FAIL**", Some(false)),
             ("VERDICT: PASS\nFollow-up noted.", None),
-            ("VERDICT: PASS\n**VERDICT: FAIL**", None),
             ("VERDICT: PASS\nVERDICT: FAIL because tests failed", None),
-            ("VERDICT: PASS\nVERDICT FAIL", None),
-            ("```\nVERDICT: PASS\n```", None),
-            ("VERDICT: pass", None),
+            ("VERDICT: PASS if CI is green", None),
             ("", None),
             ("VERDICT: PASS\nVERDICT: FAIL", Some(false)),
-            (
-                "VERDICT FAIL and PASS are the labels under test.\nVERDICT: PASS",
-                Some(true),
-            ),
+            (r#"{"verdict":"pass","head":"1234567"}"#, Some(true)),
+            (r#"{"review":{"verdict":"pass"}}"#, None),
         ] {
             assert_eq!(explicit_verdict(text).ok(), expected, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_record_verdict_wins_and_must_agree_with_the_ending() {
+        let pass = json!({"verdict":"pass","head":HEAD,"findings":[]});
+        let fail = json!({"verdict":"FAIL","head":HEAD,"findings":[]});
+        assert_eq!(explicit_decision("Reviewed.", Some(&pass)), Ok(true));
+        assert_eq!(explicit_decision("VERDICT: PASS", Some(&pass)), Ok(true));
+        assert_eq!(explicit_decision("Reviewed.", Some(&fail)), Ok(false));
+        assert!(explicit_decision("**VERDICT: PASS**", Some(&fail)).is_err());
+        assert!(explicit_decision(r#"{"verdict":"fail"}"#, Some(&pass)).is_err());
+        for word in [json!("unable"), json!(null), json!(true), json!("approved")] {
+            let odd = json!({"verdict":word,"head":HEAD,"findings":[]});
+            assert!(
+                explicit_decision("VERDICT: PASS", Some(&odd)).is_err(),
+                "{word}"
+            );
+        }
+        assert!(Verdict::explicit("VERDICT: PASS", Some(&fail)).is_err());
+        assert!(!Verdict::explicit("Reviewed.", Some(&fail)).unwrap().pass);
+    }
+
+    #[test]
+    fn a_final_json_is_the_record_only_when_the_reviewer_recorded_none() {
+        let json = json!({"verdict":"fail","head":HEAD,"base":"abcdef0","findings":[major()]});
+        let message = format!("Review verdict: **fail**\n```json\n{json}\n```");
+        let assigned = json!({"head":HEAD});
+        for structured in [None, Some(&assigned)] {
+            let review = Verdict::explicit(&message, structured).unwrap();
+            assert!(!review.pass);
+            assert_eq!(review.blocking, Some(1));
+            assert_eq!(review.base.as_deref(), Some("abcdef0"));
+            assert!(review.coverage_error.is_none());
+        }
+        let recorded = json!({"verdict":"fail","head":HEAD,"findings":[]});
+        assert_eq!(explicit_record(&message, Some(&recorded)), Some(recorded));
+    }
+
+    #[test]
+    fn a_head_named_anywhere_must_be_the_assigned_head() {
+        let other = "fedcba9876543210";
+        let json = json!({"verdict":"pass","head":other,"findings":[]}).to_string();
+        let assigned = json!({"head":HEAD});
+        let recorded = json!({"verdict":"pass","head":HEAD,"findings":[]});
+        let moved =
+            json!({"verdict":"pass","head":other,"findings":[],"assigned_range":{"head":HEAD}});
+        for (message, structured) in [
+            (json.as_str(), &assigned),
+            (json.as_str(), &recorded),
+            ("VERDICT: PASS", &moved),
+        ] {
+            let review = Verdict::explicit(message, Some(structured)).unwrap();
+            assert!(review.coverage_error.is_some(), "{message} {structured}");
+        }
+        assert!(
+            stated_range(&json, Some(&assigned))["head"]
+                .as_str()
+                .unwrap()
+                .contains("two commits")
+        );
+        let same = json!({"verdict":"pass","head":&HEAD[..7],"findings":[]}).to_string();
+        let review = Verdict::explicit(&same, Some(&assigned)).unwrap();
+        assert!(review.pass && review.coverage_error.is_none());
+        assert_eq!(review.head, HEAD);
     }
 
     #[test]
@@ -298,13 +415,13 @@ VERDICT: PASS"#;
         for meta in [
             Value::Null,
             json!([]),
-            json!({"status":"failed","verdict":"unable","findings":42}),
+            json!({"status":"failed","findings":42}),
             json!({"findings":[{"blocking":false}]}),
         ] {
             let parsed = Verdict::explicit(advisory, Some(&meta)).unwrap();
             assert!(parsed.pass);
             assert!(parsed.coverage_error.is_some());
         }
-        assert!(Verdict::explicit("Done.", Some(&json!({"verdict":"pass"}))).is_err());
+        assert!(Verdict::explicit("Done.", Some(&json!({"status":"passed"}))).is_err());
     }
 }

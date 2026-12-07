@@ -31,6 +31,16 @@ pub(crate) async fn adaptive_reviewer_slot(
     if state.heads >= REVIEW_ROUND_CAP {
         return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
     }
+    if live == 0
+        && super::super::restatement::corrections::take_review_request(
+            &mut *ctx.store.lock().await,
+            stage,
+            &head,
+            Some(agent),
+        )?
+    {
+        return Ok(None);
+    }
     let reviewed_here = reads
         .iter()
         .filter(|(_, r)| rounds::same_commit(&head, &r.head))

@@ -169,6 +169,7 @@ fn select(
         })
         .collect::<Result<String, _>>()?;
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
+        && !data.contains_key("verdict")
         && let Some(previous) = previous
     {
         let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {

@@ -358,6 +358,11 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
+In direct and adaptive pipelines the stage starts its own required reviewer.
+Briefs or steering notes that restrict delegation apply to work helpers. Use
+`steer_item` to stop delegating work while explicitly preserving the required
+reviewer.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:
@@ -413,11 +418,9 @@ establish the order, and reads only its end: trailing whitespace and one
 closing code fence are ignored, and the end must be that line (markdown
 emphasis, case and a leading `Review` ignored) or one top-level JSON object
 with a `verdict` of `pass` or `fail`. A verdict line and a JSON object
-directly beside it, in either order, are read together and must agree. A
-verdict followed by more text, a conditional verdict or two differing verdicts
-is unreadable. The structured record's
-`verdict`, when present, decides, and the message's end must not contradict
-it; a JSON end serves as the record when the reviewer recorded none, and
+directly beside it, in either order, are read together and must agree. Other
+prose supplies no verdict. The structured record's `verdict`, when present,
+decides, and the message's end must not contradict it; a JSON end serves as the record when the reviewer recorded none, and
 must list the same findings as the record when both list them. Every
 head and base named in the record or that JSON must be the assigned ones.
 An unreadable reviewer still running is asked once to restate its verdict.

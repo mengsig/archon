@@ -1029,9 +1029,14 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
 Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
-End the final message with the line `VERDICT: PASS` or `VERDICT: FAIL`, nothing after it. Include the findings array, empty for zero findings. \
-Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, \
-request one replacement on the same diff. A format slip spends no round.\n\n";
+End with `VERDICT: PASS` or `VERDICT: FAIL` alone. \
+Include the findings array, even when empty. \
+Precheck. \
+Repair records on the same head. \
+Replace an unreachable reviewer once on the same diff. \
+Format slips spend no round. \
+If an offline reviewer cannot start, use `list_models` to pick an available model your contract allows. \
+Keep `network: false`.\n\n";
 
 const EVIDENCE_ROUNDS: &str = "\
 - Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. \

@@ -2475,10 +2475,12 @@ mod tests {
         let prompt = unwrapped(&prompt());
         for said in [
             "0, 1 or 3 reviewers in the three above (others fix theirs)",
-            "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
-            "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
-             `switch_pipeline` or `insert_stage` revives it on its branch.",
-            "A stop at the review-round cap is the exception: its error lists your choices.",
+            "`steer_item` blames no model. After delivery only `note` applies.",
+            "Direct and adaptive stages start their required reviewers.",
+            "“No sub-agents” and “stop delegating” restrict work helpers.",
+            "For `ESCALATE:`, do not retry it.",
+            "Use `switch_pipeline` or `insert_stage` to revive it on its branch.",
+            "At the review cap follow the error.",
             "An item that `depends_on` an unmerged one of its repository stacks on its branch \
              and pull request.",
             "Queue a chain at once; wait for no merge.",

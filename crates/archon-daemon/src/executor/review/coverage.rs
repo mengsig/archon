@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use archon_core::error::ArchonError;
 use archon_pipeline::review::Verdict;
+use archon_pipeline::{Refusal, Remedy};
 
 use crate::worktree;
 use crate::worktree::stack::is_commit_id;
@@ -492,7 +493,7 @@ pub(super) fn counted(
     placed: &[Placed],
     head: &str,
     owed: u32,
-) -> Result<Result<Held, String>, ArchonError> {
+) -> Result<Result<Held, Refusal>, ArchonError> {
     assert!(owed >= 1, "only an owed review is checked");
     assert!(
         placed
@@ -989,36 +990,42 @@ fn with_open_ids(
     placed: &[Placed],
     head: &str,
     mut why: String,
-) -> Result<String, ArchonError> {
+) -> Result<Refusal, ArchonError> {
     assert!(!why.is_empty());
     assert!(!head.is_empty());
     let current = holding_passes(history, placed, head)?;
     let open = open_blockers(history, placed, &current)?;
-    if !open.is_empty() {
-        let ids = open
-            .iter()
-            .map(|b| b.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let step = if open.iter().all(|b| b.head == open[0].head)
-            && open[0].head != head
-            && history.holds(&open[0].head, head)?
-        {
-            format!(
-                "the fix delta from `{}` to `{head}` once it includes those fixes",
-                open[0].head
-            )
-        } else {
-            format!("the change at the resulting branch head (currently `{head}`)")
-        };
-        why.push_str(&format!(
-            ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. \
-            Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer \
-            to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` \
-            for that task; include its result before calling `submit_verdict`"
-        ));
+    if open.is_empty() {
+        return Ok(Refusal::work(why));
     }
-    Ok(why)
+    let ids = open
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let step = if open.iter().all(|b| b.head == open[0].head)
+        && open[0].head != head
+        && history.holds(&open[0].head, head)?
+    {
+        format!(
+            "the fix delta from `{}` to `{head}` once it includes those fixes",
+            open[0].head
+        )
+    } else {
+        format!("the change at the resulting branch head (currently `{head}`)")
+    };
+    why.push_str(&format!(
+        ". Open blocking finding IDs: {ids}. Commit fixes with `Review-Fix: <id>` trailers. \
+        Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one reviewer \
+        to read {step}. Give it the open IDs and ask for their dispositions. Call `wait_for` \
+        for that task; include its result before calling `submit_verdict`"
+    ));
+    let remedy = if open.iter().any(|blocker| blocker.head == head) {
+        Remedy::Work
+    } else {
+        Remedy::ReviewWork
+    };
+    Ok(Refusal::new(why, remedy))
 }
 
 /// A blocking finding no read resolved as [`blocker_resolved`] counts it:
@@ -1660,7 +1667,9 @@ mod tests {
     }
 
     fn held(placed: &[Placed], head: &str, owed: u32) -> Result<Held, String> {
-        counted(&mut Line, placed, head, owed).unwrap()
+        counted(&mut Line, placed, head, owed)
+            .unwrap()
+            .map_err(|refusal| refusal.why)
     }
 
     fn count(placed: &[Placed], head: &str, owed: u32) -> Result<Vec<usize>, String> {

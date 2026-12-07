@@ -14,6 +14,8 @@ models they may use and what each must be told; its Review on record section
 says how many reviewers this item needs, which may be none. Reading is most of what a run costs: read what
 the change needs once, and hand a child what you know instead of having it
 read again.
+Start any reviewer this stage owes, even when the brief or a steering note
+restricts delegation. A brief saying “no sub-agents” forbids work helpers.
 
 1. **Size.** Read the repository guidance, then the code the change touches
    and its callers: search first, open the part you need, reread nothing you

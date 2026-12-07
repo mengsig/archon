@@ -136,7 +136,7 @@ fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|entry| {
-            text(entry, "head").is_some_and(|h| h.eq_ignore_ascii_case(head))
+            commit_of(entry.get("head")).is_some_and(|reported| head.starts_with(&reported))
                 && text(entry, "evidence").is_some()
                 && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
         })
@@ -300,6 +300,45 @@ mod tests {
         }
         assert!(Verdict::explicit("VERDICT: PASS", Some(&fail)).is_err());
         assert!(!Verdict::explicit("Reviewed.", Some(&fail)).unwrap().pass);
+        assert_eq!(
+            explicit_decision("Submitted the review verdict.", Some(&fail)),
+            Ok(false)
+        );
+        assert_eq!(
+            explicit_decision(
+                "Submitted the review verdict after the tests passed.",
+                Some(&fail)
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            explicit_decision("Submitted the review verdict.", Some(&pass)),
+            Ok(true)
+        );
+        assert_eq!(
+            explicit_decision(
+                "Submitted the review verdict after the tests passed.",
+                Some(&pass)
+            ),
+            Ok(true)
+        );
+        assert!(explicit_decision("Submitted the review verdict.", None).is_err());
+        for trailing in [
+            "VERDICT: FAIL\nOne blocker: retry drops pending writes.",
+            "VERDICT: PASS\nPending CI, though.",
+            "```json\n{\"verdict\":\"fail\",\"head\":\"1234567890abcdef\",\"findings\":[]}\n```\nFix before shipping.",
+            "Final verdict is FAIL.",
+            "The verdict is FAIL.",
+            "The verdict is a failure.",
+            "The verdict is that this change fails review.",
+        ] {
+            assert_eq!(
+                explicit_decision(trailing, Some(&pass)),
+                Ok(true),
+                "{trailing:?}"
+            );
+            assert!(explicit_decision(trailing, None).is_err(), "{trailing:?}");
+        }
     }
 
     #[test]

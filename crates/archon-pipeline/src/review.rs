@@ -52,6 +52,7 @@ const UNVERIFIED: &str = archon_core::run::REVIEW_REFUSED_KEY;
 const REWRITABLE: &str = "unverified_rewritable";
 const MISSING_REVIEW: &str = "unverified_missing_review";
 /// Set beside [`UNVERIFIED`] when one review of the whole change at the final head answers it.
+const REVIEW_WORK: &str = "unverified_review_work";
 const FINAL_REVIEW: &str = "unverified_final_review";
 /// What Archon wrote for the one reviewer before a review could need several,
 /// beside the model its lead named.
@@ -67,7 +68,7 @@ const REVIEWED_HEAD: &str = "reviewed_head";
 const REVIEWED_FORK: &str = "reviewed_fork";
 const CAP_NOTE: &str = "archon_cap_note";
 const CAP_FINDINGS: &str = "archon_cap_findings";
-const ARCHON_KEYS: [&str; 15] = [
+const ARCHON_KEYS: [&str; 16] = [
     CAP_NOTE,
     CAP_FINDINGS,
     REVIEWED_HEAD,
@@ -81,6 +82,7 @@ const ARCHON_KEYS: [&str; 15] = [
     REWRITABLE,
     MISSING_REVIEW,
     FINAL_REVIEW,
+    REVIEW_WORK,
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
@@ -1021,6 +1023,8 @@ fn passed(review: &Value, unverified: &str) -> Result<Evidence, RecordError> {
             Remedy::MissingReview
         } else if marked(FINAL_REVIEW) {
             Remedy::FinalReview
+        } else if marked(REVIEW_WORK) {
+            Remedy::ReviewWork
         } else {
             Remedy::Work
         };
@@ -1176,6 +1180,9 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
             }
             if refused.remedy == Remedy::FinalReview {
                 review.insert(FINAL_REVIEW.into(), true.into());
+            }
+            if refused.remedy == Remedy::ReviewWork {
+                review.insert(REVIEW_WORK.into(), true.into());
             }
         }
         None => {}

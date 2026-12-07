@@ -108,13 +108,9 @@ fn json_ending(json: Value, prior: &Block) -> Ending {
 /// A final line: a verdict line, with any JSON object or verdict line just before it agreeing.
 fn line_ending(line: &str, prior: Block) -> Ending {
     let Some(said) = verdict_line(line) else {
-        let mentions = line.to_ascii_lowercase().contains("verdict");
-        return match mentions {
-            true => unreadable(None),
-            false => Ending {
-                stated: Stated::Nothing,
-                json: None,
-            },
+        return Ending {
+            stated: Stated::Nothing,
+            json: None,
         };
     };
     let earlier = prior_verdict(&prior);
@@ -282,20 +278,51 @@ mod tests {
         assert_eq!(ending.json, Some(json));
         assert_eq!(stated("All files read."), Stated::Nothing);
         assert_eq!(stated(""), Stated::Nothing);
+        for wrap_up in [
+            "Submitted the review verdict.",
+            "Submitted the review verdict after the tests passed.",
+            "Submitted the review verdict after tests passed.",
+            "Verdict submitted.",
+            "Review complete; verdict recorded in structured output.",
+            "I have recorded the review verdict via complete_task.",
+        ] {
+            assert_eq!(stated(wrap_up), Stated::Nothing, "{wrap_up:?}");
+        }
     }
 
     #[test]
-    fn anything_else_at_the_end_is_unreadable() {
+    fn a_noncanonical_final_line_states_none() {
         for message in [
             "VERDICT: FAIL\nOne blocker: the retry drops writes, so the verdict stands.",
+            "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
+            "VERDICT: PASS\nPending CI, though.",
+            "```json\n{\"verdict\":\"fail\",\"head\":\"1234567\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
+            "Final verdict is FAIL.",
+            "The verdict is FAIL.",
+            "The verdict is a failure.",
+            "The verdict is that this change fails review.",
+            "The verdict is PASS if CI passes.",
+            "I have submitted the FAIL review verdict.",
+            "Submitted the review verdict as a failure.",
             "VERDICT: PASS if CI is green",
             "VERDICT: PASS once CI passes",
             "VERDICT: PASS pending CI",
             "VERDICT: PASS or FAIL",
             "VERDICT: PASS / FAIL",
             "VERDICT: PASS.",
+            "VERDICT FAIL",
+            "VERDICT : PASS",
+            "{\"verdict\": \"fail\",",
             "verdict: approved",
             "## VERDICT: PASS",
+        ] {
+            assert_eq!(stated(message), Stated::Nothing, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn contradictory_or_invalid_verdicts_are_unreadable() {
+        for message in [
             "VERDICT: FAIL\nVERDICT: PASS",
             "VERDICT: PASS\n\n**VERDICT: FAIL**",
             "{\"verdict\":\"fail\"}\n{\"verdict\":\"pass\"}",

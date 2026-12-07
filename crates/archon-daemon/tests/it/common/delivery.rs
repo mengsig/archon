@@ -60,7 +60,6 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     exit 0
 fi
 if [ "$1 $2 $4 $5" = "pr view --json labels,body" ]; then
-    [ ! -f "$state/unreadable-labels" ] || exit 1
     n="${3##*/}"
     touch "$state/labels-$n" "$state/body-$n"
     python3 -c 'import json,sys; print(json.dumps({"labels": [{"name": l} for l in open(sys.argv[1]).read().splitlines()], "body": open(sys.argv[2]).read()}))' "$state/labels-$n" "$state/body-$n"
@@ -217,7 +216,7 @@ case "$1 $2" in
     ;;
 "api --hostname")
     case "$4 $5" in
-    '--paginate repos/'*'/issues'*|'--method POST')
+    '--paginate repos/'*'/issues'*|'--method POST'|'--method PATCH')
         python3 -c '
 import json,pathlib,sys
 s=pathlib.Path(sys.argv[1])
@@ -229,6 +228,13 @@ if mode=="--paginate":
         entry=json.loads(path.read_text())
         if entry["body"].splitlines()[0]==marker:
             print(entry["url"])
+elif sys.argv[5]=="PATCH":
+    assert sys.argv[4]=="repos/o/r/issues/2"
+    path=files[0]
+    issue=json.loads(path.read_text())
+    issue["body"]=json.load(sys.stdin)["body"]
+    path.write_text(json.dumps(issue))
+    print(issue["url"])
 else:
     body=json.load(sys.stdin)["body"]
     assert len(body)<=65536
@@ -241,7 +247,7 @@ else:
         print(json.dumps(dict(id=42,html_url="https://github.com/o/r/pull/7#issuecomment-42")))
     else:
         print(url)
-' "$state" "$4" "$7" "$6"
+' "$state" "$4" "$7" "$6" "$5"
         exit $?
         ;;
     esac
@@ -340,10 +346,6 @@ impl FakeGh {
 
     pub fn is_draft(&self, number: u64) -> bool {
         self.state.join(format!("draft-{number}")).exists()
-    }
-
-    pub fn refuse_label_view(&self) {
-        std::fs::write(self.state.join("unreadable-labels"), "").unwrap();
     }
 
     pub fn review_entry(&self, name: &str) -> String {

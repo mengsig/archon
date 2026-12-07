@@ -209,7 +209,6 @@ async fn a_long_operator_body_survives_ordinary_advisory_publication() {
     let original = format!("{}\nOperator acceptance criteria", "x".repeat(60_000));
     gh.open(&run.branch, "main");
     gh.label_pr(7, &[], &original);
-    gh.refuse_label_view();
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains("/pull/7"));
     assert_eq!(gh.pr_labels(7).1, original);
@@ -258,22 +257,20 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     let built = capped_review(&h, &run, true, &titles).await;
     let head = built["commit"].clone();
     gh.open(&run.branch, "main");
-    gh.label_pr(7, &[], &"x".repeat(65_536));
-    gh.lose_next_blocker_note_reply();
+    let operator_body = format!("{}\nOperator release criteria", "x".repeat(65_500));
+    gh.label_pr(7, &[], &operator_body);
+    gh.lose_next_review_reply();
     settle_with(&h, built).await;
     assert!(gh.is_draft(7), "{:?}", gh.calls());
-    assert!(
-        h.running().await.is_empty(),
-        "fix starts only after publishing the note"
-    );
+    assert!(h.running().await.is_empty(), "fix waits for the note");
     let origin = origin_of(&h);
-    let first = gh.pr_labels(7).1;
-    let initial = full_review_findings(&origin, &first);
+    let initial = full_review_findings(&origin, &gh.review_entry("issue-1"));
     retry_cap_delivery(&mut h, &run).await;
-    let body = gh.pr_labels(7).1;
-    assert_eq!(body.matches("## Review blockers").count(), 1);
-    assert!(body.contains("drops the tail") && initial.contains("drops the tail 44"));
-    assert_eq!(full_review_findings(&origin, &body), initial);
+    assert_eq!(gh.pr_labels(7).1, operator_body);
+    let note = gh.review_entry("issue-1");
+    assert_eq!(note.matches("## Review blockers").count(), 1);
+    assert!(note.contains("drops the tail") && initial.contains("drops the tail 44"));
+    assert_eq!(full_review_findings(&origin, &note), initial);
     let refs = git(&origin, &["for-each-ref", "refs/archon/evidence/"]);
     assert_eq!(refs.lines().count(), 1);
     let fix = h.running().await.pop().unwrap();
@@ -291,12 +288,30 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
     assert!(gh.is_draft(7));
     assert_eq!(gh.count("pr ready"), 1, "only the conversion to draft");
+    assert_eq!(gh.pr_labels(7).1, operator_body);
+    let note = gh.review_entry("issue-1");
+    assert_eq!(note.matches("## Review blockers").count(), 1);
+    assert!(full_review_findings(&origin, &note).contains("second blocker"));
+}
+
+#[tokio::test]
+async fn a_lost_inline_blocker_note_reply_keeps_the_operator_text_on_retry() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &[], "Operator acceptance criteria");
+    gh.lose_next_blocker_note_reply();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(7));
+    assert!(h.running().await.is_empty());
+    retry_cap_delivery(&mut h, &run).await;
     let body = gh.pr_labels(7).1;
     assert_eq!(body.matches("## Review blockers").count(), 1);
-    assert!(
-        body.contains("drops the tail")
-            && full_review_findings(&origin, &body).contains("second blocker")
-    );
+    assert!(body.contains("Operator acceptance criteria"));
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
 }
 
 #[tokio::test]

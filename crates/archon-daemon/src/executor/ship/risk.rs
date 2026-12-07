@@ -30,6 +30,7 @@ pub(crate) struct Labelling<'a> {
     /// Whether the commits were added to a pull request that had others:
     /// its label then never goes lower than it was.
     pub onto: bool,
+    pub preserve_body: bool,
     pub diff: Option<&'a DiffStat>,
     /// What `diff` is measured against, in words.
     pub against: String,
@@ -178,6 +179,9 @@ fn composed(body: &str, sections: &Sections<'_>, hosted: &Hosted) -> (String, Op
     };
     let risk = risk::section(sections.assessment, facts);
     let full = layout::compose(body, &[&summary, &evidence], &[&risk]);
+    if labelling.preserve_body {
+        return (full, None);
+    }
     let text = layout::compose_pr(body, &[&summary, &evidence], &risk);
     debug_assert!(text.starts_with(&summary), "the level leads");
     debug_assert!(text.contains(&evidence), "the evidence stays intact");

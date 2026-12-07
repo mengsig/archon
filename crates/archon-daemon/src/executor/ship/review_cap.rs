@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use futures_util::FutureExt as _;
+
 use archon_core::error::ArchonError;
 use archon_core::repo::Repo;
 use archon_core::run::{LineKind, PipelineRun, markdown_lines};
@@ -135,31 +137,7 @@ pub(super) async fn publish(
             pr.url
         )));
     }
-    let marker = format!("<!-- archon:review-cap-note:{} -->", run.id);
-    let end = format!("<!-- /archon:review-cap-note:{} -->", run.id);
-    let mut body = without(&pr.body, &marker, &end);
-    let note = if has_blockers(cap) {
-        let list = render(cap.blockers.iter().chain(&cap.follow_ups));
-        let preview = preview_findings(ctx, repo, run, &pr, list, 3_000).await?;
-        format!("## Review blockers\n\n{preview}")
-    } else if !cap.follow_ups.is_empty() {
-        let issue = github
-            .issue(ctx, run, &pr, render(cap.follow_ups.iter()))
-            .await?;
-        format!("Review follow-ups are tracked in {issue}.")
-    } else {
-        String::new()
-    };
-    if !note.is_empty() {
-        let section = format!("{marker}\n{note}\n{end}");
-        if has_blockers(cap) {
-            body = fit(&section, &body);
-        } else if section.chars().count() + 2 + body.chars().count() <= MAX_BODY_CHARS {
-            body = format!("{section}\n\n{body}");
-        } else {
-            link_from_comment(ctx, run, &pr, &note).await?;
-        }
-    }
+    let mut body = github.review_body(ctx, run, &pr, cap).boxed().await?;
     github.edit(&pr, &body).await?;
     let key = owner_key(run, &pr);
     let owner = ctx.store.lock().await.kv_get(&key)?;
@@ -239,6 +217,46 @@ async fn preview_findings(
 }
 
 impl GitHub<'_> {
+    async fn review_body(
+        &self,
+        ctx: &DaemonContext,
+        run: &PipelineRun,
+        pr: &PullRequest,
+        cap: &CapFindings,
+    ) -> Result<String, ArchonError> {
+        let marker = format!("<!-- archon:review-cap-note:{} -->", run.id);
+        let end = format!("<!-- /archon:review-cap-note:{} -->", run.id);
+        let body = without(&pr.body, &marker, &end);
+        let section = |note: &str| format!("{marker}\n{note}\n{end}\n\n{body}");
+        let findings = render(cap.blockers.iter().chain(&cap.follow_ups));
+        if findings.is_empty() {
+            return Ok(body);
+        }
+        let issue_text = if has_blockers(cap) {
+            let preview = preview_findings(ctx, self.repo, run, pr, findings, 3_000).await?;
+            let note = format!("## Review blockers\n\n{preview}");
+            let proposed = section(&note);
+            if proposed.chars().count() <= MAX_BODY_CHARS {
+                return Ok(proposed);
+            }
+            note
+        } else {
+            findings
+        };
+        let issue = self.issue(ctx, run, pr, issue_text, cap.fix_round).await?;
+        let note = if has_blockers(cap) {
+            format!("Review blockers are tracked in {issue}.")
+        } else {
+            format!("Review follow-ups are tracked in {issue}.")
+        };
+        let proposed = section(&note);
+        if proposed.chars().count() <= MAX_BODY_CHARS {
+            return Ok(proposed);
+        }
+        link_from_comment(ctx, run, pr, &note).await?;
+        Ok(body)
+    }
+
     async fn edit(&self, pr: &PullRequest, body: &str) -> Result<(), ArchonError> {
         assert!(pr.is_open());
         let args = ["pr", "edit", &pr.url, "--body-file", "-"];
@@ -257,6 +275,7 @@ impl GitHub<'_> {
         run: &PipelineRun,
         pr: &PullRequest,
         text: String,
+        fix_round: bool,
     ) -> Result<String, ArchonError> {
         let endpoint = format!("repos/{}/issues", pr.identity().repository);
         let marker = format!("<!-- archon:review-cap:{}-issue -->", run.id);
@@ -273,6 +292,7 @@ impl GitHub<'_> {
             &endpoint,
             &marker,
             serde_json::json!({"title": title, "body": body}),
+            fix_round,
         )
         .await
     }
@@ -284,6 +304,7 @@ impl GitHub<'_> {
         endpoint: &str,
         marker: &str,
         payload: serde_json::Value,
+        fix_round: bool,
     ) -> Result<String, ArchonError> {
         assert!(endpoint.starts_with("repos/"));
         assert!(marker.starts_with("<!-- archon:review-cap:"));
@@ -293,15 +314,31 @@ impl GitHub<'_> {
         let api = ["api", "--hostname", host];
         let list = [api.as_slice(), &["--paginate", query, "--jq", &filter]].concat();
         let listed = gh::text(self.binary, self.repo, &list).await?;
-        if let Some(url) = listed.lines().next().filter(|url| !url.is_empty()) {
-            return Ok(url.to_owned());
-        }
+        let existing = listed.lines().next().filter(|url| !url.is_empty());
+        let (method, target, payload) = match existing {
+            Some(url) if fix_round => {
+                let number = url
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        ArchonError::Protocol(format!("invalid review issue URL: {url}"))
+                    })?;
+                (
+                    "PATCH",
+                    format!("{endpoint}/{number}"),
+                    serde_json::json!({"body": payload["body"]}),
+                )
+            }
+            Some(url) => return Ok(url.to_owned()),
+            None => ("POST", endpoint.to_owned(), payload),
+        };
         let args = [
             api.as_slice(),
             &[
                 "--method",
-                "POST",
-                endpoint,
+                method,
+                &target,
                 "--input",
                 "-",
                 "--jq",
@@ -309,8 +346,8 @@ impl GitHub<'_> {
             ],
         ]
         .concat();
-        let created = gh::run(self.binary, self.repo, &args, Some(&payload.to_string())).await?;
-        let url = gh::succeeded(created, "gh api publish review findings")?;
+        let published = gh::run(self.binary, self.repo, &args, Some(&payload.to_string())).await?;
+        let url = gh::succeeded(published, "gh api publish review findings")?;
         if !url.trim().starts_with("https://") {
             return Err(ArchonError::Protocol(
                 "GitHub returned no review publication URL".into(),
@@ -343,22 +380,23 @@ fn bounded_body(body: &str, budget: usize) -> String {
     }
 }
 
-fn prose_line(body: &str, marker: &str) -> Option<usize> {
-    markdown_lines(body).find_map(|(kind, line)| {
-        (kind == LineKind::Prose && line == marker)
-            .then(|| line.as_ptr() as usize - body.as_ptr() as usize)
-    })
-}
-
 fn without(body: &str, marker: &str, end: &str) -> String {
-    match (prose_line(body, marker), prose_line(body, end)) {
-        (Some(start), Some(stop)) if start <= stop => {
-            format!(
-                "{}{}",
-                &body[..start],
-                body[stop + end.len()..].trim_start_matches(['\r', '\n'])
-            )
+    let mut start = None;
+    for (_, line) in markdown_lines(body).filter(|(kind, _)| *kind == LineKind::Prose) {
+        let offset = line.as_ptr() as usize - body.as_ptr() as usize;
+        if line == marker {
+            start = Some(offset);
         }
-        _ => body.to_owned(),
+        if line == end
+            && let Some(start) = start
+        {
+            let tail = &body[offset + end.len()..];
+            let tail = tail
+                .strip_prefix("\r\n\r\n")
+                .or_else(|| tail.strip_prefix("\n\n"))
+                .unwrap_or(tail);
+            return format!("{}{tail}", &body[..start]);
+        }
     }
+    body.to_owned()
 }

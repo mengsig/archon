@@ -247,6 +247,7 @@ async fn label_agent_pr(
             None,
         ),
         onto,
+        preserve_body: false,
         diff: None,
         against: "the base the ship agent chose; see the pull request's files".into(),
         checks: &[],

@@ -58,31 +58,28 @@ fn save(store: &mut Store, stage: &StageRun, list: &[Replacement]) -> Result<(),
 }
 
 pub(super) fn pending(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
-    Ok(read(store, stage)?
+    let list = read(store, stage)?;
+    if list.iter().any(|r| r.exhausted) {
+        return Ok(Some(EXHAUSTED.to_owned()));
+    }
+    Ok(list
         .iter()
-        .find(|r| r.reader.is_none() || r.exhausted)
-        .map(|r| {
-            if r.exhausted {
-                EXHAUSTED.to_owned()
-            } else {
-                r.instruction()
-            }
-        }))
+        .find(|r| r.reader.is_none())
+        .map(Replacement::instruction))
 }
 
-fn requested<'a>(
+fn replacement_slot<'a>(
     list: &'a mut [Replacement],
-    child: &Descendant,
     at: usize,
     head: &str,
     base: Option<&str>,
 ) -> Option<&'a mut Replacement> {
-    list.iter_mut().find(|r| {
-        r.reader.is_none()
-            && at >= r.seen
-            && r.covers(head, base)
-            && r.original != child.agent.as_str()
-    })
+    let eligible = |r: &Replacement| r.reader.is_none() && at >= r.seen;
+    let index = list
+        .iter()
+        .position(|r| eligible(r) && r.covers(head, base))
+        .or_else(|| list.iter().position(eligible))?;
+    Some(&mut list[index])
 }
 
 pub(super) async fn readable(
@@ -92,40 +89,47 @@ pub(super) async fn readable(
     head: &str,
     base: Option<&str>,
 ) -> Result<bool, ArchonError> {
-    if pending(&*ctx.store.lock().await, stage)?.is_none() {
+    assert!(!head.is_empty());
+    if read(&*ctx.store.lock().await, stage)?.is_empty() {
         return Ok(true);
     }
-    assert!(!head.is_empty());
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = own_children(&child.parent, &beneath)
         .iter()
         .position(|id| **id == child.agent);
-    let Some(at) = at else { return Ok(true) };
+    let at = at.ok_or_else(|| {
+        ArchonError::Unavailable(format!("reviewer {} is no longer listed", child.agent))
+    })?;
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
-    if let Some(request) = list.iter_mut().find(|r| {
-        (r.original == child.agent.as_str() || r.reader.as_deref() == Some(child.agent.as_str()))
-            && r.covers(head, base)
+    if let Some(r) = list.iter_mut().find(|r| {
+        r.reader.as_deref() == Some(child.agent.as_str()) || r.original == child.agent.as_str()
     }) {
-        request.reader = Some(child.agent.to_string());
-        request.exhausted = false;
-        save(&mut store, stage, &list)?;
+        if !r.covers(head, base)
+            || r.reader
+                .as_deref()
+                .is_some_and(|id| id != child.agent.as_str())
+        {
+            return Ok(false);
+        }
+        if r.exhausted || r.reader.is_none() {
+            r.reader = Some(child.agent.to_string());
+            r.exhausted = false;
+            save(&mut store, stage, &list)?;
+        }
         return Ok(true);
     }
-    if let Some(r) = requested(&mut list, child, at, head, base) {
-        r.reader = Some(child.agent.to_string());
-        save(&mut store, stage, &list)?;
-        return Ok(true);
-    }
-    if let Some(r) = list.iter_mut().find(|r| r.reader.is_none() && at >= r.seen) {
-        r.reader = Some(child.agent.to_string());
-        r.exhausted = true;
-        save(&mut store, stage, &list)?;
+    if list.iter().any(|r| r.exhausted && at >= r.seen) {
         return Ok(false);
     }
-    Ok(!list.iter().any(|r| {
-        r.exhausted && at >= r.seen || r.original == child.agent.as_str() && !r.covers(head, base)
-    }))
+    if let Some(r) = replacement_slot(&mut list, at, head, base) {
+        let covers = r.covers(head, base);
+        r.reader = Some(child.agent.to_string());
+        r.exhausted = !covers;
+        save(&mut store, stage, &list)?;
+        return Ok(covers);
+    }
+    Ok(true)
 }
 
 async fn repair_range(
@@ -190,7 +194,11 @@ pub(super) async fn unreachable(
     assert!(at < seen, "the original reader existed when it settled");
     let range = repair_range(ctx, stage, &range).await?;
     let instruction = replacement_note(ctx, stage, child, at, seen, range).await?;
-    let key = format!("archon:fresh-review:{}:{}", stage.id, child.agent);
+    let key = if instruction == EXHAUSTED {
+        format!("archon:fresh-review-exhausted:{}", stage.id)
+    } else {
+        format!("archon:fresh-review:{}:{}", stage.id, child.agent)
+    };
     match ctx
         .backend
         .send_note(&child.parent, &instruction, &key)
@@ -213,6 +221,9 @@ async fn replacement_note(
     let instruction = {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
+        if list.iter().any(|r| r.exhausted) {
+            return Ok(EXHAUSTED.to_owned());
+        }
         if let Some(r) = list.iter().find(|r| r.original == child.agent.as_str()) {
             r.instruction()
         } else if let Some(r) = list
@@ -222,7 +233,7 @@ async fn replacement_note(
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = list.iter_mut().find(|r| r.reader.is_none() && at >= r.seen) {
+        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref()) {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;

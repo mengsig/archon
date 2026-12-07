@@ -1331,6 +1331,13 @@ async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
             .len(),
         1
     );
+    h.backend.complete_delegated(
+        unrelated.agent.as_ref().unwrap(),
+        json!({"head":moved["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &unrelated).await;
+    let tally = read_tally(&h, &lead).await;
+    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
 }
 
 #[tokio::test]
@@ -1345,6 +1352,7 @@ async fn unreadable_replacement_with_missing_base_exhausts_one_assignment() {
     for record in [
         json!({"head":head["commit"], "base":first["commit"], "verdict":"pass"}),
         json!({"head":head["commit"], "verdict":"pass"}),
+        json!({"head":head["commit"], "verdict":"fail"}),
     ] {
         let reader = reporter(&h, &lead, record);
         handle(&h, &reader).await;

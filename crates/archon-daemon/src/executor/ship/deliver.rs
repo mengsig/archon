@@ -473,6 +473,7 @@ async fn label(
     let labelling = risk::Labelling {
         assessment: plan.risk.clone(),
         onto,
+        preserve_body: claimed.cap.is_some(),
         diff: checked.diff.as_ref(),
         against,
         checks: &plan.record.checks,

@@ -581,8 +581,11 @@ evidence of a fix after its latest listing.
 
 The adaptive and direct review loop ends after three distinct reviewed heads (see “Fixes” below).
 At the cap, Archon puts outstanding follow-ups in one issue and links it from
-the pull request. Open blockers go in a draft pull request and trigger one fix
-round. A passing review of the fix delta can make an Archon-created draft ready.
+the pull request. When a review note would displace existing pull request text,
+Archon puts the findings in the issue. If even the link would overflow,
+the issue links back to the pull request. On github.com, a pull request
+comment also links to the issue. Open blockers keep the pull request in draft
+and trigger one fix round. A passing review of the fix delta can make an Archon-created draft ready.
 If blockers remain, Archon leaves the draft with its findings and notifies the
 operator. Drafts the operator opened stay drafts.
 If the repository rejects the evidence ref, Archon stores the full list in the item

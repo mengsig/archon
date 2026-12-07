@@ -8,6 +8,7 @@ use crate::common;
 mod bindings;
 mod callers;
 mod cleanup;
+mod delta;
 mod endings;
 mod records;
 mod replaced;

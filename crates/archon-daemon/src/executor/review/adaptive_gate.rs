@@ -31,10 +31,17 @@ pub(crate) async fn adaptive_reviewer_slot(
     if state.heads >= REVIEW_ROUND_CAP {
         return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
     }
-    let reviewed_here = reads
+    let mut here = reads
         .iter()
-        .filter(|(_, r)| rounds::same_commit(&head, &r.head))
-        .count();
+        .filter(|(_, r)| rounds::same_commit(&head, &r.head));
+    let reviewed_here = here.clone().count();
+    let needs_disposition = state.heads > 1
+        && reviewed_here > 0
+        && here.all(|(_, verdict)| verdict.pass)
+        && state.open.values().any(|finding| finding.blocking);
+    if needs_disposition && live == 0 {
+        return Ok(None);
+    }
     let limit = if state.heads == 0 || state.heads == 1 && reviewed_here > 0 {
         owed
     } else {

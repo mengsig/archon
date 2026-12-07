@@ -136,7 +136,7 @@ fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|entry| {
-            text(entry, "head").is_some_and(|h| h.eq_ignore_ascii_case(head))
+            commit_of(entry.get("head")).is_some_and(|reported| head.starts_with(&reported))
                 && text(entry, "evidence").is_some()
                 && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
         })

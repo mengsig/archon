@@ -1164,7 +1164,7 @@ fn reserve_one(
         deadline_warned: false,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
-        explicit_reviews: target.run.pipeline == "adaptive",
+        explicit_reviews: plan.reviewers.is_some() && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline),
         wake_retune,
         review_findings: None,
         item_deadline: target.item.deadline,

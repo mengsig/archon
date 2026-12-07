@@ -328,6 +328,11 @@ pub struct PipelineSpec {
     pub prompts: BTreeMap<String, String>,
 }
 
+/// Built-in pipelines whose reviews use the evidence and distinct-head round rules.
+pub fn uses_explicit_reviews(pipeline: &str) -> bool {
+    matches!(pipeline, "adaptive" | "direct")
+}
+
 impl PipelineSpec {
     pub fn name(&self) -> &str {
         &self.file.pipeline.name
@@ -411,7 +416,7 @@ impl PipelineSpec {
         let reviewers = reviewers(review.level);
         let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
         let duty = ReviewDuty {
-            explicit_verdict: self.name() == "adaptive",
+            explicit_verdict: uses_explicit_reviews(self.name()),
             reviewers,
             may_skip: ship_agent && reviewers == 1,
             // At level `none` nothing is reviewed, so there is no verdict to record.

@@ -186,7 +186,7 @@ async fn claim(
         .transpose()
         .map_err(|e| ArchonError::Corrupt(format!("delivery outcome of run {run_id}: {e}")))?;
     let item = store.item(&run.item)?;
-    let cap = if run.pipeline == "adaptive" {
+    let cap = if archon_pipeline::spec::uses_explicit_reviews(&run.pipeline) {
         store
             .stage_runs(run_id)?
             .iter()

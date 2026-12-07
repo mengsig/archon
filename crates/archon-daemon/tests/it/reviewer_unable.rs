@@ -118,7 +118,9 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
 
     failed_reviewer(&h, &lead, &named).await;
     let read = h.backend.delegate(&lead, &named);
-    let verdict = json!({"verdict": "pass", "head": "0000003abcdef", "findings": []});
+    let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let head = crate::common::git(&workspace, &["rev-parse", "HEAD"]);
+    let verdict = json!({"verdict": "pass", "head": head, "findings": []});
     h.backend.complete_delegated(&read, verdict);
     executor::reviewer_settled(&h.ctx, &lead, &read)
         .await

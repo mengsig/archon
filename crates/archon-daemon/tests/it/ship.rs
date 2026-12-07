@@ -159,19 +159,23 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     let head = built["commit"].clone();
     gh.open(&run.branch, "main");
     gh.label_pr(7, &[], &"x".repeat(65_536));
-    gh.lose_next_review_reply();
+    gh.lose_next_blocker_note_reply();
     settle_with(&h, built).await;
     assert!(gh.is_draft(7), "{:?}", gh.calls());
     assert!(
         h.running().await.is_empty(),
         "fix starts only after publishing the note"
     );
+    let origin = origin_of(&h);
+    let first = gh.pr_labels(7).1;
+    let initial = full_review_findings(&origin, &first);
     retry_cap_delivery(&mut h, &run).await;
     let body = gh.pr_labels(7).1;
     assert_eq!(body.matches("## Review blockers").count(), 1);
-    assert!(body.contains("drops the tail") && body.contains("#issuecomment-1"));
-    assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
-    assert!(gh.review_entry("7-comments-1").contains("drops the tail"));
+    assert!(body.contains("drops the tail") && initial.contains("drops the tail 44"));
+    assert_eq!(full_review_findings(&origin, &body), initial);
+    let refs = git(&origin, &["for-each-ref", "refs/archon/evidence/"]);
+    assert_eq!(refs.lines().count(), 1);
     let fix = h.running().await.pop().unwrap();
     assert_eq!(fix.attempt, 2);
     let built = change(&run.workspace);
@@ -191,8 +195,22 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     assert_eq!(body.matches("## Review blockers").count(), 1);
     assert!(
         body.contains("drops the tail")
-            && gh.review_entry("7-comments-2").contains("second blocker")
+            && full_review_findings(&origin, &body).contains("second blocker")
     );
+}
+
+fn full_review_findings(origin: &Path, body: &str) -> String {
+    let commit = body
+        .split_once("/blob/")
+        .unwrap()
+        .1
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(commit.len(), 40);
+    let text = git(origin, &["show", &format!("{commit}:review-findings.txt")]);
+    assert!(!text.is_empty());
+    text
 }
 
 #[tokio::test]

@@ -40,7 +40,13 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     while [ $# -gt 0 ]; do
         case "$1" in
         --body-file)
-            python3 -c 'import pathlib,sys; body=sys.stdin.read(); assert len(body)<=65536; pathlib.Path(sys.argv[1]).write_text(body)' "$state/body-$n" || exit 1 ;;
+            python3 -c 'import pathlib,sys; body=sys.stdin.read(); assert len(body)<=65536; pathlib.Path(sys.argv[1]).write_text(body)' "$state/body-$n" || exit 1
+            if [ -f "$state/lose-blocker-note-reply" ] && grep -q '^<!-- archon:review-cap-note:' "$state/body-$n"; then
+                rm "$state/lose-blocker-note-reply"
+                echo "HTTP 502: Bad Gateway" >&2
+                exit 1
+            fi
+            ;;
         --add-label)
             grep -qxF "$2" "$state/labels" 2>/dev/null || { echo "'$2' not found" >&2; exit 1; }
             printf '%s\n' "$2" >> "$state/labels-$n" ;;
@@ -214,11 +220,10 @@ case "$1 $2" in
         python3 -c '
 import json,pathlib,sys
 s=pathlib.Path(sys.argv[1])
-mode,endpoint=sys.argv[2:4]
-name=endpoint.split("?")[0].split("/issues",1)[1].strip("/").replace("/","-") or "issue"
-files=sorted(s.glob(f"review-{name}-*.json"))
+mode=sys.argv[2]
+files=sorted(s.glob("review-issue-*.json"))
 if mode=="--paginate":
-    marker=json.loads(sys.argv[4].split(" == ")[-1].split(") | ")[0])
+    marker=json.loads(sys.argv[3].split(" == ")[-1].split(") | ")[0])
     for path in files:
         entry=json.loads(path.read_text())
         if entry["body"].splitlines()[0]==marker:
@@ -226,13 +231,13 @@ if mode=="--paginate":
 else:
     body=json.load(sys.stdin)["body"]
     assert len(body)<=65536
-    url="https://github.com/o/r/issues/2" if name=="issue" else f"https://github.com/o/r/issues/{name.split(chr(45))[0]}#issuecomment-{len(files)+1}"
-    (s/f"review-{name}-{len(files)+1}.json").write_text(json.dumps(dict(body=body,url=url)))
+    url="https://github.com/o/r/issues/2"
+    (s/f"review-issue-{len(files)+1}.json").write_text(json.dumps(dict(body=body,url=url)))
     if (s/"lose-review-reply").exists():
         (s/"lose-review-reply").unlink()
         sys.exit("HTTP 502: Bad Gateway")
     print(url)
-' "$state" "$4" "$([ "$4" = "--paginate" ] && printf '%s' "$5" || printf '%s' "$6")" "$7"
+' "$state" "$4" "$7"
         exit $?
         ;;
     esac
@@ -314,6 +319,10 @@ impl FakeGh {
 
     pub fn lose_next_review_reply(&self) {
         std::fs::write(self.state.join("lose-review-reply"), "").unwrap();
+    }
+
+    pub fn lose_next_blocker_note_reply(&self) {
+        std::fs::write(self.state.join("lose-blocker-note-reply"), "").unwrap();
     }
 
     pub fn draft(&self, number: u64, value: bool) {

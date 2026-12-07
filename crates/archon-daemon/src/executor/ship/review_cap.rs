@@ -6,6 +6,7 @@ use archon_core::run::{LineKind, PipelineRun, markdown_lines};
 use archon_pipeline::{review::CapFindings, ship::MAX_BODY_CHARS};
 
 use super::super::gh::{self, PullRequest};
+use super::evidence;
 use crate::context::DaemonContext;
 
 pub(super) fn has_blockers(cap: &CapFindings) -> bool {
@@ -117,18 +118,17 @@ pub(super) async fn publish(
     let mut body = without(&pr.body, &marker, &end);
     let note = if has_blockers(cap) {
         let list = render(cap.blockers.iter().chain(&cap.follow_ups));
-        let key = format!("{}-blockers-{}", run.id, u8::from(cap.fix_round));
         let snippet: String = list.chars().take(3_000).collect();
         let full = if snippet.len() == list.len() {
             String::new()
         } else {
-            let url = github.comments(&pr, pr.number, &key, &list).await?;
-            format!("\n\n[Full finding list and continuation]({url})")
+            let url = evidence::host_findings(ctx, repo, &run.item, &pr.identity(), list).await?;
+            format!("\n\n[Full finding list]({url})")
         };
         format!("## Review blockers\n\n{snippet}{full}")
     } else if !cap.follow_ups.is_empty() {
         let issue = github
-            .issue(run, &pr, &render(cap.follow_ups.iter()))
+            .issue(ctx, run, &pr, render(cap.follow_ups.iter()))
             .await?;
         format!("Review follow-ups are tracked in {issue}.")
     } else {
@@ -174,9 +174,10 @@ impl GitHub<'_> {
 
     async fn issue(
         &self,
+        ctx: &DaemonContext,
         run: &PipelineRun,
         pr: &PullRequest,
-        text: &str,
+        text: String,
     ) -> Result<String, ArchonError> {
         let endpoint = format!("repos/{}/issues", pr.identity().repository);
         let marker = format!("<!-- archon:review-cap:{}-issue -->", run.id);
@@ -186,76 +187,25 @@ impl GitHub<'_> {
         let query = format!("{endpoint}?state=all&per_page=100&since={since}");
         let preview: String = text.chars().take(50_000).collect();
         let overflow = if preview.len() < text.len() {
-            "\n\nThe full list follows in comments."
+            let url =
+                evidence::host_findings(ctx, self.repo, &run.item, &pr.identity(), text).await?;
+            format!("\n\n[Full finding list]({url})")
         } else {
-            ""
+            String::new()
         };
         let title = format!("Review follow-ups for #{}", pr.number);
         let body = format!(
             "{marker}\n\nFollow-ups from {}.\n\n{preview}{overflow}",
             pr.url
         );
-        let url = self
-            .ensure(
-                &pr.identity().host,
-                &query,
-                &endpoint,
-                &marker,
-                serde_json::json!({"title": title, "body": body}),
-            )
-            .await?;
-        if !overflow.is_empty() {
-            let number = url
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| {
-                    ArchonError::Protocol(format!("invalid review issue URL {url:?}"))
-                })?;
-            self.comments(pr, number, &format!("{}-follow-ups", run.id), text)
-                .await?;
-        }
-        Ok(url)
-    }
-
-    async fn comments(
-        &self,
-        pr: &PullRequest,
-        number: u64,
-        key: &str,
-        mut text: &str,
-    ) -> Result<String, ArchonError> {
-        assert!(!text.is_empty() && number > 0);
-        let endpoint = format!(
-            "repos/{}/issues/{number}/comments",
-            pr.identity().repository
-        );
-        let query = format!("{endpoint}?per_page=100");
-        let mut first = None;
-        for page in 1.. {
-            let end = text
-                .char_indices()
-                .nth(15_000)
-                .map_or(text.len(), |(pos, _)| pos);
-            let (part, rest) = text.split_at(end);
-            let marker = format!("<!-- archon:review-cap:{key}-{page} -->");
-            let body = format!("{marker}\n\n{part}");
-            let url = self
-                .ensure(
-                    &pr.identity().host,
-                    &query,
-                    &endpoint,
-                    &marker,
-                    serde_json::json!({"body": body}),
-                )
-                .await?;
-            first.get_or_insert(url);
-            if rest.is_empty() {
-                return Ok(first.expect("at least one comment"));
-            }
-            text = rest;
-        }
-        unreachable!()
+        self.ensure(
+            &pr.identity().host,
+            &query,
+            &endpoint,
+            &marker,
+            serde_json::json!({"title": title, "body": body}),
+        )
+        .await
     }
 
     async fn ensure(

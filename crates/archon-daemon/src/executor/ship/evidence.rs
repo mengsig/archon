@@ -7,11 +7,12 @@
 //! a private repository shows it to whoever may read the repository. A file
 //! that cannot be attached is told in the section, and the delivery goes on.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
+use archon_core::pull_request::PullRequestRef;
 use archon_core::repo::{Repo, github_slug};
 use archon_pipeline::evidence::{Evidence, FILE_ROOTS, Hosted};
 
@@ -103,6 +104,42 @@ fn hosted_link(origin: &str, commit: &str, name: &str) -> Result<String, String>
     Ok(format!(
         "https://github.com/{slug}/blob/{commit}/{name}?raw=true"
     ))
+}
+
+pub(super) async fn host_findings(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    item: &QueueItemId,
+    pr: &PullRequestRef,
+    text: String,
+) -> Result<String, ArchonError> {
+    assert!(!text.is_empty());
+    assert!(repo.path.is_absolute());
+    let dir = ctx.paths.data_dir.clone();
+    let scratch = tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        Ok::<_, std::io::Error>(file)
+    })
+    .await
+    .map_err(|e| ArchonError::io("write full review findings task", std::io::Error::other(e)))?
+    .map_err(|e| ArchonError::io("write full review findings", e))?;
+    let name = "review-findings.txt";
+    let files = [Upload {
+        named: name.into(),
+        file: scratch.path().to_owned(),
+        name: name.into(),
+    }];
+    let (commit, origin) = upload(ctx, repo, item, &files)
+        .await
+        .map_err(ArchonError::Unavailable)?;
+    if crate::worktree::stack::is_local(&origin) {
+        return Ok(format!(
+            "https://{}/{}/blob/{commit}/{name}",
+            pr.host, pr.repository
+        ));
+    }
+    hosted_link(&origin, &commit, name).map_err(ArchonError::Unavailable)
 }
 
 /// Commit `uploads` and push the commit; its id and destination, or why not.

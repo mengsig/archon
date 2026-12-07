@@ -421,13 +421,18 @@ with a `verdict` of `pass` or `fail`. A verdict line and a JSON object
 directly beside it, in either order, are read together and must agree. Other
 prose supplies no verdict. The structured record's `verdict`, when present,
 decides, and the message's end must not contradict it; a JSON end serves as the record when the reviewer recorded none, and
-must list the same findings as the record when both list them. Every
+must list the same findings as the record when both list them. A record with
+no `verdict` and no verdict at the message's end that marks a finding
+`"blocking": true` is a fail; a pass that omits `findings` lists none. A
+passing delta resolves each ID its `resolved_findings` names at its head; a
+fail's resolution must also give its `evidence`. Every
 head and base named in the record or that JSON must be the assigned ones.
 An unreadable reviewer still running is asked once to restate its verdict.
 Report the actual head, base and findings array. Put `Review head: <hash>` and
 `Review base: <hash>` on separate task objective lines to bind the assigned
 range. Repair conflicting coordinates, missing records and format slips on
-the same head. An unreachable reviewer gets one replacement. An unreadable
+the same head. An unreachable reviewer gets one replacement, and Archon
+admits every reviewer spawned while it is requested. An unreadable
 replacement is an infrastructure problem and spends no review round.
 
 For other pipelines, the structured verdict contract applies.

@@ -147,7 +147,7 @@ async fn failed_tasks_and_malformed_results_share_one_replacement() {
                 let malformed = crate::review_rounds::reporter(
                     &h,
                     &stage,
-                    json!({"head":head, "verdict":"pass"}),
+                    json!({"head":head, "verdict":"pass", "findings":"none"}),
                 );
                 handle(&h, &malformed).await;
             }

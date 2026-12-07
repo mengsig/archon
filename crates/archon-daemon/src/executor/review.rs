@@ -1335,10 +1335,14 @@ fn too_few_settled(
     beneath: &[Descendant],
     lead: &AetherAgentId,
 ) -> Refusal {
-    Refusal::work(format!(
-        "only {count} completed reviewer(s) returned a readable verdict and this item's review level needs {owed}. {}",
-        lead_children(beneath, lead)
-    ))
+    // Another reviewer answers it, so its slot admits the one the lead delegates.
+    Refusal::new(
+        format!(
+            "only {count} completed reviewer(s) returned a readable verdict and this item's review level needs {owed}. {}",
+            lead_children(beneath, lead)
+        ),
+        Remedy::ReviewWork,
+    )
 }
 
 /// The lead's completed children whose results are verdicts, with those verdicts,

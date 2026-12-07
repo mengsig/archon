@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- The review gate counts the common review sequence: a first reviewer whose
+  record marks a blocking finding and states no `verdict` reads as a fail,
+  and a delta reviewer's structured pass, with or without a `findings` array,
+  closes the IDs its `resolved_findings` names. Neither spends the
+  replacement budget, and a replacement reviewer Archon or a refused record
+  asked for is no longer cancelled as it spawns.
 - An adaptive or direct reviewer's verdict is read from the end of its final
   message: a `VERDICT: PASS|FAIL` line with markdown emphasis, case or a
   `Review` prefix, or one top-level JSON object with a `verdict`. Its

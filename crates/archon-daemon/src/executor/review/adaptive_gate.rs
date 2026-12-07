@@ -20,8 +20,9 @@ pub(crate) async fn adaptive_reviewer_slot(
     let live = previous
         .filter(|c| c.state == DescendantState::Live)
         .count();
+    // A pending request admits every reviewer it asked for; only a spent one ends the stage.
     if let Some(note) = repair {
-        return Ok((note == fresh::EXHAUSTED || live > 0).then_some(note));
+        return Ok((note == fresh::EXHAUSTED).then_some(note));
     }
     if review::previous_cap_draft(&stages, stage).is_some() {
         return Ok((!reads.is_empty() || live > 0)

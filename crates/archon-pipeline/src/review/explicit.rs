@@ -22,8 +22,11 @@ pub fn explicit_decision(message: &str, structured: Option<&Value>) -> Result<bo
     let end = ending::read(message);
     same_findings(structured, end.json.as_ref())?;
     let Some(word) = structured.and_then(|s| s.get("verdict")) else {
+        let record = structured.filter(|s| states(s)).or(end.json.as_ref());
         return match end.stated {
             Stated::Verdict(pass) => Ok(pass),
+            // A record that marks a blocker and states no verdict has failed.
+            Stated::Nothing if record.is_some_and(marks_blocker) => Ok(false),
             Stated::Nothing | Stated::Unreadable => Err(REQUIRED.to_owned()),
         };
     };
@@ -36,6 +39,14 @@ pub fn explicit_decision(message: &str, structured: Option<&Value>) -> Result<bo
             "the record's verdict {word} disagrees with the message's final verdict; {REQUIRED}"
         )),
     }
+}
+
+/// Whether `record` lists a finding its reviewer marked `"blocking": true`.
+fn marks_blocker(record: &Value) -> bool {
+    record
+        .get("findings")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|f| blocking_flag(f) == Some(true)))
 }
 
 /// Whether a record states the decision or its findings.
@@ -131,13 +142,15 @@ fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
     Some(finding)
 }
 
-fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
+/// The IDs `data` resolves at `head`. A passing reviewer's pass is its evidence;
+/// any other resolution must state its own.
+fn resolutions(data: Option<&Value>, head: &str, pass: bool) -> Vec<String> {
     data.and_then(|s| s["resolved_findings"].as_array())
         .into_iter()
         .flatten()
         .filter(|entry| {
             commit_of(entry.get("head")).is_some_and(|reported| head.starts_with(&reported))
-                && text(entry, "evidence").is_some()
+                && (pass || text(entry, "evidence").is_some())
                 && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
         })
         .filter_map(|entry| text(entry, "id").map(str::to_owned))
@@ -245,7 +258,7 @@ impl Verdict {
         let effective_pass = pass
             || (later.is_some() && !findings.is_empty() && findings.iter().all(|f| !f.blocking));
         let resolved = if later.is_some() {
-            resolutions(structured, &head)
+            resolutions(structured, &head, pass)
         } else {
             ReviewFinding::resolved(structured.and_then(|s| s.get("resolved_findings")))
         };
@@ -505,6 +518,70 @@ VERDICT: PASS"#;
         let verified = classify(major(), true);
         assert!(!verified.pass);
         assert!(verified.blocking_findings[0].contains("src/recovery.rs:18"));
+    }
+
+    #[test]
+    fn a_record_marking_a_blocker_without_a_verdict_reads_as_a_fail() {
+        let marked =
+            json!({"head":HEAD,"findings":[{"title":"retry drops writes","blocking":true}]});
+        let summary = "FAIL review of the change: retry drops pending writes.";
+        assert_eq!(explicit_decision(summary, Some(&marked)), Ok(false));
+        let evidenced = json!({"head":HEAD,"findings":[major()]});
+        let review = Verdict::explicit(summary, Some(&evidenced)).unwrap();
+        assert!(!review.pass, "an evidenced blocker fails");
+        assert_eq!(review.blocking, Some(1));
+        let downgraded = Verdict::explicit(summary, Some(&marked)).unwrap();
+        assert!(downgraded.pass, "an unevidenced blocker stays a follow-up");
+        let ending = format!("Reviewed.\n{marked}");
+        assert_eq!(
+            explicit_decision(&ending, None),
+            Ok(false),
+            "a final JSON record"
+        );
+        assert_eq!(explicit_decision("VERDICT: PASS", Some(&marked)), Ok(true));
+        let hedged = "VERDICT: PASS if CI is green";
+        assert_eq!(explicit_decision(hedged, Some(&marked)), Ok(false));
+        let contradicted = "VERDICT: PASS\nVERDICT: FAIL";
+        assert!(
+            explicit_decision(contradicted, Some(&marked)).is_err(),
+            "re-asked"
+        );
+        for unmarked in [
+            json!({"head":HEAD,"findings":[]}),
+            json!({"head":HEAD,"findings":[{"title":"naming","blocking":false}]}),
+            json!({"head":HEAD}),
+        ] {
+            assert!(
+                explicit_decision(summary, Some(&unmarked)).is_err(),
+                "{unmarked}"
+            );
+            assert!(
+                explicit_decision(hedged, Some(&unmarked)).is_err(),
+                "{unmarked}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_passing_delta_resolves_the_ids_it_names_at_its_head() {
+        let id = "agt_01M98HVKZ4E2R1JR4JFF6APB0V:1";
+        let named = json!({"verdict":"PASS","head":HEAD,"base":"abcdef0",
+            "resolved_findings":[{"id":id,"head":&HEAD[..7]}, {"id":"elsewhere:1","head":"fedcba9"}]});
+        let summary = "Delta review of the fix.\nFinal verdict PASS.";
+        let review = Verdict::explicit_round(summary, Some(&named), true).unwrap();
+        assert!(review.pass);
+        assert_eq!(review.resolved_findings, vec![id.to_owned()]);
+        let mut failed = named.clone();
+        failed["verdict"] = json!("fail");
+        failed["findings"] = json!([{"title":"still drops writes","blocking":true}]);
+        let review = Verdict::explicit_round("Delta.", Some(&failed), true).unwrap();
+        assert!(
+            review.resolved_findings.is_empty(),
+            "a fail's closure states evidence"
+        );
+        failed["resolved_findings"][0]["evidence"] = json!("The retry test keeps the write.");
+        let review = Verdict::explicit_round("Delta.", Some(&failed), true).unwrap();
+        assert_eq!(review.resolved_findings, vec![id.to_owned()]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod delta;
 mod endings;
 mod records;
 mod replaced;
+mod task_result;
 
 use std::collections::BTreeMap;
 

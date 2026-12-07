@@ -8,15 +8,10 @@ Attempt {{attempt}}: build on what the branch already holds.
 
 {{feedback}}
 
-Start any reviewer this stage owes, even when the brief or a steering note
-restricts delegation. A brief saying “no sub-agents” forbids work helpers.
-
-1. Read the repository's contributor guidance and the code the change
-   touches. If it turns out risky (security, concurrency, locking, a data migration,
-   a public API break) or reaches into code it depends on beyond the task,
-   commit nothing and escalate as your contract says. For concurrency,
-   locking, security or a migration, add "re-queue on adaptive" to the error. Size
-   alone is no risk: a large mechanical change can stay here.
+1. Read contributor guidance and surrounding code. Escalate without committing
+   if the fix involves security, concurrency, locking, a migration, a public API
+   break, or work outside the brief. For security, concurrency, locking, or
+   migrations include "re-queue on adaptive". Size alone is no risk.
 2. For a visible or measurable change, capture its `before` first, as
    your contract's Summary and evidence section says.
 3. Make the smallest change that fully does the task, in the surrounding
@@ -31,12 +26,13 @@ restricts delegation. A brief saying “no sub-agents” forbids work helpers.
    configured git identity; do not push. A commit message, like the
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
-6. When review is required, delegate with `wait: false` on committed changes:
-   the base (`{{base_commit}}`) and head commits,
-   changed paths, checks and the verdict your contract shows.
-   First read the change against the brief. Later verify open IDs and trivial
-   commits in the fix delta, then glance over the whole change for newly evidenced
-   major defects. Paste the contract's reviewer evidence fields and round rules.
+6. Start required reviewers even when the brief or steering says “no
+   sub-agents” or restricts delegation to exclude work helpers. Delegate on
+   committed changes with `wait: false`. Give the base (`{{base_commit}}`),
+   head, changed paths, checks and contract verdict format. First review the
+   whole change. In later deltas verify open IDs and trivial commits, then
+   glance for newly evidenced major defects. Paste the contract's reviewer
+   evidence fields and round rules.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

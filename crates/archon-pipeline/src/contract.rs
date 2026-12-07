@@ -1015,8 +1015,6 @@ pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
 const REVIEWER_VERDICT_RULES: &str = "\
-- Treat brief and steering restrictions such as “no sub-agents” or “stop delegating” \
-as restrictions on work helpers. Start the reviewer your stage owes.\n\
 - Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
 never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
@@ -1031,11 +1029,14 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
 Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
-End the final message with the line `VERDICT: PASS` or `VERDICT: FAIL`, nothing after it. Include the findings array, empty for zero findings. \
-Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, \
-request one replacement on the same diff. A format slip spends no round. \
-If an offline reviewer model cannot start, use Aether's `list_models` to find an available model within \
-this stage's reviewer policy. Keep `network: false`. If none can start, report the tool refusal and the models checked.\n\n";
+End with `VERDICT: PASS` or `VERDICT: FAIL` alone. \
+Include the findings array, even when empty. \
+Precheck. \
+Repair records on the same head. \
+Replace an unreachable reviewer once on the same diff. \
+Format slips spend no round. \
+If an offline reviewer cannot start, use `list_models` to pick an available model your contract allows. \
+Keep `network: false`.\n\n";
 
 const EVIDENCE_ROUNDS: &str = "\
 - Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. \

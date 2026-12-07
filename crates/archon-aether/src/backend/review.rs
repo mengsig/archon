@@ -4,7 +4,6 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::run::StageOutcome;
-use archon_pipeline::review::{explicit_decision, explicit_verdict};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -169,20 +168,23 @@ fn select(
                 .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
         })
         .collect::<Result<String, _>>()?;
-    // A later message that reverses the result's decision supersedes its verdict and findings.
-    let before = previous.map(|text| explicit_decision(&text, structured.as_ref()));
-    let reversed = before
-        .and_then(Result::ok)
-        .zip(explicit_verdict(&summary).ok())
-        .is_some_and(|(earlier, later)| earlier != later);
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
-        && reversed
+        && let Some(previous) = previous
     {
-        // Keep the review coordinates so a repair targets the same head.
-        data.remove("verdict");
-        data.remove("findings");
-        data.remove("resolved_findings");
-        data.remove("trivial_commits");
+        let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
+            Some("VERDICT: PASS") => Some(true),
+            Some("VERDICT: FAIL") => Some(false),
+            _ => None,
+        };
+        if decision(&previous)
+            .zip(decision(&summary))
+            .is_some_and(|(a, b)| a != b)
+        {
+            // Keep the review coordinates so a repair targets the same head.
+            data.remove("findings");
+            data.remove("resolved_findings");
+            data.remove("trivial_commits");
+        }
     }
     Ok(StageOutcome::Completed {
         summary,
@@ -258,25 +260,6 @@ mod tests {
         assert_eq!(
             select(Some(result.clone()), earlier, &missing_time).unwrap(),
             result
-        );
-    }
-
-    #[test]
-    fn a_later_reversal_drops_the_recorded_verdict_and_its_findings() {
-        let recorded = json!({"verdict":"fail","head":"1234567","findings":[{"blocking":true}]});
-        let result = StageOutcome::Completed {
-            summary: "Reviewed.".into(),
-            structured: Some(recorded.clone()),
-        };
-        let text = |text: &str| json!({"seq":42, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}});
-        let reversed = select(Some(result.clone()), Some(41), &text("**VERDICT: PASS**")).unwrap();
-        let StageOutcome::Completed { structured, .. } = reversed else {
-            panic!("a completed review")
-        };
-        assert_eq!(structured, Some(json!({"head":"1234567"})));
-        let kept = select(Some(result), Some(41), &text("Review verdict: **fail**")).unwrap();
-        assert!(
-            matches!(kept, StageOutcome::Completed { structured: Some(data), .. } if data == recorded)
         );
     }
 

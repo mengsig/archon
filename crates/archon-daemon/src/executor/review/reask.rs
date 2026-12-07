@@ -5,7 +5,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::{Verdict, explicit_record, explicit_verdict, stated_range};
+use archon_pipeline::review::{Verdict, explicit_decision, explicit_record, stated_range};
 use base64::prelude::{BASE64_STANDARD_NO_PAD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -67,7 +67,7 @@ pub(super) async fn precheck(
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
-    if !verdict.pass && explicit_verdict(sent.summary) == Ok(true) {
+    if !verdict.pass && explicit_decision(sent.summary, sent.structured) == Ok(true) {
         return Err(ArchonError::Invalid("This pass lists a blocking finding. Call `submit_verdict` again with the corrected verdict.".into()));
     }
     Ok(Reply::Ok)

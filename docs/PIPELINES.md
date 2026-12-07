@@ -412,10 +412,13 @@ result and the last message, preferring the task result when it cannot
 establish the order, and reads only its end: trailing whitespace and one
 closing code fence are ignored, and the end must be that line (markdown
 emphasis, case and a leading `Review` ignored) or one top-level JSON object
-with a `verdict` of `pass` or `fail`. A verdict followed by more text, a
-conditional verdict or two verdicts is unreadable. The structured record's
+with a `verdict` of `pass` or `fail`. A verdict line and a JSON object
+directly beside it, in either order, are read together and must agree. A
+verdict followed by more text, a conditional verdict or two differing verdicts
+is unreadable. The structured record's
 `verdict`, when present, decides, and the message's end must not contradict
-it; a JSON end serves as the record when the reviewer recorded none. Every
+it; a JSON end serves as the record when the reviewer recorded none, and
+must list the same findings as the record when both list them. Every
 head and base named in the record or that JSON must be the assigned ones.
 An unreadable reviewer still running is asked once to restate its verdict.
 Report the actual head, base and findings array. Put `Review head: <hash>` and

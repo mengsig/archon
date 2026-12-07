@@ -8,8 +8,9 @@
   message: a `VERDICT: PASS|FAIL` line with markdown emphasis, case or a
   `Review` prefix, or one top-level JSON object with a `verdict`. Its
   structured record decides when it states one, and the end must agree.
-  A replacement for a whole-change read now counts whatever base it states,
-  so it no longer ends the stage as a reviewer infrastructure failure.
+  A replacement for a whole-change read whose original named no base now
+  counts its readable verdict instead of ending the stage as a reviewer
+  infrastructure failure.
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether

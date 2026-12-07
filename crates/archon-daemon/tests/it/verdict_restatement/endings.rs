@@ -15,6 +15,9 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
+/// A reviewer's final message and record, given the head it reviewed.
+type Form = fn(&Value) -> (String, Option<Value>);
+
 /// An adaptive lead with one delegated reviewer and the change it proposes.
 async fn reviewed(h: &Harness) -> (StageRun, AetherAgentId, StageOutcome) {
     adaptive_item(h).await;
@@ -38,7 +41,7 @@ fn fresh_notes(h: &Harness) -> usize {
 
 #[tokio::test]
 async fn every_canonical_ending_counts_as_the_reviewer_s_verdict() {
-    let forms: [(&str, fn(&Value) -> (String, Option<Value>)); 6] = [
+    let forms: [(&str, Form); 6] = [
         ("VERDICT: PASS", |head| {
             let record = json!({"head": head, "findings": []});
             ("Checked the diff.\nVERDICT: PASS".into(), Some(record))
@@ -125,8 +128,9 @@ async fn a_verdict_tied_to_another_head_or_contradicting_its_record_is_not_count
                 structured,
             },
         );
-        let reply = precheck(&h, &lead, record(built)).await;
-        assert!(!matches!(reply, Ok(Reply::Ok)), "{case}: {reply:?}");
+        let why = refusal(precheck(&h, &lead, record(built)).await);
+        assert!(!why.contains("INFRASTRUCTURE"), "{case}: {why}");
+        assert!(why.contains("review"), "{case}: {why}");
     }
 }
 

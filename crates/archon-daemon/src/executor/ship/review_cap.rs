@@ -145,7 +145,7 @@ pub(super) async fn publish(
     let key = owner_key(run, &pr);
     let owner = ctx.store.lock().await.kv_get(&key)?;
     if owner.is_some() && !keep_draft && !has_blockers(cap) {
-        pr = github.ready(&pr.url, reviewed_commit).await?;
+        pr = github.ready(ctx, run, &pr.url, reviewed_commit).await?;
         body = pr.body.clone();
     }
     if let Some(marker) = owner.filter(|_| !pr.is_draft) {
@@ -157,6 +157,37 @@ pub(super) async fn publish(
     }
     pr.body = body;
     Ok(pr)
+}
+
+fn pending_ready(run: &PipelineRun) -> String {
+    format!("review-cap-pending-ready:{}", run.id)
+}
+
+pub(super) async fn reconcile_ready(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    run: &PipelineRun,
+) -> Result<(), ArchonError> {
+    let key = pending_ready(run);
+    let Some(raw) = ctx.store.lock().await.kv_get(&key)? else {
+        return Ok(());
+    };
+    let (url, commit): (String, String) = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Corrupt(format!("pending readiness for {}: {e}", run.id)))?;
+    if archon_core::pull_request::PullRequestRef::from_url(&url).is_none()
+        || !crate::worktree::stack::is_commit_id(&commit)
+    {
+        return Err(ArchonError::Corrupt(format!(
+            "invalid pending readiness for {}",
+            run.id
+        )));
+    }
+    let github = GitHub {
+        binary: &ctx.config.github.binary,
+        repo,
+    };
+    github.restore_draft_if_moved(&url, &commit).await?;
+    ctx.store.lock().await.kv_delete(&key)
 }
 
 async fn post_run_note(
@@ -244,11 +275,10 @@ impl GitHub<'_> {
             Ok(issue) => {
                 if fits {
                     let linked = section(&format!("{note}\n\nTracked in {issue}."));
-                    return Ok(if linked.chars().count() <= MAX_BODY_CHARS {
-                        linked
-                    } else {
-                        inline
-                    });
+                    if linked.chars().count() <= MAX_BODY_CHARS {
+                        return Ok(linked);
+                    }
+                    return Ok(inline);
                 }
                 let kind = if blocked { "blockers" } else { "follow-ups" };
                 format!("Review {kind} are tracked in {issue}.")
@@ -258,7 +288,9 @@ impl GitHub<'_> {
                 if fits {
                     return Ok(inline);
                 }
-                preview_findings(ctx, self.repo, run, pr, &note, 3_000).await?
+                let preview = bounded_body(&note, 3_000);
+                let id = &run.id;
+                format!("{preview}\n\nFull advisories are in the review record for `{id}`.")
             }
             Err(error) => return Err(error),
         };
@@ -298,18 +330,34 @@ impl GitHub<'_> {
         }
     }
 
-    async fn ready(&self, url: &str, reviewed_commit: &str) -> Result<PullRequest, ArchonError> {
+    async fn ready(
+        &self,
+        ctx: &DaemonContext,
+        run: &PipelineRun,
+        url: &str,
+        reviewed_commit: &str,
+    ) -> Result<PullRequest, ArchonError> {
         assert!(crate::worktree::stack::is_commit_id(reviewed_commit));
         let current = self.reviewed_head(url, reviewed_commit).await?;
         if !current.is_draft {
             return Ok(current);
         }
-        gh::text(self.binary, self.repo, &["pr", "ready", url]).await?;
+        let key = pending_ready(run);
+        ctx.store
+            .lock()
+            .await
+            .kv_set(&key, &serde_json::to_string(&(url, reviewed_commit))?)?;
+        let sent = gh::text(self.binary, self.repo, &["pr", "ready", url]).await;
         let observed = self.reviewed_head(url, reviewed_commit).await?;
+        ctx.store.lock().await.kv_delete(&key)?;
         if observed.is_draft {
+            sent?;
             return Err(ArchonError::Unavailable(format!(
                 "{url} still shows a draft after the request to mark {reviewed_commit} ready"
             )));
+        }
+        if let Err(error) = sent {
+            tracing::info!(%url, %error, "confirmed readiness after a lost reply");
         }
         Ok(observed)
     }
@@ -319,7 +367,7 @@ impl GitHub<'_> {
         url: &str,
         reviewed_commit: &str,
     ) -> Result<PullRequest, ArchonError> {
-        let current = gh::view_headed(self.binary, self.repo, url).await?.pr;
+        let current = self.restore_draft_if_moved(url, reviewed_commit).await?;
         if !current.is_open() {
             return Err(ArchonError::Unavailable(format!(
                 "{url} is {}",
@@ -327,15 +375,34 @@ impl GitHub<'_> {
             )));
         }
         if current.head_ref_oid.as_deref() != Some(reviewed_commit) {
-            if !current.is_draft {
-                gh::text(self.binary, self.repo, &["pr", "ready", url, "--undo"]).await?;
-            }
             return Err(ArchonError::Unavailable(format!(
                 "cannot deliver {url} at reviewed commit {reviewed_commit}: head {}",
                 current.head_ref_oid.as_deref().unwrap_or("unknown")
             )));
         }
         Ok(current)
+    }
+
+    async fn restore_draft_if_moved(
+        &self,
+        url: &str,
+        commit: &str,
+    ) -> Result<PullRequest, ArchonError> {
+        let ready_elsewhere = |pr: &PullRequest| {
+            pr.is_open() && !pr.is_draft && pr.head_ref_oid.as_deref() != Some(commit)
+        };
+        let current = gh::view_headed(self.binary, self.repo, url).await?.pr;
+        if !ready_elsewhere(&current) {
+            return Ok(current);
+        }
+        gh::text(self.binary, self.repo, &["pr", "ready", url, "--undo"]).await?;
+        let observed = gh::view_headed(self.binary, self.repo, url).await?.pr;
+        if ready_elsewhere(&observed) {
+            return Err(ArchonError::Unavailable(format!(
+                "waiting for {url} to return to draft"
+            )));
+        }
+        Ok(observed)
     }
 
     async fn edit(&self, pr: &PullRequest, body: &str) -> Result<(), ArchonError> {

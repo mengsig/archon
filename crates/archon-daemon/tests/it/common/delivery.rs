@@ -178,6 +178,15 @@ case "$1 $2" in
     draft="$state/draft-${3##*/}"
     if [ -f "$state/head-at-ready" ]; then mv "$state/head-at-ready" "$state/view-head"; fi
     if [ "$4" = "--undo" ]; then touch "$draft"; else rm "$draft"; fi
+    if [ -f "$state/lose-moved-ready" ]; then
+        head=$(cat "$state/lose-moved-ready")
+        rm "$state/lose-moved-ready"
+        origin=$(cat "$state/origin-path")
+        git --git-dir "$origin" update-ref "refs/heads/$head" "$(cat "$state/view-head")" || exit 1
+        echo "HTTP 502: lost observation" > "$state/fail-pr-view"
+        echo "HTTP 502: lost ready reply" >&2
+        exit 1
+    fi
     ;;
 "pr edit")
     [ "$4" = "--base" ] || exit 2
@@ -345,6 +354,10 @@ impl FakeGh {
 
     pub fn deny_issue_creation(&self) {
         std::fs::write(self.state.join("no-issue-creation"), "").unwrap();
+    }
+
+    pub fn lose_moved_ready_reply(&self, branch: &str) {
+        std::fs::write(self.state.join("lose-moved-ready"), branch).unwrap();
     }
 
     pub fn move_head_when_marking_ready(&self, head: &str, during_ready: bool) {

@@ -1342,6 +1342,9 @@ impl Fail {
 /// The failing verdicts of one stage attempt, and every child read for one.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Tally {
+    /// Includes live reviewers so a late result keeps its original slot after another reader disappears.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) review_order: Vec<String>,
     fails: Vec<Fail>,
     /// Tallies written before children were rescanned kept fails alone.
     #[serde(default)]

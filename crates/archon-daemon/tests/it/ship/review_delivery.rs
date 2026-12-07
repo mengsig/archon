@@ -2,33 +2,52 @@ use super::*;
 
 #[tokio::test]
 async fn advancing_the_base_keeps_the_first_reviewed_head_in_the_cap() {
-    let h = Harness::new().await;
-    let gh = FakeGh::install(&h);
-    let item = crate::executor::adaptive_item(&h).await;
-    let run = h.run(&item.id).await;
-    let lead = h.running().await.remove(0);
-    let third = capped_review(&h, &run, false, &[]).await;
-    let first = git(&run.workspace, &["rev-parse", "HEAD~2"]);
-    git(&h.repo, &["merge", "--ff-only", &first]);
-    git(&h.repo, &["push", "origin", "main"]);
-    let fourth = change(&run.workspace);
-    assert_ne!(third["commit"], fourth["commit"]);
-    cap_read(
-        &h,
-        &lead,
-        json!({"head":fourth["commit"],"verdict":"pass","findings":[]}),
-    );
-    settle_with(&h, fourth).await;
-    assert_eq!(gh.count("pr create"), 0);
-    assert!(
-        h.ctx
-            .store
-            .lock()
+    for forget_first in [false, true] {
+        let h = Harness::new().await;
+        let gh = FakeGh::install(&h);
+        let item = crate::executor::adaptive_item(&h).await;
+        let run = h.run(&item.id).await;
+        let lead = h.running().await.remove(0);
+        let agent = lead.aether_agent.as_ref().unwrap();
+        let heads: Vec<_> = (0..4).map(|_| change(&run.workspace)).collect();
+        let readers: Vec<_> = (0..4)
+            .map(|_| h.backend.delegate(agent, REVIEW_MODEL))
+            .collect();
+        let complete = |i: usize| {
+            h.backend.complete_delegated(
+                &readers[i],
+                json!({"head":heads[i]["commit"], "verdict":"pass", "findings":[]}),
+            )
+        };
+        complete(0);
+        complete(1);
+        executor::reviewer_settled(&h.ctx, agent, &readers[1])
             .await
-            .run_review(&run.id)
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+        if forget_first {
+            h.backend.forget_delegated(&readers[0]);
+        }
+        complete(3);
+        executor::reviewer_settled(&h.ctx, agent, &readers[3])
+            .await
+            .unwrap();
+        complete(2);
+        let first = heads[0]["commit"].as_str().unwrap();
+        git(&h.repo, &["merge", "--ff-only", first]);
+        git(&h.repo, &["push", "origin", "main"]);
+        let fourth = heads[3].clone();
+        settle_with(&h, fourth).await;
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .run_review(&run.id)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -38,7 +57,9 @@ async fn passing_advisories_without_issue_permission_keep_the_verified_delivery(
         let gh = FakeGh::install(&h);
         let item = crate::executor::adaptive_item(&h).await;
         let run = h.run(&item.id).await;
-        let built = if capped {
+        let built = if full_body {
+            unhostable_advisories(&h, &run).await
+        } else if capped {
             capped_review(&h, &run, false, &["clarify retry timing".into()]).await
         } else {
             short_advisory(&h, &run).await
@@ -78,6 +99,33 @@ async fn passing_advisories_without_issue_permission_keep_the_verified_delivery(
     }
 }
 
+async fn unhostable_advisories(h: &Harness, run: &PipelineRun) -> Value {
+    git(
+        &origin_of(h),
+        &["config", "receive.hideRefs", "refs/archon/evidence/"],
+    );
+    let artifacts = h.ctx.paths.artifacts().join(run.item.as_str());
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::File::create(artifacts.join("previous-output"))
+        .unwrap()
+        .set_len(h.ctx.config.artifacts.max_item_bytes())
+        .unwrap();
+    let built = change(&run.workspace);
+    let findings: Vec<_> = (0..50)
+        .map(|i| {
+            json!({"blocking":false,
+        "title":format!("clarify retry timing {i} {}", "x".repeat(100))})
+        })
+        .collect();
+    let lead = h.running().await.remove(0);
+    cap_read(
+        h,
+        &lead,
+        json!({"head":built["commit"], "verdict":"pass", "findings":findings}),
+    );
+    built
+}
+
 async fn short_advisory(h: &Harness, run: &PipelineRun) -> Value {
     let built = change(&run.workspace);
     let lead = h.running().await.remove(0);
@@ -92,16 +140,45 @@ async fn short_advisory(h: &Harness, run: &PipelineRun) -> Value {
 
 #[tokio::test]
 async fn a_head_moved_during_publication_stays_in_draft() {
-    for during_ready in [false, true] {
-        let h = Harness::new().await;
+    for (during_ready, lost_reply) in [(false, false), (true, false), (true, true)] {
+        let mut h = Harness::new().await;
         let gh = FakeGh::install(&h);
         let item = crate::executor::adaptive_item(&h).await;
         let run = h.run(&item.id).await;
         let built = short_advisory(&h, &run).await;
-        let other = git(&run.workspace, &["rev-parse", "HEAD^"]);
+        let other = git(
+            &run.workspace,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "concurrent writer",
+            ],
+        );
+        git(
+            &run.workspace,
+            &[
+                "push",
+                origin_of(&h).to_str().unwrap(),
+                &format!("{other}:refs/heads/concurrent"),
+            ],
+        );
+        if lost_reply {
+            gh.lose_moved_ready_reply(&run.branch);
+        }
         assert_ne!(built["commit"].as_str().unwrap(), other);
         gh.move_head_when_marking_ready(&other, during_ready);
         settle_with(&h, built).await;
+        if lost_reply {
+            assert!(!gh.is_draft(1));
+            assert_eq!(
+                pushed(&origin_of(&h), &run.branch).as_deref(),
+                Some(other.as_str())
+            );
+            retry_cap_delivery(&mut h, &run).await;
+        }
         assert!(gh.is_draft(1), "{:?}", gh.calls());
         assert_eq!(gh.count("pr ready"), if during_ready { 2 } else { 0 });
         assert!(!matches!(

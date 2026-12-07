@@ -97,7 +97,7 @@ pub(super) async fn adaptive_reads(
     stage: &StageRun,
     beneath: &[Descendant],
 ) -> Result<Vec<Read>, ArchonError> {
-    ordered_reads(ctx, stage, beneath, &[]).await
+    Ok(ordered_reads(ctx, stage, beneath, &[]).await?.0)
 }
 
 pub(super) enum Delivery {
@@ -112,7 +112,7 @@ async fn ordered_reads(
     stage: &StageRun,
     beneath: &[Descendant],
     verified: &[Read],
-) -> Result<Vec<Read>, ArchonError> {
+) -> Result<(Vec<Read>, bool), ArchonError> {
     let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
     let earlier = tally.earlier.unwrap_or_default();
     let children = confirm::reviewers(lead_of(stage)?, beneath)
@@ -126,15 +126,25 @@ async fn ordered_reads(
         .filter_map(|r| Some((r.agent.as_str(), r.verdict()?)))
         .collect();
     let has_missing = !saved.is_empty();
+    let mut unknown_order = false;
     if has_missing {
         let positions: BTreeMap<_, _> = tally
-            .reports
+            .review_order
             .iter()
             .enumerate()
-            .map(|(i, r)| (r.agent.as_str(), i))
+            .map(|(i, agent)| (agent.as_str(), i))
             .collect();
-        ordered.extend(saved.keys().map(|&agent| (agent, None)));
-        ordered.sort_by_key(|(agent, _)| positions.get(agent).copied().unwrap_or(usize::MAX));
+        let reports = tally.reports.iter().map(|r| r.agent.as_str());
+        ordered.splice(
+            ..0,
+            reports
+                .filter(|id| saved.contains_key(id))
+                .map(|id| (id, None)),
+        );
+        unknown_order = saved.keys().any(|id| !positions.contains_key(id));
+        if !unknown_order {
+            ordered.sort_by_key(|(agent, _)| positions.get(agent).copied().unwrap_or(usize::MAX));
+        }
     }
     let mut reads = Vec::with_capacity(ordered.len());
     for (agent, child) in ordered {
@@ -146,13 +156,7 @@ async fn ordered_reads(
             verdict.clone()
         } else {
             let child = child.expect("a listed or saved reviewer");
-            let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
-                return Err(ArchonError::Unavailable(format!(
-                    "reviewer {agent} has not settled"
-                )));
-            };
-            result.after_reads(&reads).map_err(ArchonError::Protocol)?;
-            let ReviewResult::VerifiedRound(_, verdict, _) = result else {
+            let Some(verdict) = current_verdict(ctx, stage, child, &reads).await? else {
                 continue;
             };
             verdict
@@ -160,7 +164,26 @@ async fn ordered_reads(
         reads.push((agent.to_owned(), verdict));
     }
     assert!(saved.is_empty(), "each retained report was placed");
-    Ok(reads)
+    Ok((reads, unknown_order))
+}
+
+async fn current_verdict(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    prior: &[Read],
+) -> Result<Option<Verdict>, ArchonError> {
+    let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
+        return Err(ArchonError::Unavailable(format!(
+            "reviewer {} has not settled",
+            child.agent
+        )));
+    };
+    result.after_reads(prior).map_err(ArchonError::Protocol)?;
+    Ok(match result {
+        ReviewResult::VerifiedRound(_, verdict, _) => Some(verdict),
+        _ => None,
+    })
 }
 
 pub(super) async fn record_delivery(
@@ -173,12 +196,13 @@ pub(super) async fn record_delivery(
     record: &mut serde_json::Value,
 ) -> Result<Delivery, ArchonError> {
     let verified = found.as_ref().map_or(&[][..], |pass| pass.reads.as_slice());
-    let reads = ordered_reads(ctx, stage, beneath, verified).await?;
+    let (reads, unknown_order) = ordered_reads(ctx, stage, beneath, verified).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
     let limit = if prior.is_some() { 1 } else { REVIEW_ROUND_CAP };
-    let decision = adaptive_state::decide(&run.workspace, &head, &reads, limit)?;
+    let mut decision = adaptive_state::decide(&run.workspace, &head, &reads, limit)?;
+    decision.outside_limit |= unknown_order && decision.exceeded;
     if decision.outside_limit {
         *found = Err(Refusal::work(
             "The branch head is outside the permitted review rounds.",

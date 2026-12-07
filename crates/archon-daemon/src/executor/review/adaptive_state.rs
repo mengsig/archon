@@ -12,6 +12,7 @@ use crate::worktree;
 pub(super) struct Decision {
     pub heads: usize,
     pub outside_limit: bool,
+    pub exceeded: bool,
     pub passed: bool,
     pub open: BTreeMap<String, ReviewFinding>,
 }
@@ -26,9 +27,11 @@ pub(super) fn decide(
     let mut history = super::History::new(workspace);
     let mut heads = BTreeSet::new();
     let mut retained = Vec::new();
+    let mut exceeded = false;
     for (agent, verdict) in reads.iter().filter(|(_, r)| r.coverage_error.is_none()) {
         if let Some(commit) = worktree::commit_id(workspace, &verdict.head)? {
             if heads.len() == limit && !heads.contains(&commit) {
+                exceeded = true;
                 continue;
             }
             heads.insert(commit.clone());
@@ -64,6 +67,7 @@ pub(super) fn decide(
         }
     }
     Ok(Decision {
+        exceeded,
         heads: heads.len(),
         outside_limit: heads.len() == limit && !heads.contains(head),
         passed: passed && !open.values().any(|f| f.blocking),

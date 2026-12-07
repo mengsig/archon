@@ -1,8 +1,7 @@
 use super::super::{Read, adaptive_reads, adaptive_state, seen_when_settled};
 use super::record::{Report, prior_findings};
 use super::{
-    Tally, Trigger, handoff, lead_finished, lead_is_fresh, load, remember_named,
-    reports_in_creation_order, save, tell_note,
+    Tally, Trigger, handoff, lead_finished, lead_is_fresh, load, remember_named, save, tell_note,
 };
 use crate::context::DaemonContext;
 use crate::executor::restatement::corrections::head_of;
@@ -109,6 +108,32 @@ async fn notify_round(
     Ok(())
 }
 
+fn remember_order(tally: &mut Tally, stage: &StageRun, beneath: &[Descendant]) -> bool {
+    let lead = stage
+        .aether_agent
+        .as_ref()
+        .expect("the reviewer has a lead");
+    let listed: Vec<_> = super::super::confirm::reviewers(lead, beneath)
+        .map(|c| c.agent.as_str())
+        .collect();
+    if tally.review_order.is_empty()
+        && tally
+            .reports
+            .iter()
+            .any(|r| !listed.contains(&r.agent.as_str()))
+    {
+        // A legacy tally lost a reader before it ever saved a complete roster.
+        return false;
+    }
+    let before = tally.review_order.len();
+    for agent in listed {
+        if !tally.review_order.iter().any(|old| old == agent) {
+            tally.review_order.push(agent.to_owned());
+        }
+    }
+    before != tally.review_order.len()
+}
+
 async fn refresh_reports(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -117,7 +142,8 @@ async fn refresh_reports(
     tally: &mut Tally,
 ) -> Result<bool, ArchonError> {
     assert!(!stage.state.is_terminal());
-    let mut changed = discard_unreadable(tally, beneath, reads);
+    let mut changed = remember_order(tally, stage, beneath);
+    changed |= discard_unreadable(tally, beneath, reads);
     for (agent, verdict) in reads {
         let Some(child) = beneath.iter().find(|child| child.agent.as_str() == agent) else {
             continue;
@@ -152,7 +178,14 @@ async fn refresh_reports(
         changed = true;
     }
     if changed {
-        reports_in_creation_order(&mut tally.reports, beneath);
+        let order: std::collections::BTreeMap<_, _> = reads
+            .iter()
+            .enumerate()
+            .map(|(i, (agent, _))| (agent.as_str(), i))
+            .collect();
+        tally
+            .reports
+            .sort_by_key(|r| order.get(r.agent.as_str()).copied().unwrap_or(usize::MAX));
     }
     Ok(changed)
 }

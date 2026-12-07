@@ -2,7 +2,6 @@
 
 use super::*;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
-use archon_pipeline::review::CapFindings;
 
 pub(crate) async fn adaptive_reviewer_slot(
     ctx: &DaemonContext,
@@ -14,21 +13,21 @@ pub(crate) async fn adaptive_reviewer_slot(
 ) -> Result<Option<String>, ArchonError> {
     let run = ctx.store.lock().await.run(&stage.run)?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
-    if review::previous_cap_draft(&stages, stage).is_some() {
-        let earlier = rounds::load_from(&*ctx.store.lock().await, &stage.id)?
-            .earlier
-            .unwrap_or_default();
-        let used = confirm::reviewers(lead, beneath)
-            .take_while(|c| &c.agent != agent)
-            .filter(|c| c.state == DescendantState::Completed || c.state == DescendantState::Live)
-            .any(|c| !earlier.iter().any(|id| id == c.agent.as_str()));
-        return Ok(
-            used.then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into())
-        );
-    }
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
-    let state = adaptive_state::decide(&run.workspace, &head, &reads)?;
+    let repair = fresh::pending(&*ctx.store.lock().await, stage)?;
+    let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
+    let live = previous
+        .filter(|c| c.state == DescendantState::Live)
+        .count();
+    if let Some(note) = repair {
+        return Ok((note == fresh::EXHAUSTED || live > 0).then_some(note));
+    }
+    if review::previous_cap_draft(&stages, stage).is_some() {
+        return Ok((!reads.is_empty() || live > 0)
+            .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
+    }
+    let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
     if state.heads >= REVIEW_ROUND_CAP {
         return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
     }
@@ -36,18 +35,12 @@ pub(crate) async fn adaptive_reviewer_slot(
         .iter()
         .filter(|(_, r)| rounds::same_commit(&head, &r.head))
         .count();
-    let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
-    let live = previous
-        .filter(|c| c.state == DescendantState::Live)
-        .count();
     let limit = if state.heads == 0 || state.heads == 1 && reviewed_here > 0 {
         owed
     } else {
         1
     };
-    if reviewed_here + live < limit
-        || fresh::pending(&*ctx.store.lock().await, stage)?.is_some() && live == 0
-    {
+    if reviewed_here + live < limit {
         return Ok(None);
     }
     Ok(Some(format!(
@@ -55,88 +48,229 @@ pub(crate) async fn adaptive_reviewer_slot(
     )))
 }
 
+pub(super) async fn is_fix_delta(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    range: &serde_json::Value,
+) -> Result<Result<bool, String>, ArchonError> {
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    let resolve = |key: &str| -> Result<Option<String>, ArchonError> {
+        let Some(sha) = range[key]
+            .as_str()
+            .filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(None);
+        };
+        worktree::commit_id(&run.workspace, sha)
+    };
+    let Some(head) = resolve("head")? else {
+        return Ok(Err("the reviewed head does not resolve".into()));
+    };
+    if range["base"].is_null() {
+        return Ok(Ok(false));
+    }
+    let Some(base) = resolve("base")? else {
+        return Ok(Err("the review base does not resolve".into()));
+    };
+    let mut history = History::new(&run.workspace);
+    if base == head || !history.holds(&base, &head)? {
+        return Ok(Err(
+            "the review base must be a strict ancestor of the head".into()
+        ));
+    }
+    let resolved = base_of(ctx, &run).await?;
+    let starts = Base {
+        branch: &resolved.branch,
+        onto_head: resolved.onto_head.as_deref(),
+        merged_from: resolved.merged_from.as_deref(),
+    };
+    for fork in coverage::fork_points(&run.workspace, starts, &head)? {
+        if history.holds(&base, &fork)? {
+            return Ok(Ok(false));
+        }
+    }
+    Ok(Ok(true))
+}
+
 pub(super) async fn adaptive_reads(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
 ) -> Result<Vec<Read>, ArchonError> {
+    Ok(ordered_reads(ctx, stage, beneath, &[]).await?.0)
+}
+
+pub(super) enum Delivery {
+    Ordinary(Option<review::CapFindings>),
+    Draft,
+}
+
+// Coverage can drop a pass when the target advances. Enumerate the attempt before
+// reusing any verified verdicts so the coverage selection cannot change the cap.
+async fn ordered_reads(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    verified: &[Read],
+) -> Result<(Vec<Read>, bool), ArchonError> {
     let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-    let mut reads: Vec<Read> = tally
+    let earlier = tally.earlier.unwrap_or_default();
+    let children = confirm::reviewers(lead_of(stage)?, beneath)
+        .filter(|c| c.state == DescendantState::Completed && c.task.is_some())
+        .filter(|c| !earlier.iter().any(|id| id == c.agent.as_str()));
+    let mut ordered: Vec<_> = children.map(|c| (c.agent.as_str(), Some(c))).collect();
+    let mut saved: BTreeMap<_, _> = tally
         .reports
         .iter()
         .filter(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent))
-        .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
+        .filter_map(|r| Some((r.agent.as_str(), r.verdict()?)))
         .collect();
-    let earlier = tally.earlier.unwrap_or_default();
-    for child in confirm::reviewers(lead_of(stage)?, beneath)
-        .filter(|c| c.state == DescendantState::Completed && c.task.is_some())
-        .filter(|c| !earlier.iter().any(|id| id == c.agent.as_str()))
-    {
-        match adaptive::result(ctx, stage, child).await? {
-            Some(ReviewResult::Adaptive(StageOutcome::Completed {
-                summary,
-                structured,
-            })) => {
-                let verdict = Verdict::explicit(&summary, structured.as_ref())
-                    .map_err(ArchonError::Protocol)?;
-                reads.push((child.agent.to_string(), verdict));
-            }
-            None => {
-                return Err(ArchonError::Unavailable(format!(
-                    "reviewer {} has not settled",
-                    child.agent
-                )));
-            }
-            _ => continue,
+    let has_missing = !saved.is_empty();
+    let mut unknown_order = false;
+    if has_missing {
+        let positions: BTreeMap<_, _> = tally
+            .review_order
+            .iter()
+            .enumerate()
+            .map(|(i, agent)| (agent.as_str(), i))
+            .collect();
+        let reports = tally.reports.iter().map(|r| r.agent.as_str());
+        ordered.splice(
+            ..0,
+            reports
+                .filter(|id| saved.contains_key(id))
+                .map(|id| (id, None)),
+        );
+        unknown_order = saved.keys().any(|id| !positions.contains_key(id));
+        if !unknown_order {
+            ordered.sort_by_key(|(agent, _)| positions.get(agent).copied().unwrap_or(usize::MAX));
         }
     }
-    Ok(reads)
+    let mut reads = Vec::with_capacity(ordered.len());
+    for (agent, child) in ordered {
+        let verdict = if let Some(stored) = saved.remove(agent) {
+            stored
+        } else if !has_missing
+            && let Some((_, verdict)) = verified.iter().find(|(id, _)| id == agent)
+        {
+            verdict.clone()
+        } else {
+            let child = child.expect("a listed or saved reviewer");
+            let Some(verdict) = current_verdict(ctx, stage, child, &reads).await? else {
+                continue;
+            };
+            verdict
+        };
+        reads.push((agent.to_owned(), verdict));
+    }
+    assert!(saved.is_empty(), "each retained report was placed");
+    Ok((reads, unknown_order))
 }
 
-pub(super) async fn cap_note(
+async fn current_verdict(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    prior: &[Read],
+) -> Result<Option<Verdict>, ArchonError> {
+    let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
+        return Err(ArchonError::Unavailable(format!(
+            "reviewer {} has not settled",
+            child.agent
+        )));
+    };
+    result.after_reads(prior).map_err(ArchonError::Protocol)?;
+    Ok(match result {
+        ReviewResult::VerifiedRound(_, verdict, _) => Some(verdict),
+        _ => None,
+    })
+}
+
+pub(super) async fn record_delivery(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     beneath: &[Descendant],
     shipped: Option<&str>,
-) -> Result<Option<(String, CapFindings)>, ArchonError> {
+    found: &mut Finding,
+    record: &mut serde_json::Value,
+) -> Result<Delivery, ArchonError> {
+    let verified = found.as_ref().map_or(&[][..], |pass| pass.reads.as_slice());
+    let (reads, unknown_order) = ordered_reads(ctx, stage, beneath, verified).await?;
+    let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
-    let saved = rounds::attempt_children(ctx, &stage.id).await?;
-    if prior.is_none()
-        && saved.reports.len() + confirm::reviewers(lead_of(stage)?, beneath).count()
-            < REVIEW_ROUND_CAP
-    {
-        return Ok(None);
+    let limit = if prior.is_some() { 1 } else { REVIEW_ROUND_CAP };
+    let mut decision = adaptive_state::decide(&run.workspace, &head, &reads, limit)?;
+    decision.outside_limit |= unknown_order && decision.exceeded;
+    if decision.outside_limit {
+        *found = Err(Refusal::work(
+            "The branch head is outside the permitted review rounds.",
+        ));
     }
-    let reads = adaptive_reads(ctx, stage, beneath).await?;
-    let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
-    let state = adaptive_state::decide(&run.workspace, &head, &reads)?;
-    if prior.is_none() && state.heads < REVIEW_ROUND_CAP {
-        return Ok(None);
+    let capped = prior.is_some() || decision.heads >= REVIEW_ROUND_CAP;
+    let heads = decision.heads;
+    let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
+    cap.before_cap = !capped;
+    let pending = trivial::pending(&run.workspace, &head, &reads)?;
+    if capped {
+        for sha in pending {
+            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
+            if !cap.blockers.contains(&blocker) {
+                cap.blockers.push(blocker);
+            }
+        }
+    } else if !pending.is_empty() {
+        let why = format!(
+            "A subsequent reviewer must verify these trivial commits: {}",
+            pending.join(", ")
+        );
+        *found = Err(Refusal::new(why, Remedy::FinalReview));
+    }
+    if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
+        return Ok(Delivery::Ordinary(None));
+    }
+    if found.is_ok() && cap.blockers.is_empty() {
+        let publish = cap.fix_round || !cap.follow_ups.is_empty();
+        return Ok(Delivery::Ordinary(publish.then_some(cap)));
+    }
+    if !capped || cap.blockers.is_empty() {
+        return Ok(Delivery::Ordinary(None));
     }
     if let Some(tree) = shipped
         && coverage::holds_tree(&run.workspace, &head, tree)?.is_err()
     {
-        return Ok(None);
+        return Ok(Delivery::Ordinary(None));
     }
-    let (mut cap, prefix) = match prior {
-        Some((_, record, mut cap)) => {
-            let base = record["commit"]
-                .as_str()
-                .expect("the draft had a checked commit");
-            cap.fix_round = true;
-            if confirmed_fix(&run.workspace, &head, base, &reads)? {
-                cap.blockers.clear();
-            }
-            (cap, "Draft follow-up".into())
+    record_findings(record, heads, cap);
+    Ok(Delivery::Draft)
+}
+
+fn delivery_findings(
+    workspace: &std::path::Path,
+    head: &str,
+    reads: &[Read],
+    prior: Option<(&str, &serde_json::Value, review::CapFindings)>,
+    decision: adaptive_state::Decision,
+) -> Result<review::CapFindings, ArchonError> {
+    let mut cap = prior
+        .as_ref()
+        .map(|(_, _, cap)| cap.clone())
+        .unwrap_or_default();
+    if let Some((_, prior, _)) = prior {
+        let base = prior["commit"].as_str().expect("checked draft commit");
+        cap.fix_round = true;
+        if !decision.outside_limit
+            && let Some(resolved) = confirmed_fixes(workspace, head, base, reads)?
+        {
+            cap.blockers.retain(|entry| {
+                !entry
+                    .split_once(": ")
+                    .is_some_and(|(id, _)| resolved.iter().any(|r| r == id))
+            });
         }
-        None => (
-            CapFindings::default(),
-            format!("{} reviewed heads", state.heads),
-        ),
-    };
-    for (id, finding) in state.open {
+    }
+    for (id, finding) in decision.open {
         let list = if finding.blocking {
             &mut cap.blockers
         } else {
@@ -147,28 +281,58 @@ pub(super) async fn cap_note(
             list.push(description);
         }
     }
-    let open = cap
+    Ok(cap)
+}
+
+fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::CapFindings) {
+    assert!(heads >= REVIEW_ROUND_CAP || cap.fix_round || !cap.follow_ups.is_empty());
+    let prefix = if cap.fix_round {
+        "Draft follow-up".into()
+    } else {
+        format!("{heads} reviewed heads")
+    };
+    let listed = cap
         .blockers
         .iter()
         .chain(&cap.follow_ups)
         .cloned()
-        .collect::<Vec<_>>();
-    let listed: String = open.join("; ").chars().take(2_000).collect();
-    let note = format!("{prefix}. Open findings: {listed}");
-    Ok(Some((note, cap)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    review::record_cap(
+        record,
+        format!(
+            "{prefix}. Open findings: {}",
+            listed.chars().take(2000).collect::<String>()
+        ),
+        cap,
+    );
 }
 
-fn confirmed_fix(
+fn confirmed_fixes<'a>(
     workspace: &std::path::Path,
     head: &str,
     base: &str,
-    reads: &[Read],
-) -> Result<bool, ArchonError> {
+    reads: &'a [Read],
+) -> Result<Option<&'a [String]>, ArchonError> {
     assert!(is_commit_id(head) && is_commit_id(base));
     assert!(workspace.is_absolute());
-    let confirmed = matches!(reads, [(_, verdict)] if verdict.pass
-        && verdict.coverage_error.is_none()
+    let mut current = reads
+        .iter()
+        .filter(|(_, read)| rounds::same_commit(&read.head, head));
+    let Some((_, verdict)) = current.next() else {
+        return Ok(None);
+    };
+    if current.next().is_some() {
+        return Ok(None);
+    }
+    let same_range = verdict.coverage_error.is_none()
         && rounds::same_commit(&verdict.head, head)
-        && verdict.base.as_deref().is_some_and(|read| rounds::same_commit(read, base)));
-    Ok(confirmed && head != base && History::new(workspace).holds(base, head)?)
+        && verdict
+            .base
+            .as_deref()
+            .is_some_and(|read| rounds::same_commit(read, base));
+    Ok(
+        (same_range && head != base && History::new(workspace).holds(base, head)?)
+            .then_some(&verdict.resolved_findings),
+    )
 }

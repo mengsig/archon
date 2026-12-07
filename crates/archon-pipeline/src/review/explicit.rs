@@ -15,11 +15,71 @@ pub fn explicit_verdict(summary: &str) -> Result<bool, String> {
 pub fn explicit_blocker(data: &Value) -> bool {
     data.get("findings")
         .and_then(Value::as_array)
-        .is_some_and(|list| list.iter().any(|f| blocking_flag(f) == Some(true)))
+        .is_some_and(|list| list.iter().any(|f| evidenced_blocker(f, false)))
 }
 
 fn blocking_flag(finding: &Value) -> Option<bool> {
     finding.get("blocking").and_then(Value::as_bool)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn evidenced_blocker(finding: &Value, later: bool) -> bool {
+    let eligible = matches!(
+        text(finding, "category"),
+        Some("correctness" | "safety" | "security" | "data-loss" | "brief" | "operator-rule")
+    );
+    let major = text(finding, "severity") == Some("major") && text(finding, "impact").is_some();
+    let proof = text(finding, "trace").is_some()
+        || ["command", "expected", "observed"]
+            .iter()
+            .all(|k| text(&finding["probe"], k).is_some());
+    blocking_flag(finding) == Some(true)
+        && eligible
+        && (!later || major)
+        && text(finding, "failure_scenario").is_some()
+        && text(finding, "path").is_some()
+        && finding["line"].as_u64().is_some_and(|n| n > 0)
+        && proof
+        && text(finding, "suggested_patch").is_some()
+        && finding["siblings"].as_array().is_some_and(|sites| {
+            sites
+                .iter()
+                .all(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+}
+
+fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
+    if blocking_flag(value).is_none() && super::describe(value).is_none() {
+        return None;
+    }
+    let mut finding = ReviewFinding::from_value(value);
+    finding.blocking = evidenced_blocker(value, later);
+    if finding.blocking {
+        finding
+            .description
+            .push_str(&format!(" — evidence: {value}"));
+    }
+    Some(finding)
+}
+
+fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
+    data.and_then(|s| s["resolved_findings"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            text(entry, "head").is_some_and(|h| h.eq_ignore_ascii_case(head))
+                && text(entry, "evidence").is_some()
+                && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
+        })
+        .filter_map(|entry| text(entry, "id").map(str::to_owned))
+        .collect()
 }
 
 fn coordinate(data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
@@ -49,6 +109,27 @@ pub fn stated_range(data: Option<&Value>) -> Value {
 impl Verdict {
     /// Read the decision independently of the evidence of which diff it covered.
     pub fn explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+        Self::explicit_round(summary, structured, false)
+    }
+
+    pub fn explicit_round(
+        summary: &str,
+        structured: Option<&Value>,
+        later: bool,
+    ) -> Result<Self, String> {
+        Self::parse_explicit(summary, structured, Some(later))
+    }
+
+    /// Preserve the contract of reviews issued before the evidence fields were introduced.
+    pub fn legacy_explicit(summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+        Self::parse_explicit(summary, structured, None)
+    }
+
+    fn parse_explicit(
+        summary: &str,
+        structured: Option<&Value>,
+        later: Option<bool>,
+    ) -> Result<Self, String> {
         let pass = explicit_verdict(summary)?;
         let reported_head = coordinate(structured, "head");
         let reported_base = coordinate(structured, "base");
@@ -63,22 +144,28 @@ impl Verdict {
         });
         let base = reported_base.ok().flatten();
         let list = structured.and_then(|s| s.get("findings")?.as_array());
-        let findings = list
+        let findings: Vec<_> = list
             .into_iter()
             .flatten()
             .filter_map(|value| {
-                let flag = blocking_flag(value);
-                if flag.is_none() && super::describe(value).is_none() {
-                    return None;
+                let mut f = finding(value, later.unwrap_or(false))?;
+                if later.is_none() {
+                    f.blocking = blocking_flag(value) == Some(true);
                 }
-                Some(ReviewFinding {
-                    blocking: flag == Some(true),
-                    ..ReviewFinding::from_value(value)
-                })
+                Some(f)
             })
             .collect();
-        let resolved = structured.and_then(|s| s.get("resolved_findings"));
-        let mut review = Self::from_findings(pass, head, base, findings, list.is_some(), resolved);
+        let effective_pass = pass
+            || (later.is_some() && !findings.is_empty() && findings.iter().all(|f| !f.blocking));
+        let resolved = if later.is_some() {
+            resolutions(structured, &head)
+        } else {
+            ReviewFinding::resolved(structured.and_then(|s| s.get("resolved_findings")))
+        };
+        let mut review =
+            Self::from_findings(effective_pass, head, base, findings, list.is_some(), None);
+        review.trivial_commits = super::trivial_commits(structured)?;
+        review.resolved_findings = resolved;
         review.coverage_error = coverage_error;
         Ok(review)
     }
@@ -152,7 +239,7 @@ VERDICT: PASS"#;
     }
 
     #[test]
-    fn only_structured_findings_with_a_true_flag_block() {
+    fn evidence_free_blocking_flags_become_follow_ups() {
         let blocked = json!({"findings":[{"title":"crashes", "blocking":true}]});
         let summary = format!(
             "Only non-blocking findings remain.\n```json\n{blocked}\n```\n{blocked}\nVERDICT: PASS"
@@ -163,8 +250,46 @@ VERDICT: PASS"#;
         assert!(parsed.pass);
         assert_eq!(parsed.findings, Some(1));
         let parsed = Verdict::explicit(&summary, Some(&blocked)).unwrap();
-        assert!(!parsed.pass);
-        assert_eq!(parsed.blocking_findings, ["crashes"]);
+        assert!(parsed.pass);
+        assert_eq!(parsed.blocking, Some(0));
+        assert_eq!(parsed.listed_findings[0].description, "crashes");
+    }
+
+    fn major() -> Value {
+        json!({"blocking":true,"title":"write lost","category":"data-loss",
+            "failure_scenario":"a retry discards pending writes","path":"src/retry.rs","line":12,
+            "trace":"timeout -> retry -> empty queue","suggested_patch":"retain pending writes",
+            "siblings":["src/recovery.rs:18"],"severity":"major","impact":"operator changes are lost"})
+    }
+
+    #[test]
+    fn every_required_piece_of_blocker_evidence_is_checked() {
+        let classify = |f: Value, later| {
+            let record = json!({"head":HEAD,"findings":[f]});
+            Verdict::explicit_round("VERDICT: FAIL", Some(&record), later).unwrap()
+        };
+        for field in [
+            "failure_scenario",
+            "path",
+            "line",
+            "trace",
+            "suggested_patch",
+            "siblings",
+            "category",
+        ] {
+            let mut finding = major();
+            finding.as_object_mut().unwrap().remove(field);
+            let verdict = classify(finding, false);
+            assert!(verdict.pass, "{field}");
+            assert_eq!(verdict.blocking, Some(0));
+        }
+        let mut observed = major();
+        observed.as_object_mut().unwrap().remove("impact");
+        assert!(!classify(observed.clone(), false).pass);
+        assert!(classify(observed, true).pass);
+        let verified = classify(major(), true);
+        assert!(!verified.pass);
+        assert!(verified.blocking_findings[0].contains("src/recovery.rs:18"));
     }
 
     #[test]

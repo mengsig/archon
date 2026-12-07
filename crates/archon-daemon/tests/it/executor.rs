@@ -2964,7 +2964,7 @@ async fn a_reviewer_that_failed_the_change_is_no_pass() {
     named["review"]["reviewer_model"] = REVIEW_MODEL.into();
     let built = shipped_by(&h, &lead, "Reviewed", named).await;
     h.backend
-        .complete_delegated(&reviewer, verdict_on(&built, "fail"));
+        .complete_delegated(&reviewer, fail_on(&built, true));
     h.settle_running(|_| built.clone()).await;
     let error = refused_review(&h, &item).await;
     assert!(error.contains("0 of the reviewers named passed"), "{error}");
@@ -3104,8 +3104,7 @@ async fn an_earlier_reviewer_aether_cannot_show_leaves_the_named_delta_refused()
     let item = adaptive_item(&h).await;
     let (lead, fixed) = anchored_by_an_earlier_pass(&h).await;
     let late = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
-    h.backend
-        .complete_delegated(&late, verdict_on(&fixed, "fail"));
+    h.backend.complete_delegated(&late, fail_on(&fixed, true));
     h.backend
         .unreadable_delegated(&late, "internal: database is locked");
     h.settle_running(|_| fixed.clone()).await;
@@ -3141,7 +3140,9 @@ async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
 /// is blocking or a follow-up.
 fn fail_on(built: &StageOutcome, blocking: bool) -> serde_json::Value {
     let mut fail = verdict_on(built, "fail");
-    fail["findings"] = serde_json::json!([{"title": "drops the tail", "blocking": blocking}]);
+    let mut finding = common::delivery::blocker("drops the tail");
+    finding["blocking"] = blocking.into();
+    fail["findings"] = serde_json::json!([finding]);
     fail
 }
 
@@ -3193,7 +3194,7 @@ async fn a_reviewer_that_failed_the_head_and_is_left_out_of_the_record_is_refuse
 async fn a_left_out_fail_with_nothing_blocking_stands_after_aether_forgets_its_reviewer() {
     for kind in ["empty", "unlisted", "follow-ups"] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let lead_id = lead_agent(&lead);
         let failing = h.backend.delegate(&lead_id, REVIEW_MODEL);
@@ -3223,7 +3224,7 @@ async fn a_left_out_fail_with_nothing_blocking_stands_after_aether_forgets_its_r
 async fn a_left_out_reviewer_an_earlier_archond_s_tally_read_is_never_guessed_passed() {
     for forgotten in [false, true] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let lead_id = lead_agent(&lead);
         let failing = h.backend.delegate(&lead_id, REVIEW_MODEL);
@@ -3267,7 +3268,10 @@ async fn a_left_out_fail_of_an_earlier_head_is_answered_by_a_pass_of_the_fix() {
     let named = pass_by(std::slice::from_ref(&rereview));
     let fixed = shipped_by(&h, &lead, "Built, then fixed", named).await;
     let mut passed = verdict_on(&fixed, "pass");
-    passed["resolved_findings"] = serde_json::json!([format!("{failing}:1")]);
+    passed["resolved_findings"] = serde_json::json!([common::delivery::closure(
+        &format!("{failing}:1"),
+        &passed["head"]
+    )]);
     h.backend.complete_delegated(&rereview, passed);
     h.settle_running(|_| fixed.clone()).await;
     h.dispatch().await;

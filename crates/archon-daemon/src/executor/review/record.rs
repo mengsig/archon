@@ -30,6 +30,8 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trivial_commits: Vec<String>,
     /// How many children the lead had when its task settled: a reviewer created
     /// later was delegated after it. `None` in a tally an earlier archond kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            trivial_commits: verdict.trivial_commits.clone(),
             seen: Some(seen),
         }
     }
@@ -82,6 +85,7 @@ impl Report {
             blocking_findings,
             listed_findings: self.findings.clone(),
             resolved_findings: self.resolved_findings.clone(),
+            trivial_commits: self.trivial_commits.clone(),
         })
     }
 
@@ -124,6 +128,7 @@ impl Report {
             finding_count: listed.as_ref().map(Vec::len),
             findings: listed.unwrap_or_default(),
             resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
+            trivial_commits: Vec::new(),
             // A review stage is no child of a lead.
             seen: None,
         })
@@ -333,6 +338,8 @@ struct Review<'a> {
     inferred_resolutions: Vec<String>,
     #[serde(skip)]
     reported: &'a [ReviewFinding],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    trivial_commits: &'a [String],
 }
 
 impl<'a> Rounds<'a> {
@@ -545,6 +552,7 @@ impl<'a> Round<'a> {
                 next_round_resolved: None,
                 inferred_resolutions: implicit,
                 reported: &report.findings,
+                trivial_commits: &report.trivial_commits,
             });
         }
         assert!(!self.reviews.is_empty(), "a round has at least one verdict");

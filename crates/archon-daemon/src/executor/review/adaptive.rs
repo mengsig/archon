@@ -3,7 +3,6 @@
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::explicit_verdict;
 
 use super::{ReviewResult, reask};
 use crate::context::DaemonContext;
@@ -35,45 +34,34 @@ pub(super) async fn result(
             (None, None)
         }
     };
-    let result = classify(ctx, stage, reviewer, summary, structured).await?;
-    if let ReviewResult::Adaptive(StageOutcome::Completed {
-        summary,
-        structured,
-    }) = &result
+    if let Some(summary) = summary
+        && let Ok((verdict, evidenced)) =
+            reask::checked(ctx, stage, &summary, structured.as_ref()).await?
     {
-        super::fresh::readable(ctx, stage, reviewer, summary, structured.as_ref()).await?;
-    }
-    Ok(Some(result))
-}
-
-async fn classify(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    reviewer: &Descendant,
-    summary: Option<String>,
-    structured: Option<serde_json::Value>,
-) -> Result<ReviewResult, ArchonError> {
-    let request = ctx
-        .store
-        .lock()
-        .await
-        .kv_get(&reask::precheck_key(&reviewer.agent))?;
-    let state = request.as_deref();
-    let text = match summary {
-        Some(summary) if state != Some("failed") && explicit_verdict(&summary).is_ok() => {
-            return Ok(ReviewResult::Adaptive(StageOutcome::Completed {
-                summary,
-                structured,
-            }));
+        if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
+            .await?
+        {
+            return Ok(Some(reask::unreadable(
+                "The replacement must cover the original assigned diff.",
+            )));
         }
-        unreadable => unreadable,
-    };
-    let text = text.as_deref();
-    let range = archon_pipeline::review::stated_range(structured.as_ref());
-    if matches!(state, Some("asked" | "failed"))
-        || text.is_some_and(|s| reask::answered_note(state, s))
-    {
-        return Ok(ReviewResult::Adaptive(reask::failed(&range)));
+        let outcome = StageOutcome::Completed {
+            summary,
+            structured,
+        };
+        return Ok(Some(ReviewResult::VerifiedRound(
+            outcome, verdict, evidenced,
+        )));
     }
-    super::fresh::unreachable(ctx, stage, reviewer, range).await
+    let mut range = archon_pipeline::review::stated_range(structured.as_ref());
+    if let Some(data) = &structured {
+        for key in ["head", "base"] {
+            if let Some(assigned) = data["assigned_range"][key].as_str() {
+                range[key] = assigned.into();
+            }
+        }
+    }
+    super::fresh::unreachable(ctx, stage, reviewer, range)
+        .await
+        .map(Some)
 }

@@ -64,6 +64,16 @@ pub(super) async fn outcome(
     select(completed, task_order, &message).map(Some)
 }
 
+pub(super) fn assignment(objective: &str) -> Value {
+    let mut range = json!({});
+    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
+        if let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) {
+            range[key] = value.trim().into();
+        }
+    }
+    range
+}
+
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {
         unreachable!("only a completed task contributes review coordinates");
@@ -71,8 +81,9 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
         data.remove("assigned_range");
     }
-    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
-        let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) else {
+    let range = assignment(objective);
+    for key in ["head", "base"] {
+        let Some(value) = range[key].as_str() else {
             continue;
         };
         let data = structured.get_or_insert_with(|| json!({}));
@@ -80,12 +91,12 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
             *data = json!({});
         }
         if data[key].is_null() {
-            data[key] = value.trim().into();
-        } else if data[key].as_str() != Some(value.trim()) {
+            data[key] = value.into();
+        } else if data[key].as_str() != Some(value) {
             if !data["assigned_range"].is_object() {
                 data["assigned_range"] = json!({});
             }
-            data["assigned_range"][key] = value.trim().into();
+            data["assigned_range"][key] = value.into();
         }
     }
     result
@@ -136,11 +147,14 @@ fn select(
     let newer = event_order(message)
         .zip(task_order)
         .is_some_and(|(message, result)| message > result);
-    let structured = match completed {
+    let (previous, mut structured) = match completed {
         Some(result) if !newer => return Ok(result),
-        Some(StageOutcome::Completed { structured, .. }) => structured,
+        Some(StageOutcome::Completed {
+            summary,
+            structured,
+        }) => (Some(summary), structured),
         Some(_) => unreachable!("only a completed reviewer supplies a result"),
-        None => None,
+        None => (None, None),
     };
     let blocks = message["kind"]["content"]
         .as_array()
@@ -154,6 +168,24 @@ fn select(
                 .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
         })
         .collect::<Result<String, _>>()?;
+    if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
+        && let Some(previous) = previous
+    {
+        let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
+            Some("VERDICT: PASS") => Some(true),
+            Some("VERDICT: FAIL") => Some(false),
+            _ => None,
+        };
+        if decision(&previous)
+            .zip(decision(&summary))
+            .is_some_and(|(a, b)| a != b)
+        {
+            // Keep the review coordinates so a repair targets the same head.
+            data.remove("findings");
+            data.remove("resolved_findings");
+            data.remove("trivial_commits");
+        }
+    }
     Ok(StageOutcome::Completed {
         summary,
         structured,
@@ -219,7 +251,7 @@ mod tests {
         let earlier = Some(41);
         let latest = select(Some(result.clone()), earlier, &message).unwrap();
         assert!(
-            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data["findings"][0]["blocking"] == true)
+            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none() && data["head"] == "1234567")
         );
         assert!(
             matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")

@@ -20,6 +20,7 @@ mod record;
 pub(super) mod recovery;
 mod restate;
 mod rounds;
+mod trivial;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -137,7 +138,7 @@ pub(super) async fn check_submission(
     if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|s| s.explicit_reviews)
     {
-        return reask::precheck(ctx, agent, sent).await;
+        return reask::precheck(ctx, stage, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
         return Err(ArchonError::Invalid(
@@ -205,10 +206,7 @@ pub(super) async fn verify(
     owed: Owed,
     outcome: StageOutcome,
 ) -> Result<(StageOutcome, Option<Verified>), ArchonError> {
-    assert_eq!(
-        stage.run, run.id,
-        "a stage's review is checked with its own run"
-    );
+    assert_eq!(stage.run, run.id);
     let StageOutcome::Completed {
         summary,
         structured: Some(mut structured),
@@ -216,11 +214,13 @@ pub(super) async fn verify(
     else {
         return Ok((outcome, None));
     };
-    // A missing ship record binds nothing: the stage's gate refuses it.
-    let record = owed
-        .ship_record
-        .then(|| ShipRecord::read(Some(&structured)));
-    let shipped = record.and_then(Result::ok).map(|record| record.tree);
+    let shipped = if owed.ship_record {
+        ShipRecord::read(Some(&structured))
+            .ok()
+            .map(|record| record.tree)
+    } else {
+        None
+    };
     let count = owed.review.map_or(0, |duty| duty.reviewers);
     let explicit = super::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|spawn| spawn.explicit_reviews);
@@ -229,7 +229,8 @@ pub(super) async fn verify(
         && count > 0
         && structured.is_object()
         && archon_pipeline::ship::no_change_reason(Some(&structured)).is_none();
-    let found = if count > 0 && (adaptive || named.is_some()) {
+    let mut verified = None;
+    if count > 0 && (adaptive || named.is_some()) {
         let ids = named.as_deref().unwrap_or_default();
         let source = recovery::source(ctx, stage, (!adaptive).then_some(ids)).await?;
         let source = source.as_ref().unwrap_or(stage);
@@ -238,93 +239,102 @@ pub(super) async fn verify(
         } else {
             Selection::Named(ids)
         };
-        let listed = lead_descendants(ctx, lead_of(source)?).await?;
-        let found = match &listed {
-            Ok(beneath) => {
-                reviewers_beneath(
-                    ctx,
-                    (run, source),
-                    beneath,
-                    selection,
-                    count,
-                    shipped.clone(),
-                )
-                .await?
+        let (found, delivery) =
+            assess_review(ctx, run, source, count, selection, shipped, &mut structured).await?;
+        if let adaptive_gate::Delivery::Ordinary(publication) = delivery {
+            if adaptive {
+                let agents = match &found {
+                    Ok(found) => found.reviewers.iter().map(|r| r.agent.clone()).collect(),
+                    Err(_) => ids.to_vec(),
+                };
+                structured["review"] = serde_json::json!({"verdict":"pass","reviewers":agents});
             }
-            Err(refusal) => Err(refusal.clone()),
-        };
-        if adaptive {
-            if let Ok(beneath) = &listed
-                && let Some((note, cap)) =
-                    adaptive_gate::cap_note(ctx, run, source, beneath, shipped.as_deref()).await?
-                && (found.is_err()
-                    || cap.fix_round
-                    || !cap.blockers.is_empty()
-                    || !cap.follow_ups.is_empty())
-            {
-                review::record_cap(&mut structured, note, cap);
-                return Ok((
-                    StageOutcome::Completed {
-                        summary,
-                        structured: Some(structured),
-                    },
-                    None,
-                ));
-            }
-            let agents = match &found {
-                Ok(found) => found.reviewers.iter().map(|r| r.agent.clone()).collect(),
-                Err(_) => ids.to_vec(),
-            };
-            structured["review"] = serde_json::json!({"verdict":"pass","reviewers":agents});
+            verified = record_verified(run, &mut structured, found, publication).await?;
         }
-        Some(found)
     } else {
-        None
-    };
-    let (implicit, reads, corrections) = match &found {
-        Some(Ok(found)) => (
-            found.implicit.clone(),
-            found.reads.clone(),
-            found.corrections.clone(),
-        ),
-        _ => Default::default(),
-    };
-    if !implicit.is_empty() {
-        tracing::info!(stage = %stage.id, ?implicit, "anchored named delta reviews on the lead's earlier reviewers");
+        review::record_check(&mut structured, None);
     }
-    let (head, fork) = match &found {
-        Some(Ok(found)) => (Some(found.head.clone()), found.fork.clone()),
-        _ => (None, None),
+    Ok((
+        StageOutcome::Completed {
+            summary,
+            structured: Some(structured),
+        },
+        verified,
+    ))
+}
+
+async fn assess_review(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    count: u32,
+    selection: Selection<'_>,
+    shipped: Option<String>,
+    record: &mut serde_json::Value,
+) -> Result<(Finding, adaptive_gate::Delivery), ArchonError> {
+    let ordinary = adaptive_gate::Delivery::Ordinary(None);
+    let beneath = match lead_descendants(ctx, lead_of(stage)?).await? {
+        Ok(beneath) => beneath,
+        Err(refusal) => return Ok((Err(refusal), ordinary)),
     };
-    let (verified, checked) = match found {
-        Some(Ok(found)) => {
-            let review = verified_review(run, &found.head).await?;
-            let verified = Verified {
-                review,
-                inferred: found.inferred,
-            };
-            (Some(verified), Some(Ok(found.reviewers)))
+    let explicit = matches!(selection, Selection::Settled);
+    let mut found = reviewers_beneath(
+        ctx,
+        (run, stage),
+        &beneath,
+        selection,
+        count,
+        shipped.clone(),
+    )
+    .await?;
+    let delivery = if explicit {
+        adaptive_gate::record_delivery(
+            ctx,
+            run,
+            stage,
+            &beneath,
+            shipped.as_deref(),
+            &mut found,
+            record,
+        )
+        .await?
+    } else {
+        ordinary
+    };
+    Ok((found, delivery))
+}
+
+async fn record_verified(
+    run: &PipelineRun,
+    record: &mut serde_json::Value,
+    found: Finding,
+    publication: Option<review::CapFindings>,
+) -> Result<Option<Verified>, ArchonError> {
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => {
+            review::record_check(record, Some(Err(why)));
+            return Ok(None);
         }
-        Some(Err(why)) => (None, Some(Err(why))),
-        None => (None, None),
     };
-    review::record_check(&mut structured, checked);
-    if let Some(head) = head {
-        review::record_reviewed_head(&mut structured, &head);
+    let review = verified_review(run, &found.head).await?;
+    review::record_check(record, Some(Ok(found.reviewers)));
+    if let Some(findings) = publication {
+        review::record_publication(record, findings);
     }
-    if let Some(fork) = fork {
-        review::record_reviewed_fork(&mut structured, &fork);
+    review::record_reviewed_head(record, &found.head);
+    if let Some(fork) = found.fork {
+        review::record_reviewed_fork(record, &fork);
     }
-    review::record_implicit(&mut structured, &implicit);
-    if !reads.is_empty() {
-        review::record_reads(&mut structured, &reads);
+    review::record_implicit(record, &found.implicit);
+    if !found.reads.is_empty() {
+        review::record_reads(record, &found.reads);
     }
-    review::record_corrections(&mut structured, &corrections);
-    let outcome = StageOutcome::Completed {
-        summary,
-        structured: Some(structured),
-    };
-    Ok((outcome, verified))
+    review::record_corrections(record, &found.corrections);
+    Ok(Some(Verified {
+        review,
+        inferred: found.inferred,
+    }))
 }
 
 /// The review a held pass verified: the branch `head` its passes were held to
@@ -845,6 +855,7 @@ async fn carry_lead(
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(earlier));
     let records = CarriedRecords {
+        first_read: carried.reads.len(),
         led: led.collect(),
         attempts,
         in_order: led_in_order(stages),
@@ -877,6 +888,7 @@ async fn carry_lead(
 /// What an earlier lead's results are read beside: the attempts it ran, oldest
 /// first, the finding IDs recorded for each, and whether leads ran [in order](led_in_order).
 struct CarriedRecords<'a> {
+    first_read: usize,
     led: Vec<&'a StageRun>,
     attempts: Vec<RecordedIds>,
     in_order: bool,
@@ -895,6 +907,7 @@ async fn carried_read(
         led,
         attempts,
         in_order,
+        first_read,
     } = records;
     assert_eq!(led.len(), attempts.len(), "one record per attempt led");
     assert!(
@@ -903,17 +916,35 @@ async fn carried_read(
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let outcome = match result_of(ctx, child).await? {
+    let mut outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
     let unread = RecordedIds::default();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
-    // A result no tallied attempt read, or of leads out of order, settles nothing.
-    let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
-        let mut ran = led.iter().zip(attempts);
-        ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
+    let source = recorded.and_then(|this| {
+        led.iter()
+            .zip(attempts)
+            .find_map(|(stage, ids)| std::ptr::eq(this, ids).then_some(*stage))
     });
+    let classified = if let Some(stage) = source {
+        let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+        let prior = tally
+            .reports
+            .iter()
+            .take_while(|r| r.agent != child.agent.as_str());
+        outcome.after_heads(
+            prior
+                .filter(|r| r.pass.is_some() && r.coverage_error.is_none())
+                .filter_map(|r| r.head.as_deref()),
+        )
+    } else {
+        outcome.after_reads(&before[*first_read..])
+    };
+    if let Err(why) = classified {
+        return Ok(Err(why));
+    }
+    let read_in = source.filter(|_| *in_order);
     let open = async {
         Ok(match read_in {
             Some(stage) => open_ids(ctx, (run, stage), Vec::new(), before).await,
@@ -1021,6 +1052,16 @@ fn earlier_stages(
         stages.iter().all(|s| s.run != run.id),
         "the stage's own run is not carried"
     );
+    if stage.attempt > 1 {
+        let prior = store.stage_runs(&run.id)?.into_iter().find(|previous| {
+            previous.stage_id == stage.stage_id
+                && previous.fan_index == stage.fan_index
+                && previous.attempt.checked_add(1) == Some(stage.attempt)
+                && previous.aether_agent.as_ref().is_some_and(|a| a != lead)
+                && review::cap_draft(previous).is_some()
+        });
+        stages.extend(prior);
+    }
     Ok(stages)
 }
 
@@ -1099,9 +1140,14 @@ fn forgotten_unkept(agent: &str) -> String {
 fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
     assert!(!head.is_empty(), "a counted fail names its head");
     assert!(report.as_ref().is_none_or(|r| r.pass == Some(false)));
-    let (listed_findings, resolved_findings, coverage_error) = report
-        .map_or_else(Default::default, |r| {
-            (r.findings, r.resolved_findings, r.coverage_error)
+    let (listed_findings, resolved_findings, coverage_error, trivial_commits) =
+        report.map_or_else(Default::default, |r| {
+            (
+                r.findings,
+                r.resolved_findings,
+                r.coverage_error,
+                r.trivial_commits,
+            )
         });
     Verdict {
         coverage_error,
@@ -1113,6 +1159,7 @@ fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
         blocking_findings: Vec::new(),
         listed_findings,
         resolved_findings,
+        trivial_commits,
     }
 }
 
@@ -1452,10 +1499,13 @@ async fn earlier_verdicts(
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
         // A fail Aether could not show may be the one that stands.
-        let outcome = match result_of(ctx, child).await? {
+        let mut outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
             Err(why) => return Ok(Err(format!("earlier reviewer {} {why}", child.agent))),
         };
+        outcome
+            .after_reads(&verdicts)
+            .map_err(ArchonError::Protocol)?;
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
@@ -1595,14 +1645,39 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    Adaptive(StageOutcome),
+    VerifiedRound(StageOutcome, Verdict, bool),
     Fresh(StageOutcome, String),
 }
 
 impl ReviewResult {
+    /// Parallel readers of the first head share its whole-change review policy.
+    fn after_reads(&mut self, prior: &[Read]) -> Result<(), String> {
+        let heads = prior
+            .iter()
+            .filter(|(_, r)| r.coverage_error.is_none())
+            .map(|(_, r)| r.head.as_str());
+        self.after_heads(heads)
+    }
+
+    fn after_heads<'a>(&mut self, mut heads: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        if let Self::VerifiedRound(
+            StageOutcome::Completed {
+                summary,
+                structured,
+            },
+            verdict,
+            true,
+        ) = self
+            && heads.any(|head| !rounds::same_commit(head, &verdict.head))
+        {
+            *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
+        }
+        Ok(())
+    }
+
     fn raw(&self) -> &StageOutcome {
         match self {
-            Self::Task(raw) | Self::Adaptive(raw) | Self::Fresh(raw, _) => raw,
+            Self::Task(raw) | Self::VerifiedRound(raw, _, _) | Self::Fresh(raw, _) => raw,
         }
     }
 }
@@ -1698,17 +1773,16 @@ fn verdict_in(
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
-    if let ReviewResult::Fresh(_, why) = outcome {
-        return Err(why.clone());
+    match outcome {
+        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(verdict.clone()),
+        ReviewResult::Fresh(_, why) => return Err(why.clone()),
+        _ => {}
     }
     match outcome.raw() {
         StageOutcome::Completed {
             summary,
             structured,
         } => {
-            if let ReviewResult::Adaptive(_) = outcome {
-                return Verdict::explicit(summary, structured.as_ref());
-            }
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
@@ -1729,7 +1803,7 @@ async fn read_settling(
         outcome.raw(),
         StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
     );
-    if matches!(outcome, ReviewResult::Adaptive(..)) || unsettled.is_ok() || !could {
+    if matches!(outcome, ReviewResult::VerifiedRound(..)) || unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
     Ok(verdict_in(
@@ -2574,6 +2648,7 @@ mod tests {
             finding_count: Some(0),
             findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
             seen: None,
         };
         let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));

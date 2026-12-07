@@ -41,6 +41,9 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
         case "$1" in
         --body-file)
             python3 -c 'import pathlib,sys; body=sys.stdin.read(); assert len(body)<=65536; pathlib.Path(sys.argv[1]).write_text(body)' "$state/body-$n" || exit 1
+            if [ -f "$state/head-after-note" ] && grep -q '^<!-- archon:review-cap-note:' "$state/body-$n"; then
+                mv "$state/head-after-note" "$state/view-head"
+            fi
             if [ -f "$state/lose-blocker-note-reply" ] && grep -q '^<!-- archon:review-cap-note:' "$state/body-$n"; then
                 rm "$state/lose-blocker-note-reply"
                 echo "HTTP 502: Bad Gateway" >&2
@@ -79,13 +82,19 @@ if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,
     shown="$state/headed-${3##*/}.json"
     if [ ! -f "$shown" ]; then
         python3 -c '
-import json,pathlib,sys
+import json,pathlib,subprocess,sys
 s=pathlib.Path(sys.argv[1])
 n=int(sys.argv[2])
 for file in s.glob("pr-*"):
     number,base,head=file.read_text().split()
     if int(number)==n:
-        print(json.dumps(dict(url=f"https://github.com/o/r/pull/{n}",number=n,baseRefName=base,
+        override=s/"view-head"
+        origin=pathlib.Path((s/"origin-path").read_text())
+        oid=override.read_text() if override.exists() else None
+        if oid is None and origin.is_dir():
+            oid=subprocess.check_output(["git", "--git-dir", str(origin), "for-each-ref",
+                "--format=%(objectname)", f"refs/heads/{head}"], text=True).strip()
+        print(json.dumps(dict(url=f"https://github.com/o/r/pull/{n}",number=n,baseRefName=base,headRefOid=oid or None,
             headRefName=head,state="OPEN",body=(s/f"body-{n}").read_text(),
             isDraft=(s/f"draft-{n}").exists(),isCrossRepository=False)))
         break
@@ -167,7 +176,17 @@ case "$1 $2" in
     ;;
 "pr ready")
     draft="$state/draft-${3##*/}"
+    if [ -f "$state/head-at-ready" ]; then mv "$state/head-at-ready" "$state/view-head"; fi
     if [ "$4" = "--undo" ]; then touch "$draft"; else rm "$draft"; fi
+    if [ -f "$state/lose-moved-ready" ]; then
+        head=$(cat "$state/lose-moved-ready")
+        rm "$state/lose-moved-ready"
+        origin=$(cat "$state/origin-path")
+        git --git-dir "$origin" update-ref "refs/heads/$head" "$(cat "$state/view-head")" || exit 1
+        echo "HTTP 502: lost observation" > "$state/fail-pr-view"
+        echo "HTTP 502: lost ready reply" >&2
+        exit 1
+    fi
     ;;
 "pr edit")
     [ "$4" = "--base" ] || exit 2
@@ -215,6 +234,10 @@ case "$1 $2" in
     cat "$state/checks"
     ;;
 "api --hostname")
+    if [ "$4 $5" = "--method POST" ] && [ "$6" = "repos/o/r/issues" ] && [ -f "$state/no-issue-creation" ]; then
+        echo "HTTP 403: Issues permission denied" >&2
+        exit 1
+    fi
     case "$4 $5" in
     '--paginate repos/'*'/issues'*|'--method POST')
         python3 -c '
@@ -236,8 +259,11 @@ else:
     if (s/"lose-review-reply").exists():
         (s/"lose-review-reply").unlink()
         sys.exit("HTTP 502: Bad Gateway")
-    print(url)
-' "$state" "$4" "$7"
+    if sys.argv[4].endswith("/comments"):
+        print(json.dumps(dict(id=42,html_url="https://github.com/o/r/pull/7#issuecomment-42")))
+    else:
+        print(url)
+' "$state" "$4" "$7" "$6"
         exit $?
         ;;
     esac
@@ -261,6 +287,11 @@ impl FakeGh {
         let binary = &h.ctx.config.github.binary;
         let state = binary.parent().expect("beside the binary").join("gh-state");
         std::fs::create_dir_all(&state).expect("gh state");
+        std::fs::write(
+            state.join("origin-path"),
+            origin_of(h).as_os_str().as_encoded_bytes(),
+        )
+        .expect("fixture origin path");
         let script = STATEFUL_GH
             .replace("@LOGIN@", FAKE_LOGIN)
             .replace("@TOKEN@", FAKE_TOKEN);
@@ -319,6 +350,23 @@ impl FakeGh {
 
     pub fn lose_next_review_reply(&self) {
         std::fs::write(self.state.join("lose-review-reply"), "").unwrap();
+    }
+
+    pub fn deny_issue_creation(&self) {
+        std::fs::write(self.state.join("no-issue-creation"), "").unwrap();
+    }
+
+    pub fn lose_moved_ready_reply(&self, branch: &str) {
+        std::fs::write(self.state.join("lose-moved-ready"), branch).unwrap();
+    }
+
+    pub fn move_head_when_marking_ready(&self, head: &str, during_ready: bool) {
+        let when = if during_ready {
+            "head-at-ready"
+        } else {
+            "head-after-note"
+        };
+        std::fs::write(self.state.join(when), head).unwrap();
     }
 
     pub fn lose_next_blocker_note_reply(&self) {
@@ -522,6 +570,22 @@ pub fn pass_by(reviewers: &[AetherAgentId]) -> Value {
     json!({"review": {"verdict": "pass", "reviewers": named}})
 }
 
+/// An evidenced failure on the example change, suitable for either round.
+pub fn blocker(title: impl AsRef<str>) -> Value {
+    json!({
+        "title": title.as_ref(), "blocking": true, "category": "correctness",
+        "failure_scenario": "A retry with an empty record loses its pending write.",
+        "path": "change.txt", "line": 1,
+        "trace": "empty record -> retry -> pending write discarded",
+        "suggested_patch": "Preserve the pending write on retry.", "siblings": [],
+        "severity": "major", "impact": "Pending writes are lost."
+    })
+}
+
+pub fn closure(id: &str, head: &Value) -> Value {
+    json!({"id":id, "head":head, "evidence":"The retry test preserves the pending write."})
+}
+
 /// A reviewer's own result: `verdict` on the commit `built` records.
 pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     let StageOutcome::Completed {
@@ -531,7 +595,11 @@ pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     else {
         panic!("a completed change: {built:?}")
     };
-    json!({"verdict": verdict, "head": record["commit"], "findings": []})
+    let findings: Vec<_> = (verdict == "fail")
+        .then(|| blocker("broken invariant"))
+        .into_iter()
+        .collect();
+    json!({"verdict": verdict, "head": record["commit"], "findings": findings})
 }
 
 /// `stage` completing with a new change, its ship record and a pass naming

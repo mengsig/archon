@@ -1442,6 +1442,8 @@ impl TalliedFails {
     reason = "a field nothing reads still holds the tally to its shape"
 )]
 struct StoredTally {
+    #[serde(default)]
+    review_order: Vec<TalliedAgent>,
     fails: Vec<StoredFail>,
     #[serde(default)]
     told: bool,
@@ -3034,11 +3036,13 @@ mod tests {
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
-            "stopped": "ESCALATE: failed confirmation"
+            "stopped": "ESCALATE: failed confirmation",
+            "review_order": ["agt_01JB000000000000000000000R"]
         });
         let decoded = TalliedFails::try_from(tally.clone()).unwrap();
         assert_eq!(decoded.reviewers(), 1);
         for (key, invalid) in [
+            ("review_order", serde_json::json!(["not-an-agent"])),
             ("reports", serde_json::json!(true)),
             ("prior_findings", serde_json::json!([0])),
             ("confirm", serde_json::json!([])),

@@ -665,7 +665,7 @@ async fn follow_up_findings_start_no_further_review() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let findings = json!([
-        {"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"},
+        crate::common::delivery::blocker("missing null check"),
         {"title": "rename the helper", "blocking": false}
     ]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
@@ -679,7 +679,7 @@ async fn follow_up_findings_start_no_further_review() {
     let second = change(&workspace);
     let verdict = json!({
         "verdict": "pass", "head": second["commit"], "base": first["commit"],
-        "resolved_findings": [blocker],
+        "resolved_findings": [crate::common::delivery::closure(&blocker, &json!(second["commit"]))],
         "findings": [{"title": "tidy the docs", "blocking": false}]
     });
     handle(&h, &reporter(&h, &lead, verdict)).await;
@@ -701,7 +701,7 @@ async fn a_later_review_leaving_a_blocker_open_tells_the_lead_again() {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
     let findings = json!([
-        {"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"},
+        crate::common::delivery::blocker("missing null check"),
         {"title": "rename the helper", "blocking": false}
     ]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
@@ -737,7 +737,7 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     let lead_id = lead.aether_agent.clone().unwrap();
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("missing null check")]);
     handle(&h, &fail(&h, &lead, &first["commit"], None, findings)).await;
     assert_eq!(findings_notes(&h).len(), 1, "the failed review is told");
 
@@ -787,8 +787,13 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
         .await
         .unwrap();
     let tally = read_tally(&h, &lead).await;
-    assert_eq!(tally["fails"][1]["agent"], fresh.as_str());
-    assert_eq!(tally["fails"][1]["head"], first["commit"]);
+    assert_eq!(tally["fails"], failures["fails"]);
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .any(|(to, text)| { to == &lead_id && text.contains("REVIEWER INFRASTRUCTURE") })
+    );
     assert_eq!(
         h.backend
             .notes()
@@ -809,12 +814,12 @@ async fn a_replay_after_the_open_list_changed_sends_no_second_note() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("missing null check")]);
     let first_read = fail(&h, &lead, &first["commit"], None, findings);
     handle(&h, &first_read).await;
 
     let second = change(&workspace);
-    let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("malformed record panics")]);
     let second_read = fail(
         &h,
         &lead,
@@ -844,7 +849,7 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("missing null check")]);
     let verdict = json!({"verdict": "fail", "head": first["commit"], "findings": findings});
     let reviewer = review_settling_live(&h, &lead, verdict).await;
     assert!(
@@ -857,7 +862,7 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     assert!(notes[0].contains(&format!("{reviewer}:1")), "{}", notes[0]);
 
     let second = change(&workspace);
-    let findings = json!([{"title": "malformed record panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("malformed record panics")]);
     let verdict = json!({"verdict": "fail", "head": second["commit"], "base": first["commit"], "findings": findings});
     let later = review_settling_live(&h, &lead, verdict).await;
     assert_eq!(
@@ -882,7 +887,7 @@ async fn a_resolution_at_a_newer_head_outranks_an_older_parallel_read() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("missing null check")]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
     let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
     handle(&h, &failed).await;
@@ -892,7 +897,7 @@ async fn a_resolution_at_a_newer_head_outranks_an_older_parallel_read() {
     let third = change(&workspace);
     let verdict = json!({
         "verdict": "pass", "head": third["commit"], "base": first["commit"],
-        "resolved_findings": [blocker], "findings": []
+        "resolved_findings": [crate::common::delivery::closure(&blocker, &json!(third["commit"]))], "findings": []
     });
     let newer = reporter(&h, &lead, verdict);
     let still_open =
@@ -924,7 +929,7 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
-    let findings = json!([{"title": "missing null check", "blocking": true, "failure_scenario": "a crafted input reaches it"}]);
+    let findings = json!([crate::common::delivery::blocker("missing null check")]);
     let failed = fail(&h, &lead, &first["commit"], None, findings);
     let blocker = format!("{}:1", failed.agent.as_ref().unwrap());
     handle(&h, &failed).await;
@@ -943,7 +948,7 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     );
     let verdict = json!({
         "verdict": "pass", "head": resolving, "base": first["commit"],
-        "resolved_findings": [blocker], "findings": []
+        "resolved_findings": [crate::common::delivery::closure(&blocker, &json!(resolving))], "findings": []
     });
     let resolved = reporter(&h, &lead, verdict);
     handle(&h, &continued).await;
@@ -1061,7 +1066,14 @@ fn confirmation_notes(h: &Harness) -> usize {
 }
 
 fn large_findings() -> Vec<Value> {
-    (1..=20).map(|n| json!({"title": format!("large report finding {n}: {}", "λ".repeat(180)), "blocking": true, "failure_scenario": "a crafted input reaches it"})).collect()
+    (1..=20)
+        .map(|n| {
+            crate::common::delivery::blocker(format!(
+                "large report finding {n}: {}",
+                "λ".repeat(180)
+            ))
+        })
+        .collect()
 }
 
 fn full_handoff(workspace: &Path, prompt: &str) -> String {
@@ -1296,7 +1308,7 @@ async fn an_upgraded_tally_restores_already_counted_findings_and_their_ordinals(
         &initial["commit"],
         None,
         json!([
-            {"title": "a follow-up", "blocking": false}, {"title": "older blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}
+            {"title": "a follow-up", "blocking": false}, crate::common::delivery::blocker("older blocker")
         ]),
     );
     let reviewer = first.agent.unwrap();
@@ -1307,7 +1319,7 @@ async fn an_upgraded_tally_restores_already_counted_findings_and_their_ordinals(
         &lead,
         &next["commit"],
         Some(&initial["commit"]),
-        json!([{"title": "another blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+        json!([crate::common::delivery::blocker("another blocker")]),
     );
     handle(&h, &second).await;
     let notes = h.backend.messages();
@@ -1352,7 +1364,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
         &lead,
         &initial["commit"],
         None,
-        json!([{"title": "older blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+        json!([crate::common::delivery::blocker("older blocker")]),
     );
     let reviewer = first.agent.unwrap();
     seed_legacy_tally(&h, &lead, &reviewer, &initial["commit"]).await;
@@ -1362,7 +1374,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
         &lead,
         &second_head["commit"],
         Some(&initial["commit"]),
-        json!([{"title": "new blocker", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+        json!([crate::common::delivery::blocker("new blocker")]),
     );
     assert_ne!(second.agent.as_ref(), Some(&reviewer));
     h.backend.forget_delegated(&reviewer);
@@ -1392,11 +1404,11 @@ pub(crate) async fn read_tally(h: &Harness, lead: &StageRun) -> Value {
 #[tokio::test]
 async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
     for (claim, named, whole, ship) in [
-        ("omitted", false, false, true),
+        ("omitted", false, false, false),
         ("still open", true, false, false),
         ("resolved", true, false, true),
-        ("omitted", false, true, true),
-        ("omitted", true, true, true),
+        ("omitted", false, true, false),
+        ("omitted", true, true, false),
         ("resolved", true, true, true),
     ] {
         let h = Harness::new().await;
@@ -1409,7 +1421,7 @@ async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
             &lead,
             &first["commit"],
             None,
-            json!([{"title": "invalid input panics", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+            json!([crate::common::delivery::blocker("invalid input panics")]),
         );
         handle(&h, &fail).await;
         let failed = fail.agent.unwrap();
@@ -1423,7 +1435,10 @@ async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
             "still open" => {
                 result["findings"] = json!([{"title": "still open", "blocking": false, "id": id}])
             }
-            "resolved" => result["resolved_findings"] = json!([id]),
+            "resolved" => {
+                result["resolved_findings"] =
+                    json!([crate::common::delivery::closure(&id, &fixed["commit"])])
+            }
             _ => {}
         }
         let delta = reporter(&h, &lead, result);

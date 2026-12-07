@@ -523,6 +523,14 @@ pub trait AgentBackend: Send + Sync {
         self.task_outcome(task).await
     }
 
+    /// Range named by the task objective, including when the reviewer failed before reporting.
+    async fn review_assignment(
+        &self,
+        _task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        Ok(serde_json::Value::Null)
+    }
+
     /// Model that settled a review task, when the execution history is available.
     async fn review_model(
         &self,

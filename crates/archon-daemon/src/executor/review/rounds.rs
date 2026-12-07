@@ -1333,6 +1333,7 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
             seen: None,
         }
     }
@@ -1341,6 +1342,9 @@ impl Fail {
 /// The failing verdicts of one stage attempt, and every child read for one.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Tally {
+    /// Includes live reviewers so a late result keeps its original slot after another reader disappears.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) review_order: Vec<String>,
     fails: Vec<Fail>,
     /// Tallies written before children were rescanned kept fails alone.
     #[serde(default)]
@@ -1762,6 +1766,7 @@ mod tests {
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         tally.record(&old, Some(blocking));
         assert_eq!(rounds_of(&tally.fails), 1, "the reread fail is a round");

@@ -1209,20 +1209,16 @@ fn blocker_resolution<'a>(
                 return Ok(Some(Resolution::Stated));
             }
         }
-        if inferred.is_none()
+        if !history.adaptive()
+            && inferred.is_none()
             && *held
             && !fail.superseded
             && reads_past(history, read, fail)?
             && reads_past_open_claims(history, reads, current, read, id)?
+            && let Some(path) = finding.path.as_deref()
+            && fixes_every_listing(history, reads, current, read, (id, path))?
         {
-            if history.adaptive() {
-                return Ok(Some(Resolution::Inferred(&read.agent)));
-            }
-            if let Some(path) = finding.path.as_deref()
-                && fixes_every_listing(history, reads, current, read, (id, path))?
-            {
-                inferred = Some(Resolution::Inferred(&read.agent));
-            }
+            inferred = Some(Resolution::Inferred(&read.agent));
         }
     }
     Ok(inferred)
@@ -2230,6 +2226,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2296,6 +2293,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2331,6 +2329,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let base = Base {
             branch: "main",
@@ -2378,6 +2377,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

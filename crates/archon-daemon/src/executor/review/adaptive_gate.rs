@@ -97,36 +97,7 @@ pub(super) async fn adaptive_reads(
     stage: &StageRun,
     beneath: &[Descendant],
 ) -> Result<Vec<Read>, ArchonError> {
-    let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-    let mut reads: Vec<Read> = tally
-        .reports
-        .iter()
-        .filter(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent))
-        .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
-        .collect();
-    let earlier = tally.earlier.unwrap_or_default();
-    for child in confirm::reviewers(lead_of(stage)?, beneath)
-        .filter(|c| c.state == DescendantState::Completed && c.task.is_some())
-        .filter(|c| !earlier.iter().any(|id| id == c.agent.as_str()))
-    {
-        let mut result = adaptive::result(ctx, stage, child).await?;
-        if let Some(result) = &mut result {
-            result.after_reads(&reads).map_err(ArchonError::Protocol)?;
-        }
-        match result {
-            Some(ReviewResult::VerifiedRound(_, verdict, _)) => {
-                reads.push((child.agent.to_string(), verdict));
-            }
-            None => {
-                return Err(ArchonError::Unavailable(format!(
-                    "reviewer {} has not settled",
-                    child.agent
-                )));
-            }
-            _ => continue,
-        }
-    }
-    Ok(reads)
+    ordered_reads(ctx, stage, beneath, &[]).await
 }
 
 pub(super) enum Delivery {
@@ -134,32 +105,61 @@ pub(super) enum Delivery {
     Draft,
 }
 
-async fn delivery_reads(
+// Coverage can drop a pass when the target advances. Enumerate the attempt before
+// reusing any verified verdicts so the coverage selection cannot change the cap.
+async fn ordered_reads(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
-    found: &Finding,
+    verified: &[Read],
 ) -> Result<Vec<Read>, ArchonError> {
     let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-    let unlisted = tally
+    let earlier = tally.earlier.unwrap_or_default();
+    let children = confirm::reviewers(lead_of(stage)?, beneath)
+        .filter(|c| c.state == DescendantState::Completed && c.task.is_some())
+        .filter(|c| !earlier.iter().any(|id| id == c.agent.as_str()));
+    let mut ordered: Vec<_> = children.map(|c| (c.agent.as_str(), Some(c))).collect();
+    let mut saved: BTreeMap<_, _> = tally
         .reports
         .iter()
-        .any(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent));
-    if let Ok(verified) = found
-        && !unlisted
-    {
-        return Ok(verified.reads.clone());
-    }
-    let mut reads = adaptive_reads(ctx, stage, beneath).await?;
-    if unlisted {
-        let order: BTreeMap<_, _> = tally
+        .filter(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent))
+        .filter_map(|r| Some((r.agent.as_str(), r.verdict()?)))
+        .collect();
+    let has_missing = !saved.is_empty();
+    if has_missing {
+        let positions: BTreeMap<_, _> = tally
             .reports
             .iter()
             .enumerate()
             .map(|(i, r)| (r.agent.as_str(), i))
             .collect();
-        reads.sort_by_key(|(agent, _)| order.get(agent.as_str()).copied().unwrap_or(usize::MAX));
+        ordered.extend(saved.keys().map(|&agent| (agent, None)));
+        ordered.sort_by_key(|(agent, _)| positions.get(agent).copied().unwrap_or(usize::MAX));
     }
+    let mut reads = Vec::with_capacity(ordered.len());
+    for (agent, child) in ordered {
+        let verdict = if let Some(stored) = saved.remove(agent) {
+            stored
+        } else if !has_missing
+            && let Some((_, verdict)) = verified.iter().find(|(id, _)| id == agent)
+        {
+            verdict.clone()
+        } else {
+            let child = child.expect("a listed or saved reviewer");
+            let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
+                return Err(ArchonError::Unavailable(format!(
+                    "reviewer {agent} has not settled"
+                )));
+            };
+            result.after_reads(&reads).map_err(ArchonError::Protocol)?;
+            let ReviewResult::VerifiedRound(_, verdict, _) = result else {
+                continue;
+            };
+            verdict
+        };
+        reads.push((agent.to_owned(), verdict));
+    }
+    assert!(saved.is_empty(), "each retained report was placed");
     Ok(reads)
 }
 
@@ -172,7 +172,8 @@ pub(super) async fn record_delivery(
     found: &mut Finding,
     record: &mut serde_json::Value,
 ) -> Result<Delivery, ArchonError> {
-    let reads = delivery_reads(ctx, stage, beneath, found).await?;
+    let verified = found.as_ref().map_or(&[][..], |pass| pass.reads.as_slice());
+    let reads = ordered_reads(ctx, stage, beneath, verified).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
@@ -186,22 +187,21 @@ pub(super) async fn record_delivery(
     let capped = prior.is_some() || decision.heads >= REVIEW_ROUND_CAP;
     let heads = decision.heads;
     let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
+    cap.before_cap = !capped;
     let pending = trivial::pending(&run.workspace, &head, &reads)?;
-    if !pending.is_empty() {
+    if capped {
+        for sha in pending {
+            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
+            if !cap.blockers.contains(&blocker) {
+                cap.blockers.push(blocker);
+            }
+        }
+    } else if !pending.is_empty() {
         let why = format!(
             "A subsequent reviewer must verify these trivial commits: {}",
             pending.join(", ")
         );
-        if capped {
-            for sha in pending {
-                let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
-                if !cap.blockers.contains(&blocker) {
-                    cap.blockers.push(blocker);
-                }
-            }
-        } else {
-            *found = Err(Refusal::new(why, Remedy::FinalReview));
-        }
+        *found = Err(Refusal::new(why, Remedy::FinalReview));
     }
     if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
         return Ok(Delivery::Ordinary(None));

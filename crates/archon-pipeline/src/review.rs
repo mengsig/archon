@@ -1093,6 +1093,8 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
 /// Findings carried by the daemon's ordinary delivery path at the cap.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CapFindings {
+    #[serde(default)]
+    pub before_cap: bool,
     pub blockers: Vec<String>,
     pub follow_ups: Vec<String>,
     pub fix_round: bool,

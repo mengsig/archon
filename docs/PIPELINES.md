@@ -580,14 +580,22 @@ trailer and changes the finding's recorded path. A re-raised finding needs
 evidence of a fix after its latest listing.
 
 The adaptive and direct review loop ends after three distinct reviewed heads (see “Fixes” below).
-At the cap, Archon puts outstanding follow-ups in one issue and links it from
+Archon puts ordinary advisories in a marked section of the pull request body.
+At the cap it also collects outstanding follow-ups in one issue and links it from
 the pull request. When a review note would displace existing pull request text,
 Archon puts the findings in the issue. If even the link would overflow,
 the issue links back to the pull request. On github.com, a pull request
 comment also links to the issue, and a draft fix can append its findings to
 that issue. On other hosts, overflow from the fix gets its own issue.
+If Issues access is unavailable, Archon keeps the verified pass and the
+findings in the stage record. It uses the pull request body or, for overflow
+on github.com, a pull request comment.
 Open blockers keep the pull request in draft
-and trigger one fix round. A passing review of the fix delta can make an Archon-created draft ready.
+and trigger one fix round. For local delivery, open blockers leave the branch
+and findings available to the operator and prevent landing the change.
+Before marking its draft ready, Archon re-reads the pull request head and
+checks it against the reviewed commit. It checks the head again after the
+ready request and restores the draft if the head moved during that request.
 If blockers remain, Archon leaves the draft with its findings and notifies the
 operator. Drafts the operator opened stay drafts.
 If the repository rejects the evidence ref, Archon stores the full list in the item

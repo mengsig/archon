@@ -127,6 +127,7 @@ pub(super) async fn publish(
     pr: &PullRequest,
     cap: &CapFindings,
     keep_draft: bool,
+    reviewed_commit: &str,
 ) -> Result<PullRequest, ArchonError> {
     let github = GitHub {
         binary: &ctx.config.github.binary,
@@ -143,9 +144,9 @@ pub(super) async fn publish(
     github.edit(&pr, &body).await?;
     let key = owner_key(run, &pr);
     let owner = ctx.store.lock().await.kv_get(&key)?;
-    if pr.is_draft && owner.is_some() && !keep_draft && !has_blockers(cap) {
-        gh::text(github.binary, repo, &["pr", "ready", &pr.url]).await?;
-        pr.is_draft = false;
+    if owner.is_some() && !keep_draft && !has_blockers(cap) {
+        pr = github.ready(&pr.url, reviewed_commit).await?;
+        body = pr.body.clone();
     }
     if let Some(marker) = owner.filter(|_| !pr.is_draft) {
         if marker != CONVERTED_DRAFT {
@@ -196,14 +197,15 @@ async fn preview_findings(
     repo: &Repo,
     run: &PipelineRun,
     pr: &PullRequest,
-    text: String,
+    text: &str,
     limit: usize,
 ) -> Result<String, ArchonError> {
     assert!(limit > 0 && limit < MAX_BODY_CHARS);
     assert!(pr.is_open());
     let mut preview: String = text.chars().take(limit).collect();
     if preview.len() < text.len() {
-        let pointer = evidence::host_findings(ctx, repo, run, &pr.identity(), text).await?;
+        let pointer =
+            evidence::host_findings(ctx, repo, run, &pr.identity(), text.to_owned()).await?;
         preview.push_str("\n\n");
         preview.push_str(&pointer);
     }
@@ -226,38 +228,114 @@ impl GitHub<'_> {
         if findings.is_empty() {
             return Ok(body);
         }
-        let issue_text = if has_blockers(cap) {
-            let preview = preview_findings(ctx, self.repo, run, pr, findings, 3_000).await?;
-            let note = format!("## Review blockers\n\n{preview}");
-            let proposed = section(&note);
-            if proposed.chars().count() <= MAX_BODY_CHARS {
-                return Ok(proposed);
+        let blocked = has_blockers(cap);
+        let note = if blocked {
+            let preview = preview_findings(ctx, self.repo, run, pr, &findings, 3_000).await?;
+            format!("## Review blockers\n\n{preview}")
+        } else {
+            format!("## Review follow-ups\n\n{findings}")
+        };
+        let inline = section(&note);
+        let fits = inline.chars().count() <= MAX_BODY_CHARS;
+        if fits && (blocked || cap.before_cap) {
+            return Ok(inline);
+        }
+        let link = match self.issue(ctx, run, pr, &note, cap.fix_round).await {
+            Ok(issue) => {
+                if fits {
+                    let linked = section(&format!("{note}\n\nTracked in {issue}."));
+                    return Ok(if linked.chars().count() <= MAX_BODY_CHARS {
+                        linked
+                    } else {
+                        inline
+                    });
+                }
+                let kind = if blocked { "blockers" } else { "follow-ups" };
+                format!("Review {kind} are tracked in {issue}.")
             }
-            note
-        } else {
-            findings
+            Err(error) if !blocked => {
+                tracing::warn!(run = %run.id, %error, "review issue unavailable; retaining verified advisories");
+                if fits {
+                    return Ok(inline);
+                }
+                preview_findings(ctx, self.repo, run, pr, &note, 3_000).await?
+            }
+            Err(error) => return Err(error),
         };
-        let issue = self.issue(ctx, run, pr, issue_text, cap.fix_round).await?;
-        let note = if has_blockers(cap) {
-            format!("Review blockers are tracked in {issue}.")
-        } else {
-            format!("Review follow-ups are tracked in {issue}.")
-        };
-        let proposed = section(&note);
+        let proposed = section(&link);
         if proposed.chars().count() <= MAX_BODY_CHARS {
             return Ok(proposed);
         }
-        let pr = pr.identity();
-        if pr.host == GH_HOST {
-            let target = GithubRef {
-                host: pr.host,
-                repo: pr.repository,
-                number: pr.number,
-                kind: GithubKind::PullRequest,
-            };
-            post_run_note(ctx, run, target, OutboxPurpose::Ship, &note).await?;
-        }
+        self.comment_if_supported(ctx, run, pr, &link, blocked)
+            .await?;
         Ok(body)
+    }
+
+    async fn comment_if_supported(
+        &self,
+        ctx: &DaemonContext,
+        run: &PipelineRun,
+        pr: &PullRequest,
+        note: &str,
+        blocked: bool,
+    ) -> Result<(), ArchonError> {
+        let pr = pr.identity();
+        if pr.host != GH_HOST {
+            return Ok(());
+        }
+        let target = GithubRef {
+            host: pr.host,
+            repo: pr.repository,
+            number: pr.number,
+            kind: GithubKind::PullRequest,
+        };
+        match post_run_note(ctx, run, target, OutboxPurpose::Ship, note).await {
+            Err(error) if !blocked => {
+                tracing::warn!(run = %run.id, %error, "PR comment unavailable; advisories remain in the stage record");
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    async fn ready(&self, url: &str, reviewed_commit: &str) -> Result<PullRequest, ArchonError> {
+        assert!(crate::worktree::stack::is_commit_id(reviewed_commit));
+        let current = self.reviewed_head(url, reviewed_commit).await?;
+        if !current.is_draft {
+            return Ok(current);
+        }
+        gh::text(self.binary, self.repo, &["pr", "ready", url]).await?;
+        let observed = self.reviewed_head(url, reviewed_commit).await?;
+        if observed.is_draft {
+            return Err(ArchonError::Unavailable(format!(
+                "{url} still shows a draft after the request to mark {reviewed_commit} ready"
+            )));
+        }
+        Ok(observed)
+    }
+
+    async fn reviewed_head(
+        &self,
+        url: &str,
+        reviewed_commit: &str,
+    ) -> Result<PullRequest, ArchonError> {
+        let current = gh::view_headed(self.binary, self.repo, url).await?.pr;
+        if !current.is_open() {
+            return Err(ArchonError::Unavailable(format!(
+                "{url} is {}",
+                current.state
+            )));
+        }
+        if current.head_ref_oid.as_deref() != Some(reviewed_commit) {
+            if !current.is_draft {
+                gh::text(self.binary, self.repo, &["pr", "ready", url, "--undo"]).await?;
+            }
+            return Err(ArchonError::Unavailable(format!(
+                "cannot deliver {url} at reviewed commit {reviewed_commit}: head {}",
+                current.head_ref_oid.as_deref().unwrap_or("unknown")
+            )));
+        }
+        Ok(current)
     }
 
     async fn edit(&self, pr: &PullRequest, body: &str) -> Result<(), ArchonError> {
@@ -277,7 +355,7 @@ impl GitHub<'_> {
         ctx: &DaemonContext,
         run: &PipelineRun,
         pr: &PullRequest,
-        text: String,
+        text: &str,
         fix_round: bool,
     ) -> Result<String, ArchonError> {
         let target = pr.identity();

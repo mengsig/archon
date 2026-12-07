@@ -3,6 +3,9 @@
 //! the pull request found or opened once, a restart mid-delivery, the review
 //! level an item asks for, `direct`, and a stage that escalates.
 
+mod local_cap;
+mod review_delivery;
+
 use crate::common;
 
 use std::path::Path;
@@ -100,7 +103,7 @@ async fn listed_pr_wins_over_create_validation_failure() {
 }
 
 #[tokio::test]
-async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
+async fn capped_follow_ups_survive_lost_create_and_issue_replies() {
     let mut h = Harness::new().await;
     let gh = FakeGh::install(&h);
     let item = crate::executor::adaptive_item(&h).await;
@@ -112,10 +115,8 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
     assert!(gh.is_draft(1));
     gh.lose_next_review_reply();
     retry_cap_delivery(&mut h, &run).await;
-    assert!(gh.is_draft(1), "{:?}", gh.calls());
     assert!(gh.review_entry("issue-1").contains("tighten the help text"));
-    assert_eq!(gh.count("pr ready"), 0);
-    retry_cap_delivery(&mut h, &run).await;
+
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
     let verified = h
         .ctx
@@ -129,13 +130,7 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
     assert!(!gh.is_draft(1));
     assert_eq!(gh.count("pr create"), 1);
     assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
-    assert_eq!(
-        gh.pr_labels(1)
-            .1
-            .matches("https://github.com/o/r/issues/2")
-            .count(),
-        1
-    );
+    assert!(gh.pr_labels(1).1.contains("tighten the help text"));
 }
 
 #[tokio::test]
@@ -217,9 +212,12 @@ async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_h
     gh.label_pr(7, &[], original);
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains("/pull/7"));
-    assert!(gh.review_entry("issue-1").contains("clarify the example"));
+    assert_eq!(
+        gh.count("api --hostname github.com --paginate repos/o/r/issues"),
+        0
+    );
     let body = gh.pr_labels(7).1;
-    assert!(body.contains(original) && body.contains("/issues/2"));
+    assert!(body.contains(original) && body.contains("clarify the example"));
     assert!(
         h.ctx
             .store
@@ -1859,10 +1857,7 @@ async fn direct_delta_delivers_a_new_nit_as_a_follow_up() {
     built["review"] = json!({"verdict":"fail"});
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
-    assert!(
-        gh.review_entry("issue-1")
-            .contains("rename unchanged helper")
-    );
+    assert!(gh.pr_labels(1).1.contains("rename unchanged helper"));
     assert!(
         h.ctx
             .store

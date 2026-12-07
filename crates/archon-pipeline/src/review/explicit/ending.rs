@@ -107,9 +107,10 @@ fn json_ending(json: Value, prior: &Block) -> Ending {
 
 /// A final line: a verdict line, with any JSON object or verdict line just before it agreeing.
 fn line_ending(line: &str, prior: Block) -> Ending {
+    let earlier = prior_verdict(&prior);
     let Some(said) = verdict_line(line) else {
-        let mentions = line.to_ascii_lowercase().contains("verdict");
-        return match mentions {
+        let after_verdict = !matches!(earlier, Ok(None));
+        return match after_verdict || looks_like_verdict(line) {
             true => unreadable(None),
             false => Ending {
                 stated: Stated::Nothing,
@@ -117,12 +118,43 @@ fn line_ending(line: &str, prior: Block) -> Ending {
             },
         };
     };
-    let earlier = prior_verdict(&prior);
     let json = match prior {
         Block::Json(json) => Some(json),
         Block::Line(_) | Block::Broken => None,
     };
     agreed(said, earlier, json)
+}
+
+/// Whether a non-canonical line still tries to state a verdict (a `verdict:`
+/// label or a `verdict <word>` line), rather than ordinary wrap-up prose that
+/// mentions the noun "verdict" (such as "Submitted the review verdict.").
+fn looks_like_verdict(line: &str) -> bool {
+    let plain: String = line
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '"'))
+        .collect();
+    let lower = plain
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if lower.contains("verdict:") || lower.contains("verdict :") {
+        return true;
+    }
+    let trimmed = lower.trim_start_matches(['#', '-', '>', ' ']);
+    let rest = trimmed.strip_prefix("review ").unwrap_or(trimmed);
+    let Some(tail) = rest.strip_prefix("verdict ") else {
+        return false;
+    };
+    let tail = tail.trim_start_matches(['-', '=', '—', '–', ' ']);
+    let first = tail
+        .split_whitespace()
+        .next()
+        .map(|word| word.trim_matches(|c: char| !c.is_ascii_alphabetic()));
+    matches!(
+        first,
+        Some("pass" | "fail" | "passed" | "failed" | "approved" | "rejected" | "unable")
+    )
 }
 
 /// The last block of `text` and the text before it.
@@ -282,18 +314,32 @@ mod tests {
         assert_eq!(ending.json, Some(json));
         assert_eq!(stated("All files read."), Stated::Nothing);
         assert_eq!(stated(""), Stated::Nothing);
+        for wrap_up in [
+            "Submitted the review verdict.",
+            "Verdict submitted.",
+            "Review complete; verdict recorded in structured output.",
+            "I have recorded the FAIL review verdict via complete_task.",
+        ] {
+            assert_eq!(stated(wrap_up), Stated::Nothing, "{wrap_up:?}");
+        }
     }
 
     #[test]
     fn anything_else_at_the_end_is_unreadable() {
         for message in [
             "VERDICT: FAIL\nOne blocker: the retry drops writes, so the verdict stands.",
+            "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
+            "VERDICT: PASS\nPending CI, though.",
+            "```json\n{\"verdict\":\"fail\",\"head\":\"1234567\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
             "VERDICT: PASS if CI is green",
             "VERDICT: PASS once CI passes",
             "VERDICT: PASS pending CI",
             "VERDICT: PASS or FAIL",
             "VERDICT: PASS / FAIL",
             "VERDICT: PASS.",
+            "VERDICT FAIL",
+            "VERDICT : PASS",
+            "{\"verdict\": \"fail\",",
             "verdict: approved",
             "## VERDICT: PASS",
             "VERDICT: FAIL\nVERDICT: PASS",

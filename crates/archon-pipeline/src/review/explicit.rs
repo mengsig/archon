@@ -300,6 +300,25 @@ mod tests {
         }
         assert!(Verdict::explicit("VERDICT: PASS", Some(&fail)).is_err());
         assert!(!Verdict::explicit("Reviewed.", Some(&fail)).unwrap().pass);
+        assert_eq!(
+            explicit_decision("Submitted the review verdict.", Some(&fail)),
+            Ok(false)
+        );
+        assert_eq!(
+            explicit_decision("Submitted the review verdict.", Some(&pass)),
+            Ok(true)
+        );
+        assert!(explicit_decision("Submitted the review verdict.", None).is_err());
+        for trailing in [
+            "VERDICT: FAIL\nOne blocker: retry drops pending writes.",
+            "VERDICT: PASS\nPending CI, though.",
+            "```json\n{\"verdict\":\"fail\",\"head\":\"1234567890abcdef\",\"findings\":[]}\n```\nFix before shipping.",
+        ] {
+            assert!(
+                explicit_decision(trailing, Some(&pass)).is_err(),
+                "{trailing:?}"
+            );
+        }
     }
 
     #[test]

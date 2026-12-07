@@ -22,16 +22,73 @@ struct Replacement {
     exhausted: bool,
 }
 
-impl Replacement {
-    /// Whether a read of `head` from `base` is this diff. With no base known
-    /// (a whole-change read), any base the replacement states is its own diff.
-    fn covers(&self, head: &str, base: Option<&str>) -> bool {
-        same_commit(&self.head, head)
-            && match (self.base.as_deref(), base) {
-                (Some(expected), Some(actual)) => same_commit(expected, actual),
-                (Some(_), None) => false,
-                (None, _) => true,
+struct WholeBases {
+    workspace: std::path::PathBuf,
+    forks: Vec<String>,
+}
+
+impl WholeBases {
+    async fn load(ctx: &DaemonContext, stage: &StageRun, head: &str) -> Result<Self, ArchonError> {
+        assert!(!head.is_empty());
+        let run = ctx.store.lock().await.run(&stage.run)?;
+        let resolved = super::base_of(ctx, &run).await?;
+        let forks = match crate::worktree::commit_id(&run.workspace, head)? {
+            Some(resolved_head) => {
+                let starts = super::coverage::Base {
+                    branch: &resolved.branch,
+                    onto_head: resolved.onto_head.as_deref(),
+                    merged_from: resolved.merged_from.as_deref(),
+                };
+                super::coverage::fork_points(&run.workspace, starts, &resolved_head)?
             }
+            None => Vec::new(),
+        };
+        assert!(
+            forks.iter().all(|fork| !fork.is_empty()),
+            "fork points are commit ids"
+        );
+        Ok(Self {
+            workspace: run.workspace,
+            forks,
+        })
+    }
+
+    fn is_whole(&self, base: Option<&str>) -> Result<bool, ArchonError> {
+        let Some(sha) = base else {
+            return Ok(true);
+        };
+        let Some(commit) = crate::worktree::commit_id(&self.workspace, sha)? else {
+            return Ok(false);
+        };
+        let mut history = super::History::new(&self.workspace);
+        for fork in &self.forks {
+            if history.holds(&commit, fork)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Replacement {
+    /// Whether a read of `head` from `base` is this diff: the same head and
+    /// either the same base commit or two whole-change bases (none or at/behind a fork).
+    fn covers(
+        &self,
+        head: &str,
+        base: Option<&str>,
+        whole: &WholeBases,
+    ) -> Result<bool, ArchonError> {
+        assert!(!self.head.is_empty() && !head.is_empty());
+        if !same_commit(&self.head, head) {
+            return Ok(false);
+        }
+        if let (Some(expected), Some(actual)) = (self.base.as_deref(), base)
+            && same_commit(expected, actual)
+        {
+            return Ok(true);
+        }
+        Ok(whole.is_whole(self.base.as_deref())? && whole.is_whole(base)?)
     }
 
     fn instruction(&self) -> String {
@@ -75,13 +132,18 @@ fn replacement_slot<'a>(
     at: usize,
     head: &str,
     base: Option<&str>,
-) -> Option<&'a mut Replacement> {
+    whole: &WholeBases,
+) -> Result<Option<&'a mut Replacement>, ArchonError> {
     let eligible = |r: &Replacement| r.reader.is_none() && at >= r.seen;
-    let index = list
-        .iter()
-        .position(|r| eligible(r) && r.covers(head, base))
-        .or_else(|| list.iter().position(eligible))?;
-    Some(&mut list[index])
+    let mut matched = None;
+    for (index, r) in list.iter().enumerate() {
+        if eligible(r) && r.covers(head, base, whole)? {
+            matched = Some(index);
+            break;
+        }
+    }
+    let index = matched.or_else(|| list.iter().position(eligible));
+    Ok(index.map(|i| &mut list[i]))
 }
 
 pub(super) async fn readable(
@@ -102,6 +164,7 @@ pub(super) async fn readable(
     let at = at.ok_or_else(|| {
         ArchonError::Unavailable(format!("reviewer {} is no longer listed", child.agent))
     })?;
+    let whole = WholeBases::load(ctx, stage, head).await?;
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
     if let Some(r) = list.iter_mut().find(|r| {
@@ -113,7 +176,7 @@ pub(super) async fn readable(
         {
             return Ok(false);
         }
-        if !r.covers(head, base) {
+        if !r.covers(head, base, &whole)? {
             if r.reader.is_some() && !r.exhausted {
                 r.exhausted = true;
                 save(&mut store, stage, &list)?;
@@ -130,8 +193,8 @@ pub(super) async fn readable(
     if list.iter().any(|r| r.exhausted && at >= r.seen) {
         return Ok(false);
     }
-    if let Some(r) = replacement_slot(&mut list, at, head, base) {
-        let covers = r.covers(head, base);
+    if let Some(r) = replacement_slot(&mut list, at, head, base, &whole)? {
+        let covers = r.covers(head, base, &whole)?;
         r.reader = Some(child.agent.to_string());
         r.exhausted = !covers;
         save(&mut store, stage, &list)?;
@@ -252,6 +315,7 @@ async fn replacement_note(
     seen: usize,
     (head, base): (String, Option<String>),
 ) -> Result<String, ArchonError> {
+    let whole = WholeBases::load(ctx, stage, &head).await?;
     let instruction = {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
@@ -267,7 +331,7 @@ async fn replacement_note(
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref()) {
+        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref(), &whole)? {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;

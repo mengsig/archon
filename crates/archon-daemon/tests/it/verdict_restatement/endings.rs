@@ -191,3 +191,145 @@ async fn a_replacement_s_whole_change_verdict_counts() {
     let stop = h.backend.notes();
     assert!(!stop.iter().any(|(_, text)| text.contains("INFRASTRUCTURE")));
 }
+
+#[tokio::test]
+async fn a_recorded_pass_cannot_override_a_trailing_fail_or_hedged_pass_followed_by_prose() {
+    for summary in [
+        "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
+        "VERDICT: PASS\nPending CI, though.",
+        "```json\n{\"verdict\":\"fail\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
+    ] {
+        let h = Harness::new().await;
+        let (lead, reviewer, built) = reviewed(&h).await;
+        let head = head_of(&built);
+        h.backend.complete_delegated_with(
+            &reviewer,
+            StageOutcome::Completed {
+                summary: summary.into(),
+                structured: Some(json!({"verdict": "pass", "head": head, "findings": []})),
+            },
+        );
+        let why = refusal(precheck(&h, &lead, record(built)).await);
+        assert!(why.contains("review"), "{summary:?}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn wrap_up_prose_mentioning_verdict_keeps_recorded_fail_blocking_and_replacement_counted() {
+    let h = Harness::new().await;
+    let (lead, reviewer, built) = reviewed(&h).await;
+    let head = head_of(&built);
+    h.backend.complete_delegated_with(
+        &reviewer,
+        StageOutcome::Completed {
+            summary: "Submitted the review verdict.".into(),
+            structured: Some(json!({
+                "verdict": "fail",
+                "head": head,
+                "findings": [blocker("lost write")],
+            })),
+        },
+    );
+    let why = refusal(precheck(&h, &lead, record(built)).await);
+    assert!(!why.contains("fresh reviewer"), "{why}");
+    assert_eq!(fresh_notes(&h), 0, "a recorded fail must block directly");
+
+    let h = Harness::new().await;
+    let (lead, original, built) = reviewed(&h).await;
+    let parent = lead.aether_agent.clone().unwrap();
+    let head = head_of(&built);
+    h.backend
+        .complete_delegated_with(&original, crate::common::completed("Done."));
+    archon_daemon::executor::reviewer_settled(&h.ctx, &parent, &original)
+        .await
+        .unwrap();
+    let fresh = h.backend.delegate(&parent, REVIEW_MODEL);
+    h.backend.complete_delegated_with(
+        &fresh,
+        StageOutcome::Completed {
+            summary: "Submitted the review verdict.".into(),
+            structured: Some(json!({"verdict": "pass", "head": head, "findings": []})),
+        },
+    );
+    let mut proposed = record(built);
+    proposed["review"] = pass_by(std::slice::from_ref(&fresh))["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+    let stop = h.backend.notes();
+    assert!(!stop.iter().any(|(_, text)| text.contains("INFRASTRUCTURE")));
+}
+
+#[tokio::test]
+async fn a_whole_change_replacement_counts_without_base_and_rejects_a_delta() {
+    let h = Harness::new().await;
+    let (lead, original, built) = reviewed(&h).await;
+    let parent = lead.aether_agent.clone().unwrap();
+    let base = git(&h.repo, &["rev-parse", "main"]);
+    let head = head_of(&built);
+    h.backend.complete_delegated_with(
+        &original,
+        StageOutcome::Completed {
+            summary: "Done.".into(),
+            structured: Some(json!({"head": head, "base": base})),
+        },
+    );
+    archon_daemon::executor::reviewer_settled(&h.ctx, &parent, &original)
+        .await
+        .unwrap();
+    assert_eq!(fresh_notes(&h), 1, "one replacement is asked for");
+    let fresh = h.backend.delegate(&parent, REVIEW_MODEL);
+    h.backend.complete_delegated_with(
+        &fresh,
+        StageOutcome::Completed {
+            summary: "VERDICT: PASS".into(),
+            structured: Some(json!({"verdict": "pass", "head": head, "findings": []})),
+        },
+    );
+    let mut proposed = record(built);
+    proposed["review"] = pass_by(std::slice::from_ref(&fresh))["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+    let stop = h.backend.notes();
+    assert!(!stop.iter().any(|(_, text)| text.contains("INFRASTRUCTURE")));
+
+    let h = Harness::new().await;
+    let (lead, first_reviewer, first_built) = reviewed(&h).await;
+    let parent = lead.aether_agent.clone().unwrap();
+    let first = head_of(&first_built);
+    h.backend.complete_delegated_with(
+        &first_reviewer,
+        StageOutcome::Completed {
+            summary: "VERDICT: PASS".into(),
+            structured: Some(json!({"verdict": "pass", "head": first, "findings": []})),
+        },
+    );
+    let original = h.backend.delegate(&parent, REVIEW_MODEL);
+    let second_built =
+        shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
+    let second = head_of(&second_built);
+    h.backend
+        .complete_delegated_with(&original, crate::common::completed("Done."));
+    archon_daemon::executor::reviewer_settled(&h.ctx, &parent, &original)
+        .await
+        .unwrap();
+    let delta = h.backend.delegate(&parent, REVIEW_MODEL);
+    h.backend.complete_delegated_with(
+        &delta,
+        StageOutcome::Completed {
+            summary: "VERDICT: PASS".into(),
+            structured: Some(json!({
+                "verdict": "pass",
+                "head": second,
+                "base": first,
+                "findings": [],
+            })),
+        },
+    );
+    let mut proposed = record(second_built);
+    proposed["review"] = pass_by(&[first_reviewer, delta])["review"].clone();
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(
+        why.contains("review") && !why.contains("read only from"),
+        "a delta must not satisfy a whole-change replacement slot: {why}"
+    );
+}

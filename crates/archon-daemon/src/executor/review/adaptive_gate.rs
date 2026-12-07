@@ -22,6 +22,9 @@ pub(crate) async fn adaptive_reviewer_slot(
         .count();
     // A pending request admits every reviewer it asked for; only a spent one ends the stage.
     if let Some(note) = repair {
+        if note != fresh::EXHAUSTED {
+            fresh::admit(&mut *ctx.store.lock().await, stage, agent)?;
+        }
         return Ok((note == fresh::EXHAUSTED).then_some(note));
     }
     if review::previous_cap_draft(&stages, stage).is_some() {

@@ -432,8 +432,8 @@ Report the actual head, base and findings array (a pass may omit an empty one). 
 `Review base: <hash>` on separate task objective lines to bind the assigned
 range. Repair conflicting coordinates, missing records and format slips on
 the same head. An unreachable reviewer gets one replacement, and Archon
-admits every reviewer spawned while it is requested; an unreadable one is
-not counted while another of them runs or after one answered. An unreadable
+admits every reviewer spawned while it is requested; an unreadable one of
+those is not counted while another of them may still answer, or after one did. An unreadable
 replacement is an infrastructure problem and spends no review round.
 
 For other pipelines, the structured verdict contract applies.

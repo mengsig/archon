@@ -12,7 +12,7 @@ use archon_aether::client::AetherClient;
 use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_aether::wire::TaskResult;
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
@@ -224,6 +224,7 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
     )
     .await;
 
+    let tasks = [h.backend.task_of(&first), h.backend.task_of(&delta)];
     let mut proposed = delivery.clone();
     proposed["review"] = pass_by(&[first, delta])["review"].clone();
     let reply = precheck(&h, &lead, proposed).await;
@@ -235,8 +236,12 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
     );
     let cancels = fake.received_named("cancel");
     assert!(cancels.is_empty(), "{cancels:?}");
-    let read = aether.received_named("get_task").len();
-    assert!(read >= 2, "Aether's backend read both results: {read}");
+    let read = aether.received_named("get_task");
+    let read_task = |task: &AetherTaskId| read.iter().any(|f| f["id"] == task.as_str());
+    assert!(
+        tasks.iter().all(read_task),
+        "Aether's backend read both results: {read:?}"
+    );
 }
 
 fn whole_pass(head: &Value, base: &str) -> StageOutcome {
@@ -286,13 +291,16 @@ async fn replacements_spawned_while_one_is_requested_are_admitted_and_the_passin
         "a requested replacement runs: {cancels:?}"
     );
 
-    // The second settles unreadable while the requested first still runs.
+    // Both settle before Archon handles either; the unreadable one's event comes first.
     let spare = StageOutcome::Completed {
         summary: "Done.".into(),
         structured: Some(json!({"head": head})),
     };
-    completes(&h, &lead, &second, spare).await;
-    completes(&h, &lead, &first, whole_pass(&head, &base)).await;
+    let pass = whole_pass(&head, &base);
+    h.backend.complete_delegated_with(&first, pass.clone());
+    h.backend.complete_delegated_with(&second, spare.clone());
+    handle(&h, &task_completed(&lead, &second, &spare)).await;
+    handle(&h, &task_completed(&lead, &first, &pass)).await;
     proposed["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
     let reply = precheck(&h, &lead, proposed).await;
     assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
@@ -302,6 +310,22 @@ async fn replacements_spawned_while_one_is_requested_are_admitted_and_the_passin
             .iter()
             .all(|(_, note)| !note.contains("INFRASTRUCTURE")),
         "{notes:?}"
+    );
+
+    // A reviewer spawned after the request was answered is not its spare.
+    let later = spawned(&h, &lead, 13).await;
+    completes(&h, &lead, &later, spare).await;
+    let asked = asked_for_replacement(&h);
+    let about_later = asked.iter().filter(|n| n.contains(later.as_str()));
+    assert!(
+        about_later
+            .clone()
+            .any(|n| n.contains("Delegate one fresh reviewer")),
+        "{asked:?}"
+    );
+    assert!(
+        about_later.clone().all(|n| !n.contains("not counted")),
+        "{asked:?}"
     );
 }
 

@@ -198,18 +198,18 @@ async fn tell_unable(
         .is_some_and(|spawn| spawn.explicit_reviews);
     let assignment = if explicit {
         Some(
-            super::fresh::failed_assignment(
-                ctx,
-                stage,
-                (reviewer, beneath),
-                (at, seen),
-                told == Told::Stop,
-            )
-            .await?,
+            super::fresh::failed_assignment(ctx, stage, reviewer, at, seen, told == Told::Stop)
+                .await?,
         )
     } else {
         None
     };
+    if let Some(spare) = assignment
+        .as_deref()
+        .filter(|note| super::fresh::is_spare(note))
+    {
+        return send(ctx, stage, lead, &reviewer.agent, spare).await;
+    }
     let stop = told == Told::Stop || assignment.as_deref() == Some(super::fresh::EXHAUSTED);
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();

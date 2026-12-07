@@ -198,6 +198,8 @@ async fn a_recorded_pass_cannot_override_a_trailing_fail_or_hedged_pass_followed
         "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
         "VERDICT: PASS\nPending CI, though.",
         "```json\n{\"verdict\":\"fail\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
+        "Final verdict is FAIL.",
+        "The verdict is FAIL.",
     ] {
         let h = Harness::new().await;
         let (lead, reviewer, built) = reviewed(&h).await;
@@ -260,7 +262,7 @@ async fn wrap_up_prose_mentioning_verdict_keeps_recorded_fail_blocking_and_repla
 }
 
 #[tokio::test]
-async fn a_whole_change_replacement_counts_without_base_and_rejects_a_delta() {
+async fn a_whole_change_replacement_counts_without_base() {
     let h = Harness::new().await;
     let (lead, original, built) = reviewed(&h).await;
     let parent = lead.aether_agent.clone().unwrap();
@@ -291,7 +293,10 @@ async fn a_whole_change_replacement_counts_without_base_and_rejects_a_delta() {
     assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
     let stop = h.backend.notes();
     assert!(!stop.iter().any(|(_, text)| text.contains("INFRASTRUCTURE")));
+}
 
+#[tokio::test]
+async fn a_delta_cannot_fill_a_whole_change_replacement_slot() {
     let h = Harness::new().await;
     let (lead, first_reviewer, first_built) = reviewed(&h).await;
     let parent = lead.aether_agent.clone().unwrap();

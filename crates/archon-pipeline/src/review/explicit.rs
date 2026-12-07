@@ -313,6 +313,8 @@ mod tests {
             "VERDICT: FAIL\nOne blocker: retry drops pending writes.",
             "VERDICT: PASS\nPending CI, though.",
             "```json\n{\"verdict\":\"fail\",\"head\":\"1234567890abcdef\",\"findings\":[]}\n```\nFix before shipping.",
+            "Final verdict is FAIL.",
+            "The verdict is FAIL.",
         ] {
             assert!(
                 explicit_decision(trailing, Some(&pass)).is_err(),

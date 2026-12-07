@@ -126,8 +126,8 @@ fn line_ending(line: &str, prior: Block) -> Ending {
 }
 
 /// Whether a non-canonical line still tries to state a verdict (a `verdict:`
-/// label or a `verdict <word>` line), rather than ordinary wrap-up prose that
-/// mentions the noun "verdict" (such as "Submitted the review verdict.").
+/// label or a line mentioning `verdict` beside a decision word), rather than
+/// ordinary wrap-up prose such as "Submitted the review verdict.".
 fn looks_like_verdict(line: &str) -> bool {
     let plain: String = line
         .chars()
@@ -138,23 +138,34 @@ fn looks_like_verdict(line: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
+    if !lower.contains("verdict") {
+        return false;
+    }
     if lower.contains("verdict:") || lower.contains("verdict :") {
         return true;
     }
-    let trimmed = lower.trim_start_matches(['#', '-', '>', ' ']);
-    let rest = trimmed.strip_prefix("review ").unwrap_or(trimmed);
-    let Some(tail) = rest.strip_prefix("verdict ") else {
-        return false;
-    };
-    let tail = tail.trim_start_matches(['-', '=', '—', '–', ' ']);
-    let first = tail
-        .split_whitespace()
-        .next()
-        .map(|word| word.trim_matches(|c: char| !c.is_ascii_alphabetic()));
-    matches!(
-        first,
-        Some("pass" | "fail" | "passed" | "failed" | "approved" | "rejected" | "unable")
-    )
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "pass"
+                    | "fail"
+                    | "passed"
+                    | "failed"
+                    | "passing"
+                    | "failing"
+                    | "approved"
+                    | "approve"
+                    | "rejected"
+                    | "reject"
+                    | "unable"
+                    | "blocked"
+                    | "block"
+                    | "pending"
+                    | "conditional"
+            )
+        })
 }
 
 /// The last block of `text` and the text before it.
@@ -318,7 +329,7 @@ mod tests {
             "Submitted the review verdict.",
             "Verdict submitted.",
             "Review complete; verdict recorded in structured output.",
-            "I have recorded the FAIL review verdict via complete_task.",
+            "I have recorded the review verdict via complete_task.",
         ] {
             assert_eq!(stated(wrap_up), Stated::Nothing, "{wrap_up:?}");
         }
@@ -331,6 +342,10 @@ mod tests {
             "VERDICT: FAIL\nOne blocker: the retry drops pending writes.",
             "VERDICT: PASS\nPending CI, though.",
             "```json\n{\"verdict\":\"fail\",\"head\":\"1234567\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
+            "Final verdict is FAIL.",
+            "The verdict is FAIL.",
+            "The verdict is PASS if CI passes.",
+            "I have submitted the FAIL review verdict.",
             "VERDICT: PASS if CI is green",
             "VERDICT: PASS once CI passes",
             "VERDICT: PASS pending CI",

@@ -922,19 +922,29 @@ async fn carried_read(
     };
     let unread = RecordedIds::default();
     let recorded = RecordedIds::reading(attempts, child.agent.as_str());
-    let source_reads = before[*first_read..].iter().filter(|(agent, _)| {
-        recorded.is_none_or(|this| {
-            RecordedIds::reading(attempts, agent).is_some_and(|other| std::ptr::eq(this, other))
-        })
+    let source = recorded.and_then(|this| {
+        led.iter()
+            .zip(attempts)
+            .find_map(|(stage, ids)| std::ptr::eq(this, ids).then_some(*stage))
     });
-    if let Err(why) = outcome.after_reads(source_reads) {
+    let classified = if let Some(stage) = source {
+        let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
+        let prior = tally
+            .reports
+            .iter()
+            .take_while(|r| r.agent != child.agent.as_str());
+        outcome.after_heads(
+            prior
+                .filter(|r| r.pass.is_some() && r.coverage_error.is_none())
+                .filter_map(|r| r.head.as_deref()),
+        )
+    } else {
+        outcome.after_reads(&before[*first_read..])
+    };
+    if let Err(why) = classified {
         return Ok(Err(why));
     }
-    // A result no tallied attempt read, or of leads out of order, settles nothing.
-    let read_in = recorded.filter(|_| *in_order).and_then(|recorded| {
-        let mut ran = led.iter().zip(attempts);
-        ran.find_map(|(stage, ids)| std::ptr::eq(ids, recorded).then_some(*stage))
-    });
+    let read_in = source.filter(|_| *in_order);
     let open = async {
         Ok(match read_in {
             Some(stage) => open_ids(ctx, (run, stage), Vec::new(), before).await,
@@ -1641,7 +1651,15 @@ enum ReviewResult {
 
 impl ReviewResult {
     /// Parallel readers of the first head share its whole-change review policy.
-    fn after_reads<'a>(&mut self, prior: impl IntoIterator<Item = &'a Read>) -> Result<(), String> {
+    fn after_reads(&mut self, prior: &[Read]) -> Result<(), String> {
+        let heads = prior
+            .iter()
+            .filter(|(_, r)| r.coverage_error.is_none())
+            .map(|(_, r)| r.head.as_str());
+        self.after_heads(heads)
+    }
+
+    fn after_heads<'a>(&mut self, mut heads: impl Iterator<Item = &'a str>) -> Result<(), String> {
         if let Self::VerifiedRound(
             StageOutcome::Completed {
                 summary,
@@ -1650,9 +1668,7 @@ impl ReviewResult {
             verdict,
             true,
         ) = self
-            && prior.into_iter().any(|(_, r)| {
-                r.coverage_error.is_none() && !rounds::same_commit(&r.head, &verdict.head)
-            })
+            && heads.any(|head| !rounds::same_commit(head, &verdict.head))
         {
             *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
         }

@@ -378,19 +378,20 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
     let gh = FakeGh::install(&h);
     let item = crate::executor::adaptive_item(&h).await;
     let run = h.run(&item.id).await;
+    let lead = h.running().await.pop().unwrap();
+    let agent = lead.aether_agent.as_ref().unwrap();
     let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    let readers = h.ctx.backend.descendants(agent).await.unwrap();
+    assert_eq!(readers.len(), 3);
+    executor::reviewer_settled(&h.ctx, agent, &readers[2].agent)
+        .await
+        .unwrap();
     let base = built["commit"].clone();
     settle_with(&h, built).await;
     assert!(gh.is_draft(1));
     let body = gh.pr_labels(1).1;
-    let id = body
-        .split("drops the tail")
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .trim_end_matches(':');
+    let id = format!("{}:1", readers[2].agent);
+    assert!(body.contains(&id), "the draft lists the blocker to resolve");
     let padding = "x".repeat(65_536 - body.chars().count() - 2);
     gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
     gh.fail_next("pr view", "HTTP 502: Bad Gateway");
@@ -400,8 +401,9 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
     cap_read(
         &h,
         &fix,
-        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(id, &built["commit"])]}),
+        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(&id, &built["commit"])]}),
     );
+    h.backend.forget_delegated(&readers[0].agent);
     settle_with(&h, built).await;
     let saved = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
     assert!(

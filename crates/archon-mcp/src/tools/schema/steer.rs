@@ -21,7 +21,7 @@ pub(super) fn steer_item() -> ToolDefinition {
         object(
             json!({
                 "item": item_id("The item to steer."),
-                "note": {"type": "string", "minLength": 1, "description": "Appended to the brief; sent to live agents."},
+                "note": {"type": "string", "minLength": 1, "description": "Appended to the brief and sent to live agents. In direct and adaptive pipelines, restrict work helpers explicitly and preserve the stage's required reviewer."},
                 "stage": {"type": "string", "minLength": 1, "description": "Stage that model, effort and abort_stage are about; the running one when omitted."},
                 "model": model_ref(),
                 "effort": super::effort(),

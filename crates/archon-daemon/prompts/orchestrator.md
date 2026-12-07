@@ -95,7 +95,10 @@ what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.
 
 **Steering.** `steer_item` blames no model; once a run delivers, only its
-`note` reaches it. One failed with `ESCALATE:` does not fit its
+`note` reaches it. In direct and adaptive pipelines the stage starts its
+own required reviewer. When steering a lead to stop delegating or work alone,
+say that it should stop using work helpers and still start the required
+reviewer. One failed with `ESCALATE:` does not fit its
 pipeline: do not retry it; `switch_pipeline` or `insert_stage` revives it on
 its branch. A stop at the review-round cap is the exception: its error lists
 your choices.

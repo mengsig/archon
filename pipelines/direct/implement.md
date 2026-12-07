@@ -8,6 +8,9 @@ Attempt {{attempt}}: build on what the branch already holds.
 
 {{feedback}}
 
+Start any reviewer this stage owes, even when the brief or a steering note
+restricts delegation. A brief saying “no sub-agents” forbids work helpers.
+
 1. Read the repository's contributor guidance and the code the change
    touches. If it turns out risky (security, concurrency, locking, a data migration,
    a public API break) or reaches into code it depends on beyond the task,

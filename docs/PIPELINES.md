@@ -358,6 +358,11 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
+In direct and adaptive pipelines the stage starts its own required reviewer.
+Briefs or steering notes that restrict delegation apply to work helpers. Use
+`steer_item` to stop delegating work while explicitly preserving the required
+reviewer.
+
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:

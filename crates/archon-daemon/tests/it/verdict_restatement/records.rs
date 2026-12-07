@@ -1336,6 +1336,12 @@ async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
         json!({"head":moved["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
     );
     handle(&h, &unrelated).await;
+    let third = reporter(
+        &h,
+        &lead,
+        json!({"head":moved["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &third).await;
     let tally = read_tally(&h, &lead).await;
     assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
 }

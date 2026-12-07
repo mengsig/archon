@@ -64,6 +64,16 @@ pub(super) async fn outcome(
     select(completed, task_order, &message).map(Some)
 }
 
+pub(super) fn assignment(objective: &str) -> Value {
+    let mut range = json!({});
+    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
+        if let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) {
+            range[key] = value.trim().into();
+        }
+    }
+    range
+}
+
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {
         unreachable!("only a completed task contributes review coordinates");
@@ -71,8 +81,9 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
         data.remove("assigned_range");
     }
-    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
-        let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) else {
+    let range = assignment(objective);
+    for key in ["head", "base"] {
+        let Some(value) = range[key].as_str() else {
             continue;
         };
         let data = structured.get_or_insert_with(|| json!({}));
@@ -80,12 +91,12 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
             *data = json!({});
         }
         if data[key].is_null() {
-            data[key] = value.trim().into();
-        } else if data[key].as_str() != Some(value.trim()) {
+            data[key] = value.into();
+        } else if data[key].as_str() != Some(value) {
             if !data["assigned_range"].is_object() {
                 data["assigned_range"] = json!({});
             }
-            data["assigned_range"][key] = value.trim().into();
+            data["assigned_range"][key] = value.into();
         }
     }
     result

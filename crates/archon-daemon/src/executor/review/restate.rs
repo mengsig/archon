@@ -194,9 +194,24 @@ async fn tell_unable(
     if list.len() > recorded {
         save(ctx, &key, &list, unable::MAX_UNABLE).await?;
     }
+    let explicit = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|spawn| spawn.explicit_reviews);
+    let assignment = if explicit {
+        Some(
+            super::fresh::failed_assignment(ctx, stage, reviewer, at, seen, told == Told::Stop)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let stop = told == Told::Stop || assignment.as_deref() == Some(super::fresh::EXHAUSTED);
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
-    let text = unable_note(&reviewer.agent, (&model, &retry), why, told == Told::Stop);
+    let mut text = unable_note(&reviewer.agent, (&model, &retry), why, stop);
+    if let Some(assignment) = assignment.filter(|_| !stop) {
+        text.push(' ');
+        text.push_str(&assignment);
+    }
     send(ctx, stage, lead, &reviewer.agent, &text).await
 }
 

@@ -1058,6 +1058,19 @@ impl AgentBackend for AetherBackend {
         review::outcome(&*self.link.client()?, agent, task).await
     }
 
+    async fn review_assignment(
+        &self,
+        task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        let record = self.link.client()?.get_task(task).await?;
+        if record.id != *task {
+            return Err(ArchonError::Protocol(format!(
+                "unexpected task for review assignment {task}"
+            )));
+        }
+        Ok(review::assignment(&record.objective))
+    }
+
     async fn review_model(
         &self,
         agent: &AetherAgentId,

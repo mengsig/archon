@@ -105,11 +105,17 @@ pub(super) async fn readable(
     if let Some(r) = list.iter_mut().find(|r| {
         r.reader.as_deref() == Some(child.agent.as_str()) || r.original == child.agent.as_str()
     }) {
-        if !r.covers(head, base)
-            || r.reader
-                .as_deref()
-                .is_some_and(|id| id != child.agent.as_str())
+        if r.reader
+            .as_deref()
+            .is_some_and(|id| id != child.agent.as_str())
         {
+            return Ok(false);
+        }
+        if !r.covers(head, base) {
+            if r.reader.is_some() && !r.exhausted {
+                r.exhausted = true;
+                save(&mut store, stage, &list)?;
+            }
             return Ok(false);
         }
         if r.exhausted || r.reader.is_none() {
@@ -208,6 +214,32 @@ pub(super) async fn unreachable(
         Err(error) => return Err(error),
     }
     Ok(reask::unreadable(&instruction))
+}
+
+pub(super) async fn failed_assignment(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    at: usize,
+    seen: usize,
+    stop: bool,
+) -> Result<String, ArchonError> {
+    let task = child.task.as_ref().expect("a failed reviewer had a task");
+    let assignment = ctx.backend.review_assignment(task).await?;
+    let range = repair_range(ctx, stage, &assignment).await?;
+    let note = replacement_note(ctx, stage, child, at, seen, range).await?;
+    if stop && note != EXHAUSTED {
+        let mut store = ctx.store.lock().await;
+        let mut list = read(&store, stage)?;
+        let original = list
+            .iter_mut()
+            .find(|r| r.original == child.agent.as_str())
+            .expect("the failed assignment was recorded");
+        original.exhausted = true;
+        save(&mut store, stage, &list)?;
+        return Ok(EXHAUSTED.to_owned());
+    }
+    Ok(note)
 }
 
 async fn replacement_note(

@@ -2479,7 +2479,7 @@ mod tests {
             "Direct and adaptive stages start their required reviewers.",
             "“No sub-agents” and “stop delegating” restrict work helpers.",
             "For `ESCALATE:`, do not retry it.",
-            "Switch pipelines or insert a stage to revive it on its branch.",
+            "Use `switch_pipeline` or `insert_stage` to revive it on its branch.",
             "At the review cap follow the error.",
             "An item that `depends_on` an unmerged one of its repository stacks on its branch \
              and pull request.",

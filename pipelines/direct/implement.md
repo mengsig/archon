@@ -27,9 +27,10 @@ Attempt {{attempt}}: build on what the branch already holds.
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
 6. Start required reviewers. “No sub-agents” and steering restrictions apply
-   to work helpers. Delegate on committed changes with `wait: false`. Give the
-   base (`{{base_commit}}`), head, changed paths, checks and the verdict your
-   contract shows. First review the whole change. In later deltas verify open IDs
+   to work helpers. Delegate with `wait: false` on committed changes. Give
+   the base (`{{base_commit}}`) and head commits, changed paths, checks and the
+   verdict your contract shows. First review the whole change. In later deltas
+   verify open IDs
    and trivial commits, then glance over the whole change for newly evidenced
    major defects. Paste the contract's reviewer evidence fields and round rules.
 

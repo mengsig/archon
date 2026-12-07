@@ -178,16 +178,23 @@ async fn refresh_reports(
         changed = true;
     }
     if changed {
-        let order: std::collections::BTreeMap<_, _> = reads
-            .iter()
-            .enumerate()
-            .map(|(i, (agent, _))| (agent.as_str(), i))
-            .collect();
-        tally
-            .reports
-            .sort_by_key(|r| order.get(r.agent.as_str()).copied().unwrap_or(usize::MAX));
+        reports_in_read_order(&mut tally.reports, reads);
     }
     Ok(changed)
+}
+
+/// Sorts `reports` as `reads` lists their reviewers; a report no read names,
+/// such as one recovered from a legacy fail, keeps the order it was saved in.
+fn reports_in_read_order(reports: &mut [Report], reads: &[Read]) {
+    let order: std::collections::BTreeMap<_, _> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, (agent, _))| (agent.as_str(), i))
+        .collect();
+    assert_eq!(order.len(), reads.len(), "each reviewer is read once");
+    if reports.iter().all(|r| order.contains_key(r.agent.as_str())) {
+        reports.sort_by_key(|r| order[r.agent.as_str()]);
+    }
 }
 
 fn discard_unreadable(tally: &mut Tally, beneath: &[Descendant], reads: &[Read]) -> bool {

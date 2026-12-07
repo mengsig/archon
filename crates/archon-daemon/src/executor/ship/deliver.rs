@@ -233,7 +233,7 @@ fn delivery_cap(
 }
 
 /// The repository of `run`'s item; `None` once it is unregistered.
-fn repo_of(store: &Store, run: &PipelineRun) -> Result<Option<Repo>, ArchonError> {
+pub(super) fn repo_of(store: &Store, run: &PipelineRun) -> Result<Option<Repo>, ArchonError> {
     let Some(repo) = store.item(&run.item)?.repo else {
         return Ok(None);
     };

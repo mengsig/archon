@@ -187,3 +187,59 @@ async fn a_head_moved_during_publication_stays_in_draft() {
         ));
     }
 }
+
+/// A lost readiness reply on the last allowed delivery attempt ends the run,
+/// and the next sweep still returns the moved, unreviewed head to draft.
+#[tokio::test]
+async fn a_lost_ready_reply_on_the_final_attempt_is_reconciled_after_the_run_ends() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = short_advisory(&h, &run).await;
+    let other = git(
+        &run.workspace,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "concurrent writer",
+        ],
+    );
+    let origin = origin_of(&h);
+    let concurrent = format!("{other}:refs/heads/concurrent");
+    git(
+        &run.workspace,
+        &["push", origin.to_str().unwrap(), &concurrent],
+    );
+    let final_attempt = json!({"failures":4, "next_at":"2000-01-01T00:00:00Z"});
+    let retry_key = format!("ship_retry:{}", run.id);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&retry_key, &final_attempt.to_string())
+        .unwrap();
+    gh.lose_moved_ready_reply(&run.branch);
+    gh.move_head_when_marking_ready(&other, true);
+    settle_with(&h, built).await;
+
+    let pending = format!("review-cap-pending-ready:{}", run.id);
+    assert!(
+        h.run(&run.item).await.state.is_terminal(),
+        "the tries are used up"
+    );
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+    assert!(!h.ctx.runs.lock().await.ships.contains_key(&run.id));
+
+    h.dispatch().await;
+    assert!(gh.is_draft(1), "{:?}", gh.calls());
+    assert!(h.kv(&pending).await.is_none(), "the request is resolved");
+    let readiness: Vec<_> = (gh.calls().into_iter())
+        .filter(|call| call.starts_with("pr ready"))
+        .collect();
+    assert_eq!(readiness.len(), 2, "{readiness:?}");
+    assert!(readiness[1].ends_with("--undo"), "{readiness:?}");
+}

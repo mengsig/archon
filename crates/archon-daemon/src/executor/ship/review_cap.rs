@@ -159,8 +159,61 @@ pub(super) async fn publish(
     Ok(pr)
 }
 
+const PENDING_READY_PREFIX: &str = "review-cap-pending-ready:";
+
 fn pending_ready(run: &PipelineRun) -> String {
-    format!("review-cap-pending-ready:{}", run.id)
+    format!("{PENDING_READY_PREFIX}{}", run.id)
+}
+
+/// Resolves the readiness requests finished runs left unconfirmed, whatever
+/// their delivery retries: a moved head never stays ready after the run ends.
+pub(in crate::executor) async fn reconcile_finished_ready(
+    ctx: &DaemonContext,
+) -> Result<(), ArchonError> {
+    let pending = ctx.store.lock().await.kv_prefix(PENDING_READY_PREFIX)?;
+    let mut first_error = None;
+    for (key, _) in pending {
+        let resolved = match finished_owner(ctx, &key).await {
+            Ok(Some((run, repo))) => reconcile_ready(ctx, &repo, &run).await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match resolved {
+            Ok(()) => {}
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => {
+                tracing::warn!(%key, %error, "pending readiness unresolved; retrying next pass");
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// The finished run behind the readiness record `key` and its repository;
+/// `None` while the run lives, as its own delivery resolves the record.
+async fn finished_owner(
+    ctx: &DaemonContext,
+    key: &str,
+) -> Result<Option<(PipelineRun, Repo)>, ArchonError> {
+    let raw = key
+        .strip_prefix(PENDING_READY_PREFIX)
+        .expect("listed by its prefix");
+    let id = archon_core::id::PipelineRunId::parse(raw)
+        .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+    let store = ctx.store.lock().await;
+    let run = store.run(&id)?;
+    if !run.state.is_terminal() {
+        return Ok(None);
+    }
+    let Some(repo) = super::deliver::repo_of(&store, &run)? else {
+        return Err(ArchonError::Unavailable(format!(
+            "cannot check the readiness {} left: its repository is no longer registered",
+            run.id
+        )));
+    };
+    assert_eq!(run.id, id, "the record names the run it was read for");
+    Ok(Some((run, repo)))
 }
 
 pub(super) async fn reconcile_ready(

@@ -34,6 +34,7 @@ pub(super) use existing::Locks as OntoLocks;
 pub use gate::Gates;
 pub(crate) use pr_checks::look as look_at_checks;
 pub(super) use remote::{MergeRefusal, auto_merge as pin_auto_merge, merge_method};
+pub(super) use review_cap::reconcile_finished_ready;
 
 /// `outcome` with the pull request GitHub lists for a ship agent's stage, or
 /// failed without one; nothing to check when archond ships (`daemon_ships`).

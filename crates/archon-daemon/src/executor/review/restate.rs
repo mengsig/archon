@@ -190,10 +190,6 @@ async fn tell_unable(
         tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
         return Ok(());
     }
-    // A replay, or a stop past a full record, records nothing new.
-    if list.len() > recorded {
-        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
-    }
     let explicit = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|spawn| spawn.explicit_reviews);
     let assignment = if explicit {
@@ -204,11 +200,16 @@ async fn tell_unable(
     } else {
         None
     };
+    // A spare's failure replaces nothing: its sibling's failure must still be told to stop.
     if let Some(spare) = assignment
         .as_deref()
         .filter(|note| super::fresh::is_spare(note))
     {
         return send(ctx, stage, lead, &reviewer.agent, spare).await;
+    }
+    // A replay, or a stop past a full record, records nothing new.
+    if list.len() > recorded {
+        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
     }
     let stop = told == Told::Stop || assignment.as_deref() == Some(super::fresh::EXHAUSTED);
     let retry = retry_models(ctx, stage, &reviewer.model).await?;

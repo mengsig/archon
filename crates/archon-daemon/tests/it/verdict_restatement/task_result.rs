@@ -351,3 +351,127 @@ async fn naming_a_stopped_reviewer_while_another_runs_asks_to_wait() {
     assert!(why.contains("wait for all delegated reviewers"), "{why}");
     assert!(!why.contains("mcp__aether__delegate"), "{why}");
 }
+
+/// `reviewer`'s task failed before it gave a verdict, as the pump reads it.
+async fn task_fails(h: &Harness, lead: &StageRun, reviewer: &AetherAgentId) {
+    let error = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+    let failed = StageOutcome::Failed {
+        error: error.into(),
+        infra: false,
+    };
+    h.backend.stop_delegated(reviewer, failed);
+    let event = AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: Some(reviewer.clone()),
+        task: None,
+        parent: lead.aether_agent.clone(),
+        run: None,
+        kind: EventKind::TaskFailed {
+            error: error.into(),
+            structured: None,
+        },
+    };
+    handle(h, &event).await;
+}
+
+/// The notes the lead was sent that name `reviewer`.
+fn told_about(h: &Harness, reviewer: &AetherAgentId) -> Vec<String> {
+    let notes = h.backend.messages().into_iter().map(|(_, note)| note);
+    notes.filter(|n| n.contains(reviewer.as_str())).collect()
+}
+
+#[tokio::test]
+async fn a_failed_spare_replacement_neither_stops_the_lead_nor_spends_the_slot() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let fake = watched(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let delivery = change(&workspace);
+    let head = delivery["commit"].clone();
+    let base = git(&h.repo, &["rev-parse", "main"]);
+
+    let original = spawned(&h, &lead, 10).await;
+    task_fails(&h, &lead, &original).await;
+    let first = spawned(&h, &lead, 11).await;
+    let second = spawned(&h, &lead, 12).await;
+
+    // The second fails while the first may still answer: it is a spare, not the stop.
+    task_fails(&h, &lead, &second).await;
+    let about = told_about(&h, &second);
+    assert!(about.iter().any(|n| n.contains("not counted")), "{about:?}");
+    assert!(
+        about.iter().all(|n| !n.contains("INFRASTRUCTURE")),
+        "{about:?}"
+    );
+
+    completes(&h, &lead, &first, whole_pass(&head, &base)).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+    let cancels = fake.received_named("cancel");
+    assert!(cancels.is_empty(), "{cancels:?}");
+}
+
+#[tokio::test]
+async fn when_every_admitted_replacement_fails_the_last_one_stops_the_lead() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+
+    let original = spawned(&h, &lead, 10).await;
+    task_fails(&h, &lead, &original).await;
+    let first = spawned(&h, &lead, 11).await;
+    let second = spawned(&h, &lead, 12).await;
+    task_fails(&h, &lead, &second).await;
+    task_fails(&h, &lead, &first).await;
+
+    let about = told_about(&h, &first);
+    assert!(
+        about
+            .iter()
+            .any(|n| n.contains("Delegate no other reviewer")),
+        "{about:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_live_builder_does_not_keep_an_unreadable_lone_replacement_pending() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let delivery = change(&workspace);
+    let unreadable = StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(json!({"head": delivery["commit"]})),
+    };
+
+    let original = spawned(&h, &lead, 10).await;
+    completes(&h, &lead, &original, unreadable.clone()).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(std::slice::from_ref(&original))["review"].clone();
+    assert!(precheck(&h, &lead, proposed).await.is_err());
+
+    let parent = lead.aether_agent.as_ref().unwrap();
+    let builder = h
+        .backend
+        .delegate_as(parent, crate::common::MODEL, "builder");
+    let only = spawned(&h, &lead, 11).await;
+    completes(&h, &lead, &only, unreadable).await;
+
+    let asked = asked_for_replacement(&h);
+    let about_only = asked.iter().filter(|n| n.contains(only.as_str()));
+    assert!(
+        about_only.clone().all(|n| !n.contains("not counted")),
+        "builder {builder} is no sibling replacement: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|n| n.contains("INFRASTRUCTURE")),
+        "the lone replacement spent the slot: {asked:?}"
+    );
+}

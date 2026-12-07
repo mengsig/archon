@@ -176,12 +176,13 @@ async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_h
         json!({"head":built["commit"],"verdict":"pass","findings":[{"blocking":false,"title":"clarify the example"}]}),
     );
     gh.open(&run.branch, "main");
-    gh.label_pr(7, &[], "Operator context");
+    let original = "Operator context\n\n```html\n<!-- archon-risk -->\nKeep the release criteria\n<!-- /archon-risk -->\n```";
+    gh.label_pr(7, &[], original);
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains("/pull/7"));
     assert!(gh.review_entry("issue-1").contains("clarify the example"));
     let body = gh.pr_labels(7).1;
-    assert!(body.contains("Operator context") && body.contains("/issues/2"));
+    assert!(body.contains(original) && body.contains("/issues/2"));
     assert!(
         h.ctx
             .store
@@ -206,7 +207,10 @@ async fn a_long_operator_body_survives_ordinary_advisory_publication() {
         &lead,
         json!({"head":built["commit"],"verdict":"pass","findings":[{"title":"clarify example","blocking":false}]}),
     );
-    let original = format!("{}\nOperator acceptance criteria", "x".repeat(60_000));
+    let original = format!(
+        "{}\n```html\n<!-- archon-risk -->\nOperator acceptance criteria\n<!-- /archon-risk -->\n```",
+        "x".repeat(60_000)
+    );
     gh.open(&run.branch, "main");
     gh.label_pr(7, &[], &original);
     settle_with(&h, built).await;
@@ -257,7 +261,10 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     let built = capped_review(&h, &run, true, &titles).await;
     let head = built["commit"].clone();
     gh.open(&run.branch, "main");
-    let operator_body = format!("{}\nOperator release criteria", "x".repeat(65_500));
+    let operator_body = format!(
+        "{}\n```html\n<!-- archon-summary -->\nOperator release criteria\n<!-- /archon-summary -->\n```",
+        "x".repeat(65_400)
+    );
     gh.label_pr(7, &[], &operator_body);
     gh.lose_next_review_reply();
     settle_with(&h, built).await;
@@ -289,9 +296,10 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
     assert!(gh.is_draft(7));
     assert_eq!(gh.count("pr ready"), 1, "only the conversion to draft");
     assert_eq!(gh.pr_labels(7).1, operator_body);
-    let note = gh.review_entry("issue-1");
-    assert_eq!(note.matches("## Review blockers").count(), 1);
-    assert!(full_review_findings(&origin, &note).contains("second blocker"));
+    let update = gh.review_entry("issue-3");
+    assert_eq!(update.matches("## Review blockers").count(), 1);
+    assert!(full_review_findings(&origin, &update).contains("second blocker"));
+    assert_eq!(gh.review_entry("issue-1"), note);
 }
 
 #[tokio::test]
@@ -302,7 +310,8 @@ async fn a_lost_inline_blocker_note_reply_keeps_the_operator_text_on_retry() {
     let run = h.run(&item.id).await;
     let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
     gh.open(&run.branch, "main");
-    gh.label_pr(7, &[], "Operator acceptance criteria");
+    let original = "Operator acceptance criteria\n\n```html\n<!-- archon-evidence -->\nKeep this example\n<!-- /archon-evidence -->\n```";
+    gh.label_pr(7, &[], original);
     gh.lose_next_blocker_note_reply();
     settle_with(&h, built).await;
     assert!(gh.is_draft(7));
@@ -310,7 +319,7 @@ async fn a_lost_inline_blocker_note_reply_keeps_the_operator_text_on_retry() {
     retry_cap_delivery(&mut h, &run).await;
     let body = gh.pr_labels(7).1;
     assert_eq!(body.matches("## Review blockers").count(), 1);
-    assert!(body.contains("Operator acceptance criteria"));
+    assert!(body.contains(original));
     assert_eq!(h.running().await.pop().unwrap().attempt, 2);
 }
 

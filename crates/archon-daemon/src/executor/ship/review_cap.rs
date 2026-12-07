@@ -3,9 +3,11 @@ use std::path::Path;
 use futures_util::FutureExt as _;
 
 use archon_core::error::ArchonError;
-use archon_core::repo::Repo;
+use archon_core::protocol::{GithubKind, GithubRef};
+use archon_core::repo::{GH_HOST, Repo};
 use archon_core::run::{LineKind, PipelineRun, markdown_lines};
 use archon_pipeline::{review::CapFindings, ship::MAX_BODY_CHARS};
+use archon_queue::store::OutboxPurpose;
 
 use super::super::gh::{self, PullRequest};
 use super::evidence;
@@ -156,36 +158,28 @@ pub(super) async fn publish(
     Ok(pr)
 }
 
-async fn link_from_comment(
+async fn post_run_note(
     ctx: &DaemonContext,
     run: &PipelineRun,
-    pr: &PullRequest,
+    target: GithubRef,
+    purpose: OutboxPurpose,
     note: &str,
 ) -> Result<(), ArchonError> {
     use crate::github::outbox;
     use archon_core::id::OutboxToken;
-    use archon_core::protocol::{GithubKind, GithubRef};
-    use archon_queue::store::{OutboxIntent, OutboxPurpose};
+    use archon_queue::store::OutboxIntent;
 
-    let target = pr.identity();
-    if target.host != archon_core::repo::GH_HOST {
-        // The issue already links back to the PR on hosts outside the comment outbox.
-        return Ok(());
-    }
+    assert_eq!(target.host, GH_HOST);
+    assert!(target.number > 0);
     let token = OutboxToken::new();
-    let body = format!("{note}\n\n{}", outbox::marker(&token));
+    let body = crate::github::reply_body(note, &token)?;
     let intent = OutboxIntent {
         token,
-        purpose: OutboxPurpose::Ship,
+        purpose,
         item: Some(run.item.clone()),
         run: Some(run.id.clone()),
         body,
-        target: GithubRef {
-            host: target.host,
-            repo: target.repository,
-            number: target.number,
-            kind: GithubKind::PullRequest,
-        },
+        target,
     };
     let deadline = tokio::time::Instant::now() + archon_core::github::REPLY_BUDGET;
     outbox::send(&ctx.store, &ctx.config.github.binary, intent, deadline).await?;
@@ -253,7 +247,16 @@ impl GitHub<'_> {
         if proposed.chars().count() <= MAX_BODY_CHARS {
             return Ok(proposed);
         }
-        link_from_comment(ctx, run, pr, &note).await?;
+        let pr = pr.identity();
+        if pr.host == GH_HOST {
+            let target = GithubRef {
+                host: pr.host,
+                repo: pr.repository,
+                number: pr.number,
+                kind: GithubKind::PullRequest,
+            };
+            post_run_note(ctx, run, target, OutboxPurpose::Ship, &note).await?;
+        }
         Ok(body)
     }
 
@@ -277,75 +280,102 @@ impl GitHub<'_> {
         text: String,
         fix_round: bool,
     ) -> Result<String, ArchonError> {
-        let endpoint = format!("repos/{}/issues", pr.identity().repository);
+        let target = pr.identity();
+        let endpoint = format!("repos/{}/issues", target.repository);
         let marker = format!("<!-- archon:review-cap:{}-issue -->", run.id);
         let since = run
             .started_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let query = format!("{endpoint}?state=all&per_page=100&since={since}");
         let preview = preview_findings(ctx, self.repo, run, pr, text, 50_000).await?;
+        if let Some(url) = self.find_issue(&target.host, &query, &marker).await? {
+            if !fix_round {
+                return Ok(url);
+            }
+            if target.host == GH_HOST {
+                let prefix = format!("https://{}/{}/issues/", target.host, target.repository);
+                let number = url
+                    .strip_prefix(&prefix)
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        ArchonError::Protocol(format!("invalid review issue URL: {url}"))
+                    })?;
+                let issue = GithubRef {
+                    host: target.host,
+                    repo: target.repository,
+                    number,
+                    kind: GithubKind::Issue,
+                };
+                let update = format!("Findings after the draft fix for {}.\n\n{preview}", pr.url);
+                post_run_note(ctx, run, issue, OutboxPurpose::Reply, &update).await?;
+                return Ok(url);
+            }
+        }
+        let marker = if fix_round {
+            let marker = format!("<!-- archon:review-cap:{}-fix-issue -->", run.id);
+            if let Some(url) = self.find_issue(&target.host, &query, &marker).await? {
+                return Ok(url);
+            }
+            marker
+        } else {
+            marker
+        };
         let title = format!("Review follow-ups for #{}", pr.number);
         let body = format!("{marker}\n\nFollow-ups from {}.\n\n{preview}", pr.url);
-        self.ensure(
-            &pr.identity().host,
-            &query,
+        self.open_issue(
+            &target.host,
             &endpoint,
-            &marker,
             serde_json::json!({"title": title, "body": body}),
-            fix_round,
         )
         .await
     }
 
-    async fn ensure(
+    async fn find_issue(
         &self,
         host: &str,
         query: &str,
-        endpoint: &str,
         marker: &str,
-        payload: serde_json::Value,
-        fix_round: bool,
-    ) -> Result<String, ArchonError> {
-        assert!(endpoint.starts_with("repos/"));
+    ) -> Result<Option<String>, ArchonError> {
+        assert!(query.starts_with("repos/"));
         assert!(marker.starts_with("<!-- archon:review-cap:"));
         let filter = format!(
             ".[] | select(.pull_request == null and ((.body // \"\") | split(\"\\n\")[0]) == {marker:?}) | .html_url"
         );
-        let api = ["api", "--hostname", host];
-        let list = [api.as_slice(), &["--paginate", query, "--jq", &filter]].concat();
+        let list = [
+            "api",
+            "--hostname",
+            host,
+            "--paginate",
+            query,
+            "--jq",
+            &filter,
+        ];
         let listed = gh::text(self.binary, self.repo, &list).await?;
-        let existing = listed.lines().next().filter(|url| !url.is_empty());
-        let (method, target, payload) = match existing {
-            Some(url) if fix_round => {
-                let number = url
-                    .rsplit('/')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        ArchonError::Protocol(format!("invalid review issue URL: {url}"))
-                    })?;
-                (
-                    "PATCH",
-                    format!("{endpoint}/{number}"),
-                    serde_json::json!({"body": payload["body"]}),
-                )
-            }
-            Some(url) => return Ok(url.to_owned()),
-            None => ("POST", endpoint.to_owned(), payload),
-        };
+        Ok(listed
+            .lines()
+            .find(|url| !url.is_empty())
+            .map(str::to_owned))
+    }
+
+    async fn open_issue(
+        &self,
+        host: &str,
+        endpoint: &str,
+        payload: serde_json::Value,
+    ) -> Result<String, ArchonError> {
         let args = [
-            api.as_slice(),
-            &[
-                "--method",
-                method,
-                &target,
-                "--input",
-                "-",
-                "--jq",
-                ".html_url",
-            ],
-        ]
-        .concat();
+            "api",
+            "--hostname",
+            host,
+            "--method",
+            "POST",
+            endpoint,
+            "--input",
+            "-",
+            "--jq",
+            ".html_url",
+        ];
         let published = gh::run(self.binary, self.repo, &args, Some(&payload.to_string())).await?;
         let url = gh::succeeded(published, "gh api publish review findings")?;
         if !url.trim().starts_with("https://") {

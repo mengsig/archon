@@ -216,7 +216,7 @@ case "$1 $2" in
     ;;
 "api --hostname")
     case "$4 $5" in
-    '--paginate repos/'*'/issues'*|'--method POST'|'--method PATCH')
+    '--paginate repos/'*'/issues'*|'--method POST')
         python3 -c '
 import json,pathlib,sys
 s=pathlib.Path(sys.argv[1])
@@ -228,13 +228,6 @@ if mode=="--paginate":
         entry=json.loads(path.read_text())
         if entry["body"].splitlines()[0]==marker:
             print(entry["url"])
-elif sys.argv[5]=="PATCH":
-    assert sys.argv[4]=="repos/o/r/issues/2"
-    path=files[0]
-    issue=json.loads(path.read_text())
-    issue["body"]=json.load(sys.stdin)["body"]
-    path.write_text(json.dumps(issue))
-    print(issue["url"])
 else:
     body=json.load(sys.stdin)["body"]
     assert len(body)<=65536
@@ -247,7 +240,7 @@ else:
         print(json.dumps(dict(id=42,html_url="https://github.com/o/r/pull/7#issuecomment-42")))
     else:
         print(url)
-' "$state" "$4" "$7" "$6" "$5"
+' "$state" "$4" "$7" "$6"
         exit $?
         ;;
     esac

@@ -164,7 +164,7 @@ async fn a_tagged_commit_outside_the_retained_reviewed_fix_keeps_the_blocker_ope
 
 async fn assert_rejects_fix(case: RejectedFix) {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
     let first = change(&workspace);
@@ -583,7 +583,7 @@ async fn unacknowledged_confirmation_sends_end_the_stage_after_the_bound() {
 #[tokio::test]
 async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut base = Value::Null;
@@ -801,7 +801,7 @@ async fn an_unreadable_backfill_never_leaves_a_capped_lead_waiting() {
 #[tokio::test]
 async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     never_settling_child(&h, &lead);
 
@@ -822,7 +822,7 @@ async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
 /// A lead whose two rounds were counted, and the head the second one failed.
 async fn two_failed_rounds() -> (Harness, StageRun, Value) {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let base = fail_two_rounds(&h, &lead).await;
     (h, lead, base)
@@ -852,7 +852,7 @@ async fn two_failed_rounds_on_an_unrecorded_resume() -> (Harness, StageRun, Valu
 
 async fn unrecorded_resume() -> (Harness, StageRun) {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let first = h.running().await.remove(0);
     stop_at_deadline(&h, &first, true).await;
     let lead = h.running().await.remove(0);
@@ -887,14 +887,14 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     handle(&h, &later).await;
 
     let tally = read_tally(&h, &lead).await;
-    assert_eq!(rounds(&tally), 2, "{tally}");
+    assert_eq!(rounds(&tally), 1, "{tally}");
     assert_eq!(
         tally["reports"][0]["agent"],
         earlier.agent.unwrap().as_str()
     );
     assert_eq!(
-        tally["reports"][1]["pass"], false,
-        "the explicit blocker contradicts PASS: {tally}"
+        tally["reports"][1]["pass"], true,
+        "a structured fix review keeps a test gap as a follow-up: {tally}"
     );
 }
 
@@ -1019,7 +1019,7 @@ async fn write_tally(h: &Harness, lead: &StageRun, tally: &Value) {
 #[tokio::test]
 async fn a_sub_cap_fail_only_the_sweep_reads_still_tells_the_lead() {
     let mut h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();

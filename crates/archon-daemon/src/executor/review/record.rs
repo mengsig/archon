@@ -584,6 +584,40 @@ fn record_finding(
     id
 }
 
+fn retain_resolutions(
+    store: &Store,
+    stage: &StageRun,
+    reports: &mut [Report],
+) -> Result<(), ArchonError> {
+    if !reports.iter().any(|r| !r.resolved_findings.is_empty())
+        || !crate::executor::issuing_spawn(store, &stage.id)?.is_some_and(|s| s.explicit_reviews)
+    {
+        return Ok(());
+    }
+    let run = store.run(&stage.run)?;
+    let head = crate::worktree::commit_id(&run.workspace, "HEAD")?;
+    let mut history = super::History::new(&run.workspace);
+    for report in reports
+        .iter_mut()
+        .filter(|r| !r.resolved_findings.is_empty())
+    {
+        let retained = match (report.head.as_deref(), head.as_deref()) {
+            (Some(read), Some(head)) if report.coverage_error.is_none() => {
+                let commit = crate::worktree::commit_id(&run.workspace, read)?;
+                match commit {
+                    Some(commit) => history.holds(&commit, head)?,
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        if !retained {
+            report.resolved_findings.clear();
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::executor) fn attach(
     store: &Store,
     stage: &mut StageRun,
@@ -593,7 +627,8 @@ pub(in crate::executor) fn attach(
     if let Some(object) = stage.structured.as_mut().and_then(Value::as_object_mut) {
         object.remove("review_rounds");
     }
-    let tally = load_from(store, &stage.id)?;
+    let mut tally = load_from(store, &stage.id)?;
+    retain_resolutions(store, stage, &mut tally.reports)?;
     let own;
     let (reports, first) = if tally.reports.is_empty() {
         if stage.kind != Some(StageKind::Review) && stage.only_reviews != Some(true) {

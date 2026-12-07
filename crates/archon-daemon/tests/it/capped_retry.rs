@@ -16,6 +16,15 @@ use serde_json::{Value, json};
 
 /// A strict `adaptive` item, dispatched, in a repository with an `origin`.
 pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
+    strict_pipeline(h, "adaptive").await
+}
+
+pub(crate) async fn structured_strict_item(h: &Harness) -> QueueItem {
+    crate::executor::install_structured_review(h);
+    strict_pipeline(h, "structured-review").await
+}
+
+async fn strict_pipeline(h: &Harness, pipeline: &str) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
         intent: None,
@@ -23,7 +32,7 @@ pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
         stage_timeouts: Default::default(),
         deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
-        pipeline: Some("adaptive".into()),
+        pipeline: Some(pipeline.into()),
         title: "a strict change".into(),
         brief: "brief for a strict change".into(),
         priority: Default::default(),
@@ -189,7 +198,7 @@ async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
 #[tokio::test]
 async fn a_retry_delta_pass_cannot_leave_an_earlier_runs_blocker_open() {
     let h = Harness::new().await;
-    let item = strict_item(&h).await;
+    let item = structured_strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
     one_delta_pass(&h, &lead, &first.head, None).await;
@@ -213,7 +222,7 @@ async fn a_fresh_retry_owes_the_whole_review_again() {
     let lead = retried(&h, &item, true).await;
     one_delta_pass(&h, &lead, &first.head, None).await;
     let error = refused(&h, &item).await;
-    assert!(error.contains("names 1 reviewer"), "{error}");
+    assert!(error.contains("only 1 completed reviewer"), "{error}");
 }
 
 /// The new lead rewrote the reviewed commit away: the first run's reads are of
@@ -329,7 +338,7 @@ async fn a_recorded_fail_aether_forgot_stops_the_carry() {
     .await;
     h.dispatch().await;
     let error = refused(&h, &item).await;
-    assert!(error.contains("names 1 reviewer"), "{error}");
+    assert!(error.contains("only 1 completed reviewer"), "{error}");
 }
 
 /// A worker's fail the first run's tally recorded is no lost review while Aether still

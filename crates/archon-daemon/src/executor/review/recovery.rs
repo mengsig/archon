@@ -191,12 +191,11 @@ async fn still_committed(run: &PipelineRun, reviewed: &str) -> Result<bool, Arch
     .map_err(|error| ArchonError::io("verify stopped handoff head", std::io::Error::other(error)))?
 }
 
-/// The repair can reuse only the daemon's recorded IDs from the immediately
-/// preceding handoff, and only before this lead has delegated any new work.
+/// Reuse the previous verified handoff until the repair lead delegates new work.
 pub(super) async fn source(
     ctx: &DaemonContext,
     stage: &StageRun,
-    named: &[String],
+    named: Option<&[String]>,
 ) -> Result<Option<StageRun>, ArchonError> {
     if stage.record_repair != Some(RecordRepair::Spent) {
         return Ok(None);
@@ -216,8 +215,10 @@ pub(super) async fn source(
     let saved = previous
         .stopped_review_handoff()
         .and_then(archon_pipeline::review::claimed_reviewers);
-    let matches = saved
-        .is_some_and(|ids| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)));
+    let matches = saved.is_some_and(|ids| {
+        named
+            .is_none_or(|named| ids.len() == named.len() && ids.iter().all(|id| named.contains(id)))
+    });
     if !matches
         || !ctx
             .backend

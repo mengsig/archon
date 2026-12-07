@@ -1162,16 +1162,8 @@ async fn a_strict_review_whose_whole_reads_all_failed_ships_on_one_delta_pass() 
 /// the lead's stage, and nothing is delivered.
 #[tokio::test]
 async fn too_few_reviewers_for_the_level_fail_the_item() {
-    for (named, why) in [
-        (
-            2,
-            "it names 2 reviewer(s), and this item's review level needs 3",
-        ),
-        (
-            3,
-            "it names reviewer agt_stranger2, which is not an agent the lead delegated to",
-        ),
-    ] {
+    for named in [2, 3] {
+        let why = TOO_FEW;
         let (h, gh) = delivering().await;
         let item = enqueue(&h, "adaptive", asking(ReviewLevel::Strict))
             .await
@@ -1794,7 +1786,8 @@ async fn brief_of(h: &Harness, item: &QueueItem) -> String {
 }
 
 const REPAIR_OPENING: &str = "Automatic repair (archond retries a refused record once).";
-const TOO_FEW: &str = "it names 2 reviewer(s), and this item's review level needs 3";
+const TOO_FEW: &str =
+    "only 2 completed reviewer(s) returned a readable verdict and this item's review level needs 3";
 
 /// A strict item whose lead names 2 of the 3 reviewers it owes is refused.
 async fn refused_lead(h: &Harness, strict: &QueueItem) {

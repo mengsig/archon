@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::common::delivery::{change, pass_by, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
-use crate::executor::adaptive_item;
+use crate::executor::{adaptive_item, structured_review_item};
 
 pub(crate) struct Loop {
     pub(crate) h: Harness,
@@ -43,7 +43,7 @@ impl Loop {
 
     pub(crate) async fn pending_cap(fixes: Fixes) -> (Self, AetherEvent) {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
         let (first_id, second_head, [first_read, second_read]) =
@@ -711,7 +711,7 @@ async fn a_later_review_leaving_a_blocker_open_tells_the_lead_again() {
     let second = change(&workspace);
     let verdict = json!({
         "verdict": "pass", "head": second["commit"], "base": first["commit"],
-        "findings": [{"title": "tidy the docs", "blocking": false}]
+        "findings": [{"title": "still open", "blocking": false, "id":blocker}]
     });
     let passed = reporter(&h, &lead, verdict);
     handle(&h, &passed).await;
@@ -770,7 +770,9 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     );
     let note = notes
         .iter()
-        .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+        .filter(|(to, text)| {
+            to == &lead_id && text.contains("one fresh reviewer for the same diff")
+        })
         .collect::<Vec<_>>();
     assert_eq!(note.len(), 1);
     assert!(note[0].1.contains(first["commit"].as_str().unwrap()));
@@ -791,7 +793,8 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
         h.backend
             .notes()
             .iter()
-            .filter(|(to, text)| to == &lead_id && text.contains("one fresh reviewer"))
+            .filter(|(to, text)| to == &lead_id
+                && text.contains("one fresh reviewer for the same diff"))
             .count(),
         1
     );
@@ -945,7 +948,12 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
     let resolved = reporter(&h, &lead, verdict);
     handle(&h, &continued).await;
     handle(&h, &resolved).await;
-    let notes = findings_notes(&h);
+    let notes = h
+        .backend
+        .notes()
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect::<Vec<_>>();
     assert!(notes.len() > 1, "the continued blocker is told: {notes:?}");
     let last = notes.last().unwrap();
     assert!(last.contains(&blocker), "the blocker stays open: {last}");
@@ -957,7 +965,7 @@ async fn a_resolution_on_a_diverged_head_leaves_the_blocker_open() {
 #[tokio::test]
 async fn a_continuation_from_a_diverged_head_keeps_its_own_id() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let root = change(&workspace);
@@ -1256,7 +1264,7 @@ async fn oversized_open_findings_link_to_the_complete_list_after_a_resume() {
 #[tokio::test]
 async fn a_refused_finding_handoff_escalates_visibly() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
     let initial = change(&workspace);
@@ -1384,11 +1392,11 @@ pub(crate) async fn read_tally(h: &Harness, lead: &StageRun) -> Value {
 #[tokio::test]
 async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
     for (claim, named, whole, ship) in [
-        ("omitted", false, false, false),
+        ("omitted", false, false, true),
         ("still open", true, false, false),
         ("resolved", true, false, true),
-        ("omitted", false, true, false),
-        ("omitted", true, true, false),
+        ("omitted", false, true, true),
+        ("omitted", true, true, true),
         ("resolved", true, true, true),
     ] {
         let h = Harness::new().await;
@@ -1449,7 +1457,7 @@ async fn a_pass_must_confirm_the_blocker_even_if_the_lead_omits_its_reviewer() {
 async fn a_reopened_blocker_needs_a_resolution_after_the_reopening() {
     for close_again in [false, true] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let workspace = h.run(&item.id).await.workspace;
         let initial = change(&workspace);

@@ -689,6 +689,16 @@ fn review_rules(duty: ReviewDuty) -> String {
             "with a blocking finding open, call `fail_task` and say which.",
         ),
     };
+    let (cap, open) = if duty.explicit_verdict {
+        (
+            ADAPTIVE_CAP_RULE,
+            "at the cap, submit the open findings with the ship record.",
+        )
+    } else if duty.records_verdict {
+        ("", open)
+    } else {
+        (CONFIRMATION_RULE, open)
+    };
     let verdict = if duty.explicit_verdict {
         ADAPTIVE_REVIEWER_ENDING
     } else {
@@ -703,7 +713,7 @@ fn review_rules(duty: ReviewDuty) -> String {
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
-         {rounds}{coverage}{open}\n\
+         {rounds}{cap}{coverage}{open}\n\
          {REVIEW_LINE_RULE}"
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
@@ -1042,7 +1052,15 @@ unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
 unfixed: a new finding in code a pass already read is `\"blocking\": false`. New blockers \
 need `failure_scenario` (input and wrong result or crash). The last pass reads the final head. \
-Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
+Use the merge base for a whole read. ";
+
+const ADAPTIVE_CAP_RULE: &str = "\
+Review each head once. First-round peers reading the same head count as one round. \
+After three reviewed heads, end the loop. Submit the ship record with any open findings \
+listed in `pr.body`. Archon records the cap when a passing review is unavailable.\n";
+
+const CONFIRMATION_RULE: &str = "\
+After 3 heads fail with blockers, commit all fixes and wait \
 for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
 The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
 

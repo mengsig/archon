@@ -97,6 +97,20 @@ pub(super) async fn round_violation(
         .drivers
         .get(&stage.run)
         .map_or(0, |driver| driver.reviewers_owed(&stage.stage_id));
+    let explicit = executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|spawn| spawn.explicit_reviews);
+    if owed > 0 && explicit && stage.aether_agent.is_some() {
+        let children = ctx.backend.descendants(lead).await?;
+        return executor::adaptive_reviewer_slot(
+            ctx,
+            &stage,
+            lead,
+            agent,
+            &children,
+            owed as usize,
+        )
+        .await;
+    }
     if owed != 1 {
         return Ok(None);
     }

@@ -2580,11 +2580,15 @@ pub(crate) async fn adaptive_item(h: &Harness) -> archon_core::queue::QueueItem 
 /// A custom build-and-ship pipeline keeps its structured reviewer contract.
 pub(crate) async fn structured_review_item(h: &Harness) -> archon_core::queue::QueueItem {
     add_origin(h);
+    install_structured_review(h);
+    planned_item(h, "structured-review", &["build"]).await
+}
+
+pub(crate) fn install_structured_review(h: &Harness) {
     let pipeline = include_str!("../../../../pipelines/adaptive/pipeline.toml")
         .replace("name = \"adaptive\"", "name = \"structured-review\"")
         .replace("prompt = \"build.md\"", "prompt = \"implement.md\"");
     h.add_pipeline("structured-review", &pipeline);
-    planned_item(h, "structured-review", &["build"]).await
 }
 
 /// A lead that delegates and holds the review, then an agent that ships:
@@ -2837,8 +2841,9 @@ async fn adaptive_refuses_a_pass_whose_reviewer_aether_does_not_show() {
     let built = shipped_by(&h, &lead, "Verified; one reviewer passed it", named).await;
     let build = h.settle_running(|_| built.clone()).await;
     let error = refused_review(&h, &item).await;
-    let held = format!("it names {cancelled} on {REVIEW_MODEL} ended without completing");
-    assert!(error.contains(&held), "{error}");
+    let held = "only 0 completed reviewer(s)";
+    assert!(error.contains(cancelled.as_str()));
+    assert!(error.contains(held), "{error}");
     let stored = h.ctx.store.lock().await.stage_run(&build[0].id).unwrap();
     let review = &stored.structured.as_ref().unwrap()["review"];
     assert_eq!(review.get("reviewer_agents"), None);
@@ -3045,7 +3050,7 @@ fn unanchoring_reviewers(h: &Harness, lead: &StageRun, head: &serde_json::Value)
 #[tokio::test]
 async fn an_earlier_unnamed_whole_change_pass_anchors_the_named_delta() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let first = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
     let (fixed, first_head) = fix_named_alone(&h, &lead).await;
@@ -3067,7 +3072,7 @@ async fn an_earlier_unnamed_whole_change_pass_anchors_the_named_delta() {
 #[tokio::test]
 async fn an_earlier_review_that_cannot_anchor_leaves_the_named_delta_refused() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let (fixed, first_head) = fix_named_alone(&h, &lead).await;
     unanchoring_reviewers(&h, &lead, &first_head);
@@ -3121,7 +3126,7 @@ async fn an_earlier_reviewer_aether_cannot_show_leaves_the_named_delta_refused()
 #[tokio::test]
 async fn a_reviewer_still_running_keeps_earlier_ones_from_anchoring() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let (lead, fixed) = anchored_by_an_earlier_pass(&h).await;
     let running = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
     h.settle_running(|_| fixed.clone()).await;
@@ -3161,7 +3166,7 @@ fn fail_of_kind(built: &StageOutcome, kind: &str) -> serde_json::Value {
 async fn a_reviewer_that_failed_the_head_and_is_left_out_of_the_record_is_refused() {
     for kind in ["blocking", "empty", "unlisted", "follow-ups"] {
         let h = Harness::new().await;
-        let item = adaptive_item(&h).await;
+        let item = structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         let failing = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
         let passing = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
@@ -3385,7 +3390,7 @@ async fn build_naming(
 #[tokio::test]
 async fn a_mistyped_reviewer_id_is_resolved_to_the_one_child_and_recorded() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = lead_agent(&h.running().await[0]);
     let real = h.backend.delegate(&lead, REVIEW_MODEL);
     let built = build_naming(&h, "agt_00000000000000000000000009", &[]).await;
@@ -3415,7 +3420,7 @@ async fn a_mistyped_reviewer_id_is_resolved_to_the_one_child_and_recorded() {
 #[tokio::test]
 async fn an_ambiguous_reviewer_id_falls_back_to_the_completed_reviewers_with_a_verdict() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = lead_agent(&h.running().await[0]);
     let (one, two) = (
         h.backend.delegate(&lead, REVIEW_MODEL),
@@ -3443,7 +3448,7 @@ async fn an_ambiguous_reviewer_id_falls_back_to_the_completed_reviewers_with_a_v
 #[tokio::test]
 async fn an_absent_reviewer_id_is_refused_with_the_lead_s_reviewer_ids() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = lead_agent(&h.running().await[0]);
     let prose = h.backend.delegate(&lead, REVIEW_MODEL);
     let built = build_naming(&h, "agt_unrelatedname", &[(&prose, None)]).await;
@@ -3889,7 +3894,7 @@ async fn archond_delivers_only_once_the_leads_helpers_have_ended() {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = h.running().await.remove(0).aether_agent.unwrap();
-    let helper = h.backend.delegate(&lead, MODEL);
+    let helper = h.backend.delegate_as(&lead, MODEL, "worker");
     settle_reviewed(&h, "Built; reviewed").await;
     h.dispatch().await;
     h.dispatch().await;
@@ -4053,7 +4058,7 @@ async fn escalated(h: &Harness, lead: &StageRun) -> Option<String> {
 #[tokio::test]
 async fn the_third_failing_review_round_stops_the_stage_and_escalates() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4217,7 +4222,7 @@ async fn a_woken_lead_s_earlier_read_fails_count_when_their_events_replay_after_
 #[tokio::test]
 async fn a_fail_listing_only_follow_ups_adds_no_round() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4241,7 +4246,7 @@ async fn a_fail_listing_only_follow_ups_adds_no_round() {
 #[tokio::test]
 async fn a_fail_with_no_blocking_finding_adds_no_round() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4476,7 +4481,7 @@ async fn only_a_live_fresh_lead_owing_a_review_is_told_of_an_unreadable_reviewer
 #[tokio::test]
 async fn a_capped_stage_whose_cancel_went_unanswered_is_stopped_by_the_sweep() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4526,7 +4531,7 @@ fn lead_looks_stalled(h: &Harness, lead: &StageRun) {
 #[tokio::test]
 async fn the_round_cap_replaces_a_stall_whose_cancel_went_unanswered() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails_quietly(&h, &lead, n).await;
@@ -4552,7 +4557,7 @@ async fn the_round_cap_replaces_a_stall_whose_cancel_went_unanswered() {
 #[tokio::test]
 async fn a_stall_found_while_the_caps_cancel_is_owed_keeps_the_escalation() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails_quietly(&h, &lead, n).await;
@@ -4577,7 +4582,7 @@ async fn a_stall_found_while_the_caps_cancel_is_owed_keeps_the_escalation() {
 #[tokio::test]
 async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let (built, _) = reviewed_by_one(&h, "Verified; one reviewer passed it").await;
     // The first read is the completion's round tally; the second, its review's.
@@ -4609,7 +4614,7 @@ async fn a_cap_marked_while_a_completion_is_verified_still_escalates() {
 async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
     for completes in [false, true] {
         let h = Harness::new().await;
-        adaptive_item(&h).await;
+        structured_review_item(&h).await;
         let lead = h.running().await.remove(0);
         for n in 1..=3 {
             review_round_event(&h, &lead, n);
@@ -4641,7 +4646,7 @@ async fn failed_rounds_whose_events_were_missed_still_cap_the_stage() {
 #[tokio::test]
 async fn a_completion_with_a_reviewer_result_not_readable_yet_is_retried() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4669,7 +4674,7 @@ async fn a_completion_with_a_reviewer_result_not_readable_yet_is_retried() {
 #[tokio::test]
 async fn a_fail_read_late_is_ordered_by_its_reviewer_s_creation() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     review_round_fails(&h, &lead, 1).await;
     let lead_id = lead_agent(&lead);
@@ -4697,7 +4702,7 @@ async fn a_fail_read_late_is_ordered_by_its_reviewer_s_creation() {
 #[tokio::test]
 async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
     let mut h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;
@@ -4735,7 +4740,7 @@ async fn a_restart_in_the_middle_of_a_round_counts_it_once() {
 #[tokio::test]
 async fn a_lead_that_completes_before_the_caps_cancel_lands_still_escalates() {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     for n in 1..=2 {
         review_round_fails(&h, &lead, n).await;

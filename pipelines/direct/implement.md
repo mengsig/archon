@@ -10,7 +10,7 @@ Attempt {{attempt}}: build on what the branch already holds.
 
 1. Read contributor guidance and surrounding code. Escalate without committing
    if the fix involves security, concurrency, locking, a migration, a public API
-   break, or work outside the brief. For security, concurrency, locking, or
+   break, or reaches into dependencies beyond the brief. For security, concurrency, locking, or
    migrations include "re-queue on adaptive". Size alone is no risk.
 2. For a visible or measurable change, capture its `before` first, as
    your contract's Summary and evidence section says.
@@ -26,13 +26,12 @@ Attempt {{attempt}}: build on what the branch already holds.
    configured git identity; do not push. A commit message, like the
    `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
    with" line.
-6. Start required reviewers even when the brief or steering says “no
-   sub-agents” or restricts delegation to exclude work helpers. Delegate on
-   committed changes with `wait: false`. Give the base (`{{base_commit}}`),
-   head, changed paths, checks and contract verdict format. First review the
-   whole change. In later deltas verify open IDs and trivial commits, then
-   glance for newly evidenced major defects. Paste the contract's reviewer
-   evidence fields and round rules.
+6. Start required reviewers. “No sub-agents” and steering restrictions apply
+   to work helpers. Delegate on committed changes with `wait: false`. Give the
+   base (`{{base_commit}}`), head, changed paths, checks and the verdict your
+   contract shows. First review the whole change. In later deltas verify open IDs
+   and trivial commits, then glance over the whole change for newly evidenced
+   major defects. Paste the contract's reviewer evidence fields and round rules.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

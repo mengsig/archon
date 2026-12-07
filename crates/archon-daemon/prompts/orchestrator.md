@@ -96,8 +96,9 @@ what is left. A change answered `pending: req_…` may still apply: ask
 
 **Steering.** `steer_item` blames no model. After delivery only `note` applies.
 Direct and adaptive stages start their required reviewers. “No sub-agents”
-and “stop delegating” restrict work helpers. Revive `ESCALATE:` with
-`switch_pipeline` or `insert_stage`. At the review cap follow the error.
+and “stop delegating” restrict work helpers. For `ESCALATE:`, do not retry it.
+Switch pipelines or insert a stage to revive it on its branch. At the review
+cap follow the error.
 
 **Stacking.** An item that `depends_on` an unmerged one of its repository
 stacks on its branch and pull request. Queue a chain at once; wait for no

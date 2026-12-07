@@ -1360,8 +1360,8 @@ async fn unreadable_replacement_with_missing_base_exhausts_one_assignment() {
     let first = change(&workspace);
     let head = change(&workspace);
     for record in [
-        json!({"head":head["commit"], "base":first["commit"], "verdict":"pass"}),
-        json!({"head":head["commit"], "verdict":"pass"}),
+        json!({"head":head["commit"], "base":first["commit"], "verdict":"pass", "findings":"none"}),
+        json!({"head":head["commit"], "verdict":"pass", "findings":"none"}),
         json!({"head":head["commit"], "verdict":"fail"}),
     ] {
         let reader = reporter(&h, &lead, record);

@@ -11,18 +11,23 @@ pub(crate) async fn adaptive_reviewer_slot(
     beneath: &[Descendant],
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
+    // A pending request admits every reviewer it asked for; only a spent one ends the stage.
+    // Admit before reading any result: a sibling that settled meanwhile must see this one.
+    let repair = fresh::pending(&*ctx.store.lock().await, stage)?;
+    if let Some(note) = repair {
+        if note != fresh::EXHAUSTED {
+            fresh::admit(&mut *ctx.store.lock().await, stage, agent)?;
+        }
+        return Ok((note == fresh::EXHAUSTED).then_some(note));
+    }
     let run = ctx.store.lock().await.run(&stage.run)?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
-    let repair = fresh::pending(&*ctx.store.lock().await, stage)?;
     let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
     let live = previous
         .filter(|c| c.state == DescendantState::Live)
         .count();
-    if let Some(note) = repair {
-        return Ok((note == fresh::EXHAUSTED || live > 0).then_some(note));
-    }
     if review::previous_cap_draft(&stages, stage).is_some() {
         return Ok((!reads.is_empty() || live > 0)
             .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));

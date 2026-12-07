@@ -46,10 +46,14 @@ pub(super) async fn checked(
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
-        let Some(list) = record.as_ref().and_then(|s| s["findings"].as_array()) else {
-            return Err("include a findings array (empty for zero findings)".into());
+        let findings = record.as_ref().map_or(&Value::Null, |s| &s["findings"]);
+        // A pass whose record omits `findings` reports none.
+        let listed = match findings {
+            Value::Array(list) => list.len(),
+            Value::Null if verdict.pass => 0,
+            _ => return Err("include a findings array (empty for zero findings)".into()),
         };
-        if verdict.listed_findings.len() != list.len() || (!verdict.pass && list.is_empty()) {
+        if verdict.listed_findings.len() != listed || (!verdict.pass && listed == 0) {
             return Err(
                 "a failed review must identify its finding; repair unreadable entries".into(),
             );

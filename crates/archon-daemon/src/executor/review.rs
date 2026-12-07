@@ -421,8 +421,11 @@ async fn reviewers_beneath(
             }
         }
     };
+    let in_flight = confirm::reviewers(lead, beneath).any(|c| c.state == DescendantState::Live);
     let chosen = match chosen {
         Ok(chosen) => chosen,
+        // With a reviewer still running, waiting for it comes before any replacement.
+        Err(refused) if in_flight => return Ok(Err(refused)),
         Err(refused) => return Ok(Err(correction.unwrap_or(refused))),
     };
     let found = verify_choice(
@@ -1335,10 +1338,14 @@ fn too_few_settled(
     beneath: &[Descendant],
     lead: &AetherAgentId,
 ) -> Refusal {
-    Refusal::work(format!(
-        "only {count} completed reviewer(s) returned a readable verdict and this item's review level needs {owed}. {}",
-        lead_children(beneath, lead)
-    ))
+    // Another reviewer answers it, so its slot admits the one the lead delegates.
+    Refusal::new(
+        format!(
+            "only {count} completed reviewer(s) returned a readable verdict and this item's review level needs {owed}. {}",
+            lead_children(beneath, lead)
+        ),
+        Remedy::ReviewWork,
+    )
 }
 
 /// The lead's completed children whose results are verdicts, with those verdicts,
@@ -1636,11 +1643,15 @@ fn pick_named<'a>(
             )));
         }
         if !finished(child) {
-            let action = match (&child.state, &child.task) {
-                (DescendantState::Live, Some(task)) => format!("Call `wait_for` with tasks [\"{task}\"]"),
-                _ => "Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one replacement covering the same diff. Give it any open finding IDs and call `wait_for` before submitting".into(),
+            let (action, remedy) = match (&child.state, &child.task) {
+                (DescendantState::Live, Some(task)) => (format!("Call `wait_for` with tasks [\"{task}\"]"), Remedy::Work),
+                // The replacement asked for here is admitted as it spawns.
+                _ => ("Call `mcp__aether__delegate` with role `reviewer` and `wait: false` for one replacement covering the same diff. Give it any open finding IDs and call `wait_for` before submitting".into(), Remedy::ReviewWork),
             };
-            return Err(Refusal::work(format!("it names {}. {action}", held(child))));
+            return Err(Refusal::new(
+                format!("it names {}. {action}", held(child)),
+                remedy,
+            ));
         }
         assert_ne!(child.agent, *lead, "a lead is not its own reviewer");
         picked.push(child);

@@ -619,7 +619,7 @@ context;\n  \
 - stop only processes it started, by recorded PID, process group or Compose \
 project, and never kill by name or pattern;\n  \
 - read only, with no edits, commits, stashes or branch switches: for a reviewer \
-always, and for every child when your own workspace is READ-ONLY.\n";
+unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.\n";
 
 /// Who delegates the `many` reviewers a review asks for. A frozen review carries no
 /// earlier run's reads; a branch's earlier whole-change reads count toward `many`.
@@ -699,6 +699,16 @@ fn review_rules(duty: ReviewDuty) -> String {
     } else {
         (CONFIRMATION_RULE, open)
     };
+    let findings = if duty.explicit_verdict {
+        "- List follow-ups in your summary"
+    } else {
+        FINDING_RULES
+    };
+    let rounds = if duty.explicit_verdict {
+        EVIDENCE_ROUNDS
+    } else {
+        rounds
+    };
     let verdict = if duty.explicit_verdict {
         ADAPTIVE_REVIEWER_ENDING
     } else {
@@ -708,7 +718,7 @@ fn review_rules(duty: ReviewDuty) -> String {
         "\n## Review on record\n\n\
          - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}{verdict}{FINDING_RULES}{follow_ups}\
+         {REVIEWER_VERDICT_RULES}{verdict}{findings}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
@@ -1020,11 +1030,27 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 `mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n";
 
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
-Put `Review head: <hash>` and `Review base: <hash>` on separate task objective lines. Precheck the summary with `submit_verdict`, using `restating: true` for clarification. \
-The final non-empty line of the summary or final message must be exactly `VERDICT: PASS` or `VERDICT: FAIL`. Ask once if unreadable. If unreachable, use one fresh reviewer on the same head this round. A second unreadable verdict fails the round. \
-List blockers in the structured `findings` array with `\"blocking\": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance. \
-Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups. \
-Re-review only the fixes and regressions they cause.\n\n";
+Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
+End the summary with exactly `VERDICT: PASS` or `VERDICT: FAIL`. Include the findings array, empty for zero findings. \
+Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, \
+request one replacement on the same diff. A format slip spends no round.\n\n";
+
+const EVIDENCE_ROUNDS: &str = "\
+- In round one read the whole change against the brief. Group known sibling sites under one invariant. \
+Each blocker gives `blocking: true`, a category (correctness, safety, security, data-loss, brief, or operator-rule \
+for an operator rule cited by the brief), reachable `failure_scenario`, `path`, positive `line`, failing `probe` \
+(command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of sites, empty when none). \
+Style, extra hardening, unmeasured performance, beyond-brief work and incomplete blocker evidence are follow-ups.\n\
+- Reviewers may commit behaviour-neutral corrections to typos, docs or formatting in an isolated workspace. \
+List the full hashes in `trivial_commits` and report the original assigned head. Integrate accepted corrections \
+after all readers finish. The next independent reviewer verifies those commits in the fix delta. \
+Anything changing behaviour stays a finding.\n\
+- Give one fresh reviewer the delta since the last reviewed head, all open stable IDs (reviewer-agent:ordinal), \
+and their original evidence. For each fix, include its ID in a `Review-Fix: <id>` commit trailer. \
+Mark each open ID resolved in `resolved_findings` with `id`, `head`, and `evidence` describing the code or test \
+at that commit, or keep it unresolved in `findings` with its ID. Missing closure evidence leaves the ID open. \
+Glance over the whole change. Only newly evidenced major defects with `severity: major`, concrete failure and material `impact` \
+may reopen unchanged code or add a blocker. Record other observations as follow-ups. A final pass covers the delivered head. ";
 
 const FINDING_RULES: &str = "\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
@@ -2227,7 +2253,7 @@ mod tests {
                 "\n  - stop only processes it started, by recorded PID, process group or \
                  Compose project, and never kill by name or pattern;",
                 "\n  - read only, with no edits, commits, stashes or branch switches: for a \
-                 reviewer always, and for every child when your own workspace is READ-ONLY.",
+                 reviewer unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.",
             ] {
                 assert!(
                     rules.contains(said),

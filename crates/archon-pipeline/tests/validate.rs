@@ -836,7 +836,7 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "never because a tree that passed was committed",
         "for any commit after a pass: Archon delivers only commits a passing reviewer read",
         "Only the first whole-change read takes as many reviewers as your contract asks",
-        "(`base` the head the earlier reviews read), given the open findings",
+        "given every open ID and its original evidence",
         "Pass on your contract's bounds for reviewers and its blocking class",
         "Use leaf workers unless a bounded subproblem benefits from another level allowed by the contract",
         "Settle disputed findings with evidence",
@@ -981,7 +981,7 @@ fn direct_escalates_on_risk_not_size() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
+        prompt.contains("glance over the whole change for newly evidenced major defects"),
         "{prompt}"
     );
     let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
@@ -993,7 +993,7 @@ fn direct_escalates_on_risk_not_size() {
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "each re-review is ONE new agent that reads only the fix",
+        "Each re-review verifies the fix delta and listed trivial commits",
         "No new whole-change read is owed",
         "After three reviewed heads, end the loop and submit the ship record",
         "only blocking findings fail; the rest are follow-ups",

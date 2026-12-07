@@ -47,6 +47,21 @@ pub(super) async fn count(
     if !tally.untold.contains(reviewer.as_str()) {
         return Ok(());
     }
+    let pending = super::super::trivial::pending(&workspace, &head, &reads)?;
+    notify_round(ctx, stage, lead, &reviewer, &workspace, &state, &pending).await?;
+    tally.untold.remove(reviewer.as_str());
+    save(ctx, &stage.id, &tally).await
+}
+
+async fn notify_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    workspace: &std::path::Path,
+    state: &adaptive_state::Decision,
+    pending: &[String],
+) -> Result<(), ArchonError> {
     let capped = state.heads >= REVIEW_ROUND_CAP;
     let findings: Vec<_> = state
         .open
@@ -54,24 +69,35 @@ pub(super) async fn count(
         .filter(|(_, f)| capped || f.blocking)
         .map(|(id, f)| (id.as_str(), f.description.as_str()))
         .collect();
-    if capped || !findings.is_empty() && !state.passed {
+    if capped || !findings.is_empty() && !state.passed || !pending.is_empty() {
         let list = if findings.is_empty() {
             String::new()
         } else {
-            handoff::findings(&workspace, &findings)?
+            handoff::findings(workspace, &findings)?
         };
         let (purpose, instruction) = if capped {
             (
                 "review-cap".to_owned(),
                 "Three distinct heads have been reviewed. End the review loop and submit the ship record with any remaining findings in `pr.body`.",
             )
+        } else if findings.is_empty() {
+            (
+                format!("review-trivial:{reviewer}"),
+                "Give the next reviewer the fix delta and verify the listed trivial commits.",
+            )
         } else {
             (
                 format!("review-findings:{reviewer}"),
-                "These blocking findings are open. Give each finding beside its fix to one fresh reviewer of the delta.",
+                "These blocking findings are open. Give each finding with its original evidence and proposed fix to one fresh reviewer of the delta. Return a head-bound disposition for each ID, then glance over the whole change for new major defects.",
             )
         };
-        let note = format!("{instruction}\n\n{list}");
+        let mut note = format!("{instruction}\n\n{list}");
+        if !pending.is_empty() {
+            note.push_str(&format!(
+                "\nReviewer commits awaiting verification: {}",
+                pending.join(", ")
+            ));
+        }
         if let Some(why) = tell_note(ctx, stage, lead, &purpose, &note).await?
             && !lead_finished(ctx, stage, lead).await?
         {
@@ -80,8 +106,7 @@ pub(super) async fn count(
             )));
         }
     }
-    tally.untold.remove(reviewer.as_str());
-    save(ctx, &stage.id, &tally).await
+    Ok(())
 }
 
 async fn refresh_reports(
@@ -92,7 +117,7 @@ async fn refresh_reports(
     tally: &mut Tally,
 ) -> Result<bool, ArchonError> {
     assert!(!stage.state.is_terminal());
-    let mut changed = false;
+    let mut changed = discard_unreadable(tally, beneath, reads);
     for (agent, verdict) in reads {
         let Some(child) = beneath.iter().find(|child| child.agent.as_str() == agent) else {
             continue;
@@ -121,10 +146,7 @@ async fn refresh_reports(
             Some(index) => tally.reports[index] = report,
             None => tally.reports.push(report),
         }
-        tally.read.retain(|read| read != agent);
-        tally.reread.retain(|read| read != agent);
-        tally.fails.retain(|fail| fail.agent != *agent);
-        tally.other_fails.retain(|(failed, _)| failed != agent);
+        forget_verdict(tally, agent);
         tally.record(&child.agent, Some(verdict.clone()));
         tally.untold.insert(agent.clone());
         changed = true;
@@ -133,4 +155,37 @@ async fn refresh_reports(
         reports_in_creation_order(&mut tally.reports, beneath);
     }
     Ok(changed)
+}
+
+fn discard_unreadable(tally: &mut Tally, beneath: &[Descendant], reads: &[Read]) -> bool {
+    let before = tally.reports.len();
+    let stale: Vec<_> = tally
+        .reports
+        .iter()
+        .filter(|report| {
+            beneath
+                .iter()
+                .any(|child| child.agent.as_str() == report.agent)
+                && !reads.iter().any(|(agent, _)| *agent == report.agent)
+        })
+        .map(|report| report.agent.clone())
+        .collect();
+    for agent in &stale {
+        forget_verdict(tally, agent);
+        tally.untold.remove(agent);
+    }
+    tally
+        .reports
+        .retain(|report| !stale.contains(&report.agent));
+    if tally.reports.is_empty() {
+        tally.prior_findings.clear();
+    }
+    before != tally.reports.len()
+}
+
+fn forget_verdict(tally: &mut Tally, agent: &str) {
+    tally.read.retain(|read| read != agent);
+    tally.reread.retain(|read| read != agent);
+    tally.fails.retain(|fail| fail.agent != agent);
+    tally.other_fails.retain(|(failed, _)| failed != agent);
 }

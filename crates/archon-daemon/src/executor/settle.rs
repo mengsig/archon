@@ -237,7 +237,12 @@ async fn settle_verified(
         return settle_capped(ctx, id, capped).await;
     }
     if as_sent {
-        let outcome = if daemon_ships && (run.pipeline == "adaptive" || owed.review.is_some_and(|d| d.explicit_verdict && d.reviewers > 0)) {
+        let outcome = if daemon_ships
+            && (run.pipeline == "adaptive"
+                || owed
+                    .review
+                    .is_some_and(|d| d.explicit_verdict && d.reviewers > 0))
+        {
             ship::verify(ctx, &run, &stage, daemon_ships, outcome).await?
         } else {
             outcome

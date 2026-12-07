@@ -16,6 +16,27 @@ use serde_json::Value;
 use crate::record::{RecordError, Refusal, Remedy};
 use crate::spec::ReviewDuty;
 
+/// Full commit IDs a reviewer lists for independent verification on a later head.
+pub fn trivial_commits(record: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(field) = record.and_then(|r| r.get("trivial_commits")) else {
+        return Ok(Vec::new());
+    };
+    let list = field
+        .as_array()
+        .ok_or("trivial_commits must be an array of full hashes")?;
+    list.iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|hash| {
+                    matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "each trivial_commits entry must be a full commit hash".into())
+        })
+        .collect()
+}
+
 /// Most reviewers one record may name: more is a lead listing its tree.
 pub const MAX_NAMED_REVIEWERS: usize = 12;
 
@@ -88,6 +109,8 @@ pub struct Verdict {
     pub blocking_findings: Vec<String>,
     pub listed_findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// Commits the reviewer made after reading its assigned head.
+    pub trivial_commits: Vec<String>,
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.
@@ -502,6 +525,7 @@ impl Verdict {
             blocking_findings,
             listed_findings,
             resolved_findings,
+            trivial_commits: Vec::new(),
         };
         assert!(
             read.blocking <= read.findings,
@@ -1160,6 +1184,7 @@ pub fn record_reads(structured: &mut Value, reads: &[(String, Verdict)]) {
             "head": v.head,
             "base": v.base,
             "findings": v.findings,
+            "trivial_commits": v.trivial_commits,
         })
     });
     review.insert(REVIEWER_VERDICTS.into(), entries.collect());
@@ -2237,6 +2262,7 @@ mod tests {
             blocking_findings: vec!["a".into(), "b".into(), "c".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);
         record_corrections(&mut result, &["agt_x -> agt_r".to_owned()]);

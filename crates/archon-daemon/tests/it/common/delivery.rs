@@ -522,6 +522,22 @@ pub fn pass_by(reviewers: &[AetherAgentId]) -> Value {
     json!({"review": {"verdict": "pass", "reviewers": named}})
 }
 
+/// An evidenced failure on the example change, suitable for either round.
+pub fn blocker(title: impl AsRef<str>) -> Value {
+    json!({
+        "title": title.as_ref(), "blocking": true, "category": "correctness",
+        "failure_scenario": "A retry with an empty record loses its pending write.",
+        "path": "change.txt", "line": 1,
+        "trace": "empty record -> retry -> pending write discarded",
+        "suggested_patch": "Preserve the pending write on retry.", "siblings": [],
+        "severity": "major", "impact": "Pending writes are lost."
+    })
+}
+
+pub fn closure(id: &str, head: &Value) -> Value {
+    json!({"id":id, "head":head, "evidence":"The retry test preserves the pending write."})
+}
+
 /// A reviewer's own result: `verdict` on the commit `built` records.
 pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     let StageOutcome::Completed {
@@ -531,7 +547,11 @@ pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     else {
         panic!("a completed change: {built:?}")
     };
-    json!({"verdict": verdict, "head": record["commit"], "findings": []})
+    let findings: Vec<_> = (verdict == "fail")
+        .then(|| blocker("broken invariant"))
+        .into_iter()
+        .collect();
+    json!({"verdict": verdict, "head": record["commit"], "findings": findings})
 }
 
 /// `stage` completing with a new change, its ship record and a pass naming

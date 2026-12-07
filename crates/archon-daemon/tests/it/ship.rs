@@ -189,7 +189,7 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
         &h,
         &fix,
         json!({"head":built["commit"], "base":head, "verdict":"fail",
-        "findings":[{"title":"second blocker", "blocking":true}]}),
+        "findings":[common::delivery::blocker("second blocker")]}),
     );
     settle_with(&h, built).await;
     assert!(failed(&h, &item).await.contains("/pull/7"));
@@ -265,6 +265,14 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
     settle_with(&h, built).await;
     assert!(gh.is_draft(1));
     let body = gh.pr_labels(1).1;
+    let id = body
+        .split("drops the tail")
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .trim_end_matches(':');
     let padding = "x".repeat(65_536 - body.chars().count() - 2);
     gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
     gh.fail_next("pr view", "HTTP 502: Bad Gateway");
@@ -274,7 +282,7 @@ async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
     cap_read(
         &h,
         &fix,
-        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[]}),
+        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(id, &built["commit"])]}),
     );
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
@@ -292,7 +300,13 @@ async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &
             Value::Array(
                 titles
                     .iter()
-                    .map(|title| json!({"title":title, "blocking":blocking}))
+                    .map(|title| {
+                        if blocking {
+                            common::delivery::blocker(title)
+                        } else {
+                            json!({"title":title, "blocking":false})
+                        }
+                    })
                     .collect(),
             )
         } else {
@@ -1596,6 +1610,80 @@ async fn direct_delegates_a_reviewer_when_the_item_asks_for_one() {
     let (_, body) = gh.created();
     let line = format!("REVIEW: pass, by {REVIEW_MODEL} (agent {})", reviewers[0]);
     assert!(body.contains(&line), "{body}");
+}
+
+#[tokio::test]
+async fn reviewers_trivial_commit_is_listed_and_verified_in_the_next_delta() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let stage = h.running().await.remove(0);
+    let run = h.run(&item.id).await;
+    let first = change(&run.workspace);
+    std::fs::write(run.workspace.join("notes.md"), "Corrected spelling.").unwrap();
+    git(&run.workspace, &["add", "notes.md"]);
+    git(&run.workspace, &["commit", "-qm", "correct spelling"]);
+    let built = record(&run.workspace);
+    let listed = json!([built["commit"]]);
+    let initial = crate::review_rounds::reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict":"pass","head":first["commit"],"findings":[], "trivial_commits":listed
+        }),
+    );
+    crate::review_rounds::handle(&h, &initial).await;
+    let tally = crate::review_rounds::read_tally(&h, &stage).await;
+    assert_eq!(tally["reports"][0]["trivial_commits"], listed);
+    assert!(gh.calls().is_empty());
+    cap_read(
+        &h,
+        &stage,
+        json!({
+            "verdict":"pass","head":built["commit"],"base":first["commit"],"findings":[]
+        }),
+    );
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+#[tokio::test]
+async fn direct_delta_delivers_a_new_nit_as_a_follow_up() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let mut built = change(&workspace);
+    let failed = crate::review_rounds::fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([common::delivery::blocker("retry loses write")]),
+    );
+    crate::review_rounds::handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.unwrap());
+    cap_read(
+        &h,
+        &lead,
+        json!({
+            "verdict":"fail","head":built["commit"],"base":first["commit"],
+            "resolved_findings":[common::delivery::closure(&id, &built["commit"])],
+            "findings":[{"blocking":true, "category":"style", "title":"rename unchanged helper"}]
+        }),
+    );
+    built["review"] = json!({"verdict":"fail"});
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(gh.created().1.contains("rename unchanged helper"));
+    assert_eq!(gh.count("pr ready"), 0);
 }
 
 /// A stage that finds the work needs another shape hands the item back: it

@@ -20,6 +20,7 @@ mod record;
 pub(super) mod recovery;
 mod restate;
 mod rounds;
+mod trivial;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -137,7 +138,7 @@ pub(super) async fn check_submission(
     if crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|s| s.explicit_reviews)
     {
-        return reask::precheck(ctx, agent, sent).await;
+        return reask::precheck(ctx, stage, sent).await;
     }
     if sent.structured.is_some_and(|data| !data.is_object()) {
         return Err(ArchonError::Invalid(
@@ -239,7 +240,7 @@ pub(super) async fn verify(
             Selection::Named(ids)
         };
         let listed = lead_descendants(ctx, lead_of(source)?).await?;
-        let found = match &listed {
+        let mut found = match &listed {
             Ok(beneath) => {
                 reviewers_beneath(
                     ctx,
@@ -255,14 +256,17 @@ pub(super) async fn verify(
         };
         if adaptive {
             if let Ok(beneath) = &listed
-                && let Some((note, cap)) =
-                    adaptive_gate::cap_note(ctx, run, source, beneath, shipped.as_deref()).await?
-                && (found.is_err()
-                    || cap.fix_round
-                    || !cap.blockers.is_empty()
-                    || !cap.follow_ups.is_empty())
+                && adaptive_gate::record_delivery(
+                    ctx,
+                    run,
+                    source,
+                    beneath,
+                    shipped.as_deref(),
+                    &mut found,
+                    &mut structured,
+                )
+                .await?
             {
-                review::record_cap(&mut structured, note, cap);
                 return Ok((
                     StageOutcome::Completed {
                         summary,
@@ -1099,9 +1103,14 @@ fn forgotten_unkept(agent: &str) -> String {
 fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
     assert!(!head.is_empty(), "a counted fail names its head");
     assert!(report.as_ref().is_none_or(|r| r.pass == Some(false)));
-    let (listed_findings, resolved_findings, coverage_error) = report
-        .map_or_else(Default::default, |r| {
-            (r.findings, r.resolved_findings, r.coverage_error)
+    let (listed_findings, resolved_findings, coverage_error, trivial_commits) =
+        report.map_or_else(Default::default, |r| {
+            (
+                r.findings,
+                r.resolved_findings,
+                r.coverage_error,
+                r.trivial_commits,
+            )
         });
     Verdict {
         coverage_error,
@@ -1113,6 +1122,7 @@ fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
         blocking_findings: Vec::new(),
         listed_findings,
         resolved_findings,
+        trivial_commits,
     }
 }
 
@@ -1452,10 +1462,13 @@ async fn earlier_verdicts(
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
         // A fail Aether could not show may be the one that stands.
-        let outcome = match result_of(ctx, child).await? {
+        let mut outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
             Err(why) => return Ok(Err(format!("earlier reviewer {} {why}", child.agent))),
         };
+        outcome
+            .after_reads(&verdicts)
+            .map_err(ArchonError::Protocol)?;
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
@@ -1595,14 +1608,32 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    Adaptive(StageOutcome),
+    VerifiedRound(StageOutcome, Verdict),
     Fresh(StageOutcome, String),
 }
 
 impl ReviewResult {
+    /// Parallel readers of the first head share its whole-change review policy.
+    fn after_reads(&mut self, prior: &[Read]) -> Result<(), String> {
+        if let Self::VerifiedRound(
+            StageOutcome::Completed {
+                summary,
+                structured,
+            },
+            verdict,
+        ) = self
+            && prior.iter().any(|(_, r)| {
+                r.coverage_error.is_none() && !rounds::same_commit(&r.head, &verdict.head)
+            })
+        {
+            *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
+        }
+        Ok(())
+    }
+
     fn raw(&self) -> &StageOutcome {
         match self {
-            Self::Task(raw) | Self::Adaptive(raw) | Self::Fresh(raw, _) => raw,
+            Self::Task(raw) | Self::VerifiedRound(raw, _) | Self::Fresh(raw, _) => raw,
         }
     }
 }
@@ -1698,17 +1729,16 @@ fn verdict_in(
     recorded: &RecordedIds,
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
-    if let ReviewResult::Fresh(_, why) = outcome {
-        return Err(why.clone());
+    match outcome {
+        ReviewResult::VerifiedRound(_, verdict) => return Ok(verdict.clone()),
+        ReviewResult::Fresh(_, why) => return Err(why.clone()),
+        _ => {}
     }
     match outcome.raw() {
         StageOutcome::Completed {
             summary,
             structured,
         } => {
-            if let ReviewResult::Adaptive(_) = outcome {
-                return Verdict::explicit(summary, structured.as_ref());
-            }
             let earlier = recorded.for_reviewer(reviewer.as_str());
             let rounds = recorded.rounds_before(reviewer.as_str());
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
@@ -1729,7 +1759,7 @@ async fn read_settling(
         outcome.raw(),
         StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
     );
-    if matches!(outcome, ReviewResult::Adaptive(..)) || unsettled.is_ok() || !could {
+    if matches!(outcome, ReviewResult::VerifiedRound(..)) || unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
     Ok(verdict_in(
@@ -2574,6 +2604,7 @@ mod tests {
             finding_count: Some(0),
             findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
             seen: None,
         };
         let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));

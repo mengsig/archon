@@ -46,7 +46,7 @@ read again.
    Archon delivers your commits as they are. Do not push.
 5. **Verify and review at once.** Delegate the reviewers your contract asks
    for on the committed change with `wait: false`: each a fresh leaf that
-   shares your workspace and only reads. Several work alone, on different
+   reads the committed change. Give reviewers who may make trivial commits isolated workspaces. Several work alone, on different
    models where the policy allows, and never see each other's findings. While
    they read, run the project's build, lint/format and full test suite once
    (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule. Run it in the foreground or
@@ -70,10 +70,11 @@ read again.
    findings (path, issue, impact, remedy). Give it these instructions verbatim:
 
    Assign `Review head: <hash>` and `Review base: <hash>` on separate objective lines. Report `head` and `base` in the structured result.
-   The final non-empty line of the summary or final message must be exactly `VERDICT: PASS` or `VERDICT: FAIL`. Ask once if unreadable. If unreachable, use one fresh reviewer on the same head this round. A second unreadable verdict fails the round.
-   List blockers in the structured `findings` array with `"blocking": true` and write `VERDICT: FAIL` if any exist. A blocker needs file:line and a failing test or reproducible scenario reachable in real runs, plus a screenshot for UI or a measurement for performance.
-   Taste, speculation, hypothetical adversarial inputs and requests for more tests are follow-ups.
-   Re-review only the fixes and regressions they cause.
+   End with the exact verdict line and supply the findings array. In round one
+   review the whole change against the brief. Apply the evidence and blocker
+   rules in the contract. Return every finding together with its sibling sites.
+   List any behaviour-neutral typo, documentation or formatting commits.
+   Repair a missing or malformed record on the same head.
 
    Pass on your contract's bounds for reviewers and its blocking class:
    only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
@@ -87,10 +88,10 @@ read again.
    A second look is owed after a failed verdict and for any commit after a
    pass: Archon delivers only commits a passing reviewer read, so batch
    fixes. Only the first whole-change read takes as many reviewers as your
-   contract asks; each re-review is ONE new agent that reads only the fix
-   (`base` the head the earlier reviews read), given the open findings,
-   each beside its fix, and the regression evidence, and verifies each is
-   fixed with no regression. No new whole-change read is owed once coverage
+   contract asks. Each re-review verifies the fix delta and listed trivial
+   commits, given every open ID and its original evidence. A resolution needs
+   code or test evidence at the reviewed commit. Glance over the whole change
+   for newly evidenced major blockers with material impact. No new whole-change read is owed once coverage
    holds. A new commit after a pass needs a delta review. Any missing
    whole-change read starts at the merge base.
    Run any review the precheck names as missing. If the

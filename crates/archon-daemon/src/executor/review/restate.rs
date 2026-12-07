@@ -63,7 +63,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if child.state == DescendantState::Live {
         let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
         if issued.is_some_and(|spawn| spawn.explicit_reviews) {
-            super::reask::ask_while_live(ctx, child).await?;
+            super::reask::ask_while_live(ctx, &stage, child).await?;
         }
         return Ok(());
     }

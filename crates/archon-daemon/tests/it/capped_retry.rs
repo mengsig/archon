@@ -98,7 +98,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
     h.backend
         .complete_delegated(&worker, verdict_on(&read, "pass"));
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] = json!([{"title": "drops the tail", "blocking": true}]);
+    failing["findings"] = json!([crate::common::delivery::blocker("drops the tail")]);
     h.backend.complete_delegated(&reviewers[0], failing);
     for passing in &reviewers[1..] {
         h.backend
@@ -142,7 +142,10 @@ async fn one_delta_pass(
     let mut verdict = verdict_on(&built, "pass");
     verdict["base"] = base.clone();
     if let Some(original) = resolved {
-        verdict["resolved_findings"] = json!([format!("{original}:1")]);
+        verdict["resolved_findings"] = json!([crate::common::delivery::closure(
+            &format!("{original}:1"),
+            &verdict["head"]
+        )]);
     }
     h.backend.complete_delegated(&delta, verdict);
     h.settle_running(|_| built.clone()).await;
@@ -260,7 +263,7 @@ async fn amending_only_the_failed_fix_drops_the_earlier_runs_reviews() {
     let fix = shipped_by(&h, &lead, "a fix", json!({})).await;
     let mut failing = verdict_on(&fix, "fail");
     failing["base"] = first.head.clone();
-    failing["findings"] = json!([{"title": "still drops the tail", "blocking": true}]);
+    failing["findings"] = json!([crate::common::delivery::blocker("still drops the tail")]);
     h.backend.complete_delegated(&delta, failing);
     escalate(&h, &item).await;
     let lead = retried(&h, &item, false).await;

@@ -136,11 +136,14 @@ fn select(
     let newer = event_order(message)
         .zip(task_order)
         .is_some_and(|(message, result)| message > result);
-    let structured = match completed {
+    let (previous, mut structured) = match completed {
         Some(result) if !newer => return Ok(result),
-        Some(StageOutcome::Completed { structured, .. }) => structured,
+        Some(StageOutcome::Completed {
+            summary,
+            structured,
+        }) => (Some(summary), structured),
         Some(_) => unreachable!("only a completed reviewer supplies a result"),
-        None => None,
+        None => (None, None),
     };
     let blocks = message["kind"]["content"]
         .as_array()
@@ -154,6 +157,24 @@ fn select(
                 .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
         })
         .collect::<Result<String, _>>()?;
+    if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
+        && let Some(previous) = previous
+    {
+        let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
+            Some("VERDICT: PASS") => Some(true),
+            Some("VERDICT: FAIL") => Some(false),
+            _ => None,
+        };
+        if decision(&previous)
+            .zip(decision(&summary))
+            .is_some_and(|(a, b)| a != b)
+        {
+            // Keep the review coordinates so a repair targets the same head.
+            data.remove("findings");
+            data.remove("resolved_findings");
+            data.remove("trivial_commits");
+        }
+    }
     Ok(StageOutcome::Completed {
         summary,
         structured,
@@ -219,7 +240,7 @@ mod tests {
         let earlier = Some(41);
         let latest = select(Some(result.clone()), earlier, &message).unwrap();
         assert!(
-            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data["findings"][0]["blocking"] == true)
+            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none() && data["head"] == "1234567")
         );
         assert!(
             matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")

@@ -49,17 +49,10 @@ pub(super) fn decide(
         if commit == head {
             passed = verdict.pass;
         }
-        if !verdict.pass {
-            continue;
-        }
-        for (id, origins) in &listings {
-            let Some(finding) = open.get(id) else {
-                continue;
-            };
-            if !finding.blocking && !verdict.resolved_findings.contains(id) {
-                continue;
-            }
-            if covers_listings(&mut history, origins, commit)? {
+        for id in &verdict.resolved_findings {
+            if let Some(origins) = listings.get(id)
+                && covers_listings(&mut history, origins, commit)?
+            {
                 open.remove(id);
             }
         }
@@ -126,7 +119,7 @@ mod tests {
                 "agt_a",
                 &first,
                 false,
-                json!([{"blocking":true,"title":"bug"},{"blocking":false,"title":"docs"}]),
+                json!([{"blocking":true,"title":"bug","category":"correctness","path":"a","line":1,"failure_scenario":"empty input panics","trace":"empty -> index 0 -> panic","suggested_patch":"check length","siblings":[]},{"blocking":false,"title":"docs"}]),
                 json!([]),
             ),
             read(
@@ -134,14 +127,14 @@ mod tests {
                 &sibling,
                 true,
                 json!([]),
-                json!(["agt_a:1", "agt_a:2"]),
+                json!([{"id":"agt_a:1","head":sibling,"evidence":"empty input test passed"}]),
             ),
             read(
                 "c",
                 &head,
                 true,
                 json!([{"id":"agt_a:1","blocking":false,"title":"still open"}]),
-                json!(["agt_a:1"]),
+                json!([{"id":"agt_a:1","head":head,"evidence":"empty input test passed"}]),
             ),
         ];
         let decision = decide(repo, &head, &reads).unwrap();
@@ -149,6 +142,16 @@ mod tests {
         assert!(!decision.passed);
         assert_eq!(decision.open.len(), 2);
         reads[2] = read("c", &head, true, json!([]), json!([]));
+        let omitted = decide(repo, &head, &reads).unwrap();
+        assert!(!omitted.passed);
+        assert!(omitted.open["agt_a:1"].blocking);
+        reads[2] = read(
+            "c",
+            &head,
+            true,
+            json!([]),
+            json!([{"id":"agt_a:1","head":head,"evidence":"empty input test passed"}]),
+        );
         let corrected = decide(repo, &head, &reads).unwrap();
         assert!(corrected.passed);
         assert!(!corrected.open.contains_key("agt_a:1"));

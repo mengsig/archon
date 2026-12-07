@@ -1333,6 +1333,7 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
             seen: None,
         }
     }
@@ -1762,6 +1763,7 @@ mod tests {
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         tally.record(&old, Some(blocking));
         assert_eq!(rounds_of(&tally.fails), 1, "the reread fail is a round");

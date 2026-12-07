@@ -53,6 +53,7 @@ pub(super) async fn deliver(
     repo: &Repo,
     onto: &OntoPullRequest,
     commit: &str,
+    blocked: Option<&archon_core::run::PipelineRun>,
 ) -> Result<Result<gh::PullRequest, String>, ArchonError> {
     assert!(stack::is_commit_id(commit), "the checked commit");
     assert!(stack::is_commit_id(&onto.head_sha), "frozen at enqueue");
@@ -74,6 +75,10 @@ pub(super) async fn deliver(
         Err(error) => return Err(error),
     };
     let _held = ctx.coordination.onto.hold(&onto.pr).await;
+    if let Some(run) = blocked {
+        let viewed = gh::view_headed(binary, repo, &onto.pr.url()).await?;
+        super::review_cap::draft(ctx, repo, run, &viewed.pr).await?;
+    }
     let data_dir = &ctx.paths.data_dir;
     if let Err(refusal) = fast_forward(data_dir, &repo.path, onto, commit, token).await? {
         return Ok(Err(refusal));

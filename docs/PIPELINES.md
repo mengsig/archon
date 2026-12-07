@@ -554,6 +554,11 @@ trailer and changes the finding's recorded path. A re-raised finding needs
 evidence of a fix after its latest listing.
 
 The adaptive loop ends after three distinct reviewed heads (see “Fixes” below).
+At the cap, Archon puts outstanding follow-ups in one issue and links it from
+the pull request. Open blockers go in a draft pull request and trigger one fix
+round. A passing review of the fix delta can make an Archon-created draft ready.
+If blockers remain, Archon leaves the draft with its findings and notifies the
+operator. Drafts the operator opened stay drafts.
 Other review loops count failures. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
 the third failed round in one stage attempt, Archon needs commits with a

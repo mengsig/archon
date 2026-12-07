@@ -254,12 +254,15 @@ pub(super) async fn verify(
             Err(refusal) => Err(refusal.clone()),
         };
         if adaptive {
-            if found.is_err()
-                && let Ok(beneath) = &listed
-                && let Some(note) =
+            if let Ok(beneath) = &listed
+                && let Some((note, cap)) =
                     adaptive_gate::cap_note(ctx, run, source, beneath, shipped.as_deref()).await?
+                && (found.is_err()
+                    || cap.fix_round
+                    || !cap.blockers.is_empty()
+                    || !cap.follow_ups.is_empty())
             {
-                review::record_cap(&mut structured, note);
+                review::record_cap(&mut structured, note, cap);
                 return Ok((
                     StageOutcome::Completed {
                         summary,

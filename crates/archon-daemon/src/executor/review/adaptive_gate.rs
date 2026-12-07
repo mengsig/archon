@@ -2,6 +2,7 @@
 
 use super::*;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
+use archon_pipeline::review::CapFindings;
 
 pub(crate) async fn adaptive_reviewer_slot(
     ctx: &DaemonContext,
@@ -12,6 +13,19 @@ pub(crate) async fn adaptive_reviewer_slot(
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
     let run = ctx.store.lock().await.run(&stage.run)?;
+    let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
+    if review::previous_cap_draft(&stages, stage).is_some() {
+        let earlier = rounds::load_from(&*ctx.store.lock().await, &stage.id)?
+            .earlier
+            .unwrap_or_default();
+        let used = confirm::reviewers(lead, beneath)
+            .take_while(|c| &c.agent != agent)
+            .filter(|c| c.state == DescendantState::Completed || c.state == DescendantState::Live)
+            .any(|c| !earlier.iter().any(|id| id == c.agent.as_str()));
+        return Ok(
+            used.then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into())
+        );
+    }
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let state = adaptive_state::decide(&run.workspace, &head, &reads)?;
@@ -85,16 +99,20 @@ pub(super) async fn cap_note(
     stage: &StageRun,
     beneath: &[Descendant],
     shipped: Option<&str>,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<(String, CapFindings)>, ArchonError> {
+    let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
+    let prior = review::previous_cap_draft(&stages, stage);
     let saved = rounds::attempt_children(ctx, &stage.id).await?;
-    if saved.reports.len() + confirm::reviewers(lead_of(stage)?, beneath).count() < REVIEW_ROUND_CAP
+    if prior.is_none()
+        && saved.reports.len() + confirm::reviewers(lead_of(stage)?, beneath).count()
+            < REVIEW_ROUND_CAP
     {
         return Ok(None);
     }
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let state = adaptive_state::decide(&run.workspace, &head, &reads)?;
-    if state.heads < REVIEW_ROUND_CAP {
+    if prior.is_none() && state.heads < REVIEW_ROUND_CAP {
         return Ok(None);
     }
     if let Some(tree) = shipped
@@ -102,14 +120,55 @@ pub(super) async fn cap_note(
     {
         return Ok(None);
     }
-    let open: Vec<_> = state
-        .open
+    let (mut cap, prefix) = match prior {
+        Some((_, record, mut cap)) => {
+            let base = record["commit"]
+                .as_str()
+                .expect("the draft had a checked commit");
+            cap.fix_round = true;
+            if confirmed_fix(&run.workspace, &head, base, &reads)? {
+                cap.blockers.clear();
+            }
+            (cap, "Draft follow-up".into())
+        }
+        None => (
+            CapFindings::default(),
+            format!("{} reviewed heads", state.heads),
+        ),
+    };
+    for (id, finding) in state.open {
+        let list = if finding.blocking {
+            &mut cap.blockers
+        } else {
+            &mut cap.follow_ups
+        };
+        let description = format!("{id}: {}", finding.description);
+        if !list.contains(&description) {
+            list.push(description);
+        }
+    }
+    let open = cap
+        .blockers
         .iter()
-        .map(|(id, f)| format!("{id}: {}", f.description))
-        .collect();
-    Ok(Some(format!(
-        "{} reviewed heads. Open findings: {}",
-        state.heads,
-        open.join("; ")
-    )))
+        .chain(&cap.follow_ups)
+        .cloned()
+        .collect::<Vec<_>>();
+    let listed: String = open.join("; ").chars().take(2_000).collect();
+    let note = format!("{prefix}. Open findings: {listed}");
+    Ok(Some((note, cap)))
+}
+
+fn confirmed_fix(
+    workspace: &std::path::Path,
+    head: &str,
+    base: &str,
+    reads: &[Read],
+) -> Result<bool, ArchonError> {
+    assert!(is_commit_id(head) && is_commit_id(base));
+    assert!(workspace.is_absolute());
+    let confirmed = matches!(reads, [(_, verdict)] if verdict.pass
+        && verdict.coverage_error.is_none()
+        && rounds::same_commit(&verdict.head, head)
+        && verdict.base.as_deref().is_some_and(|read| rounds::same_commit(read, base)));
+    Ok(confirmed && head != base && History::new(workspace).holds(base, head)?)
 }

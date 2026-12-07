@@ -39,7 +39,8 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     shift 3
     while [ $# -gt 0 ]; do
         case "$1" in
-        --body-file) cat > "$state/body-$n" ;;
+        --body-file)
+            python3 -c 'import pathlib,sys; body=sys.stdin.read(); assert len(body)<=65536; pathlib.Path(sys.argv[1]).write_text(body)' "$state/body-$n" || exit 1 ;;
         --add-label)
             grep -qxF "$2" "$state/labels" 2>/dev/null || { echo "'$2' not found" >&2; exit 1; }
             printf '%s\n' "$2" >> "$state/labels-$n" ;;
@@ -70,6 +71,23 @@ if [ "$1 $2 $4 $5" = "pr view --json url,baseRefName,baseRefOid" ]; then
 fi
 if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,baseRefName,body,isDraft,reviewDecision,createdAt,mergedAt,isCrossRepository,headRepository,headRepositoryOwner" ]; then
     shown="$state/headed-${3##*/}.json"
+    if [ ! -f "$shown" ]; then
+        python3 -c '
+import json,pathlib,sys
+s=pathlib.Path(sys.argv[1])
+n=int(sys.argv[2])
+for file in s.glob("pr-*"):
+    number,base,head=file.read_text().split()
+    if int(number)==n:
+        print(json.dumps(dict(url=f"https://github.com/o/r/pull/{n}",number=n,baseRefName=base,
+            headRefName=head,state="OPEN",body=(s/f"body-{n}").read_text(),
+            isDraft=(s/f"draft-{n}").exists(),isCrossRepository=False)))
+        break
+else:
+    sys.exit("GraphQL: Could not resolve to a PullRequest")
+' "$state" "${3##*/}"
+        exit $?
+    fi
     [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
     now=OPEN
     [ -f "$state/merged" ] && now=MERGED
@@ -116,8 +134,8 @@ case "$1 $2" in
     pr="$(slot "$4")"
     [ -f "$pr" ] || { printf '[]'; exit 0; }
     read -r number base head < "$pr"
-    printf '[{"url":"https://github.com/o/r/pull/%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}]' \
-        "$number" "$number" "$head" "$base"
+    python3 -c 'import json,pathlib,sys; s=pathlib.Path(sys.argv[1]); n,base,head=sys.argv[2:]; b=s/f"body-{n}"; print(json.dumps([dict(url=f"https://github.com/o/r/pull/{n}", number=int(n),headRefName=head,state="OPEN",baseRefName=base,body=b.read_text() if b.exists() else "",isDraft=(s/f"draft-{n}").exists())]))' \
+        "$state" "$number" "$base" "$head"
     ;;
 "pr create")
     [ "$3 $5 $7 $9 ${10}" = "--base --head --title --body-file -" ] || exit 2
@@ -128,6 +146,7 @@ case "$1 $2" in
     printf '%s' "$8" > "$state/title"
     cat > "$state/body"
     cp "$state/body" "$state/body-$number"
+    [ "${11}" = "--draft" ] && touch "$state/draft-$number"
     if [ -f "$state/create-refusal" ]; then
         cat "$state/create-refusal" >&2
         rm "$state/create-refusal"
@@ -139,6 +158,10 @@ case "$1 $2" in
         exit 1
     fi
     printf 'https://github.com/o/r/pull/%s\n' "$number"
+    ;;
+"pr ready")
+    draft="$state/draft-${3##*/}"
+    if [ "$4" = "--undo" ]; then touch "$draft"; else rm "$draft"; fi
     ;;
 "pr edit")
     [ "$4" = "--base" ] || exit 2
@@ -186,6 +209,33 @@ case "$1 $2" in
     cat "$state/checks"
     ;;
 "api --hostname")
+    case "$4 $5" in
+    '--paginate repos/'*'/issues'*|'--method POST')
+        python3 -c '
+import json,pathlib,sys
+s=pathlib.Path(sys.argv[1])
+mode,endpoint=sys.argv[2:4]
+name=endpoint.split("?")[0].split("/issues",1)[1].strip("/").replace("/","-") or "issue"
+files=sorted(s.glob(f"review-{name}-*.json"))
+if mode=="--paginate":
+    marker=json.loads(sys.argv[4].split(" == ")[-1].split(") | ")[0])
+    for path in files:
+        entry=json.loads(path.read_text())
+        if entry["body"].splitlines()[0]==marker:
+            print(entry["url"])
+else:
+    body=json.load(sys.stdin)["body"]
+    assert len(body)<=65536
+    url="https://github.com/o/r/issues/2" if name=="issue" else f"https://github.com/o/r/issues/{name.split(chr(45))[0]}#issuecomment-{len(files)+1}"
+    (s/f"review-{name}-{len(files)+1}.json").write_text(json.dumps(dict(body=body,url=url)))
+    if (s/"lose-review-reply").exists():
+        (s/"lose-review-reply").unlink()
+        sys.exit("HTTP 502: Bad Gateway")
+    print(url)
+' "$state" "$4" "$([ "$4" = "--paginate" ] && printf '%s' "$5" || printf '%s' "$6")" "$7"
+        exit $?
+        ;;
+    esac
     case "$4" in repos/*/check-runs/*/annotations) ;; *) exit 2 ;; esac
     cat "$state/annotations" 2>/dev/null || printf '[]'
     ;;
@@ -260,6 +310,32 @@ impl FakeGh {
     /// lookup that follows are lost.
     pub fn lose_next_create_reply(&self) {
         std::fs::write(self.state.join("lose-create-reply"), "").expect("marker");
+    }
+
+    pub fn lose_next_review_reply(&self) {
+        std::fs::write(self.state.join("lose-review-reply"), "").unwrap();
+    }
+
+    pub fn draft(&self, number: u64, value: bool) {
+        let path = self.state.join(format!("draft-{number}"));
+        if value {
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    pub fn is_draft(&self, number: u64) -> bool {
+        self.state.join(format!("draft-{number}")).exists()
+    }
+
+    pub fn review_entry(&self, name: &str) -> String {
+        let raw = std::fs::read_to_string(self.state.join(format!("review-{name}.json")))
+            .unwrap_or_else(|why| panic!("{name}: {why}. Calls: {:?}", self.calls()));
+        serde_json::from_str::<Value>(&raw).unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     /// A pull request open already for `branch`, onto `base`.

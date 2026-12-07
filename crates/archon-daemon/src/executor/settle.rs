@@ -237,6 +237,11 @@ async fn settle_verified(
         return settle_capped(ctx, id, capped).await;
     }
     if as_sent {
+        let outcome = if daemon_ships && run.pipeline == "adaptive" {
+            ship::verify(ctx, &run, &stage, daemon_ships, outcome).await?
+        } else {
+            outcome
+        };
         return settle_as_sent(ctx, &stage, &run, outcome, None).await;
     }
     // Leave the stage live until verification is persisted. If interrupted,
@@ -948,7 +953,10 @@ async fn respawn(
     );
     let last =
         kind != RetryKind::EngineLogin && took_deadline_wake(&*ctx.store.lock().await, stage)?;
-    if run.state.is_terminal() || last {
+    if run.state.is_terminal()
+        || last
+        || archon_pipeline::review::previous_cap_draft(all, stage).is_some()
+    {
         return Ok(None);
     }
     let slot: Vec<&StageRun> = all

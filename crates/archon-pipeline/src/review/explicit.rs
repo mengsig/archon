@@ -305,7 +305,21 @@ mod tests {
             Ok(false)
         );
         assert_eq!(
+            explicit_decision(
+                "Submitted the review verdict after the tests passed.",
+                Some(&fail)
+            ),
+            Ok(false)
+        );
+        assert_eq!(
             explicit_decision("Submitted the review verdict.", Some(&pass)),
+            Ok(true)
+        );
+        assert_eq!(
+            explicit_decision(
+                "Submitted the review verdict after the tests passed.",
+                Some(&pass)
+            ),
             Ok(true)
         );
         assert!(explicit_decision("Submitted the review verdict.", None).is_err());
@@ -315,6 +329,8 @@ mod tests {
             "```json\n{\"verdict\":\"fail\",\"head\":\"1234567890abcdef\",\"findings\":[]}\n```\nFix before shipping.",
             "Final verdict is FAIL.",
             "The verdict is FAIL.",
+            "The verdict is a failure.",
+            "The verdict is that this change fails review.",
         ] {
             assert!(
                 explicit_decision(trailing, Some(&pass)).is_err(),

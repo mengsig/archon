@@ -200,6 +200,8 @@ async fn a_recorded_pass_cannot_override_a_trailing_fail_or_hedged_pass_followed
         "```json\n{\"verdict\":\"fail\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
         "Final verdict is FAIL.",
         "The verdict is FAIL.",
+        "The verdict is a failure.",
+        "The verdict is that this change fails review.",
     ] {
         let h = Harness::new().await;
         let (lead, reviewer, built) = reviewed(&h).await;
@@ -218,23 +220,28 @@ async fn a_recorded_pass_cannot_override_a_trailing_fail_or_hedged_pass_followed
 
 #[tokio::test]
 async fn wrap_up_prose_mentioning_verdict_keeps_recorded_fail_blocking_and_replacement_counted() {
-    let h = Harness::new().await;
-    let (lead, reviewer, built) = reviewed(&h).await;
-    let head = head_of(&built);
-    h.backend.complete_delegated_with(
-        &reviewer,
-        StageOutcome::Completed {
-            summary: "Submitted the review verdict.".into(),
-            structured: Some(json!({
-                "verdict": "fail",
-                "head": head,
-                "findings": [blocker("lost write")],
-            })),
-        },
-    );
-    let why = refusal(precheck(&h, &lead, record(built)).await);
-    assert!(!why.contains("fresh reviewer"), "{why}");
-    assert_eq!(fresh_notes(&h), 0, "a recorded fail must block directly");
+    for wrap_up in [
+        "Submitted the review verdict.",
+        "Submitted the review verdict after the tests passed.",
+    ] {
+        let h = Harness::new().await;
+        let (lead, reviewer, built) = reviewed(&h).await;
+        let head = head_of(&built);
+        h.backend.complete_delegated_with(
+            &reviewer,
+            StageOutcome::Completed {
+                summary: wrap_up.into(),
+                structured: Some(json!({
+                    "verdict": "fail",
+                    "head": head,
+                    "findings": [blocker("lost write")],
+                })),
+            },
+        );
+        let why = refusal(precheck(&h, &lead, record(built)).await);
+        assert!(!why.contains("fresh reviewer"), "{wrap_up}: {why}");
+        assert_eq!(fresh_notes(&h), 0, "a recorded fail must block directly");
+    }
 
     let h = Harness::new().await;
     let (lead, original, built) = reviewed(&h).await;

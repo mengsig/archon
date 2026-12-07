@@ -125,9 +125,9 @@ fn line_ending(line: &str, prior: Block) -> Ending {
     agreed(said, earlier, json)
 }
 
-/// Whether a non-canonical line still tries to state a verdict (a `verdict:`
-/// label or a line mentioning `verdict` beside a decision word), rather than
-/// ordinary wrap-up prose such as "Submitted the review verdict.".
+/// Whether a non-canonical line still tries to state a verdict. Any line
+/// mentioning `verdict` fails closed as unreadable unless it is an unambiguous
+/// submission/recording acknowledgment (e.g. "Submitted the review verdict.").
 fn looks_like_verdict(line: &str) -> bool {
     let plain: String = line
         .chars()
@@ -141,31 +141,87 @@ fn looks_like_verdict(line: &str) -> bool {
     if !lower.contains("verdict") {
         return false;
     }
-    if lower.contains("verdict:") || lower.contains("verdict :") {
-        return true;
+    !is_verdict_acknowledgment(&lower)
+}
+
+/// True only for wrap-up acknowledgments that report submitting or recording a
+/// verdict without stating what the verdict is.
+fn is_verdict_acknowledgment(lower: &str) -> bool {
+    assert!(lower.contains("verdict"));
+    if [
+        "verdict:",
+        "verdict :",
+        "verdict=",
+        "verdict =",
+        "verdict -",
+        "verdict —",
+        "verdict –",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+    {
+        return false;
     }
-    lower
+    let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
+        .filter(|w| !w.is_empty())
+        .collect();
+    let acknowledged = words.iter().any(|w| {
+        matches!(
+            *w,
+            "submitted" | "recorded" | "logged" | "filed" | "saved" | "reported" | "sent"
+        )
+    });
+    if !acknowledged {
+        return false;
+    }
+    let mut found = false;
+    for (index, &word) in words.iter().enumerate() {
+        if word != "verdict" {
+            continue;
+        }
+        found = true;
+        if words.get(index + 1).is_some_and(|next| {
             matches!(
-                word,
-                "pass"
-                    | "fail"
-                    | "passed"
-                    | "failed"
-                    | "passing"
-                    | "failing"
-                    | "approved"
-                    | "approve"
-                    | "rejected"
-                    | "reject"
-                    | "unable"
-                    | "blocked"
-                    | "block"
-                    | "pending"
-                    | "conditional"
+                *next,
+                "is" | "was" | "are" | "were" | "stands" | "remains" | "reads" | "says" | "shows"
             )
-        })
+        }) {
+            return false;
+        }
+        let before = &words[index.saturating_sub(3)..index];
+        let after = words[index + 1..]
+            .iter()
+            .take_while(|w| !matches!(**w, "after" | "before" | "when" | "while" | "once"));
+        if before.iter().chain(after).any(|w| is_decision_word(w)) {
+            return false;
+        }
+    }
+    found
+}
+
+fn is_decision_word(word: &str) -> bool {
+    matches!(
+        word,
+        "pass"
+            | "passes"
+            | "passed"
+            | "passing"
+            | "fail"
+            | "fails"
+            | "failed"
+            | "failing"
+            | "failure"
+            | "approve"
+            | "approved"
+            | "reject"
+            | "rejected"
+            | "unable"
+            | "block"
+            | "blocked"
+            | "pending"
+            | "conditional"
+    )
 }
 
 /// The last block of `text` and the text before it.
@@ -327,6 +383,8 @@ mod tests {
         assert_eq!(stated(""), Stated::Nothing);
         for wrap_up in [
             "Submitted the review verdict.",
+            "Submitted the review verdict after the tests passed.",
+            "Submitted the review verdict after tests passed.",
             "Verdict submitted.",
             "Review complete; verdict recorded in structured output.",
             "I have recorded the review verdict via complete_task.",
@@ -344,8 +402,11 @@ mod tests {
             "```json\n{\"verdict\":\"fail\",\"head\":\"1234567\",\"findings\":[]}\n```\nFix the retry bug before shipping.",
             "Final verdict is FAIL.",
             "The verdict is FAIL.",
+            "The verdict is a failure.",
+            "The verdict is that this change fails review.",
             "The verdict is PASS if CI passes.",
             "I have submitted the FAIL review verdict.",
+            "Submitted the review verdict as a failure.",
             "VERDICT: PASS if CI is green",
             "VERDICT: PASS once CI passes",
             "VERDICT: PASS pending CI",

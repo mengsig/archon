@@ -106,14 +106,18 @@ async fn capped_follow_ups_link_one_issue_before_readiness_on_retry() {
     let item = crate::executor::adaptive_item(&h).await;
     let run = h.run(&item.id).await;
     let built = capped_review(&h, &run, false, &["tighten the help text".into()]).await;
-    gh.lose_next_review_reply();
+    gh.lose_next_create_reply();
     settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    gh.lose_next_review_reply();
+    retry_cap_delivery(&mut h, &run).await;
     assert!(gh.is_draft(1), "{:?}", gh.calls());
     assert!(gh.review_entry("issue-1").contains("tighten the help text"));
     assert_eq!(gh.count("pr ready"), 0);
     retry_cap_delivery(&mut h, &run).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
     assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr create"), 1);
     assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
     assert_eq!(
         gh.pr_labels(1)
@@ -132,13 +136,15 @@ async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_marker
     let run = h.run(&item.id).await;
     let built = capped_review(&h, &run, false, &["update the documentation".into()]).await;
     let marker = format!("<!-- archon:review-cap-draft:{} -->", run.id);
-    let manual = format!("> {marker}\n\n```html\n{marker}\n```\n\n<pre>\n{marker}\n</pre>");
+    let manual =
+        format!("{marker}\n\n> {marker}\n\n```html\n{marker}\n```\n\n<pre>\n{marker}\n</pre>");
     let padding = "x".repeat(65_536 - manual.chars().count() - 2);
     gh.open(&run.branch, "main");
     gh.draft(7, true);
     gh.label_pr(7, &[], &format!("{manual}\n\n{padding}"));
     settle_with(&h, built).await;
     assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(gh.count("pr create"), 0);
     assert_eq!(gh.count("pr ready"), 0);
     assert!(gh.is_draft(7), "{:?}", gh.calls());
     let body = gh.pr_labels(7).1;
@@ -197,6 +203,41 @@ async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice()
         body.contains("drops the tail")
             && full_review_findings(&origin, &body).contains("second blocker")
     );
+}
+
+#[tokio::test]
+async fn capped_blocker_note_publishes_when_origin_rejects_evidence_refs() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let origin = origin_of(&h);
+    git(
+        &origin,
+        &["config", "receive.hideRefs", "refs/archon/evidence/"],
+    );
+    let titles = (0..45)
+        .map(|i| format!("finding {i}: {}", "x".repeat(100)))
+        .collect::<Vec<_>>();
+    let built = capped_review(&h, &run, true, &titles).await;
+    settle_with(&h, built).await;
+
+    assert!(gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 0);
+    let body = gh.pr_labels(1).1;
+    assert!(body.contains("## Review blockers"));
+    let artifact = format!("review-findings-{}.txt", run.id);
+    assert!(body.contains(&artifact));
+    let full = std::fs::read_to_string(
+        h.ctx
+            .paths
+            .artifacts()
+            .join(item.id.as_str())
+            .join(artifact),
+    )
+    .unwrap();
+    assert!(full.contains("finding 44"));
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
 }
 
 fn full_review_findings(origin: &Path, body: &str) -> String {

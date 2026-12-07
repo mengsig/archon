@@ -368,7 +368,7 @@ async fn open_for_delivery(
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
     let managed = !draft && claimed.cap.as_ref().is_some_and(review_cap::needs_draft);
     let body = if managed {
-        review_cap::owned_body(run, &body)
+        review_cap::owned_body(ctx, run, &body).await?
     } else {
         body
     };

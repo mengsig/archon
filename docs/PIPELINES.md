@@ -559,6 +559,8 @@ the pull request. Open blockers go in a draft pull request and trigger one fix
 round. A passing review of the fix delta can make an Archon-created draft ready.
 If blockers remain, Archon leaves the draft with its findings and notifies the
 operator. Drafts the operator opened stay drafts.
+If the repository rejects the evidence ref, Archon stores the full list in the item
+artifacts and names the artifact in the note or issue.
 Other review loops count failures. A round is a commit a reviewer of the lead failed
 with a blocking finding, parallel reviewers of one head being one round. At
 the third failed round in one stage attempt, Archon needs commits with a

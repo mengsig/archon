@@ -9,6 +9,8 @@ use super::super::gh::{self, PullRequest};
 use super::evidence;
 use crate::context::DaemonContext;
 
+const CONVERTED_DRAFT: &str = "1";
+
 pub(super) fn has_blockers(cap: &CapFindings) -> bool {
     !cap.blockers.is_empty()
 }
@@ -17,27 +19,50 @@ pub(super) fn needs_draft(cap: &CapFindings) -> bool {
     has_blockers(cap) || !cap.follow_ups.is_empty()
 }
 
-fn owner(run: &PipelineRun) -> String {
-    format!("<!-- archon:review-cap-draft:{} -->", run.id)
+fn creation_key(run: &PipelineRun) -> String {
+    format!("review-cap-create:{}", run.id)
 }
 
-pub(super) fn owned_body(run: &PipelineRun, body: &str) -> String {
-    fit(&owner(run), body)
+pub(super) async fn owned_body(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    body: &str,
+) -> Result<String, ArchonError> {
+    let key = creation_key(run);
+    let mut store = ctx.store.lock().await;
+    let marker = match store.kv_get(&key)? {
+        Some(marker) => marker,
+        None => {
+            let marker = format!(
+                "<!-- archon:review-cap-draft:{} -->",
+                ulid::Ulid::generate()
+            );
+            store.kv_set(&key, &marker)?;
+            marker
+        }
+    };
+    Ok(fit(&marker, body))
 }
 
 fn owner_key(run: &PipelineRun, pr: &PullRequest) -> String {
     format!("review-cap-draft:{}:{}", run.id, pr.url)
 }
 
-// Creation can lose its reply. Capture Archon's first line before any body layout rewrites it.
+// Match the persisted creation token before any body edit, even after a lost reply.
 pub(super) async fn remember_draft(
     ctx: &DaemonContext,
     run: &PipelineRun,
     pr: &PullRequest,
 ) -> Result<(), ArchonError> {
     assert!(pr.is_open());
-    if pr.is_draft && pr.body.lines().next() == Some(owner(run).as_str()) {
-        ctx.store.lock().await.kv_set(&owner_key(run, pr), "1")?;
+    assert_eq!(pr.head_ref_name, run.branch);
+    let key = creation_key(run);
+    let mut store = ctx.store.lock().await;
+    if let Some(marker) = store.kv_get(&key)? {
+        if pr.is_draft && pr.body.lines().next() == Some(marker.as_str()) {
+            store.kv_set(&owner_key(run, pr), &marker)?;
+        }
+        store.kv_delete(&key)?;
     }
     Ok(())
 }
@@ -71,15 +96,12 @@ pub(super) async fn draft(
         )));
     }
     if pr.is_draft {
-        return remember_draft(ctx, run, pr).await;
+        return Ok(());
     }
     let github = GitHub {
         binary: &ctx.config.github.binary,
         repo,
     };
-    let marked = owner(run);
-    let body = without(&pr.body, &marked, &marked);
-    github.edit(pr, &fit(&marked, &body)).await?;
     gh::text(github.binary, repo, &["pr", "ready", &pr.url, "--undo"]).await?;
     let observed = gh::view_headed(github.binary, repo, &pr.url).await?.pr;
     if !observed.is_open() || !observed.is_draft {
@@ -91,7 +113,7 @@ pub(super) async fn draft(
     ctx.store
         .lock()
         .await
-        .kv_set(&owner_key(run, &observed), "1")
+        .kv_set(&owner_key(run, &observed), CONVERTED_DRAFT)
 }
 
 pub(super) async fn publish(
@@ -118,14 +140,8 @@ pub(super) async fn publish(
     let mut body = without(&pr.body, &marker, &end);
     let note = if has_blockers(cap) {
         let list = render(cap.blockers.iter().chain(&cap.follow_ups));
-        let snippet: String = list.chars().take(3_000).collect();
-        let full = if snippet.len() == list.len() {
-            String::new()
-        } else {
-            let url = evidence::host_findings(ctx, repo, &run.item, &pr.identity(), list).await?;
-            format!("\n\n[Full finding list]({url})")
-        };
-        format!("## Review blockers\n\n{snippet}{full}")
+        let preview = preview_findings(ctx, repo, run, &pr, list, 3_000).await?;
+        format!("## Review blockers\n\n{preview}")
     } else if !cap.follow_ups.is_empty() {
         let issue = github
             .issue(ctx, run, &pr, render(cap.follow_ups.iter()))
@@ -139,14 +155,16 @@ pub(super) async fn publish(
     }
     github.edit(&pr, &body).await?;
     let key = owner_key(run, &pr);
-    let owned = ctx.store.lock().await.kv_get(&key)?.as_deref() == Some("1");
-    if pr.is_draft && owned && !keep_draft && !has_blockers(cap) {
+    let owner = ctx.store.lock().await.kv_get(&key)?;
+    if pr.is_draft && owner.is_some() && !keep_draft && !has_blockers(cap) {
         gh::text(github.binary, repo, &["pr", "ready", &pr.url]).await?;
         pr.is_draft = false;
     }
-    if owned && !pr.is_draft {
-        body = without(&body, &owner(run), &owner(run));
-        github.edit(&pr, &body).await?;
+    if let Some(marker) = owner.filter(|_| !pr.is_draft) {
+        if marker != CONVERTED_DRAFT {
+            body = without(&body, &marker, &marker);
+            github.edit(&pr, &body).await?;
+        }
         ctx.store.lock().await.kv_delete(&key)?;
     }
     pr.body = body;
@@ -156,6 +174,25 @@ pub(super) async fn publish(
 struct GitHub<'a> {
     binary: &'a Path,
     repo: &'a Repo,
+}
+
+async fn preview_findings(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    run: &PipelineRun,
+    pr: &PullRequest,
+    text: String,
+    limit: usize,
+) -> Result<String, ArchonError> {
+    assert!(limit > 0 && limit < MAX_BODY_CHARS);
+    assert!(pr.is_open());
+    let mut preview: String = text.chars().take(limit).collect();
+    if preview.len() < text.len() {
+        let pointer = evidence::host_findings(ctx, repo, run, &pr.identity(), text).await?;
+        preview.push_str("\n\n");
+        preview.push_str(&pointer);
+    }
+    Ok(preview)
 }
 
 impl GitHub<'_> {
@@ -185,19 +222,9 @@ impl GitHub<'_> {
             .started_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let query = format!("{endpoint}?state=all&per_page=100&since={since}");
-        let preview: String = text.chars().take(50_000).collect();
-        let overflow = if preview.len() < text.len() {
-            let url =
-                evidence::host_findings(ctx, self.repo, &run.item, &pr.identity(), text).await?;
-            format!("\n\n[Full finding list]({url})")
-        } else {
-            String::new()
-        };
+        let preview = preview_findings(ctx, self.repo, run, pr, text, 50_000).await?;
         let title = format!("Review follow-ups for #{}", pr.number);
-        let body = format!(
-            "{marker}\n\nFollow-ups from {}.\n\n{preview}{overflow}",
-            pr.url
-        );
+        let body = format!("{marker}\n\nFollow-ups from {}.\n\n{preview}", pr.url);
         self.ensure(
             &pr.identity().host,
             &query,

@@ -1,6 +1,8 @@
 //! Bind an adaptive review's explicit decision to the commit it read, and apply the
 //! lead's decision on which findings are follow-ups rather than fixes.
 
+use std::collections::BTreeSet;
+
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageOutcome, StageRun};
@@ -39,14 +41,14 @@ pub(super) async fn result(
         }
     };
     if let Some(text) = summary.as_deref()
-        && let Ok((mut verdict, check_round)) =
+        && let Ok((mut verdict, earlier)) =
             reask::checked(ctx, stage, text, structured.as_ref()).await?
     {
         super::fresh::answered(ctx, stage, reviewer).await?;
-        // A check round's blockers are held to the fix; the lead defers round-one findings only.
-        if !check_round {
-            let deferred = follow_ups(&*ctx.store.lock().await, stage)?;
-            defer(&mut verdict, reviewer.agent.as_str(), &deferred);
+        let deferred = follow_ups(&*ctx.store.lock().await, stage)?;
+        match earlier {
+            None => defer(&mut verdict, reviewer.agent.as_str(), &deferred),
+            Some(earlier) => defer_relisted(&mut verdict, &deferred, &earlier),
         }
         let outcome = StageOutcome::Completed {
             summary: text.to_owned(),
@@ -123,6 +125,21 @@ fn defer(verdict: &mut Verdict, agent: &str, deferred: &[String]) {
         let own = format!("{agent}:{}", index + 1);
         let id = finding.id.as_deref().unwrap_or(&own);
         deferred.iter().any(|d| d == id)
+    });
+}
+
+/// In a check round the lead defers nothing new: only an earlier round's finding it
+/// deferred, which the check reviewer lists again under that finding's own ID, stays one.
+fn defer_relisted(verdict: &mut Verdict, deferred: &[String], earlier: &BTreeSet<String>) {
+    assert!(
+        earlier.iter().all(|id| !id.is_empty()),
+        "an ID names a finding"
+    );
+    verdict.demote_blockers(|_, finding| {
+        finding
+            .id
+            .as_ref()
+            .is_some_and(|id| earlier.contains(id) && deferred.contains(id))
     });
 }
 

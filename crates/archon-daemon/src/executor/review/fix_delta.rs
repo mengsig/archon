@@ -151,16 +151,17 @@ pub(super) fn confine(verdict: &mut Verdict, changed: &Changed, open: &BTreeSet<
 }
 
 /// Hold `verdict` to the fix when it is a check round: when an earlier report of `stage` read
-/// an ancestor of its head, only the commits after the last such head are the fix. Whether it was.
+/// an ancestor of its head, only the commits after the last such head are the fix. For a
+/// check round, the IDs of the earlier rounds' blockers.
 pub(super) async fn hold_to_fix(
     ctx: &DaemonContext,
     stage: &StageRun,
     verdict: &mut Verdict,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<BTreeSet<String>>, ArchonError> {
     let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
     let tally = super::rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
     let Some(head) = crate::worktree::commit_id(&workspace, &verdict.head)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut history = super::History::new(&workspace);
     let mut last: Option<String> = None;
@@ -185,12 +186,13 @@ pub(super) async fn hold_to_fix(
         }
     }
     let Some(base) = last else {
-        return Ok(false);
+        return Ok(None);
     };
     assert_ne!(base, head, "a fix has commits");
     let changed = changed_lines(&workspace, &base, &head)?;
-    confine(verdict, &changed, &open_ids(earlier.into_iter()));
-    Ok(true)
+    let open = open_ids(earlier.into_iter());
+    confine(verdict, &changed, &open);
+    Ok(Some(open))
 }
 
 #[cfg(test)]

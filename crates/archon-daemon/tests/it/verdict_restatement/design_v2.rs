@@ -237,3 +237,34 @@ async fn a_lead_cannot_defer_a_check_round_blocker() {
         "a check blocker cannot be deferred: {why}"
     );
 }
+
+/// A round-one blocker the lead deferred stays a follow-up when a check reviewer lists it
+/// again under its own ID, even on a line the fix left alone.
+#[tokio::test]
+async fn a_deferred_round_one_blocker_relisted_by_a_check_stays_a_follow_up() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+    let mut relisted = blocker("retry loses pending writes");
+    relisted["id"] = id.clone().into();
+    relisted["path"] = "src/other.rs".into();
+    let check = spawned(&h, &lead, 11).await;
+    let read = StageOutcome::Completed {
+        summary: "VERDICT: FAIL".into(),
+        structured: Some(json!({
+            "verdict": "fail", "head": delivery["commit"], "base": reviewed,
+            "findings": [relisted],
+        })),
+    };
+    completes(&h, &lead, &check, read).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(&[first, check])["review"].clone();
+    proposed["review"]["follow_ups"] = json!([id]);
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(
+        matches!(reply, Ok(Reply::Ok)),
+        "a deferred finding stays one: {reply:?}"
+    );
+}

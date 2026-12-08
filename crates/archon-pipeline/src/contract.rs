@@ -211,6 +211,7 @@ pub fn delegation_rules(
         "\n## Delegation\n\n\
          - Aether's `delegate` hands a scoped part of this stage to a child agent. \
          {depth}\n\
+         {NO_WORKERS_RULE}\
          {workspaces}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
@@ -321,6 +322,11 @@ fn dependency_fact(dependency: &Dependency) -> String {
     assert!(!fact.contains('\n'), "compact JSON is one line");
     format!("- {fact}\n")
 }
+
+/// Reviewers are the review's gate, so a request without sub-agents still gets them.
+const NO_WORKERS_RULE: &str = "\
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+worker and do the work yourself, but still delegate the reviewers this contract asks for.\n";
 
 const DELEGATE_WRITABLE: &str = "\
 - A child that edits files gets its own copy: pass `workspace_mode: \"isolated\"`, \
@@ -1295,7 +1301,12 @@ identity. Archon verifies the recorded tree against the current branch head and 
 delivers that head, failing the run when they differ. It adds the review and later \
 stages' results to the body.\n";
 
+/// A request's own limits outrank default process, this contract's included:
+/// leads delegated workers to requests that said "without sub-agents".
 const WORK_RULES: &str = "\n## Work stage\n\n\
+- Explicit constraints in the request (process, scope, \"no sub-agents\", files or \
+tools not to use) outrank the stage prompt's and this contract's default process: \
+follow them.\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
 list what changed and why, the files touched, the exact verification commands you ran \
 with their results, and any known gaps.\n\
@@ -1945,6 +1956,29 @@ mod tests {
         ] {
             assert!(work.contains(said), "missing {said:?} in {work}");
         }
+    }
+
+    /// A request's "without sub-agents" once lost to the default process: a work
+    /// stage reads that the request's constraints win before any other work rule.
+    #[test]
+    fn a_work_contract_puts_the_request_s_constraints_first() {
+        let rule = "- Explicit constraints in the request (process, scope, \"no sub-agents\"";
+        let work = work_contract(Owed::default());
+        let section = work
+            .split("\n## Work stage\n\n")
+            .nth(1)
+            .expect("a work section");
+        assert!(section.starts_with(rule), "{section}");
+        assert!(section.contains("outrank the stage prompt's and this contract's default process"));
+        let others = [StageKind::Review, StageKind::Test, StageKind::Design];
+        for kind in others {
+            assert!(!kind_rules(kind).contains(rule), "{kind:?} builds nothing");
+        }
+        let delegation = delegation_rules(WorkspaceMode::Worktree, "any", 2, None, false);
+        assert!(delegation.contains(
+            "A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+             worker and do the work yourself, but still delegate the reviewers this contract asks for."
+        ));
     }
 
     #[test]

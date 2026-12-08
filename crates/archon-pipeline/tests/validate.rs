@@ -1011,6 +1011,64 @@ fn direct_escalates_on_risk_not_size() {
     }
 }
 
+/// A lead that finishes after one pass misses rules its request cites, and a
+/// default process once overrode a request's "without sub-agents": both
+/// building prompts, as rendered, put the request first and re-read it before committing.
+#[test]
+fn building_leads_self_check_the_request_and_obey_its_constraints() {
+    let catalog = Catalog::builtin();
+    for (pipeline, prompt, commit_step) in [
+        ("direct", "implement.md", "6. Run the pull-request checks"),
+        ("adaptive", "build.md", "5. **Commit**"),
+    ] {
+        let text = &catalog.get(pipeline).unwrap().prompts[prompt];
+        let mut vars: BTreeMap<String, String> = template::placeholders(text)
+            .expect("parses")
+            .into_iter()
+            .map(|placeholder| (placeholder.clone(), format!("<{placeholder}>")))
+            .collect();
+        vars.insert("task.brief".into(), "Fix it without sub-agents.".into());
+        let rendered = template::render(text, &vars).expect("renders");
+        let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        let precedence = flat
+            .find("Explicit constraints in the request (")
+            .unwrap_or_else(|| panic!("{pipeline}: no precedence line: {flat}"));
+        let first_step = flat.find("1. ").expect("numbered steps");
+        assert!(
+            precedence < first_step,
+            "{pipeline}: the request's constraints head the process"
+        );
+        assert!(flat.contains("override this process and your contract's default"));
+        assert!(
+            flat.contains("never applies to the request or what it cites"),
+            "{pipeline}: reading once is for code only"
+        );
+        assert!(!flat.contains("reread nothing you hold"), "{pipeline}");
+        let check = flat
+            .find("Self-check before committing")
+            .unwrap_or_else(|| panic!("{pipeline}: no self-check step"));
+        assert!(
+            check < flat.find(commit_step).expect("a commit step"),
+            "{pipeline}: the self-check comes before the commit"
+        );
+        for said in [
+            "re-read the request and every spec, doc or example it cites",
+            "rule by rule against your diff and tests",
+            "list each rule not yet met, fix it and rerun the affected tests",
+        ] {
+            assert!(
+                flat.to_lowercase().contains(said),
+                "{pipeline} lacks {said:?}"
+            );
+        }
+    }
+    let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
+    let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(build.contains(
+        "**Delegate what pays,** unless the request forbids sub-agents or workers: then build alone"
+    ));
+}
+
 #[test]
 fn implementation_tests_of_blocking_fail_in_seconds() {
     let catalog = Catalog::builtin();

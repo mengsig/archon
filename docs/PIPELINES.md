@@ -1283,6 +1283,10 @@ pipeline authors cannot forget it. The contract depends on the stage kind:
   `role_prompts` entry is appended to its prompt under `## Your role`.
 - **Read-only workspaces** and **fan-out stages** get an explicit "do not
   modify files" rule.
+- **Work stages** are told that explicit constraints in the request
+  (process, scope, "no sub-agents", files or tools not to use) outrank the
+  stage prompt's and the contract's default process. A delegating agent is
+  told that a request forbidding sub-agents still gets its reviewers.
 - **An agent that can delegate** gets the `## Delegation` section (see
   "Delegation"), and **the stage a declared review names** gets
   `## Review on record` (see "A declared review").
@@ -1555,6 +1559,9 @@ The agent does not stretch the pipeline. A task that turns out risky
 (security, concurrency, a data migration, a public API break) or reaches
 beyond the task into code it depends on fails with `ESCALATE:` and what it
 needs instead, before anything is committed. Size alone is no risk.
+Explicit constraints in the request override the default process, and the
+agent re-reads the request and what it cites, rule by rule against its diff
+and tests, before it commits.
 
 ### `adaptive`
 
@@ -1569,6 +1576,12 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   saves more than briefing it, integrating it and the reading it repeats.
   Often that is no worker at all, and a bounded local read is never
   delegated.
+- **Request first.** Explicit constraints in the request (no sub-agents,
+  no new dependencies, files not to touch) override the default process;
+  a request without sub-agents still gets its reviewers. The lead reads code
+  once, but re-reads the request and every spec, doc or example it cites
+  before it commits, rule by rule against the diff and tests, and fixes
+  what is not yet met.
 - **Commits first.** The lead commits the settled change under the
   repository's commit rules (Conventional Commits with a lowercase
   imperative subject where the repository states none), with the configured

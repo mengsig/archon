@@ -218,9 +218,7 @@ struct Position {
 #[derive(Debug, Clone)]
 struct Recorded {
     record: ShipRecord,
-    /// The line Archon wrote for the review the record stage holds.
-    review: Option<String>,
-    unreviewed: Option<String>,
+    review: Option<Box<review::Evidence>>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -1384,8 +1382,10 @@ impl RunDriver {
             }),
             Some(shipped) => {
                 let line = shipped.lines().expect("a delivery that shipped says where");
-                let summary = match record.unreviewed.as_deref() {
-                    Some(note) if !summary.lines().any(|line| line == note) => {
+                let summary = match record.review.as_deref() {
+                    Some(review::Evidence::Unreviewed { note })
+                        if !summary.lines().any(|line| line == note) =>
+                    {
                         format!("{note}\n\n{summary}")
                     }
                     _ => summary,
@@ -1406,7 +1406,6 @@ impl RunDriver {
             risk,
             evidence,
             reviewed,
-            ..
         } = at
             .record
             .clone()
@@ -1427,6 +1426,7 @@ impl RunDriver {
             .filter(|stage| !is_report(stage))
             .filter_map(|stage| Some((stage.id.as_str(), passed(stage)?)))
             .collect();
+        let review = review.map(|evidence| evidence.line());
         let added = BodyAdditions {
             review: review.as_deref(),
             later: &later,
@@ -1899,7 +1899,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
 }
 
 /// The record stage's passed member's ship record and risk proposal, with
-/// the line Archon wrote for the review it holds as `duty`.
+/// the review evidence it holds as `duty`.
 fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let [member] = members else {
         panic!("validated: one agent writes the ship record")
@@ -1908,12 +1908,11 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let record = ShipRecord::read(structured).expect("the gate passed only with the record");
     let review = duty.map(|duty| {
         let held = review::Evidence::read(structured, duty);
-        held.expect("the gate passed only with the review").line()
+        Box::new(held.expect("the gate passed only with the review"))
     });
     Recorded {
         record,
         review,
-        unreviewed: review::unreviewed(structured).map(str::to_owned),
         risk: risk::Proposal::read(structured),
         evidence: crate::evidence::Evidence::read(structured),
         reviewed: None,

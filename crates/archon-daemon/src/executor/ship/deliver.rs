@@ -859,7 +859,8 @@ fn block_local(run: &PipelineRun, outcome: ShipOutcome, cap: Option<&CapFindings
     else {
         return outcome;
     };
-    if !cap.is_some_and(review_cap::has_blockers) {
+    // An incomplete review keeps the branch unmerged (the merge guard refuses it), never fails.
+    if !cap.is_some_and(|cap| !cap.blockers.is_empty()) {
         return outcome;
     }
     assert!(!run.branch.is_empty(), "local delivery keeps its branch");

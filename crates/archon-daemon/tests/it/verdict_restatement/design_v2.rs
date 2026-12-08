@@ -4,8 +4,9 @@
 //! finished work as a draft instead of failing the stage.
 
 use archon_core::aether_ids::AetherAgentId;
-use archon_core::protocol::Reply;
+use archon_core::protocol::{Reply, RepoPatch, RepoRef, Request};
 use archon_core::queue::QueueState;
+use archon_core::repo::ShipMode;
 use archon_core::run::{StageOutcome, StageRun};
 use serde_json::{Value, json};
 
@@ -15,8 +16,9 @@ use super::task_result::{
     asked_for_replacement, completes, spawned, unreadable, watched, whole_pass,
 };
 use crate::common::delivery::{FakeGh, blocker, change, pass_by, record};
-use crate::common::{Harness, git};
+use crate::common::{Harness, REPO_NAME, git};
 use crate::executor::adaptive_item;
+use crate::operator_merge::{merges, request_merge};
 
 /// The lead's workspace and the merge base its whole-change readers start from.
 async fn workspace_of(h: &Harness, lead: &StageRun) -> (std::path::PathBuf, String) {
@@ -136,6 +138,41 @@ async fn a_check_round_blocks_only_on_lines_its_fix_commits_changed() {
     }
 }
 
+/// A whole re-read at a later head, based at the merge base, is round-one coverage and not a
+/// check round: its blocker off the lines changed since the earlier pass still blocks.
+#[tokio::test]
+async fn a_whole_reread_at_a_later_head_is_not_confined_to_the_fix() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let (workspace, base) = workspace_of(&h, &lead).await;
+    let first_head = change(&workspace)["commit"].clone();
+    let first = spawned(&h, &lead, 10).await;
+    completes(&h, &lead, &first, whole_pass(&first_head, &base)).await;
+    let delivery = change(&workspace);
+    assert_ne!(
+        delivery["commit"], first_head,
+        "added scope is a later head"
+    );
+    let mut finding = blocker("a documented requirement is missing");
+    finding["path"] = "src/other.rs".into();
+    finding["line"] = 3.into();
+    let reread = spawned(&h, &lead, 11).await;
+    let failed = StageOutcome::Completed {
+        summary: "VERDICT: FAIL".into(),
+        structured: Some(json!({
+            "verdict": "fail", "head": delivery["commit"], "base": base, "findings": [finding],
+        })),
+    };
+    completes(&h, &lead, &reread, failed).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(&[first, reread.clone()])["review"].clone();
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    let open = format!("Open blocking finding IDs: {reread}:1");
+    assert!(why.contains(&open), "a whole read's blocker stands: {why}");
+}
+
 /// Failure 4: round one fails, the lead fixes it, and the check reviewer and its one
 /// replacement both return no readable verdict. Archon cancels neither, tells the lead to
 /// complete rather than fail, and ships the fixed head as a draft listing the open review.
@@ -144,37 +181,7 @@ async fn an_unreadable_check_and_replacement_ship_the_fix_as_a_draft() {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);
     let item = adaptive_item(&h).await;
-    let lead = only_running(&h, "build").await;
-    let fake = watched(&h).await;
-    let (first, id, _, delivery) = failed_then_fixed(&h, &lead, &[]).await;
-    let check = spawned(&h, &lead, 11).await;
-    completes(&h, &lead, &check, unreadable(&delivery["commit"])).await;
-    let replacement = spawned(&h, &lead, 12).await;
-    completes(&h, &lead, &replacement, unreadable(&delivery["commit"])).await;
-
-    let asked = asked_for_replacement(&h);
-    let stop = asked.iter().find(|n| n.contains("INFRASTRUCTURE"));
-    let stop = stop.unwrap_or_else(|| panic!("the lead learns the review is spent: {asked:?}"));
-    assert!(
-        stop.contains("Do not call `fail_task`") && stop.contains("draft"),
-        "{stop}"
-    );
-    let cancels = fake.received_named("cancel");
-    assert!(cancels.is_empty(), "requested reviewers run: {cancels:?}");
-
-    let mut shipped = delivery.clone();
-    shipped["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
-    let reply = precheck(&h, &lead, shipped.clone()).await;
-    assert!(
-        matches!(reply, Ok(Reply::Ok)),
-        "the record is accepted: {reply:?}"
-    );
-    let outcome = StageOutcome::Completed {
-        summary: "Fixed it".into(),
-        structured: Some(shipped),
-    };
-    h.settle_running(|_| outcome.clone()).await;
-    h.dispatch().await;
+    let id = unreadable_check_settled(&h).await;
     let state = h.state(&item.id).await;
     assert!(
         !matches!(state, QueueState::Failed { .. }),
@@ -187,6 +194,72 @@ async fn an_unreadable_check_and_replacement_ship_the_fix_as_a_draft() {
         "{body}"
     );
     assert!(h.running().await.is_empty(), "no fix round follows");
+}
+
+/// Failure 4 under `ship = local`: the incomplete review keeps the branch and refuses its
+/// merge, the local form of a draft, instead of failing the item.
+#[tokio::test]
+async fn an_unreadable_check_and_replacement_keep_a_local_branch_unmerged() {
+    let h = Harness::new().await;
+    let local = RepoPatch {
+        ship: Some(ShipMode::Local),
+        grant_merge: Some(true),
+        ..RepoPatch::default()
+    };
+    let update = Request::RepoUpdate {
+        repo: RepoRef(REPO_NAME.into()),
+        patch: local,
+    };
+    h.cli(update).await.expect("ship = local");
+    let item = adaptive_item(&h).await;
+    unreadable_check_settled(&h).await;
+    let state = h.state(&item.id).await;
+    assert!(
+        matches!(state, QueueState::Succeeded { .. }),
+        "never failed: {state:?}"
+    );
+    let error = h.orchestrator(request_merge(&item)).await.unwrap_err();
+    assert!(error.to_string().contains("incomplete review"), "{error}");
+    assert!(
+        merges(&h, &item).await.is_empty(),
+        "the branch stays unmerged"
+    );
+}
+
+/// Round one fails and the lead fixes it; the check reviewer and its one replacement both
+/// return no readable verdict. Archon cancels neither, tells the lead to complete rather
+/// than fail, accepts the record and settles it. The fixed blocker's ID.
+async fn unreadable_check_settled(h: &Harness) -> String {
+    let lead = only_running(h, "build").await;
+    let fake = watched(h).await;
+    let (first, id, _, delivery) = failed_then_fixed(h, &lead, &[]).await;
+    let check = spawned(h, &lead, 11).await;
+    completes(h, &lead, &check, unreadable(&delivery["commit"])).await;
+    let replacement = spawned(h, &lead, 12).await;
+    completes(h, &lead, &replacement, unreadable(&delivery["commit"])).await;
+    let asked = asked_for_replacement(h);
+    let stop = asked.iter().find(|n| n.contains("INFRASTRUCTURE"));
+    let stop = stop.unwrap_or_else(|| panic!("the lead learns the review is spent: {asked:?}"));
+    assert!(
+        stop.contains("Do not call `fail_task`") && stop.contains("draft"),
+        "{stop}"
+    );
+    let cancels = fake.received_named("cancel");
+    assert!(cancels.is_empty(), "requested reviewers run: {cancels:?}");
+    let mut shipped = delivery.clone();
+    shipped["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    let reply = precheck(h, &lead, shipped.clone()).await;
+    assert!(
+        matches!(reply, Ok(Reply::Ok)),
+        "the record is accepted: {reply:?}"
+    );
+    let outcome = StageOutcome::Completed {
+        summary: "Fixed it".into(),
+        structured: Some(shipped),
+    };
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    id
 }
 
 /// The lead's frozen list: a round-one blocker it records under `review.follow_ups` is a
@@ -241,6 +314,38 @@ async fn a_lead_cannot_defer_a_check_round_blocker() {
     assert!(
         why.contains(&format!("Open blocking finding IDs: {blocker_id}")),
         "a check blocker cannot be deferred: {why}"
+    );
+}
+
+/// A finding the lead committed a `Review-Fix` for is fix-now: when the check finds it still
+/// open, a later record that is the first to list follow-ups cannot defer it.
+#[tokio::test]
+async fn a_lead_cannot_defer_a_fix_now_finding_the_check_left_open() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead, &[]).await;
+    let mut still_open = blocker("retry still loses pending writes");
+    still_open["id"] = id.clone().into();
+    let check = spawned(&h, &lead, 11).await;
+    let read = StageOutcome::Completed {
+        summary: "VERDICT: FAIL".into(),
+        structured: Some(json!({
+            "verdict": "fail", "head": delivery["commit"], "base": reviewed,
+            "findings": [still_open],
+        })),
+    };
+    completes(&h, &lead, &check, read).await;
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(&[first, check])["review"].clone();
+    let why = refusal(precheck(&h, &lead, proposed.clone()).await);
+    assert!(why.contains("Open blocking finding IDs"), "{why}");
+    proposed["review"]["follow_ups"] = json!([id]);
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(
+        why.contains("Open blocking finding IDs"),
+        "a fix-now finding stays one: {why}"
     );
 }
 

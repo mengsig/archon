@@ -130,6 +130,7 @@ fn defer(verdict: &mut Verdict, agent: &str, deferred: &[String]) {
 
 /// In a check round the lead defers nothing new: only an earlier round's finding it
 /// deferred, which the check reviewer lists again under that finding's own ID, stays one.
+/// `earlier` excludes the IDs a fix commit names, so a fix-now finding left open blocks.
 fn defer_relisted(verdict: &mut Verdict, deferred: &[String], earlier: &BTreeSet<String>) {
     assert!(
         earlier.iter().all(|id| !id.is_empty()),

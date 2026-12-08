@@ -151,6 +151,25 @@ pub(super) fn earlier_ids<'a>(earlier: impl Iterator<Item = &'a Report>) -> BTre
     ids
 }
 
+/// The finding IDs the `Review-Fix` trailers of the commits from `base` to `head` name: the
+/// fix-now list, which the lead can no longer defer.
+fn fixed_ids(workspace: &Path, base: &str, head: &str) -> Result<BTreeSet<String>, ArchonError> {
+    assert!(workspace.is_absolute(), "a run workspace is absolute");
+    assert_ne!(base, head, "a fix has commits");
+    let log = crate::worktree::git(
+        workspace,
+        &[
+            "log",
+            "--no-merges",
+            "--format=%(trailers:key=Review-Fix,valueonly,unfold,separator=%x0a)",
+            &format!("{base}..{head}"),
+            "--",
+        ],
+    )?;
+    let ids = log.lines().map(str::trim).filter(|id| !id.is_empty());
+    Ok(ids.map(str::to_owned).collect())
+}
+
 /// Hold a check round's `verdict` to the fix: a blocker that names no ID of the `open`
 /// fix-now list and is not anchored on a line the fix `changed` becomes a follow-up.
 /// Whether any did.
@@ -164,19 +183,19 @@ pub(super) fn confine(verdict: &mut Verdict, changed: &Changed, open: &BTreeSet<
     })
 }
 
-/// Hold `verdict` to the fix when it is a check round: when an earlier report of `stage` read
-/// an ancestor of its head, only the commits after the last such head are the fix. For a
-/// check round, every finding ID the earlier rounds named.
+/// Hold `verdict`, a delta read of `(base, head)`, to the fix when it is a check round: when
+/// earlier reports of `stage` read `base` or its ancestors, only the commits after the last
+/// such head are the fix. A whole read never reaches here. For a check round, the finding IDs
+/// the lead may still defer: every one the earlier rounds named but no fix commit's trailer.
 pub(super) async fn hold_to_fix(
     ctx: &DaemonContext,
     stage: &StageRun,
+    (base, head): &(String, String),
     verdict: &mut Verdict,
 ) -> Result<Option<BTreeSet<String>>, ArchonError> {
+    assert_ne!(base, head, "a delta read has commits");
     let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
     let tally = super::rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-    let Some(head) = crate::worktree::commit_id(&workspace, &verdict.head)? else {
-        return Ok(None);
-    };
     let mut history = super::History::new(&workspace);
     let mut last: Option<String> = None;
     let mut earlier = Vec::new();
@@ -187,7 +206,7 @@ pub(super) async fn hold_to_fix(
         let Some(read) = crate::worktree::commit_id(&workspace, read)? else {
             continue;
         };
-        if read == head || !history.holds(&read, &head)? {
+        if read == *head || (read != *base && !history.holds(&read, base)?) {
             continue;
         }
         earlier.push(report);
@@ -199,13 +218,16 @@ pub(super) async fn hold_to_fix(
             last = Some(read);
         }
     }
-    let Some(base) = last else {
+    let Some(fixed_from) = last else {
         return Ok(None);
     };
-    assert_ne!(base, head, "a fix has commits");
-    let changed = changed_lines(&workspace, &base, &head)?;
+    assert_ne!(&fixed_from, head, "a fix has commits");
+    let changed = changed_lines(&workspace, &fixed_from, head)?;
     confine(verdict, &changed, &open_ids(earlier.iter().copied()));
-    Ok(Some(earlier_ids(earlier.into_iter())))
+    let fixed = fixed_ids(&workspace, &fixed_from, head)?;
+    let mut deferrable = earlier_ids(earlier.into_iter());
+    deferrable.retain(|id| !fixed.contains(id));
+    Ok(Some(deferrable))
 }
 
 #[cfg(test)]

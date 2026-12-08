@@ -67,7 +67,10 @@ pub(super) async fn checked(
     let Ok(mut verdict) = parsed else {
         return Ok(parsed.map(|v| (v, None)));
     };
-    let earlier = super::fix_delta::hold_to_fix(ctx, stage, &mut verdict).await?;
+    let earlier = match &delta {
+        Some(range) => super::fix_delta::hold_to_fix(ctx, stage, range, &mut verdict).await?,
+        None => None,
+    };
     Ok(Ok((verdict, earlier)))
 }
 

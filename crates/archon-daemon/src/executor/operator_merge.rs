@@ -401,10 +401,10 @@ fn local_delivery(
     );
     if archon_pipeline::spec::uses_explicit_reviews(&run.pipeline)
         && archon_pipeline::review::CapFindings::read(record.structured.as_ref())
-            .is_some_and(|cap| !cap.blockers.is_empty())
+            .is_some_and(|cap| !cap.blockers.is_empty() || cap.unreviewed)
     {
         return Err(ArchonError::InvalidTransition(format!(
-            "run {} left branch `{}` with open review blockers at the cap",
+            "run {} left branch `{}` with open review blockers at the cap or an incomplete review",
             run.id, run.branch
         )));
     }

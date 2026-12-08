@@ -60,133 +60,61 @@ fn finding(id: &str, role: VerificationRole, blocking: bool, loc: &str) -> RoleF
 
 #[test]
 fn role_selection_honours_level_minimums_vendor_diversity_and_code_reviewer_rule() {
-    let cr_a = RoleAssignment {
-        role: VerificationRole::CodeReviewer,
-        vendor: "claude-code".into(),
+    use VerificationRole::{CodeReviewer, Qa, Tester};
+    let assignment = |role, vendor: &str| RoleAssignment {
+        role,
+        vendor: vendor.into(),
     };
-    let tester_a = RoleAssignment {
-        role: VerificationRole::Tester,
-        vendor: "claude-code".into(),
+    let code = assignment(CodeReviewer, "alpha");
+    let qa = assignment(Qa, "alpha");
+    let standard = SelectionCheck {
+        level: ReviewLevel::Standard,
+        touches_code: true,
+        multiple_vendors_available: true,
     };
-    let tester_b = RoleAssignment {
-        role: VerificationRole::Tester,
-        vendor: "codex".into(),
+    let strict = SelectionCheck {
+        level: ReviewLevel::Strict,
+        ..standard
     };
-    let qa_a = RoleAssignment {
-        role: VerificationRole::Qa,
-        vendor: "claude-code".into(),
-    };
-
-    // none = 0
     assert!(
         validate_selection(
             &[],
             SelectionCheck {
                 level: ReviewLevel::None,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
+                ..standard
+            }
         )
         .is_ok()
     );
-
-    // standard + code: needs >= 1 and must include code_reviewer
+    assert!(validate_selection(std::slice::from_ref(&qa), standard).is_err());
+    assert!(validate_selection(std::slice::from_ref(&code), standard).is_ok());
     assert!(
         validate_selection(
-            std::slice::from_ref(&qa_a),
+            &[qa],
             SelectionCheck {
-                level: ReviewLevel::Standard,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        validate_selection(
-            std::slice::from_ref(&cr_a),
-            SelectionCheck {
-                level: ReviewLevel::Standard,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
+                touches_code: false,
+                ..standard
+            }
         )
         .is_ok()
     );
-
-    // standard + docs-only: QA alone is allowed
     assert!(is_docs_only(&["docs/configuration.md", "README.md"]));
     assert!(!is_docs_only(&["docs/configuration.md", "src/lib.rs"]));
+    assert!(validate_selection(std::slice::from_ref(&code), strict).is_err());
+    let same_vendor = [code.clone(), assignment(Tester, "alpha")];
+    assert!(validate_selection(&same_vendor, strict).is_err());
     assert!(
         validate_selection(
-            std::slice::from_ref(&qa_a),
+            &same_vendor,
             SelectionCheck {
-                level: ReviewLevel::Standard,
-                touches_code: false,
-                multiple_vendors_available: true,
-            },
-        )
-        .is_ok()
-    );
-
-    // strict: needs >= 2 roles from different vendors where available
-    assert!(
-        validate_selection(
-            std::slice::from_ref(&cr_a),
-            SelectionCheck {
-                level: ReviewLevel::Strict,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        validate_selection(
-            &[cr_a.clone(), tester_a.clone()],
-            SelectionCheck {
-                level: ReviewLevel::Strict,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
-        )
-        .is_err()
-    );
-    assert!(
-        validate_selection(
-            &[cr_a.clone(), tester_a.clone()],
-            SelectionCheck {
-                level: ReviewLevel::Strict,
-                touches_code: true,
                 multiple_vendors_available: false,
-            },
+                ..strict
+            }
         )
         .is_ok()
     );
-    assert!(
-        validate_selection(
-            &[cr_a.clone(), tester_b.clone()],
-            SelectionCheck {
-                level: ReviewLevel::Strict,
-                touches_code: true,
-                multiple_vendors_available: true,
-            },
-        )
-        .is_ok()
-    );
-
-    // duplicate role rejected
-    assert!(
-        validate_selection(
-            &[cr_a.clone(), cr_a],
-            SelectionCheck {
-                level: ReviewLevel::Standard,
-                touches_code: true,
-                multiple_vendors_available: false,
-            },
-        )
-        .is_err()
-    );
+    assert!(validate_selection(&[code.clone(), assignment(Tester, "beta")], strict).is_ok());
+    assert!(validate_selection(&[code.clone(), code], standard).is_err());
 }
 
 #[test]
@@ -237,6 +165,18 @@ fn recommendations_never_trigger_a_fix_cycle() {
     assert_eq!(eval.recommendations.len(), 1);
 }
 
+fn evaluate_fix(ledger: &ReviewBudgetLedger, changed: &[&str]) -> RoleEvaluation {
+    let strict = SelectionCheck {
+        level: ReviewLevel::Strict,
+        touches_code: true,
+        multiple_vendors_available: true,
+    };
+    evaluate_role_rounds(ledger, H2, strict, &[], linear_ancestor, |_, _| {
+        Ok(changed.iter().map(|s| s.to_string()).collect())
+    })
+    .unwrap()
+}
+
 #[test]
 fn only_blocking_roles_recheck_when_fix_stays_outside_accepted_scopes() {
     let mut ledger = ReviewBudgetLedger::default();
@@ -271,19 +211,7 @@ fn only_blocking_roles_recheck_when_fix_stays_outside_accepted_scopes() {
     ));
 
     // Lead commits H2 fixing only src/internal.rs (does not touch docs or tests).
-    let before_recheck = evaluate_role_rounds(
-        &ledger,
-        H2,
-        SelectionCheck {
-            level: ReviewLevel::Strict,
-            touches_code: true,
-            multiple_vendors_available: true,
-        },
-        &[],
-        linear_ancestor,
-        |_, _| Ok(vec!["src/internal.rs".into()]),
-    )
-    .unwrap();
+    let before_recheck = evaluate_fix(&ledger, &["src/internal.rs"]);
     assert!(!before_recheck.passed);
     assert_eq!(
         before_recheck.roles_needing_recheck,
@@ -299,19 +227,7 @@ fn only_blocking_roles_recheck_when_fix_stays_outside_accepted_scopes() {
         vec!["CR-1"],
         vec![],
     ));
-    let after_recheck = evaluate_role_rounds(
-        &ledger,
-        H2,
-        SelectionCheck {
-            level: ReviewLevel::Strict,
-            touches_code: true,
-            multiple_vendors_available: true,
-        },
-        &[],
-        linear_ancestor,
-        |_, _| Ok(vec!["src/internal.rs".into()]),
-    )
-    .unwrap();
+    let after_recheck = evaluate_fix(&ledger, &["src/internal.rs"]);
     assert!(after_recheck.passed);
     assert!(after_recheck.roles_needing_recheck.is_empty());
     assert!(after_recheck.open_blockers.is_empty());
@@ -360,19 +276,7 @@ fn acceptance_is_invalidated_when_fix_touches_accepted_role_scope() {
         vec!["QA-1"],
         vec!["docs/configuration.md"],
     ));
-    let eval = evaluate_role_rounds(
-        &ledger,
-        H2,
-        SelectionCheck {
-            level: ReviewLevel::Strict,
-            touches_code: true,
-            multiple_vendors_available: true,
-        },
-        &[],
-        linear_ancestor,
-        |_, _| Ok(vec!["src/engine.rs".into(), "tests/smoke.rs".into()]),
-    )
-    .unwrap();
+    let eval = evaluate_fix(&ledger, &["src/engine.rs", "tests/smoke.rs"]);
     assert!(!eval.passed);
     assert_eq!(
         eval.roles_needing_recheck,

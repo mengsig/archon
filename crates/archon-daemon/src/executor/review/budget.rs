@@ -300,6 +300,26 @@ async fn read_role_child(
     parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await
 }
 
+async fn resolve_base(
+    workspace: &Path,
+    raw: Option<&str>,
+    head: &str,
+) -> Result<Result<Option<String>, String>, ArchonError> {
+    let Some(raw) = raw else {
+        return Ok(Ok(None));
+    };
+    let base = resolve_opt_commit(workspace, raw).await?;
+    if let Some(base) = base
+        && base != head
+        && super::History::new(workspace).holds(&base, head)?
+    {
+        return Ok(Ok(Some(base)));
+    }
+    Ok(Err(format!(
+        "review base {raw} is not an ancestor of {head}"
+    )))
+}
+
 async fn parse_role_verdict(
     run: &PipelineRun,
     stage: &StageRun,
@@ -330,23 +350,11 @@ async fn parse_role_verdict(
             format!("reviewed commit {} does not resolve", parsed.head),
         ));
     };
-    let resolved_base = match parsed.base.as_deref() {
-        Some(raw) => match resolve_opt_commit(&run.workspace, raw).await? {
-            Some(base)
-                if base != full_head
-                    && super::History::new(&run.workspace).holds(&base, &full_head)? =>
-            {
-                Some(base)
-            }
-            _ => {
-                return Ok(infra(
-                    Some(parsed.role),
-                    format!("review base {raw} is not an ancestor of {full_head}"),
-                ));
-            }
-        },
-        None => None,
-    };
+    let resolved_base =
+        match resolve_base(&run.workspace, parsed.base.as_deref(), &full_head).await? {
+            Ok(base) => base,
+            Err(why) => return Ok(infra(Some(parsed.role), why)),
+        };
     Ok(make_record(
         child,
         stage,
@@ -426,18 +434,9 @@ async fn selection_check(
         .await
         .drivers
         .get(&run.id)
-        .and_then(|d| {
-            d.spec().stage(&stage.stage_id).and_then(|s| {
-                d.spec()
-                    .file
-                    .pipeline
-                    .review
-                    .as_ref()
-                    .filter(|r| r.stage == s.id)
-                    .map(|r| r.level)
-            })
-        })
-        .unwrap_or(level);
+        .and_then(|driver| driver.spec().file.pipeline.review.as_ref())
+        .filter(|review| review.stage == stage.stage_id)
+        .map_or(level, |review| review.level);
     let (touches_code, forks) = change_scope(ctx, run, head).await?;
     let multiple_vendors_available = match allowed {
         Some(models) => {

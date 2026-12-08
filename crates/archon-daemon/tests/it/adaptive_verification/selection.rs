@@ -42,18 +42,7 @@ async fn recommendations_never_trigger_fix_cycle_and_land_on_pr_body() {
         h.backend.messages()
     );
 
-    let precheck = Request::SubmitVerdict {
-        caller: Some(lead.clone()),
-        restating: false,
-        summary: "Done.".into(),
-        structured: Some(h1.clone()),
-    };
-    assert!(matches!(
-        crate::verdict_restatement::forwarded_reply(&h, &lead, precheck)
-            .await
-            .unwrap(),
-        Reply::Ok
-    ));
+    submit_ship_record(&h, &lead, &h1).await;
     let state = crate::fast_check_gate::settled(&h, &item.id, h1.clone()).await;
     assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
     assert_eq!(
@@ -69,6 +58,21 @@ async fn recommendations_never_trigger_fix_cycle_and_land_on_pr_body() {
         body.contains("REC-1") && body.contains("add doc comment"),
         "recommendations must be recorded on the PR body: {body}"
     );
+}
+
+async fn submit_ship_record(h: &Harness, lead: &AetherAgentId, ship: &Value) {
+    let precheck = Request::SubmitVerdict {
+        caller: Some(lead.clone()),
+        restating: false,
+        summary: "Done.".into(),
+        structured: Some(ship.clone()),
+    };
+    assert!(matches!(
+        crate::verdict_restatement::forwarded_reply(h, lead, precheck)
+            .await
+            .unwrap(),
+        Reply::Ok
+    ));
 }
 
 /// Role selection honours review-level minimums (`none`=0, `standard`>=1, `strict`>=2
@@ -230,6 +234,72 @@ async fn review_none_ships_without_reviewers() {
     assert_eq!(gh.count("pr create"), 1);
 }
 
+async fn initial_scope_review(h: &Harness, lead: &AetherAgentId, head: &str, id: &str, path: &str) {
+    let cr = h.backend.delegate(lead, REVIEW_MODEL);
+    let tester = h.backend.delegate(lead, MODEL);
+    let finding =
+        json!([{"id":id,"blocking":true,"location":format!("{path}:1"),"summary":"returns zero"}]);
+    h.backend.complete_delegated_with(
+        &cr,
+        role_outcome(
+            "code_reviewer",
+            "BLOCKED",
+            head,
+            None,
+            finding,
+            json!([]),
+            json!([path]),
+        ),
+    );
+    h.backend.complete_delegated_with(
+        &tester,
+        role_outcome(
+            "tester",
+            "ACCEPTED",
+            head,
+            None,
+            json!([]),
+            json!([]),
+            json!(["src/api.rs"]),
+        ),
+    );
+    executor::reviewer_settled(&h.ctx, lead, &cr).await.unwrap();
+    executor::reviewer_settled(&h.ctx, lead, &tester)
+        .await
+        .unwrap();
+}
+
+async fn assert_only_one_slot(
+    h: &Harness,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reader: &AetherAgentId,
+) {
+    let extra = h.backend.delegate(lead, MODEL);
+    let children = h.ctx.backend.descendants(lead).await.unwrap();
+    // Only 1 role (code_reviewer) needs re-check; spawning a 2nd reviewer for head 2 is refused.
+    assert!(
+        executor::adaptive_reviewer_slot(&h.ctx, stage, lead, reader, &children, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        executor::adaptive_reviewer_slot(&h.ctx, stage, lead, &extra, &children, 2)
+            .await
+            .unwrap()
+            .is_some(),
+        "only blocking roles should re-check on head 2"
+    );
+    // Cancel the unused extra agent before finishing.
+    h.backend.stop_delegated(
+        &extra,
+        StageOutcome::Cancelled {
+            reason: Some("not needed".into()),
+        },
+    );
+}
+
 /// Only blocking roles re-check when a fix does not touch accepted roles' scopes;
 /// acceptance IS invalidated when a fix touches an accepted role's scope materially.
 #[tokio::test]
@@ -247,38 +317,14 @@ async fn untouched_tester_scope_keeps_its_acceptance() {
         "pub fn a() -> u8 { 0 }\n",
         "h1",
     );
-    let cr = h.backend.delegate(&lead, REVIEW_MODEL);
-    let tester = h.backend.delegate(&lead, MODEL);
-    h.backend.complete_delegated_with(
-        &cr,
-        role_outcome(
-            "code_reviewer",
-            "BLOCKED",
-            h1["commit"].as_str().unwrap(),
-            None,
-            json!([{"id": "CR-1", "blocking": true, "location": "src/core.rs:1", "summary": "returns 0"}]),
-            json!([]),
-            json!(["src/core.rs"]),
-        ),
-    );
-    h.backend.complete_delegated_with(
-        &tester,
-        role_outcome(
-            "tester",
-            "ACCEPTED",
-            h1["commit"].as_str().unwrap(),
-            None,
-            json!([]),
-            json!([]),
-            json!(["src/api.rs"]),
-        ),
-    );
-    executor::reviewer_settled(&h.ctx, &lead, &cr)
-        .await
-        .unwrap();
-    executor::reviewer_settled(&h.ctx, &lead, &tester)
-        .await
-        .unwrap();
+    initial_scope_review(
+        &h,
+        &lead,
+        h1["commit"].as_str().unwrap(),
+        "CR-1",
+        "src/core.rs",
+    )
+    .await;
 
     // Fix touches ONLY src/core.rs.
     let h2 = commit_file(
@@ -288,22 +334,7 @@ async fn untouched_tester_scope_keeps_its_acceptance() {
         "h2",
     );
     let cr2 = h.backend.delegate(&lead, REVIEW_MODEL);
-    let extra = h.backend.delegate(&lead, MODEL);
-    let children = h.ctx.backend.descendants(&lead).await.unwrap();
-    // Only 1 role (code_reviewer) needs re-check; spawning a 2nd reviewer for head 2 is refused.
-    assert!(
-        executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &cr2, &children, 2)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &extra, &children, 2)
-            .await
-            .unwrap()
-            .is_some(),
-        "only blocking roles should re-check on head 2"
-    );
+    assert_only_one_slot(&h, &stage, &lead, &cr2).await;
     h.backend.complete_delegated_with(
         &cr2,
         role_outcome(
@@ -315,13 +346,6 @@ async fn untouched_tester_scope_keeps_its_acceptance() {
             json!([{"id": "CR-1", "resolved": true, "evidence": "returns 1"}]),
             json!(["src/core.rs"]),
         ),
-    );
-    // Cancel the unused extra agent before finishing.
-    h.backend.stop_delegated(
-        &extra,
-        StageOutcome::Cancelled {
-            reason: Some("not needed".into()),
-        },
     );
     h.settle_running(|_| StageOutcome::Completed {
         summary: "Fixed CR-1.".into(),
@@ -351,32 +375,14 @@ async fn changed_tester_scope_needs_another_read() {
         "pub fn api() -> u8 { 0 }\n",
         "h1",
     );
-    let cr = h.backend.delegate(&lead, REVIEW_MODEL);
-    let tester = h.backend.delegate(&lead, MODEL);
-    h.backend.complete_delegated_with(
-        &cr,
-        role_outcome(
-            "code_reviewer",
-            "BLOCKED",
-            h1["commit"].as_str().unwrap(),
-            None,
-            json!([{"id": "CR-2", "blocking": true, "location": "src/api.rs:1", "summary": "bad"}]),
-            json!([]),
-            json!(["src/api.rs"]),
-        ),
-    );
-    h.backend.complete_delegated_with(
-        &tester,
-        role_outcome(
-            "tester",
-            "ACCEPTED",
-            h1["commit"].as_str().unwrap(),
-            None,
-            json!([]),
-            json!([]),
-            json!(["src/api.rs"]),
-        ),
-    );
+    initial_scope_review(
+        &h,
+        &lead,
+        h1["commit"].as_str().unwrap(),
+        "CR-2",
+        "src/api.rs",
+    )
+    .await;
 
     // Fix modifies src/api.rs, materially touching tester's scope.
     let h2 = commit_file(

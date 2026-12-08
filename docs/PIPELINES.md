@@ -433,9 +433,10 @@ adaptive verification and the legacy gate:
   stronger permitted model if a role is not converging). Accepted roles keep
   their acceptance unless the fix materially touched their scope. A warm reply
   puts `Review result: <structured JSON>` immediately before its final verdict.
-  Its base is the previous reviewed head and its head is the fix commit. A
-  later message without a result line or a different verdict never replaces a
-  reviewer's readable verdict. Review
+  Its base is the previous reviewed head and its head is the fix commit. Only
+  such a valid result for the same role and a new head replaces a reviewer's
+  readable verdict; chat, restatements, a bare new verdict or a malformed
+  result line leave the earlier verdict for its head in place. Review
   accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists
   at the item level across stage retries, respawned pipelines,
   replacement reviewers, and daemon restarts (default: 1 full review + up to 2

@@ -87,8 +87,12 @@ async fn chat_after_a_role_verdict_never_replaces_the_newest_readable_verdict() 
         "findings":[],"resolved_findings":[{"id":"CR-1","resolved":true}]});
     let warm = format!("Review result: {warm}\nVERDICT: ACCEPTED");
     let chat = message(9, "Thanks, nothing further from me.");
+    let restated = message(9, "CR-1 still stands.\nVERDICT: BLOCKED");
+    let unproven = message(8, "CR-1 is fixed now.\nVERDICT: ACCEPTED");
     for (messages, head) in [
         (json!([chat.clone()]), "abcdef1"),
+        (json!([restated.clone(), unproven.clone()]), "abcdef1"),
+        (json!([restated, unproven, message(7, &warm)]), "abcdef2"),
         (json!([chat, message(8, &warm)]), "abcdef2"),
     ] {
         fake.script("get_events", Scripted::reply("events", messages));

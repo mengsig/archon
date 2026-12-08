@@ -62,44 +62,57 @@ pub(super) async fn outcome(
     } else {
         None
     };
-    if let (Some(previous), Some(order)) = (recorded_role_verdict(completed.as_ref()), task_order) {
-        let Some(newest) = messages.past_chat(message, previous, order).await? else {
-            return Ok(completed);
+    let recorded = match &completed {
+        Some(StageOutcome::Completed {
+            structured: Some(data),
+            ..
+        }) => reviewed_role(data),
+        _ => None,
+    };
+    if let (Some(reviewed), Some(order)) = (recorded, task_order) {
+        let newest = match messages.past_chat(message, &reviewed, order).await {
+            Ok(Some(newest)) => newest,
+            Ok(None) | Err(ArchonError::NotFound(_)) => return Ok(completed),
+            Err(error) => return Err(error),
         };
         message = newest;
     }
     select(completed, task_order, &message).map(Some)
 }
 
-/// The summary of a completed role review, whose verdict only a newer verdict replaces.
-fn recorded_role_verdict(completed: Option<&StageOutcome>) -> Option<&str> {
-    let Some(StageOutcome::Completed {
-        summary,
-        structured: Some(data),
-    }) = completed
-    else {
-        return None;
-    };
+/// The role and head of a completed role review: its verdict holds for that head
+/// until a warm re-check result for a new range replaces it.
+struct RoleReview {
+    role: String,
+    head: Option<String>,
+}
+
+fn reviewed_role(data: &Value) -> Option<RoleReview> {
     let role = data["assigned_role"]
         .as_str()
-        .or_else(|| data["role"].as_str());
-    role.is_some().then_some(summary.as_str())
+        .or_else(|| data["role"].as_str())?;
+    Some(RoleReview {
+        role: role.to_owned(),
+        head: data["head"].as_str().map(str::to_owned),
+    })
 }
 
-/// Whether a later message replaces a recorded role verdict: it supplies a
-/// Review result line or a different verdict. Chat and restatements do not.
-fn supersedes(previous: &str, message: &Value) -> bool {
-    let Some(text) = message_text(message).ok() else {
-        return true;
-    };
-    text.lines()
-        .any(|line| line.trim_start().starts_with("Review result:"))
-        || final_verdict(&text).is_some_and(|said| final_verdict(previous) != Some(said))
-}
-
-fn final_verdict(text: &str) -> Option<&str> {
-    let last = text.trim_end().lines().next_back()?;
-    last.trim().strip_prefix("VERDICT:").map(str::trim)
+/// A later message's warm re-check result for the reviewed role, or `None` for
+/// chat, a restatement, an unreadable message or a result for the reviewed head.
+fn warm_recheck(message: &Value, reviewed: &RoleReview) -> Option<(String, Value)> {
+    let summary = message_text(message).ok()?;
+    let data = warm_role_result(&summary, &reviewed.role).ok()?;
+    let head = data["head"]
+        .as_str()
+        .expect("warm_role_result checks the head");
+    if head.is_empty() {
+        return None;
+    }
+    let same_head = reviewed
+        .head
+        .as_deref()
+        .is_some_and(|old| !old.is_empty() && (old.starts_with(head) || head.starts_with(old)));
+    (!same_head).then_some((summary, data))
 }
 
 fn message_text(message: &Value) -> Result<String, ArchonError> {
@@ -201,25 +214,26 @@ impl<'a> Assistant<'a> {
         }
     }
 
-    /// From `latest`, the newest message that is older than the task result (seq
-    /// `order`) or replaces its verdict `previous`; `None` once history runs out.
+    /// From `latest`, the newest message after the task result (seq `order`) that
+    /// is a warm re-check result replacing `reviewed`; `None` when no message is.
     async fn past_chat(
         &mut self,
         latest: Value,
-        previous: &str,
+        reviewed: &RoleReview,
         order: u64,
     ) -> Result<Option<Value>, ArchonError> {
         assert!(order > 0, "a task result has an event sequence");
         let mut message = latest;
-        while event_order(&message).is_some_and(|seq| seq > order)
-            && !supersedes(previous, &message)
-        {
+        while event_order(&message).is_some_and(|seq| seq > order) {
+            if warm_recheck(&message, reviewed).is_some() {
+                return Ok(Some(message));
+            }
             let Some(older) = self.next().await? else {
                 return Ok(None);
             };
             message = older;
         }
-        Ok(Some(message))
+        Ok(None)
     }
 
     async fn next(&mut self) -> Result<Option<Value>, ArchonError> {
@@ -273,27 +287,21 @@ fn select(
         Some(_) => unreachable!("only a completed reviewer supplies a result"),
         None => (None, None),
     };
-    let summary = message_text(message)?;
-    let role = structured.as_ref().and_then(|data| {
-        let role = data["assigned_role"]
-            .as_str()
-            .or_else(|| data["role"].as_str());
-        role.map(str::to_owned)
-    });
-    if let Some(role) = role {
+    if let Some(reviewed) = structured.as_ref().and_then(reviewed_role) {
         let previous = previous.expect("a role verdict comes from a completed task");
-        if !supersedes(&previous, message) {
+        // Only a warm re-check result replaces it; chat or a malformed re-check never does.
+        let Some((summary, data)) = warm_recheck(message, &reviewed) else {
             return Ok(StageOutcome::Completed {
                 summary: previous,
                 structured,
             });
-        }
-        let data = warm_role_result(&summary, &role)?;
+        };
         return Ok(StageOutcome::Completed {
             summary,
             structured: Some(data),
         });
     }
+    let summary = message_text(message)?;
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
         && let Some(previous) = previous
     {
@@ -484,7 +492,10 @@ mod tests {
         assert_eq!(data["resolved_findings"], result["resolved_findings"]);
         let mut stale = warm;
         stale["kind"]["content"][0]["text"] = "VERDICT: ACCEPTED".into();
-        assert!(select(Some(blocked), Some(41), &stale).is_err());
+        assert_eq!(
+            select(Some(blocked.clone()), Some(41), &stale).unwrap(),
+            blocked
+        );
     }
 
     fn role_review(verdict: &str, findings: Value) -> StageOutcome {
@@ -530,11 +541,84 @@ mod tests {
     }
 
     #[test]
-    fn a_warm_recheck_without_a_result_line_is_still_a_protocol_error() {
+    fn a_blocked_verdict_without_a_verdict_line_survives_a_restatement() {
+        let mut blocked = role_review("BLOCKED", json!([{"id": "CR-1", "blocking": true}]));
+        let StageOutcome::Completed { summary, .. } = &mut blocked else {
+            unreachable!("a role review is completed")
+        };
+        *summary = "Empty input panics; see CR-1.".into();
+        let restated = later("As I said, CR-1 stands.\nVERDICT: BLOCKED");
+        assert_eq!(
+            select(Some(blocked.clone()), Some(41), &restated).unwrap(),
+            blocked
+        );
+    }
+
+    #[test]
+    fn a_later_verdict_without_a_valid_result_line_never_replaces_the_verdict() {
+        let accepted = role_review("ACCEPTED", json!([]));
         let blocked = role_review("BLOCKED", json!([{"id": "CR-1", "blocking": true}]));
-        let recheck = later("CR-1 is fixed now.\nVERDICT: ACCEPTED");
-        let error = select(Some(blocked), Some(41), &recheck).unwrap_err();
-        assert!(error.to_string().contains("Review result line"), "{error}");
-        assert!(supersedes("VERDICT: BLOCKED", &recheck));
+        let result = |head: &str, outcome: &str| {
+            json!({"role":"code_reviewer", "outcome":outcome, "base":"1234567", "head":head,
+                "findings":[]})
+        };
+        for (earlier, text) in [
+            (
+                &accepted,
+                "Thinking again, this is risky.\nVERDICT: BLOCKED".to_owned(),
+            ),
+            (
+                &accepted,
+                "All good, as above. Nothing else.\nVERDICT: ACCEPTED".to_owned(),
+            ),
+            (&blocked, "CR-1 is fixed now.\nVERDICT: ACCEPTED".to_owned()),
+            (
+                &blocked,
+                format!(
+                    "Review result: {}\n\nVERDICT: ACCEPTED",
+                    result("7654321", "ACCEPTED")
+                ),
+            ),
+            (
+                &blocked,
+                format!(
+                    "Review result: {}\nVERDICT: ACCEPTED",
+                    result("7654321", "BLOCKED")
+                ),
+            ),
+            (
+                &blocked,
+                format!(
+                    "Review result: {}\nVERDICT: ACCEPTED",
+                    result("1234567abc", "ACCEPTED")
+                ),
+            ),
+            (
+                &blocked,
+                "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                select(Some(earlier.clone()), Some(41), &later(&text)).unwrap(),
+                *earlier,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_later_message_keeps_the_verdict() {
+        let blocked = role_review("BLOCKED", json!([{"id": "CR-1", "blocking": true}]));
+        let mut unreadable = later("");
+        unreadable["kind"]["content"] = json!([{"type": "text", "text": 7}]);
+        assert_eq!(
+            select(Some(blocked.clone()), Some(41), &unreadable).unwrap(),
+            blocked
+        );
+        unreadable["kind"] = json!({"role": "assistant"});
+        assert_eq!(
+            select(Some(blocked.clone()), Some(41), &unreadable).unwrap(),
+            blocked
+        );
     }
 }

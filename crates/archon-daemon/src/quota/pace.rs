@@ -99,9 +99,9 @@ fn record(
         at: archon_core::now(),
     };
     let note = format!(
-        "At this rate {provider} runs out before its reset. Archon throttles nothing: \
-         choose what runs there (fewer items at once, lower efforts, another provider) \
-         and tell the operator."
+        "At this rate {provider} runs out before its reset. Hold new dispatch or route \
+         unstarted work to a provider with headroom, and tell the operator. Let running \
+         stages finish their full scope, verification and review."
     );
     let event = TriggerEvent::QuotaPace {
         provider: provider.to_owned(),

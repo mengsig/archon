@@ -1301,6 +1301,10 @@ fn builds_the_change(kind: StageKind, owed: Owed) -> bool {
 /// Code-level criteria can all hold while the product fails its user, so a
 /// building stage answers for the brief's user outcomes too (#397).
 const OUTCOME_RULE: &str = "\
+- Before asking for review (or finishing without review), audit the change against every written \
+requirement in the task and the repository docs it names. Add targeted tests for applicable \
+boundaries, rejected calls leaving state unchanged, ordering and ties, state invariants across \
+sequences of operations, and round-trips of every data version. Fix what fails.\n\
 - Check your change against each user-outcome criterion in the brief and say how. \
 Say plainly which this environment cannot check, and why: never claim one you did \
 not check.\n";
@@ -2020,9 +2024,13 @@ mod tests {
     /// and say which they could not check rather than claiming them (#397).
     #[test]
     fn building_stages_check_the_brief_s_outcome_criteria_or_say_they_cannot() {
-        let rule = "Check your change against each user-outcome criterion in the brief and say \
-                    how. Say plainly which this environment cannot check, and why: never claim \
-                    one you did not check.";
+        let rule = "Before asking for review (or finishing without review), audit the change \
+                    against every written requirement in the task and the repository docs it names. \
+                    Add targeted tests for applicable boundaries, rejected calls leaving state \
+                    unchanged, ordering and ties, state invariants across sequences of operations, \
+                    and round-trips of every data version. Fix what fails. - Check your change \
+                    against each user-outcome criterion in the brief and say how. Say plainly \
+                    which this environment cannot check, and why: never claim one you did not check.";
         let slot = TeamSlot {
             role: "ui".into(),
             branch: "archon/x--ui".into(),

@@ -22,6 +22,7 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 - Use the report format the stage prompt gives for your summary. If it gives none, list what changed and why, the files touched, the exact verification commands you ran with their results, and any known gaps.
 - Run checks in the foreground or wait on them: never end your turn while one runs.
 - Report the `git rev-parse HEAD^{tree}` of your last full check. A passing check of a tree holds for any later head with that tree. After a passing full check, a later diff of only prose or raster images that no build or test reads needs only the repository's link and notice checks.
+- Before asking for review (or finishing without review), audit the change against every written requirement in the task and the repository docs it names. Add targeted tests for applicable boundaries, rejected calls leaving state unchanged, ordering and ties, state invariants across sequences of operations, and round-trips of every data version. Fix what fails.
 - Check your change against each user-outcome criterion in the brief and say how. Say plainly which this environment cannot check, and why: never claim one you did not check.
 
 ## Record precheck

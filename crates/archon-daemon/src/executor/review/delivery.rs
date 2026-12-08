@@ -174,8 +174,8 @@ enum RolesDelivery {
     Note(String),
 }
 
-/// Known open blockers give a draft; otherwise an infra-only history, or accepts
-/// followed only by infrastructure outcomes, deliver with a note naming the outage.
+/// Known open blockers give a draft; otherwise an infra-only history, or accepts whose
+/// needed re-check at `head` met only infrastructure outcomes, deliver with a note.
 fn roles_delivery(
     ledger: &ReviewBudgetLedger,
     eval: &RoleEvaluation,
@@ -191,11 +191,12 @@ fn roles_delivery(
         let reason = first_infra_reason(&ledger.records).expect("infra-only history");
         return Some(RolesDelivery::Note(reason));
     }
-    if eval
+    // Only a missing re-check is excused: the selected roles all reviewed and none blocks.
+    let blocked = eval
         .role_states
         .values()
-        .any(|status| matches!(status, RoleStatus::Blocked { .. }))
-    {
+        .any(|status| matches!(status, RoleStatus::Blocked { .. }));
+    if blocked || eval.selection_error.is_some() || eval.roles_needing_recheck.is_empty() {
         return None;
     }
     let accepted = ledger.accepted_then_infra()?;
@@ -686,6 +687,14 @@ mod tests {
         }
 
         fn decide(records: Vec<RoleReviewRecord>, failed: bool) -> Option<RolesDelivery> {
+            decide_at(records, B, failed)
+        }
+
+        fn decide_at(
+            records: Vec<RoleReviewRecord>,
+            head: &str,
+            failed: bool,
+        ) -> Option<RolesDelivery> {
             let mut ledger = ReviewBudgetLedger::default();
             for record in records {
                 ledger.record_outcome(record);
@@ -696,11 +705,11 @@ mod tests {
                 multiple_vendors_available: false,
             };
             let ancestor = |a: &str, b: &str| Ok(a == b || (a == A && b == B));
-            let eval = evaluate_role_rounds(&ledger, B, check, &[], ancestor, |_, _| {
+            let eval = evaluate_role_rounds(&ledger, head, check, &[], ancestor, |_, _| {
                 Ok(vec!["src/lib.rs".into()])
             })
             .unwrap();
-            roles_delivery(&ledger, &eval, B, failed)
+            roles_delivery(&ledger, &eval, head, failed)
         }
 
         #[test]
@@ -729,6 +738,15 @@ mod tests {
             assert!(
                 note.contains("accepted aaaaaaaaaaaa") && note.ends_with("delivered unreviewed")
             );
+        }
+
+        #[test]
+        fn infra_after_an_accept_needing_no_recheck_excuses_nothing() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                infra("agt_2", "verdict unreadable"),
+            ];
+            assert_eq!(decide_at(records, A, true), None);
         }
 
         #[test]

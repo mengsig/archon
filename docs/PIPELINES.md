@@ -433,7 +433,9 @@ adaptive verification and the legacy gate:
   stronger permitted model if a role is not converging). Accepted roles keep
   their acceptance unless the fix materially touched their scope. A warm reply
   puts `Review result: <structured JSON>` immediately before its final verdict.
-  Its base is the previous reviewed head and its head is the fix commit. Review
+  Its base is the previous reviewed head and its head is the fix commit. A
+  later message without a result line or a different verdict never replaces a
+  reviewer's readable verdict. Review
   accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists
   at the item level across stage retries, respawned pipelines,
   replacement reviewers, and daemon restarts (default: 1 full review + up to 2
@@ -442,7 +444,10 @@ adaptive verification and the legacy gate:
   automatic re-entry. When the lead has committed work beyond the base with a
   clean tree and Archon's own review records hold only infrastructure outcomes
   (no open blocker from a readable review), the run settles as delivered with
-  an outage note whatever text the lead failed with; known open blockers take
+  an outage note whatever text the lead failed with. The same holds when every
+  role's latest readable verdict accepted and every re-check after it ended in
+  an infrastructure outcome: the note names the accepted head, its roles and
+  the final head. Known open blockers take
   precedence and settle as a draft PR, while no committed work fails the run.
 - **Legacy gate (`strategy = "legacy"`).** End the task summary or final message
   with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later

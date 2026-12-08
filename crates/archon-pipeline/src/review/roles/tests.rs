@@ -624,3 +624,34 @@ fn a_whole_change_acceptance_of_an_older_head_resolves_no_blocker_of_a_newer_hea
     assert_eq!(open, ["X"]);
     assert!(!eval.passed);
 }
+
+#[test]
+fn a_late_whole_change_acceptance_of_an_older_head_resolves_nothing_a_newer_review_left_open() {
+    let mut ledger = ReviewBudgetLedger::default();
+    ledger.record_outcome(code_review_at(
+        "agt_r1",
+        (H1, H2),
+        RoleOutcome::Blocked,
+        Some("X"),
+        vec![],
+    ));
+    ledger.record_outcome(code_review_at(
+        "agt_r2",
+        (H2, H4),
+        RoleOutcome::Accepted,
+        None,
+        vec![],
+    ));
+    let before = evaluate_change(&ledger, H4);
+    assert!(!before.passed, "the H4 delta left X open");
+    ledger.record_outcome(code_review_at(
+        "agt_r3",
+        (H1, H3),
+        RoleOutcome::Accepted,
+        None,
+        vec![],
+    ));
+    let after = evaluate_change(&ledger, H4);
+    assert_eq!(after.open_blockers, before.open_blockers);
+    assert!(!after.passed);
+}

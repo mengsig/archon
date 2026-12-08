@@ -137,15 +137,6 @@ pub(in crate::executor) async fn deliver(
         Ok(Carried::Done(outcome, _)) => Ok(outcome),
         Err(error) => Err(error),
     };
-    if review_strategy == archon_core::config::ReviewStrategy::Roles
-        && cap.as_ref().is_some_and(review_cap::has_blockers)
-        && matches!(&delivered, Ok(ShipOutcome::Shipped { .. }))
-    {
-        super::super::review::budget::mark_draft_delivered(
-            &mut *ctx.store.lock().await,
-            &run.item,
-        )?;
-    }
     table.ships.remove(run_id);
     let result = match delivered {
         Ok(ShipOutcome::Shipped {
@@ -316,6 +307,13 @@ async fn fresh(
             auto_merge::owe(&mut store, &run.id, &run.item, &repo.id, url, commit)?;
             ctx.coordination.changed.notify_one();
         }
+    }
+    // Sealed before the outcome persists, so a replayed delivery is never unsealed.
+    if claimed.review_strategy == archon_core::config::ReviewStrategy::Roles
+        && claimed.cap.as_ref().is_some_and(review_cap::has_blockers)
+        && matches!(&outcome, ShipOutcome::Shipped { .. })
+    {
+        super::super::review::budget::mark_draft_delivered(&mut store, &run.item)?;
     }
     let outcome = persist(
         &mut store,
@@ -850,9 +848,9 @@ fn persist(
     if let ShipOutcome::Shipped { pr_url: None, .. } = outcome
         && cap.is_some_and(review_cap::has_blockers)
     {
-        // The review cap's note on the record stage lists the open blockers.
+        // The review note on the record stage lists the open blockers.
         let branch = &run.branch;
-        tracing::warn!(run = %run.id, %branch, "delivered with open review blockers at the cap");
+        tracing::warn!(run = %run.id, %branch, "delivered with open review blockers");
     }
     store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)?;
     Ok(outcome.clone())

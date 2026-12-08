@@ -256,3 +256,59 @@ fn recorded(
         other => panic!("readable verdict recorded as {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn local_roles_delivery_at_the_cap_ships_the_branch_with_its_note_and_seals_the_budget() {
+    use archon_core::protocol::{RepoPatch, TiersPatch};
+    use archon_core::repo::ShipMode;
+    let h = roles_harness().await;
+    let _gh = FakeGh::install(&h);
+    let local = RepoPatch {
+        ship: Some(ShipMode::Local),
+        tiers: TiersPatch::default(),
+        ..RepoPatch::default()
+    };
+    h.cli(Request::RepoUpdate {
+        repo: RepoRef(crate::common::REPO_NAME.into()),
+        patch: local,
+    })
+    .await
+    .unwrap();
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let first = blocked_head(&h, &run, &lead, 1, None).await;
+    let second = blocked_head(&h, &run, &lead, 2, Some(&first)).await;
+    let head = blocked_head(&h, &run, &lead, 3, Some(&second)).await;
+    let data = record(&run.workspace);
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Changed it.".into(),
+        structured: Some(data.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!(
+            "the capped local delivery ships: {:?}",
+            h.state(&item.id).await
+        );
+    };
+    assert!(
+        summary.contains(&format!("SHIPPED: commit {head} on the run branch")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Review cap reached after 3 reviewed head(s)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Open blocking findings: CR-1."),
+        "{summary}"
+    );
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert!(
+        ledger.draft_delivered,
+        "the delivery seals the item's review budget"
+    );
+}

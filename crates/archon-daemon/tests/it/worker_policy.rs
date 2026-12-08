@@ -85,25 +85,32 @@ fn worker_line(request: &SpawnRequest) -> &str {
 
 #[tokio::test]
 async fn an_empty_worker_plan_replaces_the_adaptive_default_but_keeps_review() {
-    let h = Harness::with_config(allowing(&[MODEL, REVIEW_MODEL])).await;
-    seed_review_catalog(&h).await;
-    let mut plan = plan_of(&[("build", MODEL), ("build.review", REVIEW_MODEL)]);
-    plan.0.insert("build.workers".into(), Vec::new());
-    let (item, build) = build_lead(&h, plan).await;
+    use archon_core::autonomy::ToolsMode;
 
-    let policy = build.delegation_policy.as_ref().expect("no-worker policy");
-    assert!(policy.workers.is_empty(), "{policy:?}");
-    assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert_eq!(
-        policy.exempt_models,
-        [REVIEW_MODEL.parse::<ModelRef>().unwrap()]
-    );
-    assert!(worker_line(&build).contains("no workers: you work alone"));
-    assert!(
-        detail(&h, &item).await.worker_policies["build"]
-            .workers
-            .is_empty()
-    );
+    for tools in [ToolsMode::Guarded, ToolsMode::Yolo] {
+        let mut config = allowing(&[MODEL, REVIEW_MODEL]);
+        config.autonomy.default.tools = Some(tools);
+        let h = Harness::with_config(config).await;
+        seed_review_catalog(&h).await;
+        let mut plan = plan_of(&[("build", MODEL), ("build.review", REVIEW_MODEL)]);
+        plan.0.insert("build.workers".into(), Vec::new());
+        let (item, build) = build_lead(&h, plan).await;
+        assert_eq!(item.autonomy.tools, tools);
+
+        let policy = build.delegation_policy.as_ref().expect("no-worker policy");
+        assert!(policy.workers.is_empty(), "{policy:?}");
+        assert_eq!(policy.exempt_roles, ["reviewer"]);
+        assert_eq!(
+            policy.exempt_models,
+            [REVIEW_MODEL.parse::<ModelRef>().unwrap()]
+        );
+        assert!(worker_line(&build).contains("no workers: you work alone"));
+        assert!(
+            detail(&h, &item).await.worker_policies["build"]
+                .workers
+                .is_empty()
+        );
+    }
 }
 
 /// A delegating lead is sent its pipeline's worker default as Aether's

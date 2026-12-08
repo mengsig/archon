@@ -1,5 +1,7 @@
+use archon_core::autonomy::ToolsMode;
+use archon_core::delegation::WorkerPolicy;
 use archon_core::error::ArchonError;
-use archon_core::model::ModelPlan;
+use archon_core::model::{ModelPlan, workers_key};
 use archon_core::model_tier::ModelCatalog;
 use archon_core::plan_origin::TierMove;
 use archon_core::queue::QueueItem;
@@ -382,7 +384,18 @@ fn names_reviewers(plan: &SpawnPlan) -> bool {
 /// Whether the agent of `plan` gets Aether's `delegate`: its stage allows it,
 /// or the item's `tools = yolo` withholds nothing.
 pub(crate) fn delegates(plan: &SpawnPlan, item: &QueueItem) -> bool {
-    plan.allow_delegation || item.autonomy.tools == archon_core::autonomy::ToolsMode::Yolo
+    plan.allow_delegation || item.autonomy.tools == ToolsMode::Yolo
+}
+
+/// Before narrowing, an empty policy means either review-only delegation or an explicit ban.
+/// Yolo bypasses the former and honors the latter.
+pub(crate) fn applies_worker_policy(policy: &WorkerPolicy, item: &QueueItem, stage: &str) -> bool {
+    item.autonomy.tools != ToolsMode::Yolo
+        || !policy.workers.is_empty()
+        || item
+            .model_plan
+            .choices_for(&workers_key(stage))
+            .is_some_and(<[_]>::is_empty)
 }
 
 /// Move one emitted plan with its stored entries, matched by canonical id, and

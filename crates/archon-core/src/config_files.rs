@@ -41,6 +41,7 @@ pub const STARTER_CONFIG: &str = r#"# Archon's configuration. Every key is optio
 # Reviewers without an explicit <stage>.review model plan. The tier is a
 # preference: with no permitted model at it, the best permitted one is used.
 # [review]
+# strategy = "roles"   # "roles" (code_reviewer / tester / qa) or "legacy"
 # default_tier = "balanced"
 # default_effort = "medium"   # a default the lead may lower to low for a small low-risk diff
 # prefer_other_provider = true

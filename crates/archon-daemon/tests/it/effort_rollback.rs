@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::common::{self, Harness, MODEL, REVIEW_MODEL, choice};
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::catalog::{CatalogListing, PipelineSource};
-use archon_core::config::Config;
+use archon_core::config::{Config, ReviewStrategy};
 use archon_core::model::{Effort, ModelPlan};
 use archon_core::ports::SpawnRequest;
 use archon_core::protocol::{EnqueueRequest, Reply, RepoRef, Request};
@@ -27,6 +27,7 @@ use archon_core::queue::QueueItem;
 fn rolled_back() -> Config {
     let mut config = Config::default();
     config.review.auto_repair = false;
+    config.review.strategy = ReviewStrategy::Legacy;
     config.models.effort_sizing = Some(false);
     // The harness's catalog lists models an exploring fill would pick among.
     config.learning.explore_rate = 0.0;
@@ -335,6 +336,7 @@ async fn a_lost_spawn_is_replayed_as_issued_across_the_switch() {
     for sizing in [true, false] {
         let mut config = Config::default();
         config.review.auto_repair = false;
+        config.review.strategy = ReviewStrategy::Legacy;
         config.models.max_effort = Some(Effort::XHigh);
         config.models.effort_sizing = Some(sizing);
         let mut h = Harness::with_config(config.clone()).await;

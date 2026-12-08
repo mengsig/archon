@@ -77,6 +77,7 @@ pub(in crate::executor) fn queue(
 struct Claimed {
     plan: ShipPlan,
     cap: Option<CapFindings>,
+    review_strategy: archon_core::config::ReviewStrategy,
     run: PipelineRun,
     /// `None` when the item's repository is no longer registered.
     repo: Option<Repo>,
@@ -113,7 +114,13 @@ pub(in crate::executor) async fn deliver(
         Some(outcome) => Ok(Carried::Done(outcome, None)),
         None => fresh(ctx, &claimed, gate).await,
     };
-    let Claimed { plan, run, cap, .. } = claimed;
+    let Claimed {
+        plan,
+        run,
+        cap,
+        review_strategy,
+        ..
+    } = claimed;
     let mut table = ctx.runs.lock().await;
     let released = table.shipping.remove(run_id);
     assert!(released, "a claimed delivery is in flight until it ends");
@@ -130,11 +137,28 @@ pub(in crate::executor) async fn deliver(
         Ok(Carried::Done(outcome, _)) => Ok(outcome),
         Err(error) => Err(error),
     };
+    if review_strategy == archon_core::config::ReviewStrategy::Roles
+        && cap.as_ref().is_some_and(review_cap::has_blockers)
+        && matches!(
+            &delivered,
+            Ok(ShipOutcome::Shipped {
+                pr_url: Some(_),
+                ..
+            })
+        )
+    {
+        super::super::review::budget::mark_draft_delivered(
+            &mut *ctx.store.lock().await,
+            &run.item,
+        )?;
+    }
     table.ships.remove(run_id);
     let result = match delivered {
         Ok(ShipOutcome::Shipped {
             pr_url: Some(_), ..
-        }) if cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) => {
+        }) if review_strategy == archon_core::config::ReviewStrategy::Legacy
+            && cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) =>
+        {
             let stages = ctx.store.lock().await.stage_runs(&run.id)?;
             recover::resume_run(ctx, &mut table, run, &stages).await
         }
@@ -182,11 +206,21 @@ async fn claim(
     };
     let item = store.item(&run.item)?;
     let cap = delivery_cap(&store, &run, &plan.record_stage)?;
+    let review_strategy = if table
+        .drivers
+        .get(run_id)
+        .is_some_and(|d| d.spec().verifies_with_roles())
+    {
+        archon_core::config::ReviewStrategy::Roles
+    } else {
+        archon_core::config::ReviewStrategy::Legacy
+    };
     let recorded =
         recorded_outcome(&store, run_id)?.map(|outcome| block_local(&run, outcome, cap.as_ref()));
     let claimed = Claimed {
         plan,
         cap,
+        review_strategy,
         repo: repo_of(&store, &run)?,
         stacked_on: super::super::onto::reviewed_ancestry_pass(&store, &item)?,
         onto: item.onto,
@@ -380,7 +414,14 @@ async fn open_for_delivery(
         plan.body.clone()
     };
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
-    let managed = !draft && claimed.cap.as_ref().is_some_and(review_cap::needs_draft);
+    let managed = !draft
+        && claimed.cap.as_ref().is_some_and(|cap| {
+            if claimed.review_strategy == archon_core::config::ReviewStrategy::Roles {
+                review_cap::has_blockers(cap)
+            } else {
+                review_cap::needs_draft(cap)
+            }
+        });
     let body = if managed {
         review_cap::owned_body(ctx, run, &body).await?
     } else {

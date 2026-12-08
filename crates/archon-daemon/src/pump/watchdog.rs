@@ -283,8 +283,13 @@ async fn violation(
     };
     let policy = item_policy(ctx, item, aliases).await?;
     let lead = contract_reviewers::lead_spawn(ctx, parent).await?;
+    let role_strategy = lead.as_ref().is_some_and(|s| {
+        s.effective_review_strategy() == archon_core::config::ReviewStrategy::Roles
+    });
     // The reviewers the lead's contract named, never the plan's now (A10).
-    let named = lead.as_ref().and_then(StoredSpawn::named_reviewers);
+    let named = (!role_strategy)
+        .then(|| lead.as_ref().and_then(StoredSpawn::named_reviewers))
+        .flatten();
     let Some(named) = named.map(|named| canonical_reviewers(named, aliases)) else {
         if let Some(refusal) = policy_violation(ctx, agent, model, &policy).await? {
             return Ok(Some(refusal));

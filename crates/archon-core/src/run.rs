@@ -1389,6 +1389,11 @@ pub fn review_tally_key(stage: &StageRunId) -> String {
     format!("review_rounds:{stage}")
 }
 
+/// The item shares its review budget across stages, attempts and pipeline runs.
+pub fn review_budget_key(item: &QueueItemId) -> String {
+    format!("review_budget:{item}")
+}
+
 /// The most of a field of `structured.review` that Archon reads: a verdict,
 /// a reviewer's model or a skip reason is one line of a summary.
 pub const MAX_REVIEW_FIELD_CHARS: usize = 400;

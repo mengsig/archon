@@ -53,6 +53,7 @@ async fn set_catalog(h: &Harness, models: &[(&str, Tier)]) {
 
 fn allowing(models: &[&str]) -> Config {
     let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.models.allow = models.iter().map(|m| m.parse().unwrap()).collect();
     config
 }
@@ -90,6 +91,7 @@ fn worker_line(request: &SpawnRequest) -> &str {
 #[tokio::test]
 async fn an_adaptive_lead_is_sent_balanced_workers_and_its_reviewer_as_its_policy() {
     let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
     config.models.max_effort = Some(Effort::High);
     let h = Harness::with_config(config).await;
@@ -134,6 +136,7 @@ async fn an_adaptive_lead_is_sent_balanced_workers_and_its_reviewer_as_its_polic
 #[tokio::test]
 async fn a_worker_fallback_keeps_the_lead_s_reviewer_exemptions() {
     let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
     let h = Harness::with_config(config).await;
     let strong = |model: &str| CatalogModel {

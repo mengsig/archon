@@ -8,6 +8,7 @@ use archon_core::autonomy::ReviewLevel;
 use archon_core::catalog::{
     Gate, Nudges, PipelineSource, PipelineSummary, StageKind, StageSummary, Tier, WorkspaceMode,
 };
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan, ModelReasons};
 use archon_core::run::{BUDGET_STAGE, RECOVERY_STAGE, SHIP_STEP};
@@ -56,6 +57,10 @@ pub struct PipelineHeader {
     pub workspace: WorkspaceMode,
     #[serde(default = "default_true")]
     pub requires_repo: bool,
+    /// The review strategy archond froze into the run; `None` on a manifest
+    /// from before strategies, which runs the legacy gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_strategy: Option<ReviewStrategy>,
     /// The review one of the pipeline's own stages holds, when its gates
     /// do not show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +112,9 @@ pub fn reviewers(level: ReviewLevel) -> u32 {
 pub struct ReviewDuty {
     /// Adaptive reviewers state their verdict in the final text.
     pub explicit_verdict: bool,
+    /// The review runs verification roles under the item's review budget
+    /// (`[review] strategy = "roles"`); always with `explicit_verdict`.
+    pub role_based: bool,
     /// Independent reviewers that must pass the change; none at level `none`.
     pub reviewers: u32,
     /// Whether a reasoned `skipped` stands in for the one reviewer: only where
@@ -413,10 +421,19 @@ impl PipelineSpec {
         if review.stage != stage.id {
             return None;
         }
-        let reviewers = reviewers(review.level);
+        let explicit_verdict = uses_explicit_reviews(self.name());
+        let roles = explicit_verdict
+            && self.file.pipeline.review_strategy == Some(ReviewStrategy::Roles)
+            && review.level != ReviewLevel::None;
+        let reviewers = if roles {
+            crate::review::roles::min_roles(review.level) as u32
+        } else {
+            reviewers(review.level)
+        };
         let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
         let duty = ReviewDuty {
-            explicit_verdict: uses_explicit_reviews(self.name()),
+            explicit_verdict,
+            role_based: roles,
             reviewers,
             may_skip: ship_agent && reviewers == 1,
             // At level `none` nothing is reviewed, so there is no verdict to record.
@@ -426,7 +443,26 @@ impl PipelineSpec {
             !(duty.may_skip && duty.records_verdict),
             "a ship agent delivers"
         );
+        assert!(
+            !duty.role_based || duty.reviewers > 0,
+            "roles run only when review is owed"
+        );
         Some(duty)
+    }
+
+    /// Whether this run's review runs verification roles under the item's
+    /// review budget: a delivered draft then ends the stage, never re-enters it.
+    pub fn verifies_with_roles(&self) -> bool {
+        uses_explicit_reviews(self.name())
+            && self.file.pipeline.review_strategy == Some(ReviewStrategy::Roles)
+    }
+
+    /// Freeze `strategy` into a run's manifest where its pipeline's review
+    /// takes one (adaptive and direct); other pipelines keep their own gate.
+    pub fn freeze_review_strategy(&mut self, strategy: ReviewStrategy) {
+        if uses_explicit_reviews(self.name()) {
+            self.file.pipeline.review_strategy.get_or_insert(strategy);
+        }
     }
 
     /// The effort a plan key gets when it names none: a stage's, or, for the
@@ -1085,6 +1121,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn frozen(
+        name: &str,
+        level: ReviewLevel,
+        strategy: ReviewStrategy,
+    ) -> (PipelineSpec, ReviewDuty) {
+        let mut spec = crate::Catalog::builtin()
+            .get(name)
+            .expect("built-in")
+            .clone();
+        spec.file
+            .pipeline
+            .review
+            .as_mut()
+            .expect("declares review")
+            .level = level;
+        spec.freeze_review_strategy(strategy);
+        spec.freeze_review_strategy(ReviewStrategy::Legacy);
+        let stage = spec.file.stages[0].clone();
+        let duty = spec
+            .review_duty(&stage)
+            .expect("the first stage holds the review");
+        (spec, duty)
+    }
+
+    #[test]
+    fn the_roles_strategy_sets_role_minimums_and_legacy_keeps_the_old_gate() {
+        for (level, least) in [(ReviewLevel::Standard, 1), (ReviewLevel::Strict, 2)] {
+            let (spec, roles) = frozen("direct", level, ReviewStrategy::Roles);
+            assert!(roles.role_based && roles.explicit_verdict && spec.verifies_with_roles());
+            assert_eq!(roles.reviewers, least, "{level:?}");
+            let (spec, legacy) = frozen("direct", level, ReviewStrategy::Legacy);
+            assert!(
+                !legacy.role_based && !spec.verifies_with_roles(),
+                "the first freeze holds"
+            );
+            assert_eq!(legacy.reviewers, reviewers(level));
+        }
+        let (_, none) = frozen("direct", ReviewLevel::None, ReviewStrategy::Roles);
+        assert!(!none.role_based && none.reviewers == 0);
+        let mut unfrozen = crate::Catalog::builtin().get("direct").unwrap().clone();
+        unfrozen.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
+        let stage = unfrozen.file.stages[0].clone();
+        assert!(
+            !unfrozen.review_duty(&stage).unwrap().role_based,
+            "an old manifest runs legacy"
+        );
     }
 
     #[test]

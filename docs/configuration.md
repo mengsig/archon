@@ -208,6 +208,14 @@ lost one, never runs a sized effort above what its item's stored plan holds
 for its slot when it is reserved, so a quota move that lowered the plan
 holds in a running daemon as it does after a restart.
 
+`strategy` (default `"roles"`) selects the in-stage verification gate used by
+the `adaptive` and `direct` pipelines: `"roles"` enables role-based adaptive
+verification (three read-only roles — `code_reviewer`, `tester`, `qa` — with a
+persistent per-item review budget and record-based infrastructure outage
+recovery), while `"legacy"` selects the previous `VERDICT: PASS` / `FAIL`
+review gate. Runs already in flight keep the strategy they started under (runs
+started before this setting existed default to `"legacy"` so they still settle).
+
 `auto_repair` (default `true`) covers a run that fails only because the gate
 refused the review or the ship record it owes (a delta read not anchored, a
 mistyped reviewer id, no review object, an unreadable verdict, an invalid ship
@@ -239,6 +247,7 @@ or vendor. Turning this setting on refuses these runs.
 
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
+strategy = "roles"             # "roles" (default) or "legacy" (previous review gate)
 default_tier = "balanced"
 default_effort = "medium"      # the default; the lead may lower it to low for a small, low-risk diff
 prefer_other_provider = true

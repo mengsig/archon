@@ -1,0 +1,539 @@
+//! Role-based adaptive verification: roles, outcomes, selection rules,
+//! scope-aware re-check invalidation, and durable item review budgets.
+
+mod evaluate;
+mod ledger;
+mod selection;
+#[cfg(test)]
+mod tests;
+pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
+pub use ledger::{ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
+pub use selection::{
+    RoleAssignment, SelectionCheck, fix_touches_role_scope, is_doc_path, is_docs_only, min_roles,
+    validate_selection,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{ReviewFinding, Verdict, commit_of};
+
+/// At most three verification roles run in parallel on a committed head.
+pub const MAX_VERIFICATION_ROLES: usize = 3;
+
+/// Default hard cap on distinct reviewed heads (1 full review + 2 fix cycles).
+pub const DEFAULT_MAX_REVIEWED_HEADS: usize = DEFAULT_MAX_FIX_CYCLES + 1;
+
+/// Default maximum fix/re-check cycles after the initial full review.
+pub const DEFAULT_MAX_FIX_CYCLES: usize = 2;
+
+/// Default cap on total reviewer spawns across retries and replacements.
+pub const DEFAULT_MAX_REVIEWER_SPAWNS: usize = 12;
+
+/// The three adaptive verification roles. Reviewers never edit the implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationRole {
+    CodeReviewer,
+    Tester,
+    Qa,
+}
+
+impl VerificationRole {
+    pub const ALL: [Self; 3] = [Self::CodeReviewer, Self::Tester, Self::Qa];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeReviewer => "code_reviewer",
+            Self::Tester => "tester",
+            Self::Qa => "qa",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "code_reviewer" | "code" | "code_review" => Some(Self::CodeReviewer),
+            "tester" | "test" => Some(Self::Tester),
+            "qa" | "quality_assurance" => Some(Self::Qa),
+            _ => None,
+        }
+    }
+
+    /// Minimal, role-focused prompt for each verification role.
+    pub fn prompt(self) -> &'static str {
+        match self {
+            Self::CodeReviewer => {
+                "Verify the committed change for logic, correctness, security, concurrency, \
+                 and regressions. Never edit the implementation."
+            }
+            Self::Tester => {
+                "Run and exercise the changed behaviour, edge cases, and failure modes \
+                 (launch the app and take screenshots when relevant). Never edit the implementation."
+            }
+            Self::Qa => {
+                "Check the committed result against the original item brief/request text verbatim \
+                 (not a restatement) plus repository docs and conventions. Never edit the implementation."
+            }
+        }
+    }
+
+    /// Extract `Review role: <role>` from an objective string.
+    pub fn from_objective(objective: &str) -> Option<Self> {
+        objective.lines().find_map(|line| {
+            let trimmed = line.trim();
+            let value = trimmed
+                .strip_prefix("Review role:")
+                .or_else(|| trimmed.strip_prefix("Verification role:"))
+                .or_else(|| trimmed.strip_prefix("Role:"))?;
+            Self::parse(value)
+        })
+    }
+
+    /// Extract role from structured data (`role`, `verification_role`, or `assigned_role`).
+    pub fn from_structured(data: Option<&Value>) -> Option<Self> {
+        let data = data?;
+        for key in ["role", "verification_role", "assigned_role"] {
+            if let Some(role) = data.get(key).and_then(Value::as_str).and_then(Self::parse) {
+                return Some(role);
+            }
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for VerificationRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The three readable verification outcomes. An unreadable, cancelled or crashed
+/// reviewer is an infrastructure outcome, never a pass and never a defect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RoleOutcome {
+    Accepted,
+    AcceptedWithRecommendations,
+    Blocked,
+}
+
+impl RoleOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "ACCEPTED",
+            Self::AcceptedWithRecommendations => "ACCEPTED_WITH_RECOMMENDATIONS",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+
+    pub fn is_accepted(self) -> bool {
+        matches!(self, Self::Accepted | Self::AcceptedWithRecommendations)
+    }
+
+    pub fn parse_word(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "ACCEPTED" => Some(Self::Accepted),
+            "ACCEPTED_WITH_RECOMMENDATIONS" => Some(Self::AcceptedWithRecommendations),
+            "BLOCKED" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    /// Read `VERDICT: ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED` on the final non-empty line.
+    pub fn from_final_line(summary: &str) -> Option<Self> {
+        let last = summary.trim_end().lines().next_back()?.trim();
+        let word = last.strip_prefix("VERDICT:")?.trim();
+        Self::parse_word(word)
+    }
+
+    /// Read outcome from structured JSON (`outcome` or `verdict`).
+    pub fn from_structured(data: Option<&Value>) -> Option<Self> {
+        let data = data?;
+        for key in ["outcome", "verdict"] {
+            if let Some(word) = data.get(key).and_then(Value::as_str)
+                && let Some(outcome) = Self::parse_word(word)
+            {
+                return Some(outcome);
+            }
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for RoleOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One short finding returned by a verification role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleFinding {
+    pub id: String,
+    pub role: VerificationRole,
+    pub blocking: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+impl RoleFinding {
+    /// One-line formatted entry for PR bodies and draft blocker lists.
+    pub fn display_line(&self) -> String {
+        assert!(!self.id.is_empty(), "a role finding has an ID");
+        let mut line = format!("[{}] {}: {}", self.role, self.id, self.summary);
+        if let Some(loc) = &self.location {
+            line.push_str(&format!(" ({loc})"));
+        }
+        if let Some(ev) = &self.evidence {
+            line.push_str(&format!(" — {ev}"));
+        }
+        line
+    }
+
+    /// Repository-relative path portion of `location` (`path:line` -> `path`), if any.
+    pub fn path(&self) -> Option<&str> {
+        let loc = self.location.as_deref()?.trim();
+        let path = loc
+            .rsplit_once(':')
+            .filter(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit()))
+            .map_or(loc, |(p, _)| p)
+            .strip_prefix("./")
+            .unwrap_or(loc);
+        (!path.is_empty()).then_some(path)
+    }
+}
+
+/// Parsed readable verdict of a single verification role agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleVerdict {
+    pub role: VerificationRole,
+    pub outcome: RoleOutcome,
+    pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub findings: Vec<RoleFinding>,
+    #[serde(default)]
+    pub resolved_findings: Vec<String>,
+    #[serde(default)]
+    pub unresolved_findings: Vec<String>,
+    #[serde(default)]
+    pub scope_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_error: Option<String>,
+}
+
+impl RoleVerdict {
+    /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
+    /// or contradictory outputs (which Archon treats as infrastructure outcomes).
+    pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
+        assert!(!agent.is_empty(), "a reviewer agent has an id");
+        if let Some(reason) = super::unable_to_run(summary, structured) {
+            return Err(format!("reviewer reported unable: {reason}"));
+        }
+        let role = VerificationRole::from_structured(structured)
+            .or_else(|| VerificationRole::from_objective(summary))
+            .ok_or_else(|| {
+                "missing verification role (`role`: code_reviewer, tester, or qa)".to_owned()
+            })?;
+        if let Some(assigned) = structured.and_then(|s| s["assigned_role"].as_str())
+            && VerificationRole::parse(assigned) != Some(role)
+        {
+            return Err(format!(
+                "reported role {role} differs from assigned role {assigned}"
+            ));
+        }
+        let outcome = parse_outcome(summary, structured)?;
+        let (head, base, coverage_error) = parse_coordinates(structured);
+        let (findings, scope_paths) = parse_findings(agent, role, outcome, structured)?;
+        let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
+        validate_outcome_findings(outcome, &findings, &unresolved_findings)?;
+        Ok(Self {
+            role,
+            outcome,
+            head,
+            base,
+            findings,
+            resolved_findings,
+            unresolved_findings,
+            scope_paths,
+            coverage_error,
+        })
+    }
+
+    /// Convert into Archon's standard [`Verdict`] representation for reporting.
+    pub fn to_verdict(&self) -> Verdict {
+        let listed_findings: Vec<ReviewFinding> = self
+            .findings
+            .iter()
+            .map(|f| ReviewFinding {
+                description: f.display_line(),
+                blocking: f.blocking,
+                id: Some(f.id.clone()),
+                path: f.path().map(str::to_owned),
+                category: Some(self.role.as_str().to_owned()),
+            })
+            .collect();
+        let blocking_findings: Vec<String> = listed_findings
+            .iter()
+            .filter(|f| f.blocking)
+            .map(|f| f.description.clone())
+            .collect();
+        let pass = self.outcome.is_accepted() && blocking_findings.is_empty();
+        assert!(
+            !pass || blocking_findings.is_empty(),
+            "an accepted verdict carries no blockers"
+        );
+        Verdict {
+            coverage_error: self.coverage_error.clone(),
+            pass,
+            head: self.head.clone(),
+            base: self.base.clone(),
+            findings: Some(listed_findings.len()),
+            blocking: Some(blocking_findings.len()),
+            blocking_findings,
+            listed_findings,
+            resolved_findings: self.resolved_findings.clone(),
+            trivial_commits: Vec::new(),
+        }
+    }
+}
+
+fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
+    let from_line = RoleOutcome::from_final_line(summary);
+    if summary
+        .trim_end()
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.trim().starts_with("VERDICT:"))
+        && from_line.is_none()
+    {
+        return Err("unreadable verdict line".into());
+    }
+    let from_data = RoleOutcome::from_structured(structured);
+    for key in ["outcome", "verdict"] {
+        if let Some(raw) = structured.and_then(|s| s.get(key)) {
+            let word = raw.as_str().and_then(RoleOutcome::parse_word);
+            if word.is_none() || word != from_data {
+                return Err(format!("invalid or conflicting structured {key}"));
+            }
+        }
+    }
+    match (from_line, from_data) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "verdict line `{a}` disagrees with structured outcome `{b}`"
+        )),
+        (Some(outcome), _) | (_, Some(outcome)) => Ok(outcome),
+        (None, None) => Err(
+            "missing readable outcome: expected ACCEPTED, ACCEPTED_WITH_RECOMMENDATIONS, or BLOCKED"
+                .to_owned(),
+        ),
+    }
+}
+
+fn parse_coordinates(structured: Option<&Value>) -> (String, Option<String>, Option<String>) {
+    let parse_field = |label: &str| -> Result<Option<String>, String> {
+        let Some(data) = structured else {
+            return Ok(None);
+        };
+        let parse_val = |v: &Value| -> Result<Option<String>, String> {
+            if v.is_null() {
+                return Ok(None);
+            }
+            commit_of(Some(v))
+                .map(Some)
+                .ok_or_else(|| format!("unresolved {label} {v}"))
+        };
+        let reported = parse_val(&data[label])?;
+        let assigned = parse_val(&data["assigned_range"][label])?;
+        super::same_commit(label, reported.as_ref(), assigned.clone(), "assigned range")?;
+        Ok(reported.into_iter().chain(assigned).max_by_key(String::len))
+    };
+    let head = parse_field("head");
+    let base = parse_field("base");
+    let mut err = head.as_ref().err().or(base.as_ref().err()).cloned();
+    let head = head.ok().flatten().unwrap_or_else(|| {
+        err.get_or_insert_with(|| "the reviewed commit is unavailable".to_owned());
+        "unattributed".to_owned()
+    });
+    (head, base.ok().flatten(), err)
+}
+
+fn parse_findings(
+    agent: &str,
+    role: VerificationRole,
+    outcome: RoleOutcome,
+    structured: Option<&Value>,
+) -> Result<(Vec<RoleFinding>, Vec<String>), String> {
+    let mut scope_paths = extract_scope_paths(structured);
+    let Some(list) = structured
+        .and_then(|s| s.get("findings"))
+        .and_then(Value::as_array)
+    else {
+        return Err("include a findings array, empty for zero findings".into());
+    };
+    let mut findings = Vec::with_capacity(list.len());
+    for (idx, item) in list.iter().enumerate() {
+        let finding = parse_one_finding(agent, role, outcome, idx, item)?;
+        if let Some(p) = finding.path()
+            && !scope_paths.iter().any(|s| s == p)
+        {
+            scope_paths.push(p.to_owned());
+        }
+        findings.push(finding);
+    }
+    Ok((findings, scope_paths))
+}
+
+fn parse_one_finding(
+    agent: &str,
+    role: VerificationRole,
+    outcome: RoleOutcome,
+    idx: usize,
+    item: &Value,
+) -> Result<RoleFinding, String> {
+    let str_field = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+    };
+    let id = str_field("id")
+        .filter(|id| valid_role_finding_id(id))
+        .unwrap_or_else(|| format!("{agent}:{}", idx + 1));
+    let summary = [
+        "summary",
+        "title",
+        "detail",
+        "description",
+        "issue",
+        "message",
+    ]
+    .into_iter()
+    .find_map(str_field)
+    .or_else(|| item.as_str().map(one_line).filter(|s| !s.is_empty()))
+    .ok_or_else(|| format!("finding {} has no summary or description", idx + 1))?;
+    let location = str_field("location").or_else(|| {
+        let path = str_field("path").or_else(|| str_field("file"))?;
+        match item.get("line").and_then(Value::as_u64) {
+            Some(line) if line > 0 => Some(format!("{path}:{line}")),
+            _ => Some(path),
+        }
+    });
+    let evidence = str_field("evidence").or_else(|| str_field("failure_scenario"));
+    let blocking = match item.get("blocking") {
+        None => outcome == RoleOutcome::Blocked,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("finding {id} needs a boolean blocking flag"))?,
+    };
+    Ok(RoleFinding {
+        id,
+        role,
+        blocking,
+        summary,
+        location,
+        evidence,
+    })
+}
+
+fn validate_outcome_findings(
+    outcome: RoleOutcome,
+    findings: &[RoleFinding],
+    unresolved: &[String],
+) -> Result<(), String> {
+    let has_blocking = findings.iter().any(|f| f.blocking);
+    match outcome {
+        RoleOutcome::Accepted | RoleOutcome::AcceptedWithRecommendations
+            if has_blocking || !unresolved.is_empty() =>
+        {
+            Err("an accepted outcome cannot list blocking findings; return BLOCKED".to_owned())
+        }
+        RoleOutcome::Blocked if !has_blocking && unresolved.is_empty() => {
+            Err("BLOCKED requires at least one blocking finding or unresolved ID".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_resolutions(structured: Option<&Value>) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
+    let Some(data) = structured else {
+        return Ok((resolved, unresolved));
+    };
+    let Some(entries) = data
+        .get("resolved_findings")
+        .or_else(|| data.get("resolutions"))
+    else {
+        return Ok((resolved, unresolved));
+    };
+    for entry in entries.as_array().ok_or("resolutions must be an array")? {
+        if let Some(id) = entry.as_str().filter(|s| valid_role_finding_id(s)) {
+            resolved.push(id.to_owned());
+            continue;
+        }
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| valid_role_finding_id(s))
+        else {
+            return Err("resolution must name a finding ID".into());
+        };
+        let is_resolved = match entry.get("resolved").and_then(Value::as_bool) {
+            Some(flag) => flag,
+            None => match entry.get("status").and_then(Value::as_str) {
+                Some(status) => matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "resolved" | "fixed" | "withdrawn"
+                ),
+                None => return Err(format!("resolution for {id} must state resolved or not")),
+            },
+        };
+        if is_resolved {
+            resolved.push(id.to_owned());
+        } else {
+            unresolved.push(id.to_owned());
+        }
+    }
+    Ok((resolved, unresolved))
+}
+
+fn extract_scope_paths(structured: Option<&Value>) -> Vec<String> {
+    structured
+        .and_then(|s| s.get("scope_paths"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(normalize_path)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn valid_role_finding_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 80
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+fn one_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_path(raw: &str) -> String {
+    raw.trim().trim_start_matches("./").to_owned()
+}
+
+fn same_commit_id(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}

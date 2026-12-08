@@ -2282,6 +2282,7 @@ async fn every_builtin_runs_without_a_model_plan_or_a_ship_agent() {
 /// [`delivering`], with the automatic repair retry on or off.
 async fn delivering_repairing(auto_repair: bool) -> (Harness, FakeGh) {
     let mut config = archon_core::config::Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.review.auto_repair = auto_repair;
     let h = Harness::with_config(config).await;
     h.add_pipeline(REVIEWED, REVIEWED_TOML);

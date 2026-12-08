@@ -1,0 +1,175 @@
+use super::*;
+
+async fn blocked_head(
+    h: &Harness,
+    run: &archon_core::run::PipelineRun,
+    lead: &AetherAgentId,
+    value: u8,
+    base: Option<&str>,
+) -> String {
+    let source = format!("pub fn v() -> u8 {{ {value} }}");
+    let built = commit_file(&run.workspace, "src/lib.rs", &source, "reviewed change");
+    let head = built["commit"].as_str().unwrap();
+    let agent = h.backend.delegate(lead, REVIEW_MODEL);
+    let findings = json!([{"id": "CR-1", "blocking": true, "location": "src/lib.rs:1", "summary": "still broken"}]);
+    h.backend.complete_delegated_with(
+        &agent,
+        role_outcome(
+            "code_reviewer",
+            "BLOCKED",
+            head,
+            base,
+            findings,
+            json!([]),
+            json!(["src/lib.rs"]),
+        ),
+    );
+    executor::reviewer_settled(&h.ctx, lead, &agent)
+        .await
+        .unwrap();
+    head.to_owned()
+}
+
+async fn restart_and_retry(h: &mut Harness, item: &QueueItem, run: &archon_core::run::PipelineRun) {
+    let mut cfg = roles_config();
+    cfg.github.binary = h.ctx.config.github.binary.clone();
+    h.restart_with(cfg);
+    executor::recover(&h.ctx).await.unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: archon_pipeline::review::roles::ReviewBudgetLedger =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(ledger.reviewed_heads.len(), 2);
+    assert_eq!(ledger.fix_batches, 1);
+    std::fs::write(run.workspace.join("src/lib.rs"), "unfinished fix").unwrap();
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "stopped for retry".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+    h.cli(Request::RetryItem {
+        item: item.id.clone(),
+        fresh: false,
+        model_plan: None,
+        model_reasons: None,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    })
+    .await
+    .unwrap();
+    h.dispatch().await;
+}
+
+#[tokio::test]
+async fn budget_not_reset_by_retry_respawn_or_restart() {
+    let mut h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let first_run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let h1 = blocked_head(&h, &first_run, &lead, 1, None).await;
+    let h2 = blocked_head(&h, &first_run, &lead, 2, Some(&h1)).await;
+    restart_and_retry(&mut h, &item, &first_run).await;
+    let stage = h.running().await.remove(0);
+    let run = h.ctx.store.lock().await.run(&stage.run).unwrap();
+    assert_ne!(run.id, first_run.id);
+    let lead = lead_agent(&stage);
+    let h3 = blocked_head(&h, &run, &lead, 3, Some(&h2)).await;
+    commit_file(
+        &run.workspace,
+        "src/lib.rs",
+        "fn unreviewed() {}",
+        "fourth head",
+    );
+    let extra = h.backend.delegate(&lead, MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    let refused = executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &extra, &children, 1)
+        .await
+        .unwrap();
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|why| why.contains("budget exhausted")),
+        "{refused:?}"
+    );
+    h.backend
+        .stop_delegated(&extra, StageOutcome::Cancelled { reason: refused });
+    git(&run.workspace, &["reset", "--quiet", "--hard", &h3]);
+    let ship = record(&run.workspace);
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Budget exhausted.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert!(gh.is_draft(1));
+    assert!(gh.pr_labels(1).1.contains("CR-1"));
+    assert!(h.running().await.is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_reviewer_callbacks_keep_both_item_reservations() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "fn a() {}", "work");
+    let head = built["commit"].as_str().unwrap();
+    let terminal = |role, model| {
+        let reader = h.backend.delegate(&lead, model);
+        h.backend.complete_delegated_with(
+            &reader,
+            role_outcome(
+                role,
+                "ACCEPTED",
+                head,
+                None,
+                json!([]),
+                json!([]),
+                json!([]),
+            ),
+        );
+    };
+    terminal("code_reviewer", MODEL);
+    let a = h.backend.delegate(&lead, MODEL);
+    let crashed = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend
+        .stop_delegated(&crashed, StageOutcome::Cancelled { reason: None });
+    let b = h.backend.delegate(&lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    let slots = async {
+        tokio::join!(
+            executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &a, &children[..2], 2),
+            executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &b, &children[2..], 2)
+        )
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), slots)
+        .await
+        .unwrap();
+    assert_eq!(first.unwrap(), None);
+    assert_eq!(second.unwrap(), None);
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: archon_pipeline::review::roles::ReviewBudgetLedger =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(ledger.spawned_reviewers.len(), 4);
+    assert_eq!(ledger.records.len(), 2);
+    assert_eq!(ledger.reviewed_heads, [head]);
+    assert_eq!(ledger.reservations.len(), 2);
+    let extra = h.backend.delegate(&lead, MODEL);
+    assert!(
+        executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &extra, &[], 2)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ledger.spawned_reviewers.contains(&a.to_string())
+            && ledger.spawned_reviewers.contains(&b.to_string())
+    );
+}

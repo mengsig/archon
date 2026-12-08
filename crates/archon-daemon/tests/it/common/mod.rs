@@ -195,9 +195,12 @@ impl Drop for Harness {
 impl Harness {
     /// Default config with the scripted backend. A refused review fails the
     /// item at once: the automatic repair retry is off unless a test asks.
+    /// Existing integration tests pin the legacy review gate; tests for the
+    /// default `roles` strategy construct `Harness::with_config(Config::default())`.
     pub async fn new() -> Self {
         let mut config = Config::default();
         config.review.auto_repair = false;
+        config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
         config.learning.explore_rate = 0.0;
         Self::with_config(config).await
     }

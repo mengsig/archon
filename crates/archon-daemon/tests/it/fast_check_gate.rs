@@ -67,7 +67,7 @@ async fn set_tiers(h: &Harness, tiers: TiersPatch) {
     h.cli(request).await.expect("repo update");
 }
 
-async fn fast_check(h: &Harness, command: &str) {
+pub(crate) async fn fast_check(h: &Harness, command: &str) {
     let tiers = TiersPatch {
         fast_check: Clearable::Set(command.into()),
         ..TiersPatch::default()
@@ -116,7 +116,7 @@ fn commit_in(workspace: &Path, file: &str) -> Value {
 
 /// The one running stage completes with `structured`; then the item is
 /// dispatched until it settles, as the gate's check runs in the background.
-async fn settled(h: &Harness, item: &QueueItemId, structured: Value) -> QueueState {
+pub(crate) async fn settled(h: &Harness, item: &QueueItemId, structured: Value) -> QueueState {
     let outcome = StageOutcome::Completed {
         summary: "Changed it".into(),
         structured: Some(structured),

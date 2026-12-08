@@ -25,7 +25,7 @@ pub use initiative::initiative_rules;
 pub use lessons::lesson_rules;
 pub use reviewers::{
     governed_review_refusal, governed_reviewer_rules, provider_reports_cost, reviewer_models,
-    reviewer_profile_rules,
+    reviewer_profile_rules, roles_reviewer_models, roles_reviewer_rules,
 };
 pub use storage::{artifact_rules, build_cache_rules};
 
@@ -674,6 +674,9 @@ fn review_rules(duty: ReviewDuty) -> String {
     if duty.reviewers == 0 {
         return NO_REVIEW_RULES.to_owned();
     }
+    if duty.role_based {
+        return role_review_rules(duty);
+    }
     let (who, named) = reviewer_roster(duty);
     let skip = if duty.may_skip { REVIEW_SKIP_RULE } else { "" };
     // A review-only lead changes nothing: its findings are its verdict, never fixed.
@@ -723,6 +726,47 @@ fn review_rules(duty: ReviewDuty) -> String {
          {skip}\
          {rounds}{cap}{coverage}{open}\n\
          {REVIEW_LINE_RULE}"
+    );
+    debug_assert!(rules.ends_with('\n'), "sections end with a newline");
+    rules
+}
+
+/// Concise role-based verification contract (`[review] strategy = "roles"`).
+fn role_review_rules(duty: ReviewDuty) -> String {
+    assert!(duty.role_based && duty.reviewers > 0);
+    let level_rule = match duty.reviewers {
+        1 => {
+            "at least 1 role (up to 3), one agent per role, in parallel against the same committed head"
+        }
+        _ => {
+            "at least 2 roles from different vendors where available (up to 3), one agent per role, in parallel against the same committed head"
+        }
+    };
+    let rules = format!(
+        "\n## Review on record\n\n\
+         - Verification roles (read-only; reviewers never edit the implementation):\n  \
+         - `code_reviewer`: {cr}\n  \
+         - `tester`: {tester}\n  \
+         - `qa`: {qa}\n\
+         - Selection: pick {level_rule}. Any change touching code (not docs-only) includes `code_reviewer`. \
+         Pick each role's model and effort within model policy. Delegate with `role: \"reviewer\"`, `wait: false`, \
+         and objective lines `Review role: <code_reviewer|tester|qa>`, `Review head: <full commit>`, `Review base: <full commit>`. \
+         Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and instruct it to read only, with no edits, commits or stashes.\n\
+         - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
+         and `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
+         Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
+         An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
+         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \
+         (warm: resume via `send_message` where possible; else a fresh agent with its finding list and fix diff). \
+         For a warm message include a single line `Review result: <structured JSON>` immediately before the verdict, with the previous head as base and the fixed head as head. Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
+         You may swap in a stronger permitted model for a role that is not converging.\n\
+         - Budget (persistent across retries/restarts): 1 full review + up to 2 fix/re-check cycles (hard cap 3 reviewed heads). \
+         On exhaustion with open blockers, submit the ship record for draft PR delivery listing the open finding IDs.\n\
+         - In `complete_task`'s `structured`, name the reviewers: `{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [\"<agt_…>\"]}}}}`.\n\
+         {REVIEW_LINE_RULE}",
+        cr = crate::review::roles::VerificationRole::CodeReviewer.prompt(),
+        tester = crate::review::roles::VerificationRole::Tester.prompt(),
+        qa = crate::review::roles::VerificationRole::Qa.prompt(),
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
@@ -2265,6 +2309,7 @@ mod tests {
         Owed {
             review: Some(ReviewDuty {
                 explicit_verdict: false,
+                role_based: false,
                 reviewers,
                 may_skip,
                 records_verdict: false,

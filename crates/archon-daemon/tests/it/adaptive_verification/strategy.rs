@@ -1,0 +1,112 @@
+use super::*;
+
+/// Baseline switch: `[review] strategy = "legacy"` still runs the old gate, and
+/// in-flight runs without a stored strategy still settle under legacy after upgrading
+/// to default `"roles"`.
+#[tokio::test]
+async fn legacy_knob_and_inflight_legacy_runs_settle_under_old_gate() {
+    // 1. Explicit `strategy = "legacy"` runs the legacy gate.
+    let mut legacy_cfg = Config::default();
+    legacy_cfg.review.strategy = ReviewStrategy::Legacy;
+    legacy_cfg.review.auto_repair = false;
+    legacy_cfg.learning.explore_rate = 0.0;
+    let h = Harness::with_config(legacy_cfg).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let req = h.backend.requests()[0].clone();
+    assert!(
+        req.instructions.contains("VERDICT: PASS"),
+        "legacy strategy must render legacy contract"
+    );
+    assert!(
+        !req.instructions
+            .contains("VERDICT: ACCEPTED_WITH_RECOMMENDATIONS"),
+        "legacy strategy must not render role contract"
+    );
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let h1 = commit_file(
+        &run.workspace,
+        "src/lib.rs",
+        "pub fn legacy() {}\n",
+        "legacy",
+    );
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
+    );
+    let mut ship = h1.clone();
+    ship["review"] = json!({"verdict": "pass", "reviewers": [reviewer.as_str()]});
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Legacy pass.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+#[tokio::test]
+async fn a_pre_strategy_manifest_keeps_the_legacy_gate_after_restart() {
+    // Simulate a run whose frozen manifest and stored spawn predate review strategies.
+    //    restarting under default `strategy = "roles"`: it MUST still settle under legacy!
+    let mut h2 = Harness::new().await;
+    let gh2 = FakeGh::install(&h2);
+    let item2 = enqueue_adaptive(&h2, ReviewLevel::Standard).await;
+    let run2 = h2.run(&item2.id).await;
+    let stage2 = h2.running().await.remove(0);
+    {
+        let mut store = h2.ctx.store.lock().await;
+        let manifest = h2
+            .ctx
+            .paths
+            .data_dir
+            .join("pipeline-runs")
+            .join(run2.id.as_str())
+            .join("adaptive/pipeline.toml");
+        let frozen = std::fs::read_to_string(&manifest).unwrap();
+        assert!(frozen.contains("review_strategy = \"legacy\""));
+        std::fs::write(manifest, frozen.replace("review_strategy = \"legacy\"", "")).unwrap();
+        let spawn_key = format!("spawn_request:{}", stage2.id);
+        let raw = store.kv_get(&spawn_key).unwrap().unwrap();
+        let mut spawn: Value = serde_json::from_str(&raw).unwrap();
+        spawn.as_object_mut().unwrap().remove("review_strategy");
+        store.kv_set(&spawn_key, &spawn.to_string()).unwrap();
+    }
+    let mut upgraded = roles_config();
+    upgraded.github.binary = h2.ctx.config.github.binary.clone();
+    h2.restart_with(upgraded);
+    archon_daemon::executor::recover(&h2.ctx).await.unwrap();
+    let lead2 = lead_agent(&stage2);
+    let commit2 = commit_file(
+        &run2.workspace,
+        "src/lib.rs",
+        "pub fn inflight() {}\n",
+        "inflight",
+    );
+    let rev2 = h2.backend.delegate(&lead2, REVIEW_MODEL);
+    h2.backend.complete_delegated(
+        &rev2,
+        json!({"verdict": "pass", "head": commit2["commit"], "findings": []}),
+    );
+    let mut ship2 = commit2.clone();
+    ship2["review"] = json!({"verdict": "pass", "reviewers": [rev2.as_str()]});
+    h2.settle_running(|_| StageOutcome::Completed {
+        summary: "In-flight legacy pass.".into(),
+        structured: Some(ship2.clone()),
+    })
+    .await;
+    h2.dispatch().await;
+    assert!(
+        matches!(h2.state(&item2.id).await, QueueState::Succeeded { .. }),
+        "in-flight legacy run must still settle after upgrading to default roles strategy: {:?}",
+        h2.state(&item2.id).await
+    );
+    assert_eq!(gh2.count("pr create"), 1);
+}

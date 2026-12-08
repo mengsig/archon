@@ -656,8 +656,8 @@ fn a_late_whole_change_acceptance_of_an_older_head_resolves_nothing_a_newer_revi
     assert!(!after.passed);
 }
 
-/// X raised at H2 and left open by an H2..H4 review, then late H1..H3 verdicts.
-fn left_open_at_h4_then(late: &[Vec<&str>]) -> RoleEvaluation {
+#[test]
+fn a_whole_change_acceptance_of_an_older_head_resolves_nothing_extra_at_a_newer_head() {
     let mut ledger = ReviewBudgetLedger::default();
     ledger.record_outcome(code_review_at(
         "agt_r1",
@@ -668,35 +668,69 @@ fn left_open_at_h4_then(late: &[Vec<&str>]) -> RoleEvaluation {
     ));
     ledger.record_outcome(code_review_at(
         "agt_r2",
-        (H2, H4),
+        (H1, H3),
         RoleOutcome::Accepted,
         None,
         vec![],
     ));
-    for (n, resolved) in late.iter().enumerate() {
-        let agent = format!("agt_late{n}");
-        let accepted = RoleOutcome::Accepted;
-        ledger.record_outcome(code_review_at(
-            &agent,
-            (H1, H3),
-            accepted,
-            None,
-            resolved.clone(),
-        ));
-    }
-    evaluate_change(&ledger, H4)
+    assert!(evaluate_change(&ledger, H3).passed, "it resolves X at H3");
+    let eval = evaluate_change(&ledger, H4);
+    let open: Vec<&str> = eval
+        .open_blockers
+        .keys()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(open, ["X"], "it resolves nothing unnamed at H4");
+    assert!(!eval.passed);
 }
 
 #[test]
-fn late_older_head_acceptances_resolve_nothing_even_repeated_or_naming_the_blocker() {
-    for late in [vec![vec![]], vec![vec![], vec![]], vec![vec!["X"]]] {
-        let eval = left_open_at_h4_then(&late);
-        let open: Vec<&str> = eval
-            .open_blockers
-            .keys()
-            .map(|(_, id)| id.as_str())
-            .collect();
-        assert_eq!(open, ["X"], "late verdicts {late:?}");
-        assert!(!eval.passed);
+fn repeated_late_whole_review_must_keep_newer_blocker() {
+    let mut ledger = ReviewBudgetLedger::default();
+    for row in [
+        code_review_at("r1", (H1, H2), RoleOutcome::Blocked, Some("X"), vec![]),
+        code_review_at("r2", (H2, H4), RoleOutcome::Accepted, None, vec![]),
+        code_review_at("r3", (H1, H3), RoleOutcome::Accepted, None, vec![]),
+    ] {
+        assert!(ledger.record_outcome(row));
     }
+    assert!(!evaluate_change(&ledger, H4).passed);
+    assert!(ledger.record_outcome(code_review_at(
+        "r4",
+        (H1, H3),
+        RoleOutcome::Accepted,
+        None,
+        vec![]
+    )));
+    let result = evaluate_change(&ledger, H4);
+    assert!(
+        !result.passed,
+        "H4 passed={} with open={:?}",
+        result.passed, result.open_blockers
+    );
+}
+
+#[test]
+fn named_late_whole_review_must_keep_newer_blocker() {
+    let mut ledger = ReviewBudgetLedger::default();
+    for row in [
+        code_review_at("r1", (H1, H2), RoleOutcome::Blocked, Some("X"), vec![]),
+        code_review_at("r2", (H2, H4), RoleOutcome::Accepted, None, vec![]),
+    ] {
+        assert!(ledger.record_outcome(row));
+    }
+    assert!(!evaluate_change(&ledger, H4).passed);
+    assert!(ledger.record_outcome(code_review_at(
+        "r3",
+        (H1, H3),
+        RoleOutcome::Accepted,
+        None,
+        vec!["X"]
+    )));
+    let result = evaluate_change(&ledger, H4);
+    assert!(
+        !result.passed,
+        "H4 passed={} with open={:?}",
+        result.passed, result.open_blockers
+    );
 }

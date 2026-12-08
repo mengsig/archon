@@ -177,7 +177,14 @@ where
             continue;
         }
         out.role_vendors.insert(role, record.vendor.clone());
-        resolve_findings(record, whole, &mut out.open_blockers, &origins, is_ancestor)?;
+        let whole_at_head = whole && same_commit_id(commit, head);
+        resolve_findings(
+            record,
+            whole_at_head,
+            &mut out.open_blockers,
+            &origins,
+            is_ancestor,
+        )?;
         let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
         out.role_states
             .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
@@ -323,10 +330,10 @@ fn fold_role_findings(
 }
 
 /// Apply `record`'s resolutions: the IDs it names and, for a whole-change
-/// acceptance, every earlier blocker of its role it does not raise again.
+/// acceptance of the evaluated head, every earlier blocker it does not raise again.
 fn resolve_findings<A>(
     record: &RoleReviewRecord,
-    whole: bool,
+    whole_at_head: bool,
     open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
     blocker_origins: &BTreeMap<(VerificationRole, String), Vec<String>>,
     is_ancestor: &mut A,
@@ -355,7 +362,7 @@ where
         is_ancestor,
     )?;
     // A verdict with no base may be a delta, so only an explicit whole read counts.
-    if whole && record.base.is_some() && outcome.is_accepted() {
+    if whole_at_head && record.base.is_some() && outcome.is_accepted() {
         let reraised = unresolved_findings.as_slice();
         resolve_unraised(
             role,

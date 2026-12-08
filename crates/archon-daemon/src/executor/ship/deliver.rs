@@ -166,7 +166,7 @@ async fn claim(
     let Some(plan) = table.ships.get(run_id).cloned() else {
         return Ok(None);
     };
-    let store = ctx.store.lock().await;
+    let mut store = ctx.store.lock().await;
     if !table.ship_retries.contains_key(run_id)
         && let Some(retry) = load_retry(&store, run_id)?
     {
@@ -201,6 +201,9 @@ async fn claim(
         archon_core::config::ReviewStrategy::Legacy
     };
     let recorded = recorded_outcome(&store, run_id)?;
+    if let Some(outcome) = &recorded {
+        seal_capped_delivery(&mut store, &run, review_strategy, cap.as_ref(), outcome)?;
+    }
     let claimed = Claimed {
         plan,
         cap,
@@ -308,13 +311,14 @@ async fn fresh(
             ctx.coordination.changed.notify_one();
         }
     }
-    // Sealed before the outcome persists, so a replayed delivery is never unsealed.
-    if claimed.review_strategy == archon_core::config::ReviewStrategy::Roles
-        && claimed.cap.as_ref().is_some_and(review_cap::has_blockers)
-        && matches!(&outcome, ShipOutcome::Shipped { .. })
-    {
-        super::super::review::budget::mark_draft_delivered(&mut store, &run.item)?;
-    }
+    // Sealed before the outcome persists; a replay of a recorded one seals it too.
+    seal_capped_delivery(
+        &mut store,
+        run,
+        claimed.review_strategy,
+        claimed.cap.as_ref(),
+        &outcome,
+    )?;
     let outcome = persist(
         &mut store,
         run,
@@ -1031,14 +1035,46 @@ pub(in crate::executor) fn delivering(
 
 /// Feed `driver` the delivery outcome persisted for `run`, if any.
 pub(in crate::executor) fn replay(
-    store: &Store,
+    store: &mut Store,
     run: &PipelineRunId,
     driver: &mut RunDriver,
 ) -> Result<(), ArchonError> {
     let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(());
     };
+    if matches!(outcome, ShipOutcome::Shipped { .. }) && driver.spec().verifies_with_roles() {
+        let run = store.run(run)?;
+        let record = driver
+            .spec()
+            .ship_record_stage()
+            .expect("a daemon delivery");
+        let cap = delivery_cap(store, &run, &record.id)?;
+        let roles = archon_core::config::ReviewStrategy::Roles;
+        seal_capped_delivery(store, &run, roles, cap.as_ref(), &outcome)?;
+    }
     driver.record_ship(outcome)
+}
+
+/// A roles delivery shipped with open blockers at the review cap spends the
+/// item's review budget, whether it shipped now or replays a recorded outcome.
+fn seal_capped_delivery(
+    store: &mut Store,
+    run: &PipelineRun,
+    strategy: archon_core::config::ReviewStrategy,
+    cap: Option<&CapFindings>,
+    outcome: &ShipOutcome,
+) -> Result<(), ArchonError> {
+    if strategy != archon_core::config::ReviewStrategy::Roles
+        || !cap.is_some_and(review_cap::has_blockers)
+        || !matches!(outcome, ShipOutcome::Shipped { .. })
+    {
+        return Ok(());
+    }
+    let budget = super::super::review::budget::load(store, &run.item)?;
+    if budget.draft_delivered {
+        return Ok(());
+    }
+    super::super::review::budget::mark_draft_delivered(store, &run.item)
 }
 
 fn recorded_outcome(

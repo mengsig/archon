@@ -579,10 +579,10 @@ pub(super) async fn driver_of(
     for (stage, attempt, then) in aborts {
         driver.record_abort(&stage, attempt, then)?;
     }
-    let store = ctx.store.lock().await;
+    let mut store = ctx.store.lock().await;
     team::replay_merges(&store, &run.id, &mut driver)?;
     if driver.ships_by_daemon() {
-        ship::replay(&store, &run.id, &mut driver)?;
+        ship::replay(&mut store, &run.id, &mut driver)?;
     }
     Ok(driver)
 }

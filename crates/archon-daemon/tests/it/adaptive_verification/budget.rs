@@ -259,13 +259,29 @@ fn recorded(
 
 #[tokio::test]
 async fn local_roles_delivery_at_the_cap_ships_the_branch_with_its_note_and_seals_the_budget() {
-    use archon_core::protocol::{RepoPatch, TiersPatch};
+    for recorded in [false, true] {
+        check_local_capped_delivery(recorded).await;
+    }
+}
+
+/// A capped local delivery ships with its note and seals the review budget,
+/// also when a restart replays an outcome recorded before the budget was sealed.
+async fn check_local_capped_delivery(recorded: bool) {
+    use archon_core::protocol::{Clearable, RepoPatch, TiersPatch};
     use archon_core::repo::ShipMode;
-    let h = roles_harness().await;
+    let mut h = roles_harness().await;
     let _gh = FakeGh::install(&h);
+    let fast_check = if recorded {
+        Clearable::Set("true".into())
+    } else {
+        Clearable::default()
+    };
     let local = RepoPatch {
         ship: Some(ShipMode::Local),
-        tiers: TiersPatch::default(),
+        tiers: TiersPatch {
+            fast_check,
+            ..TiersPatch::default()
+        },
         ..RepoPatch::default()
     };
     h.cli(Request::RepoUpdate {
@@ -286,6 +302,11 @@ async fn local_roles_delivery_at_the_cap_ships_the_branch_with_its_note_and_seal
         structured: Some(data.clone()),
     })
     .await;
+    if recorded {
+        record_unsealed_local_delivery(&h, &run, &head).await;
+        h.restart();
+        executor::recover(&h.ctx).await.unwrap();
+    }
     h.dispatch().await;
     let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
         panic!(
@@ -309,6 +330,31 @@ async fn local_roles_delivery_at_the_cap_ships_the_branch_with_its_note_and_seal
     let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
     assert!(
         ledger.draft_delivered,
-        "the delivery seals the item's review budget"
+        "the delivery seals the item's review budget (recorded: {recorded})"
     );
+}
+
+/// The run waits on its fast check; record its local delivery as shipped
+/// without sealing the review budget, as a crash right after it would leave it.
+async fn record_unsealed_local_delivery(
+    h: &Harness,
+    run: &archon_core::run::PipelineRun,
+    head: &str,
+) {
+    let mut store = h.ctx.store.lock().await;
+    let run = store.run(&run.id).unwrap();
+    assert!(!run.state.is_terminal(), "the delivery waits for its check");
+    let mut stage = store.stage_runs(&run.id).unwrap().pop().unwrap();
+    stage.structured.as_mut().unwrap()["local_commit"] = head.into();
+    store.upsert_stage_run(&stage).unwrap();
+    let shipped = json!({"outcome": "shipped", "commit": head});
+    store
+        .kv_set(&format!("ship:{}", run.id), &shipped.to_string())
+        .unwrap();
+    let raw = store
+        .kv_get(&review_budget_key(&run.item))
+        .unwrap()
+        .unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert!(!ledger.draft_delivered, "nothing sealed the budget yet");
 }

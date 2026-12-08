@@ -349,6 +349,7 @@ fn acting_tool_violations() -> Vec<(&'static str, Value)> {
         enqueue_with("model_plan", json!({})),
         enqueue_with("autonomy", json!({"merge": "always"})),
         enqueue_with("autonomy", json!({"speed": "fast"})),
+        enqueue_with("model_plan", json!({"implement": []})),
         ("retry_item", json!({"item": qi(), "model_plan": []})),
         ("update_item", json!({"item": qi(), "model_plan": 7})),
         plan_with(json!({"model": 7, "effort": "high"})),
@@ -363,25 +364,6 @@ fn acting_tool_violations() -> Vec<(&'static str, Value)> {
         member_plan_with(json!({"tier": "strong", "foo": 1})),
         member_plan_with(json!({"model": {"provider": "p", "model": "m", "foo": 1}})),
     ]
-}
-
-#[test]
-fn model_plan_accepts_an_empty_worker_list_only() {
-    let (tool, args) = enqueue_with("model_plan", json!({"build.workers": []}));
-    assert!(schema_verdict(tool, &args).is_ok(), "{args}");
-    let Request::Enqueue(request) = to_request(tool, args).unwrap() else {
-        panic!("expected enqueue request");
-    };
-    assert!(request.model_plan.0["build.workers"].is_empty());
-
-    for key in ["build", "build.review"] {
-        let (tool, args) = enqueue_with("model_plan", json!({key: []}));
-        let error = to_request(tool, args).unwrap_err().to_string();
-        assert!(
-            error.contains("lists no model") && error.contains(key),
-            "{error}"
-        );
-    }
 }
 
 #[test]

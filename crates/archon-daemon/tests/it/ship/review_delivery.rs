@@ -1,6 +1,111 @@
 use super::*;
 
 #[tokio::test]
+async fn deadline_waits_for_the_settlement_claim_and_honors_a_late_blocker() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let built = change(&run.workspace);
+    let claim = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let guard = claim.lock().await;
+    h.ctx
+        .runs
+        .lock()
+        .await
+        .settle_claims
+        .insert(stage.id.clone(), std::sync::Arc::downgrade(&claim));
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &format!("stall_intent:{}", stage.id),
+            "ESCALATE: Required review could not be counted",
+        )
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        executor::stage_deadline_stopped(&h.ctx, lead)
+            .await
+            .unwrap();
+        let pending = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+        assert_eq!(
+            pending.state, stage.state,
+            "the claim owner is still settling"
+        );
+        let reviewer = h.backend.delegate(lead, REVIEW_MODEL);
+        h.backend.complete_delegated(
+            &reviewer,
+            json!({
+                "head": built["commit"], "verdict": "fail",
+                "findings": [common::delivery::blocker("committed work loses data")]
+            }),
+        );
+        executor::reviewer_settled(&h.ctx, lead, &reviewer)
+            .await
+            .unwrap();
+        drop(guard);
+        executor::stage_deadline_stopped(&h.ctx, lead)
+            .await
+            .unwrap();
+        h.dispatch().await;
+        assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(pushed(&origin_of(&h), &run.branch).is_none());
+    })
+    .await
+    .expect("deadline settlement is bounded");
+}
+
+#[tokio::test]
+async fn an_unreadable_review_tally_delivers_the_commit_and_warns_on_the_item_and_pr() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.remove(0);
+    let built = change(&run.workspace);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &archon_core::run::review_tally_key(&lead.id),
+            "unreadable tally",
+        )
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        settle_with(&h, built.clone()),
+    )
+    .await
+    .expect("delivery finishes");
+    let summary = succeeded(&h, &item).await;
+    assert_eq!(
+        summary.matches("delivered unreviewed").count(),
+        1,
+        "{summary}"
+    );
+    assert_eq!(
+        pushed(&origin_of(&h), &run.branch).as_deref(),
+        built["commit"].as_str()
+    );
+    assert!(gh.pr_labels(1).1.contains("Review could not be completed"));
+    let store = h.ctx.store.lock().await;
+    assert!(store.run_review(&run.id).unwrap().is_none());
+    let stage = store.stage_run(&lead.id).unwrap();
+    assert!(
+        stage
+            .summary
+            .unwrap()
+            .starts_with("Review could not be completed")
+    );
+}
+
+#[tokio::test]
 async fn advancing_the_base_keeps_the_first_reviewed_head_in_the_cap() {
     for forget_first in [false, true] {
         let h = Harness::new().await;

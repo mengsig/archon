@@ -1,13 +1,11 @@
 //! A single keyed request lets the same reviewer clarify an unreadable decision.
 
-use std::collections::BTreeSet;
-
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::{Verdict, explicit_decision, explicit_record, stated_range};
+use archon_pipeline::review::{Verdict, explicit_verdict, stated_range};
 use base64::prelude::{BASE64_STANDARD_NO_PAD, Engine};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -16,7 +14,7 @@ use super::ReviewResult;
 use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
-const ASK: &str = "Restate your decision for the same review: end your final message with exactly VERDICT: PASS or VERDICT: FAIL, nothing after it, and put your findings in the record. List blockers in structured findings with blocking: true and write FAIL if any exist.";
+const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
@@ -29,49 +27,35 @@ async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<boo
     )
 }
 
-/// The verdict a reviewer's `summary` and `data` give, and for a check round (a read of a
-/// head past one an earlier reviewer read, held to that fix's changed lines) the earlier IDs.
 pub(super) async fn checked(
     ctx: &DaemonContext,
     stage: &StageRun,
     summary: &str,
     data: Option<&Value>,
-) -> Result<Result<(Verdict, Option<BTreeSet<String>>), String>, ArchonError> {
-    let range = stated_range(summary, data);
+) -> Result<Result<(Verdict, bool), String>, ArchonError> {
+    let range = stated_range(data);
     if !evidenced_contract(ctx, stage).await? {
-        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, None)));
+        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
     }
-    let delta = match super::adaptive_gate::fix_delta(ctx, stage, &range).await? {
-        Ok(delta) => delta,
+    let later = match super::adaptive_gate::is_fix_delta(ctx, stage, &range).await? {
+        Ok(later) => later,
         Err(reason) => return Ok(Err(reason)),
     };
-    let record = explicit_record(summary, data);
-    let parsed = Verdict::explicit_round(summary, data, delta.is_some()).and_then(|verdict| {
+    let parsed = Verdict::explicit_round(summary, data, later).and_then(|verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
-        let findings = record.as_ref().map_or(&Value::Null, |s| &s["findings"]);
-        // A pass whose record omits `findings` reports none.
-        let listed = match findings {
-            Value::Array(list) => list.len(),
-            Value::Null if verdict.pass => 0,
-            _ => return Err("include a findings array (empty for zero findings)".into()),
+        let Some(list) = data.and_then(|s| s["findings"].as_array()) else {
+            return Err("include a findings array (empty for zero findings)".into());
         };
-        if verdict.listed_findings.len() != listed || (!verdict.pass && listed == 0) {
+        if verdict.listed_findings.len() != list.len() || (!verdict.pass && list.is_empty()) {
             return Err(
                 "a failed review must identify its finding; repair unreadable entries".into(),
             );
         }
         Ok(verdict)
     });
-    let Ok(mut verdict) = parsed else {
-        return Ok(parsed.map(|v| (v, None)));
-    };
-    let earlier = match &delta {
-        Some(range) => super::fix_delta::hold_to_fix(ctx, stage, range, &mut verdict).await?,
-        None => None,
-    };
-    Ok(Ok((verdict, earlier)))
+    Ok(parsed.map(|v| (v, true)))
 }
 
 pub(super) async fn precheck(
@@ -82,7 +66,7 @@ pub(super) async fn precheck(
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
-    if !verdict.pass && explicit_decision(sent.summary, sent.structured) == Ok(true) {
+    if !verdict.pass && explicit_verdict(sent.summary) == Ok(true) {
         return Err(ArchonError::Invalid("This pass lists a blocking finding. Call `submit_verdict` again with the corrected verdict.".into()));
     }
     Ok(Reply::Ok)

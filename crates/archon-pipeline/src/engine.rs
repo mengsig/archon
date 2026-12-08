@@ -218,8 +218,7 @@ struct Position {
 #[derive(Debug, Clone)]
 struct Recorded {
     record: ShipRecord,
-    /// The line Archon wrote for the review the record stage holds.
-    review: Option<String>,
+    review: Option<Box<review::Evidence>>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -1035,7 +1034,23 @@ impl RunDriver {
     ) -> Option<Replay> {
         let stage = &self.spec.file.stages[at.stage];
         let owed = self.spec.owed(stage);
-        // A cap draft ends the review: no fix round follows it.
+        if let [member] = members
+            && let Some((url, cap)) = review::cap_draft(member)
+        {
+            assert!(owed.ship_record);
+            let commit = ShipRecord::read(member.structured.as_ref())
+                .expect("the draft was delivered")
+                .commit;
+            let blockers = gate::clip(&cap.blockers.join("\n"), gate::MAX_FEEDBACK_CHARS);
+            let feedback = format!(
+                "Archon delivered draft {url} with open blockers. Run one fix round. \
+                 Ask one reviewer to read the fix delta from {commit} to the new head. \
+                 Submit the ship record with any remaining findings.\n\n{blockers}"
+            );
+            at.repaired.insert(at.stage);
+            at.enter(at.stage, &mut counts.entries, feedback);
+            return None;
+        }
         if let Some(target) = self.redo_target(stage) {
             let [member] = members else {
                 panic!("a redo request comes from a single integrator");
@@ -1347,7 +1362,7 @@ impl RunDriver {
             });
         }
         // A steer's goto can pass the record stage by: then nothing is proved.
-        if at.record.is_none() {
+        let Some(record) = &at.record else {
             return stop(RunState::Failed {
                 stage_id: SHIP_STEP.to_owned(),
                 error: format!(
@@ -1356,7 +1371,7 @@ impl RunDriver {
                     record_stage.id
                 ),
             });
-        }
+        };
         match &self.shipped {
             None => Replay::AwaitShip {
                 plan: self.ship_plan(at, record_stage, summary),
@@ -1367,6 +1382,14 @@ impl RunDriver {
             }),
             Some(shipped) => {
                 let line = shipped.lines().expect("a delivery that shipped says where");
+                let summary = match record.review.as_deref() {
+                    Some(review::Evidence::Unreviewed { note })
+                        if !summary.lines().any(|line| line == note) =>
+                    {
+                        format!("{note}\n\n{summary}")
+                    }
+                    _ => summary,
+                };
                 stop(RunState::Succeeded {
                     summary: format!("{summary}\n\n{line}"),
                 })
@@ -1403,6 +1426,7 @@ impl RunDriver {
             .filter(|stage| !is_report(stage))
             .filter_map(|stage| Some((stage.id.as_str(), passed(stage)?)))
             .collect();
+        let review = review.map(|evidence| evidence.line());
         let added = BodyAdditions {
             review: review.as_deref(),
             later: &later,
@@ -1875,7 +1899,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
 }
 
 /// The record stage's passed member's ship record and risk proposal, with
-/// the line Archon wrote for the review it holds as `duty`.
+/// the review evidence it holds as `duty`.
 fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let [member] = members else {
         panic!("validated: one agent writes the ship record")
@@ -1884,7 +1908,7 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let record = ShipRecord::read(structured).expect("the gate passed only with the record");
     let review = duty.map(|duty| {
         let held = review::Evidence::read(structured, duty);
-        held.expect("the gate passed only with the review").line()
+        Box::new(held.expect("the gate passed only with the review"))
     });
     Recorded {
         record,

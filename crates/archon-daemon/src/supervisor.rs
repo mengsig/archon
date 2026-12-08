@@ -2475,16 +2475,10 @@ mod tests {
         let prompt = unwrapped(&prompt());
         for said in [
             "0, 1 or 3 reviewers in the three above (others fix theirs)",
-            "`steer_item` blames no model. After delivery only `note` applies.",
-            "Give running stages facts, requirements or operator decisions.",
-            "Tell a running stage to stop or wrap up only if the operator asks to stop that item or a budget or policy requires it.",
-            "The stage owns its review.",
-            "set `<stage>.workers` to `[]` before dispatch. Required reviewers are exempt.",
-            "Hold dispatch or route unstarted work to a provider with headroom.",
-            "Running stages finish their full scope, verification and review.",
-            "For `ESCALATE:`, do not retry it.",
-            "Use `switch_pipeline` or `insert_stage` to revive it on its branch.",
-            "At the review cap follow the error.",
+            "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
+            "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
+             `switch_pipeline` or `insert_stage` revives it on its branch.",
+            "A stop at the review-round cap is the exception: its error lists your choices.",
             "An item that `depends_on` an unmerged one of its repository stacks on its branch \
              and pull request.",
             "Queue a chain at once; wait for no merge.",
@@ -2802,8 +2796,7 @@ mod tests {
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
     /// the same files and refreshing one, and 128 B for stale questions.
-    // Allow 384 B for additive steering, reviewer ownership and dispatch pacing.
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 384;
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

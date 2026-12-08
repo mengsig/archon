@@ -896,8 +896,6 @@ struct FakeState {
     lost_replies: u32,
     outcomes: BTreeMap<AetherTaskId, StageOutcome>,
     review_models: BTreeMap<AetherTaskId, archon_core::model::ModelRef>,
-    /// The production backend that reads reviewers' results, when a test wires one.
-    review_reader: Option<Arc<dyn AgentBackend>>,
     cancelled: Vec<AetherAgentId>,
     /// The reason each cancel call gave, refused ones included, in order.
     cancel_reasons: Vec<(AetherAgentId, String)>,
@@ -1533,15 +1531,6 @@ impl FakeBackend {
     /// The delegated `agent`'s task completed with `structured`, while Aether
     /// still lists the agent live, as it does until its `agent.completed`.
     pub fn settle_delegated_task(&self, agent: &AetherAgentId, structured: serde_json::Value) {
-        let outcome = StageOutcome::Completed {
-            summary: reviewer_summary(&structured),
-            structured: Some(structured),
-        };
-        self.settle_delegated_task_with(agent, outcome);
-    }
-
-    /// [`Self::settle_delegated_task`] with the whole `outcome` Aether recorded.
-    pub fn settle_delegated_task_with(&self, agent: &AetherAgentId, outcome: StageOutcome) {
         let mut state = self.state();
         let delegated = state.delegated.iter().find(|d| d.agent == *agent);
         let delegated = delegated.expect("a delegated agent");
@@ -1554,23 +1543,11 @@ impl FakeBackend {
             .task
             .clone()
             .expect("a delegated agent has a task");
+        let outcome = StageOutcome::Completed {
+            summary: reviewer_summary(&structured),
+            structured: Some(structured),
+        };
         state.settle(task, outcome);
-    }
-
-    /// The task Aether gave the delegated `agent`.
-    pub fn task_of(&self, agent: &AetherAgentId) -> AetherTaskId {
-        let state = self.state();
-        let delegated = state.delegated.iter().find(|d| d.agent == *agent);
-        let delegated = delegated.expect("a delegated agent");
-        delegated
-            .task
-            .clone()
-            .expect("a delegated agent has a task")
-    }
-
-    /// Read reviewers' results through `reader`, as Aether's backend reads them.
-    pub fn read_reviews_through(&self, reader: Arc<dyn AgentBackend>) {
-        self.state().review_reader = Some(reader);
     }
 
     /// The model of an in-flight turn may differ from the agent's current model.
@@ -2219,18 +2196,6 @@ impl AgentBackend for FakeBackend {
             }));
         }
         Ok(state.answers.get(agent).cloned())
-    }
-
-    async fn review_outcome(
-        &self,
-        agent: &AetherAgentId,
-        task: &AetherTaskId,
-    ) -> Result<Option<StageOutcome>, ArchonError> {
-        let reader = self.state().review_reader.clone();
-        match reader {
-            Some(reader) => reader.review_outcome(agent, task).await,
-            None => self.task_outcome(task).await,
-        }
     }
 
     async fn review_model(

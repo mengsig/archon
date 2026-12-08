@@ -52,9 +52,6 @@ impl RecordCheck {
             tracing::info!(stage = %stage.id, %told, "record refused before completion");
             return Err(ArchonError::Invalid(told));
         }
-        if explicit_review {
-            corrections::take_review_request(&mut store, &stage, &head, None)?;
-        }
         if self.contract.verdict {
             return check(&mut store, &stage, sent).map(Reply::VerdictCheck);
         }
@@ -99,14 +96,6 @@ impl RecordCheck {
             return Ok(Some(refusal));
         }
         let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        // Read after the gate, which records each replacement's readable verdict.
-        if owed
-            .review
-            .is_some_and(|duty| duty.reviewers > 0 && duty.explicit_verdict)
-            && let Some(refusal) = review::replacement_owed(&*ctx.store.lock().await, &self.stage)?
-        {
-            return Ok(Some(refusal));
-        }
         let StageOutcome::Completed { structured, .. } = outcome else {
             unreachable!("review verification keeps a completion completed, not {outcome:?}")
         };

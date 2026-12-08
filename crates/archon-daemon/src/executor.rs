@@ -437,7 +437,7 @@ pub async fn reviewer_settled(
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let Some(capped) = review::reviewer_settled(ctx, lead, reviewer).await? else {
-        return review::reviewer_unreadable(ctx, lead, reviewer, false).await;
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
     };
     stop_capped_review(ctx, capped).await
 }
@@ -450,7 +450,7 @@ pub(crate) async fn reviewer_stopped(
     reviewer: &AetherAgentId,
 ) -> Result<(), ArchonError> {
     let Some(capped) = review::confirmation_reviewer_stopped(ctx, lead, reviewer).await? else {
-        return review::reviewer_unreadable(ctx, lead, reviewer, true).await;
+        return review::reviewer_unreadable(ctx, lead, reviewer).await;
     };
     stop_capped_review(ctx, capped).await
 }

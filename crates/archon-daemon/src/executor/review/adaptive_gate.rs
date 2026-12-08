@@ -3,10 +3,6 @@
 use super::*;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
 
-/// Why `agent`, a reviewer the lead just delegated, falls outside the review's allowance,
-/// or `None` to let it run. Round one takes as many reviewers as the lead chooses (the level
-/// is its minimum), and a check or replacement reviewer always runs: only a reviewer after the
-/// last check round, or a second one of a draft's fix round, is refused.
 pub(crate) async fn adaptive_reviewer_slot(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -15,44 +11,48 @@ pub(crate) async fn adaptive_reviewer_slot(
     beneath: &[Descendant],
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
-    assert!(owed > 0, "only a stage owing review has reviewer slots");
-    assert_ne!(lead, agent, "a lead is not its own reviewer");
     let run = ctx.store.lock().await.run(&stage.run)?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
+    let repair = fresh::pending(&*ctx.store.lock().await, stage)?;
+    let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
+    let live = previous
+        .filter(|c| c.state == DescendantState::Live)
+        .count();
+    if let Some(note) = repair {
+        return Ok((note == fresh::EXHAUSTED || live > 0).then_some(note));
+    }
     if review::previous_cap_draft(&stages, stage).is_some() {
-        let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
-        let live = previous
-            .filter(|c| c.state == DescendantState::Live)
-            .count();
         return Ok((!reads.is_empty() || live > 0)
             .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
     }
-    let children = own_children(lead, beneath);
-    let at = children.iter().position(|id| *id == agent);
-    if let Some(at) = at
-        && fresh::replaces_open(&*ctx.store.lock().await, stage, at)?
-    {
+    let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
+    if state.heads >= REVIEW_ROUND_CAP {
+        return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
+    }
+    let reviewed_here = reads
+        .iter()
+        .filter(|(_, r)| rounds::same_commit(&head, &r.head))
+        .count();
+    let limit = if state.heads == 0 || state.heads == 1 && reviewed_here > 0 {
+        owed
+    } else {
+        1
+    };
+    if reviewed_here + live < limit {
         return Ok(None);
     }
-    let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
-    if state.outside_limit {
-        return Ok(Some(format!(
-            "{REVIEW_ROUND_CAP} reviewed heads (round one and {} check rounds) have used all review rounds. Complete the ship record with remaining findings.",
-            REVIEW_ROUND_CAP - 1
-        )));
-    }
-    Ok(None)
+    Ok(Some(format!(
+        "This head already has its {limit} reviewer(s). Wait for the current round or submit the ship record."
+    )))
 }
 
-/// The resolved `(base, head)` of `range` when it reads only fix commits (a base past every
-/// fork point), `None` for a whole-change read, or why the range does not resolve.
-pub(super) async fn fix_delta(
+pub(super) async fn is_fix_delta(
     ctx: &DaemonContext,
     stage: &StageRun,
     range: &serde_json::Value,
-) -> Result<Result<Option<(String, String)>, String>, ArchonError> {
+) -> Result<Result<bool, String>, ArchonError> {
     let run = ctx.store.lock().await.run(&stage.run)?;
     let resolve = |key: &str| -> Result<Option<String>, ArchonError> {
         let Some(sha) = range[key]
@@ -67,7 +67,7 @@ pub(super) async fn fix_delta(
         return Ok(Err("the reviewed head does not resolve".into()));
     };
     if range["base"].is_null() {
-        return Ok(Ok(None));
+        return Ok(Ok(false));
     }
     let Some(base) = resolve("base")? else {
         return Ok(Err("the review base does not resolve".into()));
@@ -86,11 +86,10 @@ pub(super) async fn fix_delta(
     };
     for fork in coverage::fork_points(&run.workspace, starts, &head)? {
         if history.holds(&base, &fork)? {
-            return Ok(Ok(None));
+            return Ok(Ok(false));
         }
     }
-    assert!(base != head, "a fix delta reads at least one commit");
-    Ok(Ok(Some((base, head))))
+    Ok(Ok(true))
 }
 
 pub(super) async fn adaptive_reads(
@@ -157,7 +156,7 @@ async fn ordered_reads(
             verdict.clone()
         } else {
             let child = child.expect("a listed or saved reviewer");
-            let Some(verdict) = current_verdict(ctx, stage, child).await? else {
+            let Some(verdict) = current_verdict(ctx, stage, child, &reads).await? else {
                 continue;
             };
             verdict
@@ -172,15 +171,17 @@ async fn current_verdict(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
+    prior: &[Read],
 ) -> Result<Option<Verdict>, ArchonError> {
-    let Some(result) = adaptive::result(ctx, stage, child).await? else {
+    let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
         return Err(ArchonError::Unavailable(format!(
             "reviewer {} has not settled",
             child.agent
         )));
     };
+    result.after_reads(prior).map_err(ArchonError::Protocol)?;
     Ok(match result {
-        ReviewResult::VerifiedRound(_, verdict) => Some(verdict),
+        ReviewResult::VerifiedRound(_, verdict, _) => Some(verdict),
         _ => None,
     })
 }
@@ -226,18 +227,8 @@ pub(super) async fn record_delivery(
         );
         *found = Err(Refusal::new(why, Remedy::FinalReview));
     }
-    if !capped {
-        let spent = incomplete(ctx, stage, beneath, (&run.workspace, &head), shipped).await?;
-        if let Some(why) = spent {
-            record_incomplete(record, cap, why);
-            return Ok(Delivery::Draft);
-        }
-        let open = fresh::open_request(&*ctx.store.lock().await, stage)?;
-        if found.is_ok()
-            && let Some(note) = open
-        {
-            *found = Err(Refusal::work(note));
-        }
+    if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
+        return Ok(Delivery::Ordinary(None));
     }
     if found.is_ok() && cap.blockers.is_empty() {
         let publish = cap.fix_round || !cap.follow_ups.is_empty();
@@ -253,52 +244,6 @@ pub(super) async fn record_delivery(
     }
     record_findings(record, heads, cap);
     Ok(Delivery::Draft)
-}
-
-/// Why the review cannot complete, when a reviewer's verdict stayed unreadable and its
-/// replacement was spent with none still reading: the `shipped` tree at `head` goes out as a draft.
-async fn incomplete(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    beneath: &[Descendant],
-    (workspace, head): (&std::path::Path, &str),
-    shipped: Option<&str>,
-) -> Result<Option<String>, ArchonError> {
-    assert!(is_commit_id(head), "the branch head is a commit");
-    let Some(why) = fresh::spent(&*ctx.store.lock().await, stage)? else {
-        return Ok(None);
-    };
-    let reading = confirm::reviewers(lead_of(stage)?, beneath);
-    if reading
-        .into_iter()
-        .any(|c| c.state == DescendantState::Live)
-    {
-        return Ok(None);
-    }
-    let Some(tree) = shipped else {
-        return Ok(None);
-    };
-    if coverage::holds_tree(workspace, head, tree)?.is_err() {
-        return Ok(None);
-    }
-    assert!(!why.is_empty(), "a spent request says why");
-    Ok(Some(why))
-}
-
-/// Record a review that could not complete: every open finding becomes a listed item of the
-/// draft, so no fix round follows, and the reason leads the list.
-fn record_incomplete(record: &mut serde_json::Value, mut cap: review::CapFindings, why: String) {
-    cap.unreviewed = true;
-    let open = std::mem::take(&mut cap.blockers);
-    cap.follow_ups.splice(0..0, open);
-    cap.follow_ups
-        .insert(0, format!("review-incomplete: {why}"));
-    let note = format!(
-        "Review incomplete: {why}. Open items: {}",
-        cap.follow_ups[1..].join("; ")
-    );
-    assert!(cap.blockers.is_empty() && cap.unreviewed);
-    review::record_cap(record, note.chars().take(2000).collect(), cap);
 }
 
 fn delivery_findings(

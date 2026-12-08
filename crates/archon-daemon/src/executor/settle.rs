@@ -16,7 +16,9 @@ use archon_core::run::{
 };
 use archon_core::steer::RunEdit;
 use archon_pipeline::{EngineAction, PipelineSpec, SpawnPlan};
+use futures_util::FutureExt as _;
 
+use super::review::delivery as unreviewed;
 use super::{
     FollowUp, RunTable, SettleRetry, descendants, engine_wait, finish, gates, notional, pages,
     recover, restatement, resume, review::recovery as handoff, ship, siblings, spawn, stall, swarm,
@@ -42,6 +44,7 @@ pub(super) async fn settle(
 ) -> Result<FollowUp, ArchonError> {
     let _claim = if matches!(outcome, StageOutcome::Completed { .. })
         || handoff::reported(&outcome).is_some()
+        || unreviewed::reported(&outcome).is_some()
     {
         let Some(claim) = claim_verification(ctx, id).await else {
             return Ok(FollowUp::default());
@@ -50,7 +53,14 @@ pub(super) async fn settle(
     } else {
         None
     };
-    let outcome = failure_at_review_cap(ctx, id, outcome).await?;
+    let outcome = match failure_at_review_cap(ctx, id, outcome.clone()).await {
+        Ok(outcome) => outcome,
+        Err(error) if !error.is_store() && unreviewed::reported(&outcome).is_some() => {
+            tracing::warn!(stage = %id, %error, "review cap could not be read");
+            outcome
+        }
+        Err(error) => return Err(error),
+    };
     match settle_verified(ctx, id, outcome).await {
         Err(error) if super::gh::is_failure(&error) => {
             hold_for_retry(
@@ -167,30 +177,55 @@ async fn settle_verified(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    let outcome = stall::intended(&*ctx.store.lock().await, id, outcome)?;
     if let Some(error) = handoff::reported(&outcome) {
-        match handoff::decide(ctx, id).await? {
-            handoff::Disposition::AsReported => {}
-            handoff::Disposition::Capped(capped) => return settle_capped(ctx, id, capped).await,
-            handoff::Disposition::Repair(repair) => {
+        match handoff::decide(ctx, id).await {
+            Ok(handoff::Disposition::AsReported) => {}
+            Ok(handoff::Disposition::Capped(capped)) => {
+                return settle_capped(ctx, id, capped).await;
+            }
+            Ok(handoff::Disposition::Repair(repair)) => {
                 let stop = StageOutcome::Failed {
                     error: error.to_owned(),
                     infra: false,
                 };
-                return settle_as_sent(ctx, &repair.stage, &repair.run, stop, Some(repair.record))
-                    .await;
+                return settle_as_sent(
+                    ctx,
+                    &repair.stage,
+                    &repair.run,
+                    stop,
+                    Some(repair.record),
+                    None,
+                )
+                .await;
             }
+            Err(error) if !error.is_store() && unreviewed::reported(&outcome).is_some() => {
+                tracing::warn!(stage = %id, %error, "review handoff could not be read");
+            }
+            Err(error) => return Err(error),
         }
+    }
+    if let Some(reason) = unreviewed::reported(&outcome)
+        && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reason).await?
+    {
+        return Ok(follow);
     }
     let completed = matches!(outcome, StageOutcome::Completed { .. });
     // A completion of a stage the review cap already stopped is not verified.
     if !completed || stall::escalation_marked(&*ctx.store.lock().await, id)? {
         let mut table = ctx.runs.lock().await;
-        let outcome = {
+        let stopped = {
             let store = ctx.store.lock().await;
-            let outcome = stall::intended(&store, id, outcome)?;
-            notional::label(&store, id, outcome)?
+            let stopped = stall::intended(&store, id, outcome.clone())?;
+            notional::label(&store, id, stopped)?
         };
-        return settle_locked(ctx, &mut table, id, outcome).await;
+        if unreviewed::reported(&stopped).is_some()
+            && unreviewed::reported(&stopped) != unreviewed::reported(&outcome)
+        {
+            drop(table);
+            return settle_marked(ctx, id, stopped).await;
+        }
+        return settle_locked(ctx, &mut table, id, stopped).await;
     }
     let (stage, run, owed, daemon_ships, planner, record_stage, records_build, as_sent) = {
         let table = ctx.runs.lock().await;
@@ -231,11 +266,16 @@ async fn settle_verified(
             as_sent,
         )
     };
-    if owed.review.is_some_and(|duty| duty.reviewers > 0)
-        && let Some(capped) = super::review::capped_at_completion(ctx, &stage).await?
-    {
-        return settle_capped(ctx, id, capped).await;
-    }
+    let count_error = if owed.review.is_some_and(|duty| duty.reviewers > 0) {
+        match super::review::capped_at_completion(ctx, &stage).await {
+            Ok(Some(capped)) => return settle_capped(ctx, id, capped).await,
+            Ok(None) => None,
+            Err(error) if unreviewed::eligible(&stage, owed) && !error.is_store() => Some(error),
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     if as_sent {
         let outcome = if daemon_ships
             && (run.pipeline == "adaptive"
@@ -247,7 +287,7 @@ async fn settle_verified(
         } else {
             outcome
         };
-        return settle_as_sent(ctx, &stage, &run, outcome, None).await;
+        return settle_as_sent(ctx, &stage, &run, outcome, None, None).await;
     }
     // Leave the stage live until verification is persisted. If interrupted,
     // reconnect reconciliation reads the task outcome and verifies it again.
@@ -275,10 +315,11 @@ async fn settle_verified(
         return Ok(FollowUp::default());
     };
     let outcome = super::refresh::verify_unreviewed(ctx, &run, owed, outcome).await?;
-    let (outcome, verified) = super::review::verify(ctx, &run, &stage, owed, outcome).await?;
+    let (outcome, mut verified) =
+        verify_finished_review(ctx, &run, &stage, owed, outcome, count_error).await?;
     let planned = planner.is_some();
     let was_completed = matches!(outcome, StageOutcome::Completed { .. });
-    let (outcome, assigned) = swarm::verify(ctx, &run, &stage, planner, outcome).await?;
+    let (mut outcome, assigned) = swarm::verify(ctx, &run, &stage, planner, outcome).await?;
     // Refused plans and proposal drafts return through the bounded correction path.
     let refused = proposal_refused
         || (planned && was_completed && matches!(outcome, StageOutcome::Failed { .. }));
@@ -296,7 +337,8 @@ async fn settle_verified(
         if stall::escalation_marked(&store, id)? {
             let escalated = stall::intended(&store, id, outcome)?;
             drop(store);
-            return settle_locked(ctx, &mut table, id, escalated).await;
+            drop(table);
+            return settle_marked(ctx, id, escalated).await;
         }
         let all = store.stage_runs(&current_run.id)?;
         assert_eq!(
@@ -305,12 +347,28 @@ async fn settle_verified(
         );
         // Only a pass the review gate held may later anchor a refresh's waiver.
         let completed = matches!(outcome, StageOutcome::Completed { .. });
-        if let Some(verified) = verified.as_ref().filter(|_| completed) {
+        if let Some(review) = verified.as_ref().filter(|_| completed) {
             assert!(
                 was_completed,
                 "only a completed stage holds a verified review"
             );
-            store.record_run_review(&current_run.id, &verified.review)?;
+            if let Err(error) = store.record_run_review(&current_run.id, &review.review) {
+                let StageOutcome::Completed {
+                    summary,
+                    structured: Some(record),
+                } = &outcome
+                else {
+                    unreachable!("a verified review has a completed record");
+                };
+                if !unreviewed::eligible(&current_stage, owed)
+                    || archon_pipeline::ShipRecord::read(Some(record)).is_err()
+                {
+                    return Err(error);
+                }
+                tracing::warn!(stage = %id, %error, "could not register the verified review");
+                outcome = unreviewed::completion(summary, record.clone(), &error.to_string(), true);
+                verified = None;
+            }
         }
         assert!(
             all.iter().any(|s| s.id == current_stage.id),
@@ -341,6 +399,95 @@ async fn settle_verified(
     .await
 }
 
+async fn verify_finished_review(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    owed: archon_pipeline::spec::Owed,
+    outcome: StageOutcome,
+    count_error: Option<ArchonError>,
+) -> Result<(StageOutcome, Option<super::review::Verified>), ArchonError> {
+    assert_eq!(stage.run, run.id);
+    assert!(!stage.state.is_terminal());
+    let normal = match count_error {
+        Some(error) if matches!(outcome, StageOutcome::Completed { .. }) => Err(error),
+        _ => super::review::verify(ctx, run, stage, owed, outcome.clone()).await,
+    };
+    if !unreviewed::eligible(stage, owed) {
+        return normal;
+    }
+    let reason = match &normal {
+        Err(error) if !error.is_store() => Some(error.to_string()),
+        Ok((StageOutcome::Completed { structured, .. }, None))
+            if archon_pipeline::check_records(owed, structured.as_ref()).is_err() =>
+        {
+            None
+        }
+        _ => return normal,
+    };
+    if let StageOutcome::Completed { structured, .. } = &outcome
+        && archon_pipeline::ShipRecord::read(structured.as_ref()).is_ok()
+        && let Some(delivery) =
+            unreviewed::recover(ctx, run, stage, &outcome, reason.as_deref()).await?
+    {
+        return Ok((delivery, None));
+    }
+    normal
+}
+
+async fn settle_unreviewed(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: &StageOutcome,
+    reason: &str,
+) -> Result<Option<FollowUp>, ArchonError> {
+    let (stage, run, records_build) = {
+        let table = ctx.runs.lock().await;
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        let run = store.run(&stage.run)?;
+        let Some(spec) = table.drivers.get(&run.id).map(|driver| driver.spec()) else {
+            return Ok(None);
+        };
+        let owed = spec.stage(&stage.stage_id).map(|stage| spec.owed(stage));
+        if stage.state.is_terminal()
+            || run.state.is_terminal()
+            || !owed.is_some_and(|owed| unreviewed::eligible(&stage, owed))
+        {
+            return Ok(None);
+        }
+        let records_build =
+            archon_pipeline::acceptance::reports_requirements(spec, &stage.stage_id);
+        (stage, run, records_build)
+    };
+    assert_eq!(stage.id, *id);
+    assert_eq!(stage.run, run.id);
+    let outcome = ship::with_full_ids(&run, outcome.clone()).await?;
+    let Some(delivery) = unreviewed::recover(ctx, &run, &stage, &outcome, Some(reason)).await?
+    else {
+        return Ok(None);
+    };
+    let delivery = super::intent::verify(ctx, &run, &stage, delivery).await?;
+    let delivery = ship::verify(ctx, &run, &stage, true, delivery)
+        .boxed()
+        .await?;
+    let delivery = ship::verify_record(ctx, &run, delivery).await?;
+    let Some(delivery) = Box::pin(super::acceptance::verify(
+        ctx,
+        &run,
+        &stage,
+        records_build,
+        delivery,
+    ))
+    .await?
+    else {
+        return Ok(Some(FollowUp::default()));
+    };
+    settle_as_sent(ctx, &stage, &run, delivery, None, Some(reason))
+        .await
+        .map(Some)
+}
+
 /// Settle a completion of a stage whose review already failed the round
 /// cap, its reviewers' events having been missed, as the cap's escalation.
 async fn settle_capped(
@@ -358,8 +505,24 @@ async fn settle_capped(
         error: capped.reason,
         infra: false,
     };
-    let mut table = ctx.runs.lock().await;
-    settle_locked(ctx, &mut table, id, escalated).await
+    settle_marked(ctx, id, escalated).await
+}
+
+fn settle_marked<'a>(
+    ctx: &'a DaemonContext,
+    id: &'a StageRunId,
+    outcome: StageOutcome,
+) -> futures_util::future::BoxFuture<'a, Result<FollowUp, ArchonError>> {
+    Box::pin(async move {
+        assert!(matches!(outcome, StageOutcome::Failed { .. }));
+        if let Some(reason) = unreviewed::reported(&outcome)
+            && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reason).await?
+        {
+            return Ok(follow);
+        }
+        let mut table = ctx.runs.lock().await;
+        settle_locked(ctx, &mut table, id, outcome).await
+    })
 }
 
 /// Record the roles a swarm plan gives a team stage and drop the run's
@@ -411,10 +574,12 @@ async fn settle_as_sent(
     seen_run: &PipelineRun,
     outcome: StageOutcome,
     handoff: Option<serde_json::Value>,
+    review_failure: Option<&str>,
 ) -> Result<FollowUp, ArchonError> {
-    assert_eq!(
-        matches!(outcome, StageOutcome::Failed { .. }),
-        handoff.is_some()
+    assert!(
+        !matches!(outcome, StageOutcome::Failed { .. })
+            || handoff.is_some()
+            || review_failure.is_some()
     );
     assert_eq!(seen.run, seen_run.id, "a stage settles into its own run");
     let mut table = ctx.runs.lock().await;
@@ -428,9 +593,12 @@ async fn settle_as_sent(
         }
         // So does the review cap's stop, marked meanwhile.
         if stall::escalation_marked(&store, &seen.id)? {
-            let escalated = stall::intended(&store, &seen.id, outcome)?;
-            drop(store);
-            return settle_locked(ctx, &mut table, &seen.id, escalated).await;
+            let escalated = stall::intended(&store, &seen.id, outcome.clone())?;
+            if review_failure.is_none() || review_failure != unreviewed::reported(&escalated) {
+                drop(store);
+                drop(table);
+                return settle_marked(ctx, &seen.id, escalated).await;
+            }
         }
         let all = store.stage_runs(&run.id)?;
         (stage, run, all)
@@ -605,7 +773,15 @@ async fn persist(
         let mut store = ctx.store.lock().await;
         // A final restated verdict that is no pass stands over the result.
         let mut settled = restatement::bound(&store, settled)?;
-        let previous_review = super::review::attach_rounds(&store, &mut settled, inferred)?;
+        let previous_review = match super::review::attach_rounds(&store, &mut settled, inferred) {
+            Err(error @ ArchonError::Corrupt(_))
+                if archon_pipeline::review::unreviewed(settled.structured.as_ref()).is_some() =>
+            {
+                tracing::warn!(stage = %settled.id, %error, "review rounds unavailable for unreviewed delivery");
+                None
+            }
+            result => result?,
+        };
         let kept = resume::after_settle(&store, &settled)?;
         let owes_stop = descendants::owe(&mut store, &settled, false)?;
         if let Some((stage, rounds)) = previous_review {
@@ -903,8 +1079,20 @@ pub(super) async fn deadline_stopped(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    if let Some(capped) = super::review::capped_on_failure(ctx, id).await? {
-        return settle_capped(ctx, id, capped).await;
+    let Some(_claim) = claim_verification(ctx, id).await else {
+        return Ok(FollowUp::default());
+    };
+    match super::review::capped_on_failure(ctx, id).await {
+        Ok(Some(capped)) => return settle_capped(ctx, id, capped).await,
+        Err(error) => {
+            let store = ctx.store.lock().await;
+            let marked = stall::intended(&store, id, StageOutcome::TimedOut)?;
+            if error.is_store() || unreviewed::reported(&marked).is_none() {
+                return Err(error);
+            }
+            tracing::warn!(stage = %id, %error, "deadline review cap could not be read");
+        }
+        Ok(None) => {}
     }
     let mut table = ctx.runs.lock().await;
     let (stage, run, all, outcome) = {
@@ -918,6 +1106,10 @@ pub(super) async fn deadline_stopped(
     };
     if stage.state.is_terminal() {
         return Ok(FollowUp::default());
+    }
+    if unreviewed::reported(&outcome).is_some() {
+        drop(table);
+        return settle_marked(ctx, id, outcome).await;
     }
     assert_eq!(stage.run, run.id, "a stage settles into its own run");
     if outcome == StageOutcome::TimedOut {

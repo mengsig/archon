@@ -1367,57 +1367,6 @@ async fn enqueue_reviewing(
 const ADAPTIVE: (&str, &str) = ("adaptive", "build");
 const DIRECT: (&str, &str) = ("direct", "implement");
 
-#[tokio::test]
-async fn direct_review_grants_delegation_to_reviewers_only() {
-    use archon_core::autonomy::ReviewLevel;
-
-    let h = Harness::new().await;
-    crate::executor::seed_review_catalog(&h).await;
-    enqueue_reviewing(&h, DIRECT, asking(ReviewLevel::Standard))
-        .await
-        .unwrap();
-    h.dispatch().await;
-
-    let requests = h.backend.requests();
-    assert_eq!(requests.len(), 1);
-    let build = &requests[0];
-    assert!(!build.leaf, "the lead must be able to start its review");
-    let policy = build
-        .delegation_policy
-        .as_ref()
-        .expect("review-only policy");
-    assert!(policy.workers.is_empty(), "{policy:?}");
-    assert_eq!(policy.exempt_roles, ["reviewer"]);
-    assert!(!policy.exempt_models.is_empty(), "{policy:?}");
-    assert!(build.instructions.contains("no workers: you work alone"));
-}
-
-#[tokio::test]
-async fn yolo_direct_review_keeps_worker_delegation() {
-    use archon_core::autonomy::ReviewLevel;
-
-    let h = Harness::new().await;
-    crate::executor::seed_review_catalog(&h).await;
-    let autonomy = AutonomyPatch {
-        tools: Some(ToolsMode::Yolo),
-        ..asking(ReviewLevel::Standard)
-    };
-    let item = enqueue_reviewing(&h, DIRECT, autonomy).await.unwrap();
-    h.dispatch().await;
-
-    let requests = h.backend.requests();
-    assert_eq!(requests.len(), 1);
-    let build = &requests[0];
-    assert!(!build.leaf);
-    assert!(build.delegation_policy.is_none(), "yolo permits workers");
-    assert!(!build.instructions.contains("no workers: you work alone"));
-    let request = Request::GetItem { item: item.id };
-    let Reply::ItemDetail(detail) = h.cli(request).await.unwrap() else {
-        panic!("expected item detail");
-    };
-    assert!(!detail.worker_policies.contains_key("implement"));
-}
-
 fn asking(review: archon_core::autonomy::ReviewLevel) -> AutonomyPatch {
     AutonomyPatch {
         review: Some(review),

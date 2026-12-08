@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::run::{PipelineRun, REVIEW_NOT_ON_RECORD, RecordRepair, StageOutcome, StageRun};
 use archon_pipeline::contract::RECORD_CORRECTIONS;
@@ -38,10 +37,6 @@ struct AtHead {
     spent: Option<String>,
     #[serde(default)]
     last_work: Option<String>,
-    #[serde(default)]
-    review_requested: bool,
-    #[serde(default)]
-    admitted_reviewer: Option<AetherAgentId>,
 }
 
 impl Corrections {
@@ -87,7 +82,6 @@ impl Corrections {
         let at = next.heads.entry(head.to_owned()).or_default();
         assert!(at.spent.is_none(), "a spent head is never counted again");
         let counted = refusal.remedy == Remedy::Rewrite;
-        at.review_requested = matches!(refusal.remedy, Remedy::ReviewWork | Remedy::FinalReview);
         at.malformed += u32::from(counted);
         at.claim = at.claim.into_iter().chain(claim).min();
         let why = refusal.why;
@@ -156,34 +150,6 @@ pub(super) fn save(
         &Attempt::of(stage).key(KEY_PREFIX),
         &serde_json::to_string(state)?,
     )
-}
-
-/// Consume a review request from precheck. A retried creation event keeps its admission.
-pub(in crate::executor) fn take_review_request(
-    store: &mut Store,
-    stage: &StageRun,
-    head: &str,
-    reviewer: Option<&AetherAgentId>,
-) -> Result<bool, ArchonError> {
-    assert!(!stage.state.is_terminal());
-    assert!(crate::worktree::stack::is_commit_id(head));
-    let Some(mut state) = load(store, stage)? else {
-        return Ok(false);
-    };
-    let Some(at) = state.heads.get_mut(head) else {
-        return Ok(false);
-    };
-    if reviewer.is_some() && at.admitted_reviewer.as_ref() == reviewer {
-        return Ok(true);
-    }
-    let requested = std::mem::take(&mut at.review_requested);
-    if requested {
-        if let Some(reviewer) = reviewer {
-            at.admitted_reviewer = Some(reviewer.clone());
-        }
-        save(store, stage, &state)?;
-    }
-    Ok(requested)
 }
 
 /// The branch head of the run worktree `workspace`.

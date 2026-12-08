@@ -2,9 +2,7 @@
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
 mod explicit;
-pub use explicit::{
-    explicit_blocker, explicit_decision, explicit_record, explicit_verdict, stated_range,
-};
+pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
 
 use std::collections::BTreeSet;
 
@@ -16,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::record::{RecordError, Refusal, Remedy};
+use crate::ship::ShipRecord;
 use crate::spec::ReviewDuty;
 
 /// Full commit IDs a reviewer lists for independent verification on a later head.
@@ -52,7 +51,6 @@ const UNVERIFIED: &str = archon_core::run::REVIEW_REFUSED_KEY;
 const REWRITABLE: &str = "unverified_rewritable";
 const MISSING_REVIEW: &str = "unverified_missing_review";
 /// Set beside [`UNVERIFIED`] when one review of the whole change at the final head answers it.
-const REVIEW_WORK: &str = "unverified_review_work";
 const FINAL_REVIEW: &str = "unverified_final_review";
 /// What Archon wrote for the one reviewer before a review could need several,
 /// beside the model its lead named.
@@ -68,7 +66,9 @@ const REVIEWED_HEAD: &str = "reviewed_head";
 const REVIEWED_FORK: &str = "reviewed_fork";
 const CAP_NOTE: &str = "archon_cap_note";
 const CAP_FINDINGS: &str = "archon_cap_findings";
+const UNREVIEWED: &str = "archon_unreviewed";
 const ARCHON_KEYS: [&str; 16] = [
+    UNREVIEWED,
     CAP_NOTE,
     CAP_FINDINGS,
     REVIEWED_HEAD,
@@ -82,7 +82,6 @@ const ARCHON_KEYS: [&str; 16] = [
     REWRITABLE,
     MISSING_REVIEW,
     FINAL_REVIEW,
-    REVIEW_WORK,
     LEGACY_REVIEWER_AGENT,
     LEGACY_REVIEWER_MODEL,
 ];
@@ -126,9 +125,6 @@ pub struct ReviewFinding {
     /// Repository-relative path the review identified as affected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// The 1-based line in `path` the finding is anchored to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<u64>,
     /// The reviewer's `category`, lowercased; [`TEST_GAP`] marks a missing or weak test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -173,7 +169,6 @@ impl ReviewFinding {
                 .map(|path| path.strip_prefix("./").unwrap_or(path))
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned),
-            line: value.get("line").and_then(Value::as_u64).filter(|n| *n > 0),
             category: value
                 .get("category")
                 .and_then(Value::as_str)
@@ -546,45 +541,6 @@ impl Verdict {
         );
         read
     }
-
-    /// Mark as follow-ups the blocking findings `is_follow_up` picks, by index; a fail
-    /// that listed blockers and keeps none passes. Whether any finding changed.
-    pub fn demote_blockers(
-        &mut self,
-        mut is_follow_up: impl FnMut(usize, &ReviewFinding) -> bool,
-    ) -> bool {
-        let had_blockers = self.listed_findings.iter().any(|f| f.blocking);
-        let mut changed = false;
-        for (index, finding) in self.listed_findings.iter_mut().enumerate() {
-            if finding.blocking && is_follow_up(index, finding) {
-                finding.blocking = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            return false;
-        }
-        let blockers: Vec<String> = self
-            .listed_findings
-            .iter()
-            .filter(|f| f.blocking)
-            .map(|f| f.description.clone())
-            .collect();
-        if had_blockers && blockers.is_empty() {
-            self.pass = true;
-        }
-        self.blocking = self.findings.map(|_| blockers.len());
-        self.blocking_findings = blockers;
-        assert!(
-            self.blocking <= self.findings,
-            "blocking findings are among those listed"
-        );
-        assert!(
-            !self.pass || self.blocking_findings.is_empty(),
-            "a pass keeps no blocker"
-        );
-        true
-    }
 }
 
 /// Whether a reviewer's `structured` result could settle blockers at all: its `verdict`
@@ -875,6 +831,8 @@ pub(crate) enum Evidence {
     Passed { reviewers: Vec<Reviewer> },
     /// The adaptive review reached its last head with findings still open.
     Capped { note: String },
+    /// Review infrastructure failed after the build committed its work.
+    Unreviewed { note: String },
     /// No review ran, for the stated reason.
     Skipped { reason: String },
     /// The run's review level is `none`: nothing was asked for.
@@ -891,6 +849,13 @@ impl Evidence {
         );
         if duty.reviewers == 0 {
             return Ok(Self::NotAsked);
+        }
+        if !duty.records_verdict
+            && let Some(note) = unreviewed(structured)
+        {
+            return Ok(Self::Unreviewed {
+                note: note.to_owned(),
+            });
         }
         if duty.explicit_verdict
             && let Some(note) = structured
@@ -963,6 +928,7 @@ impl Evidence {
                 format!("REVIEW: pass, by {}", named.join(", "))
             }
             Self::Capped { note } => format!("REVIEW: capped: {note}"),
+            Self::Unreviewed { note } => note.clone(),
             Self::Skipped { reason } => format!("REVIEW: skipped: {reason}"),
             Self::NotAsked => "REVIEW: none, as this item's review level asks".to_owned(),
         }
@@ -1066,8 +1032,6 @@ fn passed(review: &Value, unverified: &str) -> Result<Evidence, RecordError> {
             Remedy::MissingReview
         } else if marked(FINAL_REVIEW) {
             Remedy::FinalReview
-        } else if marked(REVIEW_WORK) {
-            Remedy::ReviewWork
         } else {
             Remedy::Work
         };
@@ -1147,10 +1111,6 @@ pub struct CapFindings {
     pub blockers: Vec<String>,
     pub follow_ups: Vec<String>,
     pub fix_round: bool,
-    /// The review could not complete for reviewer infrastructure: the change ships as a
-    /// draft with the open review state, and no fix round follows.
-    #[serde(default)]
-    pub unreviewed: bool,
 }
 
 impl CapFindings {
@@ -1199,6 +1159,27 @@ pub fn record_cap(structured: &mut Value, note: String, findings: CapFindings) {
         serde_json::json!({ "verdict": "fail", (CAP_NOTE): note, (CAP_FINDINGS): findings });
 }
 
+/// Record a review infrastructure failure on a committed build's ship record.
+pub fn record_unreviewed(structured: &mut Value, note: &str, verified_pass: bool) {
+    assert!(ShipRecord::read(Some(structured)).is_ok());
+    assert!(!note.trim().is_empty() && !note.contains('\n'));
+    let publication = verified_pass
+        .then(|| CapFindings::read(Some(structured)))
+        .flatten();
+    structured["review"] = serde_json::json!({ (UNREVIEWED): note });
+    if let Some(publication) = publication {
+        assert!(
+            publication.blockers.is_empty(),
+            "a verified pass has no blockers"
+        );
+        structured["review"][CAP_FINDINGS] = serde_json::json!(publication);
+    }
+}
+
+pub fn unreviewed(structured: Option<&Value>) -> Option<&str> {
+    structured?.get("review")?.get(UNREVIEWED)?.as_str()
+}
+
 /// Put Archon's finding on a result's review, replacing whatever its agent
 /// wrote there: the reviewers it found, or why they do not make the pass.
 pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, Refusal>>) {
@@ -1227,9 +1208,6 @@ pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, 
             }
             if refused.remedy == Remedy::FinalReview {
                 review.insert(FINAL_REVIEW.into(), true.into());
-            }
-            if refused.remedy == Remedy::ReviewWork {
-                review.insert(REVIEW_WORK.into(), true.into());
             }
         }
         None => {}

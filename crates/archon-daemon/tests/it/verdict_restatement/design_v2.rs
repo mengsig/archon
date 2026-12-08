@@ -239,17 +239,29 @@ async fn a_lead_cannot_defer_a_check_round_blocker() {
 }
 
 /// A round-one blocker the lead deferred stays a follow-up when a check reviewer lists it
-/// again under its own ID, even on a line the fix left alone.
+/// again under its own ID, on or off the fix's lines, after the tally stored it demoted.
 #[tokio::test]
 async fn a_deferred_round_one_blocker_relisted_by_a_check_stays_a_follow_up() {
+    for path in ["src/other.rs", "change.txt"] {
+        relisted_after_deferral(path).await;
+    }
+}
+
+async fn relisted_after_deferral(path: &str) {
     let h = Harness::new().await;
     adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let _aether = watched(&h).await;
     let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+    let mut early = delivery.clone();
+    early["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    early["review"]["follow_ups"] = json!([id]);
+    // The fix head is still unread, so this precheck refuses, yet it freezes the list.
+    let why = refusal(precheck(&h, &lead, early).await);
+    assert!(why.contains("passed the branch head"), "{why}");
     let mut relisted = blocker("retry loses pending writes");
     relisted["id"] = id.clone().into();
-    relisted["path"] = "src/other.rs".into();
+    relisted["path"] = path.into();
     let check = spawned(&h, &lead, 11).await;
     let read = StageOutcome::Completed {
         summary: "VERDICT: FAIL".into(),
@@ -265,6 +277,6 @@ async fn a_deferred_round_one_blocker_relisted_by_a_check_stays_a_follow_up() {
     let reply = precheck(&h, &lead, proposed).await;
     assert!(
         matches!(reply, Ok(Reply::Ok)),
-        "a deferred finding stays one: {reply:?}"
+        "a deferred finding on {path} stays one: {reply:?}"
     );
 }

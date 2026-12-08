@@ -137,6 +137,20 @@ pub(super) fn open_ids<'a>(earlier: impl Iterator<Item = &'a Report>) -> BTreeSe
     ids
 }
 
+/// Every finding ID `earlier` reports name, blocking or not: a finding the lead deferred is
+/// stored demoted, yet a check round may list it again. Each own `id` and positional one.
+pub(super) fn earlier_ids<'a>(earlier: impl Iterator<Item = &'a Report>) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for report in earlier {
+        assert!(!report.agent.is_empty(), "a report names its reviewer");
+        for (index, finding) in report.findings.iter().enumerate() {
+            ids.insert(format!("{}:{}", report.agent, index + 1));
+            ids.extend(finding.id.clone());
+        }
+    }
+    ids
+}
+
 /// Hold a check round's `verdict` to the fix: a blocker that names no ID of the `open`
 /// fix-now list and is not anchored on a line the fix `changed` becomes a follow-up.
 /// Whether any did.
@@ -152,7 +166,7 @@ pub(super) fn confine(verdict: &mut Verdict, changed: &Changed, open: &BTreeSet<
 
 /// Hold `verdict` to the fix when it is a check round: when an earlier report of `stage` read
 /// an ancestor of its head, only the commits after the last such head are the fix. For a
-/// check round, the IDs of the earlier rounds' blockers.
+/// check round, every finding ID the earlier rounds named.
 pub(super) async fn hold_to_fix(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -190,9 +204,8 @@ pub(super) async fn hold_to_fix(
     };
     assert_ne!(base, head, "a fix has commits");
     let changed = changed_lines(&workspace, &base, &head)?;
-    let open = open_ids(earlier.into_iter());
-    confine(verdict, &changed, &open);
-    Ok(Some(open))
+    confine(verdict, &changed, &open_ids(earlier.iter().copied()));
+    Ok(Some(earlier_ids(earlier.into_iter())))
 }
 
 #[cfg(test)]

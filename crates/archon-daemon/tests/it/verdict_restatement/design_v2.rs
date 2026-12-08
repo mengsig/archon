@@ -26,13 +26,19 @@ async fn workspace_of(h: &Harness, lead: &StageRun) -> (std::path::PathBuf, Stri
     (workspace, base)
 }
 
-/// Round one fails on one evidenced blocker at the change's head; the lead commits its fix.
-/// The first reviewer, its blocker's ID, the reviewed head and the fixed delivery.
-async fn failed_then_fixed(h: &Harness, lead: &StageRun) -> (AetherAgentId, String, Value, Value) {
+/// Round one fails at the change's head on evidenced blockers, `others` after the first; the
+/// lead commits the first one's fix. The first reviewer, that blocker's ID, the reviewed
+/// head and the fixed delivery.
+async fn failed_then_fixed(
+    h: &Harness,
+    lead: &StageRun,
+    others: &[Value],
+) -> (AetherAgentId, String, Value, Value) {
     let (workspace, base) = workspace_of(h, lead).await;
     let reviewed = change(&workspace)["commit"].clone();
     let first = spawned(h, lead, 10).await;
-    let findings = json!([blocker("retry loses pending writes")]);
+    let mut findings = vec![blocker("retry loses pending writes")];
+    findings.extend_from_slice(others);
     let failed = StageOutcome::Completed {
         summary: "VERDICT: FAIL".into(),
         structured: Some(json!({"verdict":"fail","head":reviewed,"base":base,"findings":findings})),
@@ -106,7 +112,7 @@ async fn a_check_round_blocks_only_on_lines_its_fix_commits_changed() {
         adaptive_item(&h).await;
         let lead = only_running(&h, "build").await;
         let _aether = watched(&h).await;
-        let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+        let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead, &[]).await;
         let mut finding = blocker("a new defect");
         finding["path"] = path.into();
         finding["line"] = line.into();
@@ -140,7 +146,7 @@ async fn an_unreadable_check_and_replacement_ship_the_fix_as_a_draft() {
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let fake = watched(&h).await;
-    let (first, id, _, delivery) = failed_then_fixed(&h, &lead).await;
+    let (first, id, _, delivery) = failed_then_fixed(&h, &lead, &[]).await;
     let check = spawned(&h, &lead, 11).await;
     completes(&h, &lead, &check, unreadable(&delivery["commit"])).await;
     let replacement = spawned(&h, &lead, 12).await;
@@ -221,7 +227,7 @@ async fn a_lead_cannot_defer_a_check_round_blocker() {
     adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let _aether = watched(&h).await;
-    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead, &[]).await;
     let mut finding = blocker("the fix drops the trailing newline");
     finding["line"] = 1.into();
     let check = spawned(&h, &lead, 11).await;
@@ -239,44 +245,57 @@ async fn a_lead_cannot_defer_a_check_round_blocker() {
 }
 
 /// A round-one blocker the lead deferred stays a follow-up when a check reviewer lists it
-/// again under its own ID, on or off the fix's lines, after the tally stored it demoted.
+/// again under its own ID, on or off the fix's lines, whether the lead froze the list by an
+/// early precheck or at ship time: precheck and settlement agree, and the change ships.
 #[tokio::test]
 async fn a_deferred_round_one_blocker_relisted_by_a_check_stays_a_follow_up() {
-    for path in ["src/other.rs", "change.txt"] {
-        relisted_after_deferral(path).await;
+    for early in [false, true] {
+        for path in ["src/other.rs", "change.txt"] {
+            relisted_after_deferral(early, path).await;
+        }
     }
 }
 
-async fn relisted_after_deferral(path: &str) {
+async fn relisted_after_deferral(early: bool, path: &str) {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    let _gh = FakeGh::install(&h);
+    let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
     let _aether = watched(&h).await;
-    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
-    let mut early = delivery.clone();
-    early["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
-    early["review"]["follow_ups"] = json!([id]);
-    // The fix head is still unread, so this precheck refuses, yet it freezes the list.
-    let why = refusal(precheck(&h, &lead, early).await);
-    assert!(why.contains("passed the branch head"), "{why}");
-    let mut relisted = blocker("retry loses pending writes");
-    relisted["id"] = id.clone().into();
+    let others = [blocker("slow retry")];
+    let (first, fixed, reviewed, delivery) = failed_then_fixed(&h, &lead, &others).await;
+    let deferred = format!("{first}:2");
+    let mut shipped = delivery.clone();
+    shipped["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    shipped["review"]["follow_ups"] = json!([deferred]);
+    if early {
+        // The fix head is still unread, so this precheck refuses, yet it freezes the list.
+        let why = refusal(precheck(&h, &lead, shipped.clone()).await);
+        assert!(why.contains("passed the branch head"), "{why}");
+    }
+    let mut relisted = blocker("slow retry");
+    relisted["id"] = deferred.clone().into();
     relisted["path"] = path.into();
     let check = spawned(&h, &lead, 11).await;
-    let read = StageOutcome::Completed {
-        summary: "VERDICT: FAIL".into(),
-        structured: Some(json!({
-            "verdict": "fail", "head": delivery["commit"], "base": reviewed,
-            "findings": [relisted],
-        })),
-    };
+    let read = check_fail(&fixed, (&delivery["commit"], &reviewed), relisted);
     completes(&h, &lead, &check, read).await;
-    let mut proposed = delivery.clone();
-    proposed["review"] = pass_by(&[first, check])["review"].clone();
-    proposed["review"]["follow_ups"] = json!([id]);
-    let reply = precheck(&h, &lead, proposed).await;
+    shipped["review"]["reviewers"] = pass_by(&[first, check])["review"]["reviewers"].clone();
+    for _ in 0..2 {
+        let reply = precheck(&h, &lead, shipped.clone()).await;
+        assert!(
+            matches!(reply, Ok(Reply::Ok)),
+            "early {early}, {path}: a deferred finding stays one: {reply:?}"
+        );
+    }
+    let outcome = StageOutcome::Completed {
+        summary: "Fixed it".into(),
+        structured: Some(shipped),
+    };
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
     assert!(
-        matches!(reply, Ok(Reply::Ok)),
-        "a deferred finding on {path} stays one: {reply:?}"
+        !matches!(state, QueueState::Failed { .. }),
+        "early {early}, {path}: settlement agrees with precheck: {state:?}"
     );
 }

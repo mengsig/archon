@@ -13,6 +13,7 @@ use adaptive_gate::adaptive_reads;
 pub(crate) use adaptive_gate::adaptive_reviewer_slot;
 mod confirm;
 mod coverage;
+pub(super) mod delivery;
 mod fresh;
 mod handoff;
 mod reask;

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::record::{RecordError, Refusal, Remedy};
+use crate::ship::ShipRecord;
 use crate::spec::ReviewDuty;
 
 /// Full commit IDs a reviewer lists for independent verification on a later head.
@@ -65,7 +66,9 @@ const REVIEWED_HEAD: &str = "reviewed_head";
 const REVIEWED_FORK: &str = "reviewed_fork";
 const CAP_NOTE: &str = "archon_cap_note";
 const CAP_FINDINGS: &str = "archon_cap_findings";
-const ARCHON_KEYS: [&str; 15] = [
+const UNREVIEWED: &str = "archon_unreviewed";
+const ARCHON_KEYS: [&str; 16] = [
+    UNREVIEWED,
     CAP_NOTE,
     CAP_FINDINGS,
     REVIEWED_HEAD,
@@ -828,6 +831,8 @@ pub(crate) enum Evidence {
     Passed { reviewers: Vec<Reviewer> },
     /// The adaptive review reached its last head with findings still open.
     Capped { note: String },
+    /// Review infrastructure failed after the build committed its work.
+    Unreviewed { note: String },
     /// No review ran, for the stated reason.
     Skipped { reason: String },
     /// The run's review level is `none`: nothing was asked for.
@@ -844,6 +849,13 @@ impl Evidence {
         );
         if duty.reviewers == 0 {
             return Ok(Self::NotAsked);
+        }
+        if !duty.records_verdict
+            && let Some(note) = unreviewed(structured)
+        {
+            return Ok(Self::Unreviewed {
+                note: note.to_owned(),
+            });
         }
         if duty.explicit_verdict
             && let Some(note) = structured
@@ -916,6 +928,7 @@ impl Evidence {
                 format!("REVIEW: pass, by {}", named.join(", "))
             }
             Self::Capped { note } => format!("REVIEW: capped: {note}"),
+            Self::Unreviewed { note } => note.clone(),
             Self::Skipped { reason } => format!("REVIEW: skipped: {reason}"),
             Self::NotAsked => "REVIEW: none, as this item's review level asks".to_owned(),
         }
@@ -1144,6 +1157,27 @@ pub fn record_cap(structured: &mut Value, note: String, findings: CapFindings) {
     assert!(!note.is_empty());
     structured["review"] =
         serde_json::json!({ "verdict": "fail", (CAP_NOTE): note, (CAP_FINDINGS): findings });
+}
+
+/// Record a review infrastructure failure on a committed build's ship record.
+pub fn record_unreviewed(structured: &mut Value, note: &str, verified_pass: bool) {
+    assert!(ShipRecord::read(Some(structured)).is_ok());
+    assert!(!note.trim().is_empty() && !note.contains('\n'));
+    let publication = verified_pass
+        .then(|| CapFindings::read(Some(structured)))
+        .flatten();
+    structured["review"] = serde_json::json!({ (UNREVIEWED): note });
+    if let Some(publication) = publication {
+        assert!(
+            publication.blockers.is_empty(),
+            "a verified pass has no blockers"
+        );
+        structured["review"][CAP_FINDINGS] = serde_json::json!(publication);
+    }
+}
+
+pub fn unreviewed(structured: Option<&Value>) -> Option<&str> {
+    structured?.get("review")?.get(UNREVIEWED)?.as_str()
 }
 
 /// Put Archon's finding on a result's review, replacing whatever its agent

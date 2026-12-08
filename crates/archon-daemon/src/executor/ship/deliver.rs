@@ -139,13 +139,7 @@ pub(in crate::executor) async fn deliver(
     };
     if review_strategy == archon_core::config::ReviewStrategy::Roles
         && cap.as_ref().is_some_and(review_cap::has_blockers)
-        && matches!(
-            &delivered,
-            Ok(ShipOutcome::Shipped {
-                pr_url: Some(_),
-                ..
-            })
-        )
+        && matches!(&delivered, Ok(ShipOutcome::Shipped { .. }))
     {
         super::super::review::budget::mark_draft_delivered(
             &mut *ctx.store.lock().await,
@@ -215,8 +209,7 @@ async fn claim(
     } else {
         archon_core::config::ReviewStrategy::Legacy
     };
-    let recorded =
-        recorded_outcome(&store, run_id)?.map(|outcome| block_local(&run, outcome, cap.as_ref()));
+    let recorded = recorded_outcome(&store, run_id)?;
     let claimed = Claimed {
         plan,
         cap,
@@ -854,9 +847,15 @@ fn persist(
             }
         }
     }
-    let outcome = block_local(run, outcome.clone(), cap);
-    store.kv_set(&ship_key(&run.id), &serde_json::to_string(&outcome)?)?;
-    Ok(outcome)
+    if let ShipOutcome::Shipped { pr_url: None, .. } = outcome
+        && cap.is_some_and(review_cap::has_blockers)
+    {
+        // The review cap's note on the record stage lists the open blockers.
+        let branch = &run.branch;
+        tracing::warn!(run = %run.id, %branch, "delivered with open review blockers at the cap");
+    }
+    store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)?;
+    Ok(outcome.clone())
 }
 
 fn persist_record(
@@ -897,29 +896,6 @@ fn persist_record(
     }
     stage.structured = Some(data.into());
     store.upsert_stage_run(&stage)
-}
-
-fn block_local(run: &PipelineRun, outcome: ShipOutcome, cap: Option<&CapFindings>) -> ShipOutcome {
-    let ShipOutcome::Shipped {
-        commit,
-        pr_url: None,
-        ..
-    } = &outcome
-    else {
-        return outcome;
-    };
-    if !cap.is_some_and(review_cap::has_blockers) {
-        return outcome;
-    }
-    assert!(!run.branch.is_empty(), "local delivery keeps its branch");
-    assert!(!commit.is_empty(), "local delivery names its commit");
-    ShipOutcome::Failed {
-        error: format!(
-            "BLOCKED: Review blockers remain at the review cap. Commit {commit} is kept on local \
-             branch `{}`. See the findings in the run's review record.",
-            run.branch
-        ),
-    }
 }
 
 /// Let the driver finish the run with `outcome`, which is persisted.
@@ -1063,17 +1039,6 @@ pub(in crate::executor) fn replay(
 ) -> Result<(), ArchonError> {
     let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(());
-    };
-    let outcome = if matches!(outcome, ShipOutcome::Shipped { pr_url: None, .. }) {
-        let run = store.run(run)?;
-        let record = driver
-            .spec()
-            .ship_record_stage()
-            .expect("a daemon delivery");
-        let cap = delivery_cap(store, &run, &record.id)?;
-        block_local(&run, outcome, cap.as_ref())
-    } else {
-        outcome
     };
     driver.record_ship(outcome)
 }

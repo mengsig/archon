@@ -320,7 +320,8 @@ async fn verify_role_review(
             follow_ups: budget::recommendation_lines(&eval),
             fix_round: false,
         };
-        adaptive_gate::record_role_draft(record, ledger.reviewed_heads.len(), cap);
+        let heads = ledger.reviewed_heads.len();
+        adaptive_gate::record_role_draft(record, heads, eval.exhausted, cap);
         return Ok(None);
     }
     let why = role_refusal_reason(&eval);

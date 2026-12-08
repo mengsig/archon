@@ -154,9 +154,10 @@ async fn recover_roles(
             follow_ups: budget::recommendation_lines(&eval),
             fix_round: false,
         };
-        adaptive_gate::record_role_draft(&mut record, ledger.reviewed_heads.len(), cap);
+        let heads = ledger.reviewed_heads.len();
+        adaptive_gate::record_role_draft(&mut record, heads, eval.exhausted, cap);
         let text = if summary.trim().is_empty() {
-            "Delivered as draft PR with open blocking findings.".to_owned()
+            "Delivered with open blocking findings.".to_owned()
         } else {
             summary.to_owned()
         };

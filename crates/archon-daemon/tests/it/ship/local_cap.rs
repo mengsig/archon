@@ -11,7 +11,7 @@ enum Delivery {
 }
 
 #[tokio::test]
-async fn local_cap_keeps_the_branch_and_findings_and_refuses_merge() {
+async fn local_cap_delivers_the_branch_with_its_findings_and_refuses_merge() {
     for (pipeline, delivery) in [
         ("adaptive", Delivery::Fresh),
         ("direct", Delivery::Fresh),
@@ -60,7 +60,7 @@ async fn check_local_cap(pipeline: &str, delivery: Delivery) {
             }
         }
     }
-    assert_local_cap(&h, &item, &run, &head, delivery).await;
+    assert_local_cap(&h, &item, &head, delivery).await;
     assert_eq!(git(&h.repo, &["rev-parse", "main"]), base);
     assert_eq!(git(&h.repo, &["rev-parse", &run.branch]), head);
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
@@ -112,23 +112,24 @@ async fn seed_old_delivery(
     }
 }
 
-async fn assert_local_cap(
-    h: &Harness,
-    item: &QueueItem,
-    run: &PipelineRun,
-    head: &str,
-    delivery: Delivery,
-) {
+async fn assert_local_cap(h: &Harness, item: &QueueItem, head: &str, delivery: Delivery) {
     let legacy = matches!(delivery, Delivery::LegacySuccess);
-    if !legacy {
-        let error = failed(h, item).await;
-        assert!(error.contains("BLOCKED: Review blockers remain"), "{error}");
-        assert!(error.contains(&run.branch), "{error}");
-        assert!(!h.run(&item.id).await.shipped);
-        assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
-    }
+    let summary = succeeded(h, item).await;
+    assert!(
+        summary.contains(&format!("SHIPPED: commit {head} on the run branch")),
+        "{summary}"
+    );
+    assert!(h.run(&item.id).await.shipped);
+    assert!(h.notices(NotificationKind::Blocker).await.is_empty());
     let stage = h.stages(&item.id).await.pop().unwrap();
     let data = stage.structured.as_ref().unwrap();
+    if !legacy {
+        assert!(
+            summary.contains("REVIEW: capped: Review cap reached"),
+            "{summary}"
+        );
+        assert!(summary.contains("loses unacknowledged writes"), "{summary}");
+    }
     let cap = CapFindings::read(Some(data)).expect("the cap findings are kept");
     assert!(!cap.before_cap);
     assert!(
@@ -141,11 +142,9 @@ async fn assert_local_cap(
         .orchestrator(crate::operator_merge::request_merge(item))
         .await
         .unwrap_err();
-    if legacy {
-        assert!(
-            error.to_string().contains("open review blockers"),
-            "{error}"
-        );
-    }
+    assert!(
+        error.to_string().contains("open review blockers"),
+        "{error}"
+    );
     assert!(crate::operator_merge::merges(h, item).await.is_empty());
 }

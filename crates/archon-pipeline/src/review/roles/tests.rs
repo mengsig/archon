@@ -511,3 +511,116 @@ fn an_accepted_verdict_that_lists_a_blocker_counts_as_blocked() {
 fn findings_len(data: &Value) -> usize {
     data["findings"].as_array().map_or(0, Vec::len)
 }
+
+/// A code-review verdict at `head` that read from `base`, which is the whole
+/// change when `base` is the fork point `H1`.
+fn code_review_at(
+    agent: &str,
+    (base, head): (&str, &str),
+    outcome: RoleOutcome,
+    blocker: Option<&str>,
+    resolved: Vec<&str>,
+) -> RoleReviewRecord {
+    let role = VerificationRole::CodeReviewer;
+    let findings = blocker
+        .map(|id| vec![finding(id, role, true, "src/lib.rs:7")])
+        .unwrap_or_default();
+    let mut record = verdict_record(
+        (agent, role, "vendor"),
+        head,
+        outcome,
+        findings,
+        resolved,
+        vec![],
+    );
+    record.base = Some(base.into());
+    record
+}
+
+fn evaluate_change(ledger: &ReviewBudgetLedger, head: &str) -> RoleEvaluation {
+    let standard = SelectionCheck {
+        level: ReviewLevel::Standard,
+        touches_code: true,
+        multiple_vendors_available: false,
+    };
+    let forks = [H1.to_owned()];
+    evaluate_role_rounds(ledger, head, standard, &forks, linear_ancestor, |_, _| {
+        Ok(vec![])
+    })
+    .unwrap()
+}
+
+/// Round 1 blocks with X; round 2, a delta, blocks with Y and is silent on X.
+fn two_blocked_rounds() -> ReviewBudgetLedger {
+    let mut ledger = ReviewBudgetLedger::default();
+    let first = code_review_at("agt_r1", (H1, H2), RoleOutcome::Blocked, Some("X"), vec![]);
+    let second = code_review_at("agt_r2", (H2, H3), RoleOutcome::Blocked, Some("Y"), vec![]);
+    assert!(ledger.record_outcome(first) && ledger.record_outcome(second));
+    let eval = evaluate_change(&ledger, H3);
+    assert_eq!(eval.open_blockers.len(), 2, "both blockers are open");
+    ledger
+}
+
+#[test]
+fn a_whole_change_acceptance_at_the_latest_head_resolves_earlier_blockers_it_does_not_raise() {
+    let mut ledger = two_blocked_rounds();
+    let accepted = RoleOutcome::AcceptedWithRecommendations;
+    ledger.record_outcome(code_review_at(
+        "agt_r3",
+        (H1, H4),
+        accepted,
+        None,
+        vec!["Y"],
+    ));
+    let eval = evaluate_change(&ledger, H4);
+    assert!(eval.open_blockers.is_empty(), "{:?}", eval.open_blockers);
+    assert!(eval.passed);
+}
+
+#[test]
+fn a_delta_acceptance_resolves_only_the_blockers_it_names() {
+    let mut ledger = two_blocked_rounds();
+    let accepted = RoleOutcome::AcceptedWithRecommendations;
+    ledger.record_outcome(code_review_at(
+        "agt_r3",
+        (H3, H4),
+        accepted,
+        None,
+        vec!["Y"],
+    ));
+    let eval = evaluate_change(&ledger, H4);
+    let open: Vec<&str> = eval
+        .open_blockers
+        .keys()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(open, ["X"]);
+    assert!(!eval.passed);
+}
+
+#[test]
+fn a_whole_change_acceptance_of_an_older_head_resolves_no_blocker_of_a_newer_head() {
+    let mut ledger = ReviewBudgetLedger::default();
+    ledger.record_outcome(code_review_at(
+        "agt_r1",
+        (H1, H3),
+        RoleOutcome::Blocked,
+        Some("X"),
+        vec![],
+    ));
+    ledger.record_outcome(code_review_at(
+        "agt_r2",
+        (H1, H2),
+        RoleOutcome::Accepted,
+        None,
+        vec![],
+    ));
+    let eval = evaluate_change(&ledger, H3);
+    let open: Vec<&str> = eval
+        .open_blockers
+        .keys()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(open, ["X"]);
+    assert!(!eval.passed);
+}

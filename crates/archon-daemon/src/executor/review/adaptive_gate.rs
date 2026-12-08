@@ -296,13 +296,20 @@ fn delivery_findings(
 }
 
 /// Record draft delivery findings for role-based verification (budget
-/// exhaustion or infrastructure failure with known open blockers).
+/// exhaustion, `capped`, or infrastructure failure with known open blockers).
 pub(super) fn record_role_draft(
     record: &mut serde_json::Value,
     heads: usize,
+    capped: bool,
     cap: review::CapFindings,
 ) {
     assert!(!cap.blockers.is_empty(), "a role draft lists open blockers");
+    assert!(heads > 0 || !capped, "the cap is reached on reviewed heads");
+    let ended = if capped {
+        "Review cap reached"
+    } else {
+        "Review ended early"
+    };
     let listed = cap
         .blockers
         .iter()
@@ -313,7 +320,8 @@ pub(super) fn record_role_draft(
     review::record_cap(
         record,
         format!(
-            "{heads} reviewed head(s). Open findings: {}",
+            "{ended} after {heads} reviewed head(s); delivered with open blocking findings. \
+             Open findings: {}",
             listed.chars().take(2000).collect::<String>()
         ),
         cap,
@@ -324,6 +332,8 @@ fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::Ca
     assert!(heads >= REVIEW_ROUND_CAP || cap.fix_round || !cap.follow_ups.is_empty());
     let prefix = if cap.fix_round {
         "Draft follow-up".into()
+    } else if heads >= REVIEW_ROUND_CAP {
+        format!("Review cap reached after {heads} reviewed heads")
     } else {
         format!("{heads} reviewed heads")
     };

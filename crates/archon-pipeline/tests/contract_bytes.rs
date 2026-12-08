@@ -19,8 +19,9 @@ const POLICY: &str = "any model the policy allows";
 
 /// Byte budgets, a little above what the built-ins weigh today. A work
 /// stage's carries the tree-check rule and the foreground-check rule. Both
-/// grew 100 B when the contract said the Aether parent never replies.
-const PLAIN_BUDGET: usize = 3_750;
+/// grew 100 B when the contract said the Aether parent never replies, and a
+/// work stage's 200 B when the request's own constraints outranked its process.
+const PLAIN_BUDGET: usize = 3_950;
 /// 3,550 before the verdict section asked for each finding's `blocking` mark,
 /// 3,800 before it asked for `submit_verdict` ahead of `complete_task`.
 const REVIEW_BUDGET: usize = 4_150;
@@ -55,8 +56,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// 159,400 before the run-node rule, 162,100 before the cap's 30-minute end sat
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
-/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal.
-const TOTAL_BUDGET: usize = 164_500;
+/// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
+/// 164,500 before the request's own constraints outranked a stage's default process.
+const TOTAL_BUDGET: usize = 167_500;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -204,8 +206,9 @@ fn direct_is_the_cheapest_shipping_pipeline() {
     // before it said to run the full check in the foreground, 1,800 before it
     // asked for before and after evidence, 2,000 before it named the
     // re-queue hint for risky work, 2,100 before it deferred to fast checks,
-    // 2,150 before the confirming review read the whole change when none had.
-    assert!(direct.prompt <= 2_250, "prompt is {} B", direct.prompt);
+    // 2,150 before the confirming review read the whole change when none had,
+    // 2,250 before it self-checked the request and put the request's constraints first.
+    assert!(direct.prompt <= 2_800, "prompt is {} B", direct.prompt);
     let fixed = |pipeline: &str| -> usize {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()

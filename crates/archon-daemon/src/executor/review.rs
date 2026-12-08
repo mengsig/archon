@@ -13,6 +13,7 @@ use adaptive_gate::adaptive_reads;
 pub(crate) use adaptive_gate::adaptive_reviewer_slot;
 mod confirm;
 mod coverage;
+mod fix_delta;
 mod fresh;
 mod handoff;
 mod reask;
@@ -240,6 +241,9 @@ pub(super) async fn verify(
         let ids = named.as_deref().unwrap_or_default();
         let source = recovery::source(ctx, stage, (!adaptive).then_some(ids)).await?;
         let source = source.as_ref().unwrap_or(stage);
+        if adaptive {
+            adaptive::record_follow_ups(&mut *ctx.store.lock().await, source, &structured)?;
+        }
         let selection = if adaptive {
             Selection::Settled
         } else {
@@ -437,11 +441,6 @@ async fn reviewers_beneath(
         shipped,
     )
     .await?;
-    if found.is_ok()
-        && let Some(note) = fresh::pending(&*ctx.store.lock().await, stage)?
-    {
-        return Ok(Err(Refusal::work(note)));
-    }
     let Some(refusal) = correction else {
         return Ok(found);
     };
@@ -511,6 +510,19 @@ pub(super) async fn missing_review_precheck(
         Err(refusal) => return Ok(Some(refusal)),
     };
     unrun_review(ctx, run, stage, &beneath, owed).await
+}
+
+/// A precheck's refusal while an adaptive lead still owes a replacement it was asked for:
+/// it can delegate one before it completes. At settlement the gate ships a draft instead.
+pub(super) fn replacement_owed(
+    store: &archon_queue::Store,
+    stage: &StageRun,
+) -> Result<Option<Refusal>, ArchonError> {
+    // A spent request ends the review: the lead was told to ship, so another open one is moot.
+    if fresh::spent(store, stage)?.is_some() {
+        return Ok(None);
+    }
+    Ok(fresh::open_request(store, stage)?.map(Refusal::work))
 }
 
 fn lead_of(stage: &StageRun) -> Result<&AetherAgentId, ArchonError> {
@@ -865,7 +877,6 @@ async fn carry_lead(
         .iter()
         .filter(|s| s.aether_agent.as_ref() == Some(earlier));
     let records = CarriedRecords {
-        first_read: carried.reads.len(),
         led: led.collect(),
         attempts,
         in_order: led_in_order(stages),
@@ -898,7 +909,6 @@ async fn carry_lead(
 /// What an earlier lead's results are read beside: the attempts it ran, oldest
 /// first, the finding IDs recorded for each, and whether leads ran [in order](led_in_order).
 struct CarriedRecords<'a> {
-    first_read: usize,
     led: Vec<&'a StageRun>,
     attempts: Vec<RecordedIds>,
     in_order: bool,
@@ -917,7 +927,6 @@ async fn carried_read(
         led,
         attempts,
         in_order,
-        first_read,
     } = records;
     assert_eq!(led.len(), attempts.len(), "one record per attempt led");
     assert!(
@@ -926,7 +935,7 @@ async fn carried_read(
             .all(|(agent, _)| agent != child.agent.as_str()),
         "a carried reviewer is read once"
     );
-    let mut outcome = match result_of(ctx, child).await? {
+    let outcome = match result_of(ctx, child).await? {
         Ok(outcome) => outcome,
         Err(why) => return Ok(Err(why)),
     };
@@ -937,23 +946,6 @@ async fn carried_read(
             .zip(attempts)
             .find_map(|(stage, ids)| std::ptr::eq(this, ids).then_some(*stage))
     });
-    let classified = if let Some(stage) = source {
-        let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
-        let prior = tally
-            .reports
-            .iter()
-            .take_while(|r| r.agent != child.agent.as_str());
-        outcome.after_heads(
-            prior
-                .filter(|r| r.pass.is_some() && r.coverage_error.is_none())
-                .filter_map(|r| r.head.as_deref()),
-        )
-    } else {
-        outcome.after_reads(&before[*first_read..])
-    };
-    if let Err(why) = classified {
-        return Ok(Err(why));
-    }
     let read_in = source.filter(|_| *in_order);
     let open = async {
         Ok(match read_in {
@@ -1513,13 +1505,10 @@ async fn earlier_verdicts(
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
         // A fail Aether could not show may be the one that stands.
-        let mut outcome = match result_of(ctx, child).await? {
+        let outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
             Err(why) => return Ok(Err(format!("earlier reviewer {} {why}", child.agent))),
         };
-        outcome
-            .after_reads(&verdicts)
-            .map_err(ArchonError::Protocol)?;
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
@@ -1663,39 +1652,14 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    VerifiedRound(StageOutcome, Verdict, bool),
+    VerifiedRound(StageOutcome, Verdict),
     Fresh(StageOutcome, String),
 }
 
 impl ReviewResult {
-    /// Parallel readers of the first head share its whole-change review policy.
-    fn after_reads(&mut self, prior: &[Read]) -> Result<(), String> {
-        let heads = prior
-            .iter()
-            .filter(|(_, r)| r.coverage_error.is_none())
-            .map(|(_, r)| r.head.as_str());
-        self.after_heads(heads)
-    }
-
-    fn after_heads<'a>(&mut self, mut heads: impl Iterator<Item = &'a str>) -> Result<(), String> {
-        if let Self::VerifiedRound(
-            StageOutcome::Completed {
-                summary,
-                structured,
-            },
-            verdict,
-            true,
-        ) = self
-            && heads.any(|head| !rounds::same_commit(head, &verdict.head))
-        {
-            *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
-        }
-        Ok(())
-    }
-
     fn raw(&self) -> &StageOutcome {
         match self {
-            Self::Task(raw) | Self::VerifiedRound(raw, _, _) | Self::Fresh(raw, _) => raw,
+            Self::Task(raw) | Self::VerifiedRound(raw, _) | Self::Fresh(raw, _) => raw,
         }
     }
 }
@@ -1792,7 +1756,7 @@ fn verdict_in(
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
     match outcome {
-        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(verdict.clone()),
+        ReviewResult::VerifiedRound(_, verdict) => return Ok(verdict.clone()),
         ReviewResult::Fresh(_, why) => return Err(why.clone()),
         _ => {}
     }

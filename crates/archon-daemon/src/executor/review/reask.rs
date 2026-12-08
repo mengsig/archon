@@ -1,5 +1,7 @@
 //! A single keyed request lets the same reviewer clarify an unreadable decision.
 
+use std::collections::BTreeSet;
+
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
@@ -27,22 +29,24 @@ async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<boo
     )
 }
 
+/// The verdict a reviewer's `summary` and `data` give, and for a check round (a read of a
+/// head past one an earlier reviewer read, held to that fix's changed lines) the earlier IDs.
 pub(super) async fn checked(
     ctx: &DaemonContext,
     stage: &StageRun,
     summary: &str,
     data: Option<&Value>,
-) -> Result<Result<(Verdict, bool), String>, ArchonError> {
+) -> Result<Result<(Verdict, Option<BTreeSet<String>>), String>, ArchonError> {
     let range = stated_range(summary, data);
     if !evidenced_contract(ctx, stage).await? {
-        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
+        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, None)));
     }
-    let later = match super::adaptive_gate::is_fix_delta(ctx, stage, &range).await? {
-        Ok(later) => later,
+    let delta = match super::adaptive_gate::fix_delta(ctx, stage, &range).await? {
+        Ok(delta) => delta,
         Err(reason) => return Ok(Err(reason)),
     };
     let record = explicit_record(summary, data);
-    let parsed = Verdict::explicit_round(summary, data, later).and_then(|verdict| {
+    let parsed = Verdict::explicit_round(summary, data, delta.is_some()).and_then(|verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
@@ -60,7 +64,14 @@ pub(super) async fn checked(
         }
         Ok(verdict)
     });
-    Ok(parsed.map(|v| (v, true)))
+    let Ok(mut verdict) = parsed else {
+        return Ok(parsed.map(|v| (v, None)));
+    };
+    let earlier = match &delta {
+        Some(range) => super::fix_delta::hold_to_fix(ctx, stage, range, &mut verdict).await?,
+        None => None,
+    };
+    Ok(Ok((verdict, earlier)))
 }
 
 pub(super) async fn precheck(

@@ -302,6 +302,8 @@ async fn a_reviewer_issued_the_previous_contract_keeps_its_structured_verdict() 
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
 }
 
+/// The precheck holds a record while a requested replacement is owed; the
+/// replacement's readable pass then completes the round.
 #[tokio::test]
 async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
     let h = Harness::new().await;
@@ -1119,7 +1121,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let middle = reporter(
         &h,
         &lead,
-        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("second blocker")]}),
+        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker_at("second blocker", 2)]}),
     );
     handle(&h, &middle).await;
     assert!(cap_notes().is_empty());
@@ -1127,7 +1129,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let last = reporter(
         &h,
         &lead,
-        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("third blocker")]}),
+        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker_at("third blocker", 3)]}),
     );
     handle(&h, &last).await;
     handle(&h, &last).await;
@@ -1152,10 +1154,10 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     settle(&h, SUMMARY, third).await;
     assert!(matches!(
         h.state(&item.id).await,
-        QueueState::Running { .. }
+        QueueState::Succeeded { .. }
     ));
     assert!(gh.is_draft(1));
-    assert_eq!(only_running(&h, "build").await.attempt, 2);
+    assert!(h.running().await.is_empty(), "the cap ends the review");
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert!(
         saved.structured.unwrap()["review"]["archon_cap_findings"]["blockers"]
@@ -1322,32 +1324,11 @@ async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
     );
     handle(&h, &unrelated).await;
     let tally = read_tally(&h, &lead).await;
-    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
-    h.backend.complete_delegated(
-        unrelated.agent.as_ref().unwrap(),
-        json!({"head":second["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
-    );
-    handle(&h, &unrelated).await;
+    let reports = tally["reports"].as_array().map_or(0, Vec::len);
     assert_eq!(
-        read_tally(&h, &lead).await["reports"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        reports, 1,
+        "a readable verdict counts whatever was requested"
     );
-    h.backend.complete_delegated(
-        unrelated.agent.as_ref().unwrap(),
-        json!({"head":moved["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
-    );
-    handle(&h, &unrelated).await;
-    let third = reporter(
-        &h,
-        &lead,
-        json!({"head":moved["commit"],"verdict":"pass","findings":[]}),
-    );
-    handle(&h, &third).await;
-    let tally = read_tally(&h, &lead).await;
-    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
 }
 
 #[tokio::test]

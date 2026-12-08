@@ -276,8 +276,10 @@ async fn a_whole_change_replacement_counts_without_base() {
     assert!(!stop.iter().any(|(_, text)| text.contains("INFRASTRUCTURE")));
 }
 
+/// Failure 1: a delta reviewer delegated after an unreadable reviewer returned PASS on the
+/// head it read past a whole-change pass; with that whole read it covers the change.
 #[tokio::test]
-async fn a_delta_cannot_fill_a_whole_change_replacement_slot() {
+async fn a_delta_pass_after_an_unreadable_reviewer_counts() {
     let h = Harness::new().await;
     let (lead, first_reviewer, first_built) = reviewed(&h).await;
     let parent = lead.aether_agent.clone().unwrap();
@@ -313,9 +315,9 @@ async fn a_delta_cannot_fill_a_whole_change_replacement_slot() {
     );
     let mut proposed = record(second_built);
     proposed["review"] = pass_by(&[first_reviewer, delta])["review"].clone();
-    let why = refusal(precheck(&h, &lead, proposed).await);
+    let reply = precheck(&h, &lead, proposed).await;
     assert!(
-        why.contains("review") && !why.contains("read only from"),
-        "a delta must not satisfy a whole-change replacement slot: {why}"
+        matches!(reply, Ok(Reply::Ok)),
+        "a completed delta verdict counts: {reply:?}"
     );
 }

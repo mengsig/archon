@@ -15,8 +15,9 @@ use crate::context::DaemonContext;
 
 const CONVERTED_DRAFT: &str = "1";
 
+/// Whether the pull request must stay a draft: blockers remain or the review never completed.
 pub(super) fn has_blockers(cap: &CapFindings) -> bool {
-    !cap.blockers.is_empty()
+    !cap.blockers.is_empty() || cap.unreviewed
 }
 
 pub(super) fn needs_draft(cap: &CapFindings) -> bool {
@@ -320,8 +321,11 @@ impl GitHub<'_> {
         if findings.is_empty() {
             return Ok(body);
         }
-        let blocked = has_blockers(cap);
-        let note = if blocked {
+        // An incomplete review lists its open state as follow-ups do: it needs no Issues access.
+        let blocked = !cap.blockers.is_empty();
+        let note = if cap.unreviewed && !blocked {
+            format!("## Review incomplete\n\n{findings}")
+        } else if blocked {
             let preview = preview_findings(ctx, self.repo, run, pr, &findings, 3_000).await?;
             format!("## Review blockers\n\n{preview}")
         } else {
@@ -329,7 +333,7 @@ impl GitHub<'_> {
         };
         let inline = section(&note);
         let fits = inline.chars().count() <= MAX_BODY_CHARS;
-        if fits && (blocked || cap.before_cap) {
+        if fits && (blocked || cap.before_cap || cap.unreviewed) {
             return Ok(inline);
         }
         let link = match self.issue(ctx, run, pr, &note, cap.fix_round).await {

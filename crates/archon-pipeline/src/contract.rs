@@ -675,6 +675,14 @@ fn review_rules(duty: ReviewDuty) -> String {
         return NO_REVIEW_RULES.to_owned();
     }
     let (who, named) = reviewer_roster(duty);
+    let (who, count, named) = match duty.explicit_verdict {
+        true => (
+            chosen_roster(duty.reviewers),
+            CHOSEN_COUNT_RULE,
+            format!("{named}], \"follow_ups\": [\"<finding id>\""),
+        ),
+        false => (who, REVIEWER_COUNT_RULE, named),
+    };
     let skip = if duty.may_skip { REVIEW_SKIP_RULE } else { "" };
     // A review-only lead changes nothing: its findings are its verdict, never fixed.
     let (follow_ups, rests_on, rounds, coverage, open) = match duty.records_verdict {
@@ -696,7 +704,7 @@ fn review_rules(duty: ReviewDuty) -> String {
     let (cap, open) = if duty.explicit_verdict {
         (
             ADAPTIVE_CAP_RULE,
-            "at the cap, submit the open findings with the ship record.",
+            "with a fix-now finding open after the cap, submit the ship record: never `fail_task` for review.",
         )
     } else if duty.records_verdict {
         ("", open)
@@ -715,7 +723,7 @@ fn review_rules(duty: ReviewDuty) -> String {
     let rules = format!(
         "\n## Review on record\n\n\
          - Your stage holds this run's review: the change as it finally stands is reviewed \
-         by {who}. {REVIEWER_COUNT_RULE}\n\
+         by {who}. {count}\n\
          {REVIEWER_VERDICT_RULES}{verdict}{findings}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
@@ -726,6 +734,24 @@ fn review_rules(duty: ReviewDuty) -> String {
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
+}
+
+/// Who reviews an adaptive change: at least `minimum` reviewers, as many more as the lead
+/// chooses for the change's components and risk.
+fn chosen_roster(minimum: u32) -> String {
+    assert!(minimum > 0, "the stage owes review");
+    let roster = format!(
+        "at least {minimum} agent(s) you delegate to, each alone and none of which wrote \
+         it; you pick how many (more for a riskier change) and each one's allowed model and \
+         effort. Earlier runs' whole-change reads of this branch count toward the {minimum}: \
+         add only the whole-change reviewers they lack, and one check reviewer of the \
+         commits after their last reviewed head"
+    );
+    assert!(
+        roster.contains("only the whole-change reviewers they lack"),
+        "partial carry"
+    );
+    roster
 }
 
 /// Which models the review-holding stage, on `own`, delegates its reviewers to:
@@ -1014,6 +1040,9 @@ or, only where the stage prompt lets a change go without review:\n\n\
 pub const REVIEWER_COUNT_RULE: &str =
     "No more, not even to confirm a pass: another only for a read the rules below require.";
 
+/// An adaptive lead's reviewers run within its allowance: Archon cancels none of them.
+pub const CHOSEN_COUNT_RULE: &str = "Archon cancels only a reviewer past the last check round.";
+
 const REVIEWER_VERDICT_RULES: &str = "\
 - Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, \
 never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
@@ -1030,30 +1059,27 @@ for no round. A pass lists only follow-ups. Ask it to check its verdict with \
 const ADAPTIVE_REVIEWER_ENDING: &str = "\
 Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
 End with `VERDICT: PASS` or `VERDICT: FAIL` alone. \
-Include the findings array, even when empty. \
+On FAIL include the findings array; on PASS an omitted array lists none. \
 Precheck. \
 Repair records on the same head. \
-Replace an unreachable reviewer once on the same diff. \
-Format slips spend no round. \
+A reviewer with no readable verdict gets one replacement on the same diff; a replacement's readable verdict always counts. \
 If an offline reviewer cannot start, use `list_models` to pick an available model your contract allows. \
 Keep `network: false`.\n\n";
 
 const EVIDENCE_ROUNDS: &str = "\
-- Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. \
-Each blocker gives `blocking: true`, a `category` (correctness, safety, security, data-loss, brief, or operator-rule \
-for an operator rule cited by the brief), reachable `failure_scenario`, `path`, positive `line`, failing `probe` \
-(command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of `path:line` strings, empty when none). \
-Style, extra hardening, unmeasured performance, beyond-brief work and incomplete blocker evidence are follow-ups.\n\
-- Reviewers may commit behaviour-neutral corrections to typos, docs or formatting in an isolated workspace. \
-List the full hashes in `trivial_commits` and report the original assigned head. Integrate accepted corrections \
-after all readers finish. The next independent reviewer verifies those commits in the fix delta. \
-Anything changing behaviour stays a finding.\n\
-- Give one fresh reviewer the delta since the last reviewed head, all open stable IDs (reviewer-agent:ordinal), \
-and their original evidence. For each fix, include its ID in a `Review-Fix: <id>` commit trailer. \
-Mark each open ID resolved in `resolved_findings` with `id`, `head`, and `evidence` describing the code or test \
-at that commit, or keep it unresolved in `findings` with its ID. Missing closure evidence leaves the ID open. \
-Glance over the whole change. Only newly evidenced major defects with `severity: major`, concrete failure and material `impact` \
-may reopen unchanged code or add a blocker. Record other observations as follow-ups. A final pass covers the delivered head. ";
+- Paste these rules into each assignment. Round one reviews the whole change against the task's full written \
+requirements and docs, not only the diff: list each documented requirement and say whether it is implemented \
+and exercised by a test. A blocker is `blocking: true` with `path`, positive `line` and a reachable \
+`failure_scenario`; anything less is a follow-up.\n\
+- Merge round-one findings into one frozen list by ID (`reviewer-agent:1-based position`). Fix now only \
+correctness on the main path, security, data loss or a crash; list every other ID in `review.follow_ups` and \
+the `pr.body` follow-ups.\n\
+- Commit fixes with a `Review-Fix: <id>` trailer. One check reviewer reads only the fix commits (`base` the \
+last reviewed head) and the fix-now IDs, marking each in `resolved_findings` (`id`, `head`, `evidence`) or open \
+by `id` in `findings`. It fails only on an unfixed ID or a new defect on a line the fixes changed; Archon makes \
+any other blocker your follow-up. A check pass never replaces round-one coverage.\n\
+- Reviewers may commit behaviour-neutral typo or doc fixes in an isolated workspace, listed in \
+`trivial_commits` with the assigned head. ";
 
 const FINDING_RULES: &str = "\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
@@ -1084,9 +1110,10 @@ need `failure_scenario` (input and wrong result or crash). The last pass reads t
 Use the merge base for a whole read. ";
 
 const ADAPTIVE_CAP_RULE: &str = "\
-Review each head once. First-round peers reading the same head count as one round. \
-After three reviewed heads, end the loop. Submit the ship record with any open findings \
-listed in `pr.body`. Archon records the cap when a passing review is unavailable.\n";
+Review each head once; round-one peers of one head are one round. After round one and two check rounds \
+(three reviewed heads), stop and submit the ship record: Archon ships it ready when no fix-now finding is open, \
+else as a draft listing them. If Archon tells you the review cannot complete (`REVIEWER INFRASTRUCTURE:`), \
+never call `fail_task` for it: submit the ship record, and Archon ships a draft with the open review state.\n";
 
 const CONFIRMATION_RULE: &str = "\
 After 3 heads fail with blockers, commit all fixes and wait \

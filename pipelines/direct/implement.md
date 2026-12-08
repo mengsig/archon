@@ -31,9 +31,9 @@ Attempt {{attempt}}: build on what the branch already holds.
    to work helpers. Delegate with `wait: false` on committed changes. Give
    the base (`{{base_commit}}`) and head commits, changed paths, checks for
    reviewers to read, not rerun, and the verdict your contract shows. First
-   review the whole change. In later deltas verify open IDs and trivial
-   commits, then glance over the whole change for newly evidenced major
-   defects. Paste the contract's reviewer evidence fields and round rules.
+   review the whole change against the task's written requirements. A check
+   reviewer then reads only the fix commits and the fix-now IDs. Paste the
+   contract's reviewer rules.
 
 Finish with `complete_task`: the `structured` data your contract requires,
 `pr.summary` and `evidence` included, and a summary of a few lines: what changed, the checks and their results,

@@ -126,6 +126,9 @@ pub struct ReviewFinding {
     /// Repository-relative path the review identified as affected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The 1-based line in `path` the finding is anchored to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
     /// The reviewer's `category`, lowercased; [`TEST_GAP`] marks a missing or weak test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -170,6 +173,7 @@ impl ReviewFinding {
                 .map(|path| path.strip_prefix("./").unwrap_or(path))
                 .filter(|path| !path.is_empty())
                 .map(str::to_owned),
+            line: value.get("line").and_then(Value::as_u64).filter(|n| *n > 0),
             category: value
                 .get("category")
                 .and_then(Value::as_str)
@@ -541,6 +545,45 @@ impl Verdict {
             "one description per listed finding"
         );
         read
+    }
+
+    /// Mark as follow-ups the blocking findings `is_follow_up` picks, by index; a fail
+    /// that listed blockers and keeps none passes. Whether any finding changed.
+    pub fn demote_blockers(
+        &mut self,
+        mut is_follow_up: impl FnMut(usize, &ReviewFinding) -> bool,
+    ) -> bool {
+        let had_blockers = self.listed_findings.iter().any(|f| f.blocking);
+        let mut changed = false;
+        for (index, finding) in self.listed_findings.iter_mut().enumerate() {
+            if finding.blocking && is_follow_up(index, finding) {
+                finding.blocking = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        let blockers: Vec<String> = self
+            .listed_findings
+            .iter()
+            .filter(|f| f.blocking)
+            .map(|f| f.description.clone())
+            .collect();
+        if had_blockers && blockers.is_empty() {
+            self.pass = true;
+        }
+        self.blocking = self.findings.map(|_| blockers.len());
+        self.blocking_findings = blockers;
+        assert!(
+            self.blocking <= self.findings,
+            "blocking findings are among those listed"
+        );
+        assert!(
+            !self.pass || self.blocking_findings.is_empty(),
+            "a pass keeps no blocker"
+        );
+        true
     }
 }
 
@@ -1104,6 +1147,10 @@ pub struct CapFindings {
     pub blockers: Vec<String>,
     pub follow_ups: Vec<String>,
     pub fix_round: bool,
+    /// The review could not complete for reviewer infrastructure: the change ships as a
+    /// draft with the open review state, and no fix round follows.
+    #[serde(default)]
+    pub unreviewed: bool,
 }
 
 impl CapFindings {

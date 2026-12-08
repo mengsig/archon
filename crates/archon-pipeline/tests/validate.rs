@@ -835,14 +835,18 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
         "never below one your contract names: medium for ordinary risk, high where the change's risk is medium or more",
         "never because a tree that passed was committed",
-        "for any commit after a pass: Archon delivers only commits a passing reviewer read",
-        "Only the first whole-change read takes as many reviewers as your contract asks",
-        "given every open ID and its original evidence",
+        "Archon delivers only commits a passing reviewer read",
+        "Only round one takes as many reviewers as your contract asks",
+        "given the fix-now IDs and their original evidence",
+        "review the whole change against the task's full written requirements and docs",
+        "record every other ID in `review.follow_ups`",
+        "A check pass never stands in for round one's coverage",
+        "reviewer count is a minimum",
         "Pass on your contract's bounds for reviewers and its blocking class",
         "Use leaf workers unless a bounded subproblem benefits from another level allowed by the contract",
         "Settle disputed findings with evidence",
-        "Before the round cap, an unresolved blocking finding fails",
-        "A failed check or a required review you could not run also fails",
+        "A failed check fails via `fail_task`",
+        "never call `fail_task` for it: complete with the ship record",
         "Advice left open fails nothing",
         "Archon delivers your commits as they are. Do not push.",
         "the ship record and, where reviewers were asked for, the review record",
@@ -990,7 +994,7 @@ fn direct_escalates_on_risk_not_size() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("glance over the whole change for newly evidenced major defects"),
+        prompt.contains("A check reviewer then reads only the fix commits and the fix-now IDs"),
         "{prompt}"
     );
     let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
@@ -1002,9 +1006,9 @@ fn direct_escalates_on_risk_not_size() {
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "Each re-review verifies the fix delta and listed trivial commits",
-        "No new whole-change read is owed",
-        "After three reviewed heads, end the loop and submit the ship record",
+        "One check reviewer reads only the fix commits and listed trivial commits",
+        "fails only on an unfixed ID or a new defect on a line the fixes changed",
+        "After round one and two check rounds, end the loop and submit the ship record",
         "only blocking findings fail; the rest are follow-ups",
     ] {
         assert!(build.contains(said), "missing {said:?} in {build}");

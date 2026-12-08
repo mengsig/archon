@@ -59,6 +59,14 @@ fn cancelled_key(agent: &AetherAgentId) -> String {
     format!("link_cancelled_{agent}")
 }
 
+/// Whether Archon cancelled `agent` for its model or effort, not its lead.
+pub(crate) fn cancelled_by_policy(
+    store: &Store,
+    agent: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    Ok(store.kv_get(&cancelled_key(agent))?.is_some())
+}
+
 /// `kv`: how many delegations a watched child is below a stage agent or the
 /// orchestrator, neither of which has an entry.
 fn depth_key(agent: &AetherAgentId) -> String {

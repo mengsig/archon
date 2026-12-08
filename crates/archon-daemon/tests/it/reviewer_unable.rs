@@ -1,6 +1,7 @@
 //! A reviewer that could not run, by its `unable` verdict or a failed task, is
 //! replaced on a reviewer model the contract names; a replacement that fails
-//! too ends the stage as reviewer infrastructure, never as a review failure.
+//! too ends the review as reviewer infrastructure, never as a review failure:
+//! an adaptive lead completes and ships a draft, others fail the stage.
 
 use archon_aether::events::{AetherEvent, EventKind};
 use archon_core::aether_ids::AetherAgentId;
@@ -86,7 +87,7 @@ async fn still_running(h: &Harness, lead: &StageRun) -> bool {
 }
 
 /// A failed reviewer task is replaced on a model the contract names, and a
-/// replacement that fails too asks the lead to stop as reviewer infrastructure.
+/// replacement that fails too tells the lead to ship without failing the stage.
 #[tokio::test]
 async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
     let h = Harness::new().await;
@@ -110,10 +111,9 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
 
     let second = failed_reviewer(&h, &lead, &named).await;
     let stop = note_on(&h, &lead, &second);
-    assert!(
-        stop.contains("an error that opens `REVIEWER INFRASTRUCTURE:`"),
-        "{stop}"
-    );
+    assert!(stop.contains("REVIEWER INFRASTRUCTURE:"), "{stop}");
+    assert!(stop.contains("do not call `fail_task`"), "{stop}");
+    assert!(stop.contains("draft pull request"), "{stop}");
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
 
     failed_reviewer(&h, &lead, &named).await;
@@ -163,7 +163,7 @@ async fn failed_tasks_and_malformed_results_share_one_replacement() {
 }
 
 /// A record an earlier archond kept, of agents alone, still reads: the next
-/// reviewer that cannot run is that one's replacement, so the stage stops.
+/// reviewer that cannot run is that one's replacement, so the review stops.
 #[tokio::test]
 async fn an_earlier_archonds_record_still_stops_a_failed_replacement() {
     let h = Harness::new().await;
@@ -230,7 +230,7 @@ async fn a_readable_verdict_between_failures_keeps_the_replacement() {
 }
 
 /// Parallel reads that cannot run each get one replacement; the first
-/// replacement that cannot run either ends the stage, whatever else is owed.
+/// replacement that cannot run either ends the review, whatever else is owed.
 #[tokio::test]
 async fn parallel_reads_each_get_one_replacement_and_a_failed_one_stops() {
     let h = Harness::new().await;
@@ -244,7 +244,8 @@ async fn parallel_reads_each_get_one_replacement_and_a_failed_one_stops() {
     }
     let replacement = failed_reviewer(&h, &lead, &named).await;
     let stop = note_on(&h, &lead, &replacement);
-    assert!(stop.contains("opens `REVIEWER INFRASTRUCTURE:`"), "{stop}");
+    assert!(stop.contains("REVIEWER INFRASTRUCTURE:"), "{stop}");
+    assert!(stop.contains("do not call `fail_task`"), "{stop}");
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
     assert_eq!(h.backend.messages().len(), 3, "one note each");
 }
@@ -265,7 +266,8 @@ async fn a_grandchild_moves_no_replacement_before_the_failure_it_replaces() {
 
     let replacement = failed_reviewer(&h, &lead, &named).await;
     let stop = note_on(&h, &lead, &replacement);
-    assert!(stop.contains("opens `REVIEWER INFRASTRUCTURE:`"), "{stop}");
+    assert!(stop.contains("REVIEWER INFRASTRUCTURE:"), "{stop}");
+    assert!(stop.contains("do not call `fail_task`"), "{stop}");
     assert!(stop.contains("Delegate no other reviewer"), "{stop}");
 }
 

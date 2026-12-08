@@ -1423,6 +1423,28 @@ impl FixWait {
 }
 
 impl Tally {
+    pub(super) fn reads_for_delivery(&self) -> Vec<super::Read> {
+        let mut reads: Vec<_> = self
+            .reports
+            .iter()
+            .filter_map(|report| Some((report.agent.clone(), report.verdict()?)))
+            .collect();
+        for fail in &self.fails {
+            if !reads.iter().any(|(agent, _)| *agent == fail.agent) {
+                reads.push((
+                    fail.agent.clone(),
+                    super::tallied_fail(fail.head.clone(), None),
+                ));
+            }
+        }
+        assert!(
+            reads
+                .iter()
+                .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
+        );
+        reads
+    }
+
     fn has_read(&self, agent: &AetherAgentId) -> bool {
         let agent = agent.as_str();
         self.read.iter().any(|a| a == agent) || self.fails.iter().any(|f| f.agent == agent)

@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
@@ -8,7 +6,7 @@ use archon_pipeline::spec::Owed;
 use archon_pipeline::{ShipRecord, ship};
 use serde_json::{Value, json};
 
-use super::{confirm, rounds};
+use super::{Read, ReviewResult, confirm, record::RecordedIds, rounds};
 use crate::context::DaemonContext;
 use crate::executor::recover::load_run_vars;
 use crate::worktree::{self, daemon_git::DaemonGit, stack};
@@ -31,65 +29,38 @@ pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
         StageOutcome::Completed {
             summary,
             structured,
-        } if review::Claim::of(structured.as_ref()) != Some(review::Claim::Fail)
+        } if StageOutcome::ends_run(summary)
+            && review::Claim::of(structured.as_ref()) != Some(review::Claim::Fail)
             && !archon_core::run::Verdict::states_fail(summary, structured.as_ref()) =>
         {
             summary
         }
         _ => return None,
     };
-    let first = reason.lines().next()?.trim();
+    let mut lines = reason.trim().lines();
+    let first = lines.next()?.trim();
+    if lines.any(|line| StageOutcome::ends_run(line) || line.trim_start().starts_with("FAILED:")) {
+        return None;
+    }
     let line = first.to_ascii_lowercase();
     let line = line
         .strip_prefix("blocked: ")
         .or_else(|| line.strip_prefix("escalate: "))
         .unwrap_or(&line);
-    let failed = ["could not", "cannot", "unreadable", "unable to"]
-        .iter()
-        .any(|word| line.contains(word));
-    (line.starts_with("reviewer infrastructure")
+    let names_review = line.contains("review record")
+        || line.contains("structured verdict")
+        || line.contains(archon_core::run::REVIEW_NOT_ON_RECORD);
+    (line.starts_with("reviewer infrastructure:")
+        || line.starts_with("reviewer infrastructure failure")
         || line.starts_with("archon could not count the review of stage")
-        || failed
-            && [
-                "required review record",
-                "required review could not be counted",
-                "required final review could not run",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix)))
+        || line.starts_with("required review could not be counted")
+        || line.starts_with("required final review could not run")
+        || names_review && super::recovery::reported(outcome).is_some()
+        || line.starts_with("required review record")
+            && ["could not", "cannot", "unreadable"]
+                .iter()
+                .any(|word| line.contains(word)))
     .then_some(first)
-}
-
-pub(in crate::executor) fn refusal_reason(
-    owed: Owed,
-    checked: &Result<(StageOutcome, Option<super::Verified>), ArchonError>,
-) -> Option<String> {
-    match checked {
-        Err(error) if !error.is_store() => Some(error.to_string()),
-        Ok((StageOutcome::Completed { structured, .. }, None)) => {
-            let refusal = archon_pipeline::check_records(owed, structured.as_ref()).err()?;
-            unreadable_refusal(&refusal.why).then_some(refusal.why)
-        }
-        _ => None,
-    }
-}
-
-fn unreadable_refusal(why: &str) -> bool {
-    [
-        "Aether could not list the agents the lead delegated to:",
-        "has a result Aether could not show:",
-        "completed reviewer(s) returned a readable verdict",
-        "has no readable verdict",
-        "carries no readable verdict",
-        "carries no structured verdict",
-        "carries no `verdict`",
-        "its finding is unreadable",
-        "REVIEWER INFRASTRUCTURE:",
-        "did not complete its task",
-        review::UNABLE_REFUSAL,
-    ]
-    .iter()
-    .any(|message| why.contains(message))
 }
 
 pub(in crate::executor) async fn recover(
@@ -97,10 +68,10 @@ pub(in crate::executor) async fn recover(
     run: &PipelineRun,
     stage: &StageRun,
     outcome: &StageOutcome,
-    reason: &str,
+    reason: Option<&str>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
     assert_eq!(stage.run, run.id);
-    assert!(!reason.trim().is_empty());
+    assert!(stage.aether_agent.is_some());
     if matches!(outcome, StageOutcome::Completed { structured, .. }
         if ship::no_change_reason(structured.as_ref()).is_some()
             || review::Claim::of(structured.as_ref()) == Some(review::Claim::Fail))
@@ -110,9 +81,9 @@ pub(in crate::executor) async fn recover(
     let Some(committed) = committed_record(ctx, run).await? else {
         return Ok(None);
     };
-    if blocking_review(ctx, run, stage).await? {
+    let Some(reason) = outage(ctx, run, stage, reason).await? else {
         return Ok(None);
-    }
+    };
     let (summary, record) = match outcome {
         StageOutcome::Completed {
             summary,
@@ -125,7 +96,7 @@ pub(in crate::executor) async fn recover(
         }
         _ => ("", committed),
     };
-    Ok(Some(completion(summary, record, reason, false)))
+    Ok(Some(completion(summary, record, &reason, false)))
 }
 
 async fn committed_record(
@@ -190,91 +161,219 @@ async fn committed_record(
     .map_err(|e| ArchonError::io("recover committed review work", std::io::Error::other(e)))?
 }
 
-async fn blocking_review(
+async fn outage(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
-) -> Result<bool, ArchonError> {
+    reported: Option<&str>,
+) -> Result<Option<String>, ArchonError> {
     let lead = super::lead_of(stage)?;
     assert_eq!(stage.run, run.id);
-    let tally = match rounds::attempt_children(ctx, &stage.id).await {
-        Ok(tally) => Some(tally),
-        Err(error @ ArchonError::Corrupt(_)) => {
-            tracing::warn!(stage = %stage.id, %error, "checking reviewer tasks without the unreadable tally");
-            None
+    let (explicit, tally) = {
+        let store = ctx.store.lock().await;
+        let explicit = crate::executor::issuing_spawn(&store, &stage.id)?
+            .is_some_and(|spawn| spawn.explicit_reviews);
+        (explicit, rounds::load_from(&store, &stage.id))
+    };
+    let (mut reason, tally) = match tally {
+        Ok(tally) => (reported.map(str::to_owned), tally),
+        Err(error @ ArchonError::Corrupt(_)) => (Some(error.to_string()), rounds::Tally::default()),
+        Err(error) => return Err(error),
+    };
+    let beneath = match ctx.backend.descendants(lead).await {
+        Ok(beneath) => beneath,
+        Err(error) if !error.is_store() => {
+            reason.get_or_insert_with(|| error.to_string());
+            Vec::new()
         }
         Err(error) => return Err(error),
     };
-    if tally.is_some_and(|tally| tally.children.iter().any(|(_, failed)| failed.is_some()))
-        || !super::same_run_blockers(&*ctx.store.lock().await, stage)?.is_empty()
-    {
-        return Ok(true);
+    let (reads, broken) = read_reviewers(ctx, stage, &beneath, &tally, explicit).await?;
+    reason = reason.or(broken);
+    if reason.is_none() {
+        return Ok(None);
     }
-    match super::carried_reads(ctx, run, stage, lead).await {
-        Ok(carried) if carried.lost || carried.reads.iter().any(|(_, verdict)| !verdict.pass) => {
-            return Ok(true);
+    let carried = super::carried_reads(ctx, run, stage, lead).await;
+    let carried = match carried {
+        Ok(carried) if !carried.lost => carried.reads,
+        Ok(_) => return Ok(None),
+        Err(error) if !error.is_store() => {
+            tracing::warn!(stage = %stage.id, %error, "prior reviewer results unavailable");
+            let store = ctx.store.lock().await;
+            let earlier = super::earlier_stages(&store, run, stage, lead)?;
+            let mut saved = Vec::new();
+            for previous in earlier {
+                saved.extend(rounds::load_from(&store, &previous.id)?.reads_for_delivery());
+            }
+            saved
         }
-        Ok(_) => {}
-        Err(error) if error.is_store() => return Err(error),
-        Err(error) => {
-            tracing::warn!(stage = %stage.id, %error, "prior reviewer results unavailable")
-        }
-    }
-    let beneath = match ctx.backend.descendants(lead).await {
-        Ok(beneath) => beneath,
-        Err(error) if error.is_store() => return Err(error),
-        Err(error) => {
-            tracing::warn!(stage = %stage.id, %error, "could not inspect reviewer tasks");
-            return Ok(false);
-        }
+        Err(error) => return Err(error),
     };
-    for child in confirm::reviewers(lead, &beneath) {
-        if reviewer_blocks(ctx, child).await? {
-            return Ok(true);
+    let prior_blockers = super::same_run_blockers(&*ctx.store.lock().await, stage)?;
+    if !prior_blockers.is_empty() {
+        let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
+        if !prior_blockers.iter().all(|id| {
+            reads.iter().any(|(_, verdict)| {
+                verdict.pass
+                    && rounds::same_commit(&head, &verdict.head)
+                    && verdict.resolved_findings.contains(id)
+            })
+        }) {
+            return Ok(None);
         }
     }
-    Ok(false)
+    if has_blockers(ctx, run, &reads, &carried, explicit).await? {
+        return Ok(None);
+    }
+    Ok(reason)
 }
 
-async fn reviewer_blocks(ctx: &DaemonContext, child: &Descendant) -> Result<bool, ArchonError> {
-    assert!(
-        child
-            .role
-            .eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE)
-    );
-    assert_ne!(child.agent, child.parent);
-    if child.state == DescendantState::Live {
-        return Ok(true);
-    }
-    let Some(task) = &child.task else {
-        return Ok(false);
-    };
-    let read = match ctx.backend.review_outcome(&child.agent, task).await {
-        Err(error) if !error.is_store() => {
-            tracing::warn!(reviewer = %child.agent, %error, "final review text unavailable");
-            ctx.backend.task_outcome(task).await
+async fn read_reviewers(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    tally: &rounds::Tally,
+    explicit: bool,
+) -> Result<(Vec<Read>, Option<String>), ArchonError> {
+    let lead = super::lead_of(stage)?;
+    let ids = RecordedIds::in_tally(
+        &*ctx.store.lock().await,
+        stage,
+        (&tally.reports, &tally.prior_findings),
+        beneath,
+    )?;
+    let mut reads = tally.reads_for_delivery();
+    let mut prior_reads = Vec::new();
+    let mut broken = None;
+    let earlier = tally.earlier.as_deref().unwrap_or_default();
+    for child in confirm::reviewers(lead, beneath)
+        .filter(|child| !earlier.iter().any(|id| id == child.agent.as_str()))
+    {
+        if child.state == DescendantState::Live {
+            return Err(ArchonError::Unavailable(format!(
+                "reviewer {} is still running",
+                child.agent
+            )));
         }
-        read => read,
+        match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_reads), explicit).await? {
+            Ok(verdict) => {
+                if let Some(saved) = reads
+                    .iter_mut()
+                    .find(|(agent, _)| agent == child.agent.as_str())
+                {
+                    saved.1 = verdict;
+                } else {
+                    reads.push((child.agent.to_string(), verdict));
+                }
+            }
+            Err(error) => {
+                broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
+            }
+        }
+        if let Some(read) = reads
+            .iter()
+            .find(|(agent, _)| agent == child.agent.as_str())
+        {
+            prior_reads.push(read.clone());
+        }
+    }
+    assert!(
+        reads
+            .iter()
+            .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
+    );
+    Ok((reads, broken))
+}
+
+async fn read_reviewer(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    (ids, beneath, prior): (&RecordedIds, &[Descendant], &[Read]),
+    explicit: bool,
+) -> Result<Result<Verdict, String>, ArchonError> {
+    assert_ne!(child.agent, child.parent);
+    assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    let Some(task) = &child.task else {
+        return Ok(Err("has no review task".into()));
     };
-    match read {
-        Ok(Some(StageOutcome::Completed {
+    let read = if explicit {
+        ctx.backend.review_outcome(&child.agent, task).await
+    } else {
+        ctx.backend.task_outcome(task).await
+    };
+    let read = match read {
+        Ok(Some(result)) => result,
+        Ok(None) if child.state == DescendantState::Completed => {
+            return Err(ArchonError::Unavailable(format!(
+                "reviewer {} is still settling",
+                child.agent
+            )));
+        }
+        Ok(None) => return Ok(Err("stopped before giving a result".into())),
+        Err(error) if !error.is_store() => return Ok(Err(error.to_string())),
+        Err(error) => return Err(error),
+    };
+    let result = if explicit
+        && let StageOutcome::Completed {
             summary,
             structured,
-        })) => Ok(blocks(&summary, structured.as_ref())),
-        Ok(None) => Ok(true),
-        Ok(Some(_)) => Ok(false),
-        Err(error) if error.is_store() => Err(error),
-        Err(error) => {
-            tracing::warn!(reviewer = %child.agent, %error, "review task unavailable");
-            Ok(false)
+        } = &read
+    {
+        let (verdict, evidenced) =
+            match super::reask::checked(ctx, stage, summary, structured.as_ref()).await? {
+                Ok(verdict) => verdict,
+                Err(why) => return Ok(Err(why)),
+            };
+        let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
+        if let Err(why) = result.after_reads(prior) {
+            return Ok(Err(why));
         }
-    }
+        result
+    } else {
+        ReviewResult::Task(read)
+    };
+    let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
+    super::read_settling(result, (&child.agent, ids), open).await
 }
 
-fn blocks(summary: &str, structured: Option<&Value>) -> bool {
-    Verdict::read_result(summary, structured, &BTreeSet::new()).is_ok_and(|verdict| !verdict.pass)
-        || review::explicit_verdict(summary) == Ok(false)
-        || structured.is_some_and(review::explicit_blocker)
+async fn has_blockers(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    reads: &[Read],
+    carried: &[Read],
+    explicit: bool,
+) -> Result<bool, ArchonError> {
+    let blocking = |(_, verdict): &Read| !verdict.pass && verdict.blocking != Some(0);
+    if !reads.iter().chain(carried).any(blocking) {
+        return Ok(false);
+    }
+    assert!(run.workspace.is_absolute());
+    if explicit {
+        let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
+        let limit = archon_pipeline::contract::REVIEW_ROUND_CAP;
+        let decision = super::adaptive_state::decide(&run.workspace, &head, reads, limit)?;
+        if decision.outside_limit || decision.open.values().any(|finding| finding.blocking) {
+            return Ok(true);
+        }
+        if carried.is_empty()
+            && reads
+                .iter()
+                .filter(|read| blocking(read))
+                .all(|(_, verdict)| {
+                    verdict.coverage_error.is_none() && !verdict.blocking_findings.is_empty()
+                })
+        {
+            return Ok(false);
+        }
+    }
+    match super::open_list(ctx, run, reads.to_vec(), carried.to_vec()).await? {
+        Ok(open) => Ok(!open.is_empty()),
+        Err(reason) => {
+            tracing::warn!(run = %run.id, %reason, "could not establish that blocking reviews were resolved");
+            Ok(true)
+        }
+    }
 }
 
 pub(in crate::executor) fn completion(
@@ -283,7 +382,6 @@ pub(in crate::executor) fn completion(
     reason: &str,
     verified_pass: bool,
 ) -> StageOutcome {
-    let ship = ShipRecord::read(Some(&record)).expect("a committed build has a ship record");
     let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!reason.is_empty());
     let mut excerpt: String = reason.chars().take(235).collect();
@@ -292,7 +390,6 @@ pub(in crate::executor) fn completion(
     }
     let note = format!("Review could not be completed: {excerpt}; delivered unreviewed");
     review::record_unreviewed(&mut record, &note, verified_pass);
-    record["pr"]["body"] = format!("{note}\n\n{}", ship.body).into();
     let summary = if summary.trim().is_empty() {
         note
     } else {
@@ -346,18 +443,10 @@ mod tests {
             before.contains("has a result Aether could not show"),
             "{before}"
         );
-        let checked = Ok((
-            StageOutcome::Completed {
-                summary: "Implemented and committed.".into(),
-                structured: Some(record.clone()),
-            },
-            None,
-        ));
-        let reason = refusal_reason(duty(), &checked).expect("review read failed");
         let StageOutcome::Completed {
             summary,
             structured: Some(record),
-        } = completion("Implemented and committed.", record, &reason, false)
+        } = completion("Implemented and committed.", record, &before, false)
         else {
             panic!("committed work must complete")
         };
@@ -366,7 +455,8 @@ mod tests {
         let note = review::unreviewed(Some(&record)).unwrap();
         assert!(note.starts_with("Review could not be completed:"));
         assert!(note.contains("task missing") && note.ends_with("delivered unreviewed"));
-        assert!(summary.starts_with(note) && ship.body.starts_with(note));
+        assert!(summary.starts_with(note));
+        assert_eq!(ship.body, "Return an empty result.");
         assert_eq!((ship.commit.as_str(), ship.tree.as_str()), (HEAD, TREE));
         assert_eq!(ship.checks, ["cargo test"]);
     }
@@ -377,22 +467,17 @@ mod tests {
             "verdict": "fail", "head": HEAD,
             "findings": [{"blocking": true, "description": "Empty input panics"}]
         });
-        assert!(blocks("VERDICT: FAIL", Some(&failed)));
         assert!(
-            Verdict::read_result("VERDICT: FAIL", Some(&failed), &BTreeSet::new())
-                .is_ok_and(|verdict| !verdict.pass && verdict.blocking == Some(1))
+            Verdict::read_result(
+                "VERDICT: FAIL",
+                Some(&failed),
+                &std::collections::BTreeSet::new()
+            )
+            .is_ok_and(|verdict| !verdict.pass && verdict.blocking == Some(1))
         );
         let mut record = record();
         review::record_check(&mut record, Some(Err(Refusal::work("Empty input panics"))));
         assert!(check_records(duty(), Some(&record)).is_err());
-        let checked = Ok((
-            StageOutcome::Completed {
-                summary: "Implemented and committed.".into(),
-                structured: Some(record),
-            },
-            None,
-        ));
-        assert!(refusal_reason(duty(), &checked).is_none());
     }
 
     #[test]
@@ -412,13 +497,12 @@ mod tests {
                 .starts_with("REVIEW: pass")
         );
         assert!(review::unreviewed(Some(&record)).is_none());
-        let checked = Ok((
-            StageOutcome::Completed {
-                summary: "Implemented and committed.".into(),
+        assert!(
+            reported(&StageOutcome::Completed {
+                summary: "Reviewer infrastructure tests now pass.".into(),
                 structured: Some(record),
-            },
-            None,
-        ));
-        assert!(refusal_reason(duty(), &checked).is_none());
+            })
+            .is_none()
+        );
     }
 }

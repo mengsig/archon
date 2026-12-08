@@ -16,6 +16,7 @@ use archon_core::run::{
 };
 use archon_core::steer::RunEdit;
 use archon_pipeline::{EngineAction, PipelineSpec, SpawnPlan};
+use futures_util::FutureExt as _;
 
 use super::review::delivery as unreviewed;
 use super::{
@@ -213,12 +214,18 @@ async fn settle_verified(
     // A completion of a stage the review cap already stopped is not verified.
     if !completed || stall::escalation_marked(&*ctx.store.lock().await, id)? {
         let mut table = ctx.runs.lock().await;
-        let outcome = {
+        let stopped = {
             let store = ctx.store.lock().await;
-            let outcome = stall::intended(&store, id, outcome)?;
-            notional::label(&store, id, outcome)?
+            let stopped = stall::intended(&store, id, outcome.clone())?;
+            notional::label(&store, id, stopped)?
         };
-        return settle_locked(ctx, &mut table, id, outcome).await;
+        if unreviewed::reported(&stopped).is_some()
+            && unreviewed::reported(&stopped) != unreviewed::reported(&outcome)
+        {
+            drop(table);
+            return settle_marked(ctx, id, stopped).await;
+        }
+        return settle_locked(ctx, &mut table, id, stopped).await;
     }
     let (stage, run, owed, daemon_ships, planner, record_stage, records_build, as_sent) = {
         let table = ctx.runs.lock().await;
@@ -330,7 +337,8 @@ async fn settle_verified(
         if stall::escalation_marked(&store, id)? {
             let escalated = stall::intended(&store, id, outcome)?;
             drop(store);
-            return settle_locked(ctx, &mut table, id, escalated).await;
+            drop(table);
+            return settle_marked(ctx, id, escalated).await;
         }
         let all = store.stage_runs(&current_run.id)?;
         assert_eq!(
@@ -408,12 +416,19 @@ async fn verify_finished_review(
     if !unreviewed::eligible(stage, owed) {
         return normal;
     }
-    let Some(reason) = unreviewed::refusal_reason(owed, &normal) else {
-        return normal;
+    let reason = match &normal {
+        Err(error) if !error.is_store() => Some(error.to_string()),
+        Ok((StageOutcome::Completed { structured, .. }, None))
+            if archon_pipeline::check_records(owed, structured.as_ref()).is_err() =>
+        {
+            None
+        }
+        _ => return normal,
     };
     if let StageOutcome::Completed { structured, .. } = &outcome
         && archon_pipeline::ShipRecord::read(structured.as_ref()).is_ok()
-        && let Some(delivery) = unreviewed::recover(ctx, run, stage, &outcome, &reason).await?
+        && let Some(delivery) =
+            unreviewed::recover(ctx, run, stage, &outcome, reason.as_deref()).await?
     {
         return Ok((delivery, None));
     }
@@ -426,27 +441,47 @@ async fn settle_unreviewed(
     outcome: &StageOutcome,
     reason: &str,
 ) -> Result<Option<FollowUp>, ArchonError> {
-    let (stage, run) = {
+    let (stage, run, records_build) = {
         let table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
         let stage = store.stage_run(id)?;
         let run = store.run(&stage.run)?;
-        let owed = table.drivers.get(&run.id).and_then(|driver| {
-            let spec = driver.spec();
-            spec.stage(&stage.stage_id).map(|stage| spec.owed(stage))
-        });
+        let Some(spec) = table.drivers.get(&run.id).map(|driver| driver.spec()) else {
+            return Ok(None);
+        };
+        let owed = spec.stage(&stage.stage_id).map(|stage| spec.owed(stage));
         if stage.state.is_terminal()
             || run.state.is_terminal()
             || !owed.is_some_and(|owed| unreviewed::eligible(&stage, owed))
         {
             return Ok(None);
         }
-        (stage, run)
+        let records_build =
+            archon_pipeline::acceptance::reports_requirements(spec, &stage.stage_id);
+        (stage, run, records_build)
     };
     assert_eq!(stage.id, *id);
     assert_eq!(stage.run, run.id);
-    let Some(delivery) = unreviewed::recover(ctx, &run, &stage, outcome, reason).await? else {
+    let outcome = ship::with_full_ids(&run, outcome.clone()).await?;
+    let Some(delivery) = unreviewed::recover(ctx, &run, &stage, &outcome, Some(reason)).await?
+    else {
         return Ok(None);
+    };
+    let delivery = super::intent::verify(ctx, &run, &stage, delivery).await?;
+    let delivery = ship::verify(ctx, &run, &stage, true, delivery)
+        .boxed()
+        .await?;
+    let delivery = ship::verify_record(ctx, &run, delivery).await?;
+    let Some(delivery) = Box::pin(super::acceptance::verify(
+        ctx,
+        &run,
+        &stage,
+        records_build,
+        delivery,
+    ))
+    .await?
+    else {
+        return Ok(Some(FollowUp::default()));
     };
     settle_as_sent(ctx, &stage, &run, delivery, None, Some(reason))
         .await
@@ -470,13 +505,24 @@ async fn settle_capped(
         error: capped.reason,
         infra: false,
     };
-    if let Some(reason) = unreviewed::reported(&escalated)
-        && let Some(follow) = settle_unreviewed(ctx, id, &escalated, reason).await?
-    {
-        return Ok(follow);
-    }
-    let mut table = ctx.runs.lock().await;
-    settle_locked(ctx, &mut table, id, escalated).await
+    settle_marked(ctx, id, escalated).await
+}
+
+fn settle_marked<'a>(
+    ctx: &'a DaemonContext,
+    id: &'a StageRunId,
+    outcome: StageOutcome,
+) -> futures_util::future::BoxFuture<'a, Result<FollowUp, ArchonError>> {
+    Box::pin(async move {
+        assert!(matches!(outcome, StageOutcome::Failed { .. }));
+        if let Some(reason) = unreviewed::reported(&outcome)
+            && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reason).await?
+        {
+            return Ok(follow);
+        }
+        let mut table = ctx.runs.lock().await;
+        settle_locked(ctx, &mut table, id, outcome).await
+    })
 }
 
 /// Record the roles a swarm plan gives a team stage and drop the run's
@@ -530,9 +576,10 @@ async fn settle_as_sent(
     handoff: Option<serde_json::Value>,
     review_failure: Option<&str>,
 ) -> Result<FollowUp, ArchonError> {
-    assert_eq!(
-        matches!(outcome, StageOutcome::Failed { .. }),
-        handoff.is_some()
+    assert!(
+        !matches!(outcome, StageOutcome::Failed { .. })
+            || handoff.is_some()
+            || review_failure.is_some()
     );
     assert_eq!(seen.run, seen_run.id, "a stage settles into its own run");
     let mut table = ctx.runs.lock().await;
@@ -549,7 +596,8 @@ async fn settle_as_sent(
             let escalated = stall::intended(&store, &seen.id, outcome.clone())?;
             if review_failure.is_none() || review_failure != unreviewed::reported(&escalated) {
                 drop(store);
-                return settle_locked(ctx, &mut table, &seen.id, escalated).await;
+                drop(table);
+                return settle_marked(ctx, &seen.id, escalated).await;
             }
         }
         let all = store.stage_runs(&run.id)?;
@@ -1031,8 +1079,20 @@ pub(super) async fn deadline_stopped(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    if let Some(capped) = super::review::capped_on_failure(ctx, id).await? {
-        return settle_capped(ctx, id, capped).await;
+    let Some(_claim) = claim_verification(ctx, id).await else {
+        return Ok(FollowUp::default());
+    };
+    match super::review::capped_on_failure(ctx, id).await {
+        Ok(Some(capped)) => return settle_capped(ctx, id, capped).await,
+        Err(error) => {
+            let store = ctx.store.lock().await;
+            let marked = stall::intended(&store, id, StageOutcome::TimedOut)?;
+            if error.is_store() || unreviewed::reported(&marked).is_none() {
+                return Err(error);
+            }
+            tracing::warn!(stage = %id, %error, "deadline review cap could not be read");
+        }
+        Ok(None) => {}
     }
     let mut table = ctx.runs.lock().await;
     let (stage, run, all, outcome) = {
@@ -1046,6 +1106,10 @@ pub(super) async fn deadline_stopped(
     };
     if stage.state.is_terminal() {
         return Ok(FollowUp::default());
+    }
+    if unreviewed::reported(&outcome).is_some() {
+        drop(table);
+        return settle_marked(ctx, id, outcome).await;
     }
     assert_eq!(stage.run, run.id, "a stage settles into its own run");
     if outcome == StageOutcome::TimedOut {

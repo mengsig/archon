@@ -291,6 +291,9 @@ fn recorded(stage: &StageSpec, attempt: u32, members: &[&StageRun], owed: Owed) 
     };
     match read_records(owed, structured) {
         Ok(None) => GroupResult::Pass { summary },
+        Ok(Some(Evidence::Unreviewed { note })) if summary.lines().any(|line| line == note) => {
+            GroupResult::Pass { summary }
+        }
         Ok(Some(evidence)) => GroupResult::Pass {
             summary: format!("{summary}\n\n{}", evidence.line()),
         },

@@ -220,6 +220,7 @@ struct Recorded {
     record: ShipRecord,
     /// The line Archon wrote for the review the record stage holds.
     review: Option<String>,
+    unreviewed: Option<String>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -1363,7 +1364,7 @@ impl RunDriver {
             });
         }
         // A steer's goto can pass the record stage by: then nothing is proved.
-        if at.record.is_none() {
+        let Some(record) = &at.record else {
             return stop(RunState::Failed {
                 stage_id: SHIP_STEP.to_owned(),
                 error: format!(
@@ -1372,7 +1373,7 @@ impl RunDriver {
                     record_stage.id
                 ),
             });
-        }
+        };
         match &self.shipped {
             None => Replay::AwaitShip {
                 plan: self.ship_plan(at, record_stage, summary),
@@ -1383,6 +1384,12 @@ impl RunDriver {
             }),
             Some(shipped) => {
                 let line = shipped.lines().expect("a delivery that shipped says where");
+                let summary = match record.unreviewed.as_deref() {
+                    Some(note) if !summary.lines().any(|line| line == note) => {
+                        format!("{note}\n\n{summary}")
+                    }
+                    _ => summary,
+                };
                 stop(RunState::Succeeded {
                     summary: format!("{summary}\n\n{line}"),
                 })
@@ -1399,6 +1406,7 @@ impl RunDriver {
             risk,
             evidence,
             reviewed,
+            ..
         } = at
             .record
             .clone()
@@ -1905,6 +1913,7 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     Recorded {
         record,
         review,
+        unreviewed: review::unreviewed(structured).map(str::to_owned),
         risk: risk::Proposal::read(structured),
         evidence: crate::evidence::Evidence::read(structured),
         reviewed: None,

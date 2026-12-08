@@ -252,7 +252,9 @@ async fn prepare(
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
     // A steer may have given the item a stage list of its own (§6.6).
-    let current = super::steer::shaped(ctx, item, current).await?;
+    let mut current = super::steer::shaped(ctx, item, current).await?;
+    // A run keeps the review strategy it started with, whatever a reload says later.
+    current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;
     // The ceiling may have been lowered since the item was enqueued.
     let policy = env.autonomy(ctx);

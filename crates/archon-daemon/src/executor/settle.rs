@@ -210,6 +210,9 @@ async fn settle_verified(
     {
         return Ok(follow);
     }
+    if let Some(follow) = settle_infra_only(ctx, id, &outcome).await? {
+        return Ok(follow);
+    }
     let completed = matches!(outcome, StageOutcome::Completed { .. });
     // A completion of a stage the review cap already stopped is not verified.
     if !completed || stall::escalation_marked(&*ctx.store.lock().await, id)? {
@@ -486,6 +489,45 @@ async fn settle_unreviewed(
     settle_as_sent(ctx, &stage, &run, delivery, None, Some(reason))
         .await
         .map(Some)
+}
+
+/// Under roles, a lead that failed in any words after committing its work, whose
+/// review records hold only infrastructure outcomes, delivers with the outage note.
+async fn settle_infra_only(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: &StageOutcome,
+) -> Result<Option<FollowUp>, ArchonError> {
+    // A reported outage already went through the same records just above.
+    if !matches!(outcome, StageOutcome::Failed { infra: false, .. })
+        || unreviewed::reported(outcome).is_some()
+        || !unreviewed::roles_issued(ctx, id).await?
+    {
+        return Ok(None);
+    }
+    let Some(_claim) = claim_verification(ctx, id).await else {
+        return Ok(None);
+    };
+    let (stage, run) = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        let run = store.run(&stage.run)?;
+        (stage, run)
+    };
+    if stage.state.is_terminal() || stage.aether_agent.is_none() {
+        return Ok(None);
+    }
+    let reason = match unreviewed::infra_only(ctx, &run, &stage).await {
+        Ok(Some(reason)) => reason,
+        Ok(None) => return Ok(None),
+        // The failure then settles as the lead reported it, as before roles.
+        Err(error) if !error.is_store() => {
+            tracing::warn!(stage = %id, %error, "review records unreadable; the failure stands");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    settle_unreviewed(ctx, id, outcome, &reason).await
 }
 
 /// Settle a completion of a stage whose review already failed the round

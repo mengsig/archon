@@ -50,7 +50,9 @@ pub(super) async fn result(
             structured,
         };
         return Ok(Some(ReviewResult::VerifiedRound(
-            outcome, verdict, evidenced,
+            outcome,
+            Box::new(verdict),
+            evidenced,
         )));
     }
     let mut range = archon_pipeline::review::stated_range(structured.as_ref());

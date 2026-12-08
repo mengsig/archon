@@ -14,17 +14,28 @@ use super::ReviewResult;
 use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
+const ROLE_ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS or VERDICT: BLOCKED. Name your `role` in `structured` and list findings with `id`, `title`, `blocking` and `path` with `line` or `evidence`.";
+
 const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
 }
 
-async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
-    Ok(
-        crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
-            .is_some_and(|spawn| spawn.evidenced_reviews),
-    )
+/// The review contract the stage's lead was issued: (evidenced, roles).
+async fn contract(ctx: &DaemonContext, stage: &StageRun) -> Result<(bool, bool), ArchonError> {
+    let spawn = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
+    Ok(spawn.map_or((false, false), |spawn| {
+        (spawn.evidenced_reviews, spawn.role_reviews)
+    }))
+}
+
+/// What a reviewer asked to restate its decision is told.
+async fn ask(ctx: &DaemonContext, stage: &StageRun) -> Result<&'static str, ArchonError> {
+    Ok(match contract(ctx, stage).await?.1 {
+        true => ROLE_ASK,
+        false => ASK,
+    })
 }
 
 pub(super) async fn checked(
@@ -34,7 +45,12 @@ pub(super) async fn checked(
     data: Option<&Value>,
 ) -> Result<Result<(Verdict, bool), String>, ArchonError> {
     let range = stated_range(data);
-    if !evidenced_contract(ctx, stage).await? {
+    let (evidenced, roles) = contract(ctx, stage).await?;
+    // A role's read is whole as stated: no later-round re-reading applies to it.
+    if roles {
+        return Ok(Verdict::role_read(summary, data).map(|v| (v, false)));
+    }
+    if !evidenced {
         return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
     }
     let later = match super::adaptive_gate::is_fix_delta(ctx, stage, &range).await? {
@@ -63,9 +79,10 @@ pub(super) async fn precheck(
     stage: &StageRun,
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
+    let asked = ask(ctx, stage).await?;
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
-        .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
+        .map_err(|why| ArchonError::Invalid(format!("{asked} {why}")))?;
     if !verdict.pass && explicit_verdict(sent.summary) == Ok(true) {
         return Err(ArchonError::Invalid("This pass lists a blocking finding. Call `submit_verdict` again with the corrected verdict.".into()));
     }
@@ -116,7 +133,8 @@ pub(super) async fn ask_while_live(
         }
     };
     let delivery = format!("archon:review-verdict:{}:{task}", child.agent);
-    match ctx.backend.send_note(&child.agent, ASK, &delivery).await {
+    let asked = ask(ctx, stage).await?;
+    match ctx.backend.send_note(&child.agent, asked, &delivery).await {
         Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => return Ok(()),
         result => result?,
     }

@@ -131,10 +131,15 @@ pub(in crate::executor) async fn deliver(
         Err(error) => Err(error),
     };
     table.ships.remove(run_id);
+    // Under roles a draft with open blockers is final: the run ends, no fix round.
+    let refixes = !table
+        .drivers
+        .get(run_id)
+        .is_some_and(|driver| driver.spec().verifies_with_roles());
     let result = match delivered {
         Ok(ShipOutcome::Shipped {
             pr_url: Some(_), ..
-        }) if cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) => {
+        }) if refixes && cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) => {
             let stages = ctx.store.lock().await.stage_runs(&run.id)?;
             recover::resume_run(ctx, &mut table, run, &stages).await
         }

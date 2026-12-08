@@ -81,8 +81,13 @@ pub(in crate::executor) async fn recover(
     let Some(committed) = committed_record(ctx, run).await? else {
         return Ok(None);
     };
-    let Some(reason) = outage(ctx, run, stage, reason).await? else {
-        return Ok(None);
+    let (reason, blockers) = match outage(ctx, run, stage, reason).await? {
+        Outage::Clear(reason) => (reason, None),
+        // Under roles known open blockers take precedence: a draft lists them.
+        Outage::Blocked(reason, open) if super::role_gate::issued(ctx, stage).await? => {
+            (reason, Some(open))
+        }
+        Outage::Blocked(..) | Outage::None => return Ok(None),
     };
     let (summary, record) = match outcome {
         StageOutcome::Completed {
@@ -96,7 +101,49 @@ pub(in crate::executor) async fn recover(
         }
         _ => ("", committed),
     };
-    Ok(Some(completion(summary, record, &reason, false)))
+    Ok(Some(match blockers {
+        Some(open) => draft(summary, record, &reason, open),
+        None => completion(summary, record, &reason, false),
+    }))
+}
+
+/// What Archon's review records say of a review that could not complete.
+enum Outage {
+    /// No outage on record, or nothing Archon could decide from.
+    None,
+    /// An outage and no open blocker from a readable review.
+    Clear(String),
+    /// An outage beside these open blocking findings.
+    Blocked(String, Vec<String>),
+}
+
+/// Whether the stage's lead was issued the roles review contract.
+pub(in crate::executor) async fn roles_issued(
+    ctx: &DaemonContext,
+    id: &archon_core::id::StageRunId,
+) -> Result<bool, ArchonError> {
+    let stage = ctx.store.lock().await.stage_run(id)?;
+    assert_eq!(&stage.id, id, "the stage asked about");
+    super::role_gate::issued(ctx, &stage).await
+}
+
+/// Under roles, the outage a lead's failure stands on whatever it said: its work
+/// is committed past the base on a clean tree, and Archon's review records hold
+/// infrastructure outcomes with no open blocker from a readable review.
+pub(in crate::executor) async fn infra_only(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+) -> Result<Option<String>, ArchonError> {
+    assert_eq!(stage.run, run.id, "a stage of the run");
+    assert!(stage.aether_agent.is_some(), "a lead delegated the review");
+    if !super::role_gate::issued(ctx, stage).await? || committed_record(ctx, run).await?.is_none() {
+        return Ok(None);
+    }
+    Ok(match outage(ctx, run, stage, None).await? {
+        Outage::Clear(reason) | Outage::Blocked(reason, _) => Some(reason),
+        Outage::None => None,
+    })
 }
 
 async fn committed_record(
@@ -166,7 +213,7 @@ async fn outage(
     run: &PipelineRun,
     stage: &StageRun,
     reported: Option<&str>,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Outage, ArchonError> {
     let lead = super::lead_of(stage)?;
     assert_eq!(stage.run, run.id);
     let (explicit, tally) = {
@@ -189,14 +236,13 @@ async fn outage(
         Err(error) => return Err(error),
     };
     let (reads, broken) = read_reviewers(ctx, stage, &beneath, &tally, explicit).await?;
-    reason = reason.or(broken);
-    if reason.is_none() {
-        return Ok(None);
-    }
+    let Some(reason) = reason.or(broken) else {
+        return Ok(Outage::None);
+    };
     let carried = super::carried_reads(ctx, run, stage, lead).await;
     let carried = match carried {
         Ok(carried) if !carried.lost => carried.reads,
-        Ok(_) => return Ok(None),
+        Ok(_) => return Ok(Outage::None),
         Err(error) if !error.is_store() => {
             tracing::warn!(stage = %stage.id, %error, "prior reviewer results unavailable");
             let store = ctx.store.lock().await;
@@ -210,22 +256,60 @@ async fn outage(
         Err(error) => return Err(error),
     };
     let prior_blockers = super::same_run_blockers(&*ctx.store.lock().await, stage)?;
-    if !prior_blockers.is_empty() {
-        let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
-        if !prior_blockers.iter().all(|id| {
-            reads.iter().any(|(_, verdict)| {
-                verdict.pass
-                    && rounds::same_commit(&head, &verdict.head)
-                    && verdict.resolved_findings.contains(id)
-            })
-        }) {
-            return Ok(None);
-        }
+    let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
+    let unresolved = unresolved(&prior_blockers, &reads, &head);
+    if !unresolved.is_empty() {
+        return Ok(Outage::Blocked(reason, unresolved));
     }
     if has_blockers(ctx, run, &reads, &carried, explicit).await? {
-        return Ok(None);
+        let open = open_blockers(&run.workspace, &head, &reads)?;
+        return Ok(Outage::Blocked(reason, open));
     }
-    Ok(reason)
+    Ok(Outage::Clear(reason))
+}
+
+/// The earlier attempts' blockers no passing read of `head` resolved, one line each.
+fn unresolved(
+    prior: &std::collections::BTreeSet<String>,
+    reads: &[Read],
+    head: &str,
+) -> Vec<String> {
+    assert!(!head.is_empty(), "a head is checked");
+    let resolved = |id: &String| {
+        reads.iter().any(|(_, verdict)| {
+            verdict.pass
+                && rounds::same_commit(head, &verdict.head)
+                && verdict.resolved_findings.contains(id)
+        })
+    };
+    let open: Vec<String> = prior
+        .iter()
+        .filter(|id| !resolved(id))
+        .map(|id| format!("{id}: open from an earlier attempt"))
+        .collect();
+    assert!(open.len() <= prior.len(), "only earlier blockers stay open");
+    open
+}
+
+/// The blocking findings readable reviews left open at `head`, one line each.
+fn open_blockers(
+    workspace: &std::path::Path,
+    head: &str,
+    reads: &[Read],
+) -> Result<Vec<String>, ArchonError> {
+    let limit = archon_pipeline::contract::REVIEW_ROUND_CAP;
+    let decision = super::adaptive_state::decide(workspace, head, reads, limit)?;
+    let mut open: Vec<String> = decision
+        .open
+        .iter()
+        .filter(|(_, finding)| finding.blocking)
+        .map(|(id, finding)| format!("{id}: {}", finding.description))
+        .collect();
+    if open.is_empty() {
+        open.push("open-blockers: a readable review's blocking finding is unresolved".into());
+    }
+    assert!(!open.is_empty(), "a blocked outage names its blockers");
+    Ok(open)
 }
 
 async fn read_reviewers(
@@ -325,7 +409,7 @@ async fn read_reviewer(
                 Ok(verdict) => verdict,
                 Err(why) => return Ok(Err(why)),
             };
-        let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
+        let mut result = ReviewResult::VerifiedRound(read, Box::new(verdict), evidenced);
         if let Err(why) = result.after_reads(prior) {
             return Ok(Err(why));
         }
@@ -373,6 +457,34 @@ async fn has_blockers(
             tracing::warn!(run = %run.id, %reason, "could not establish that blocking reviews were resolved");
             Ok(true)
         }
+    }
+}
+
+/// The committed `record` delivered as a draft listing the `open` blockers a
+/// readable review left, beside the outage `reason`; no fix round follows.
+fn draft(summary: &str, mut record: Value, reason: &str, open: Vec<String>) -> StageOutcome {
+    assert!(!open.is_empty(), "a draft lists its open blockers");
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let excerpt: String = reason.chars().take(235).collect();
+    let note = format!("Review could not be completed: {excerpt}; draft with open blockers");
+    let findings = review::CapFindings {
+        before_cap: false,
+        blockers: open,
+        follow_ups: Vec::new(),
+        fix_round: false,
+    };
+    review::record_cap(&mut record, note.clone(), findings);
+    assert!(
+        review::CapFindings::read(Some(&record)).is_some(),
+        "the draft is on record"
+    );
+    let summary = match summary.trim() {
+        "" => note,
+        text => format!("{note}\n\n{text}"),
+    };
+    StageOutcome::Completed {
+        summary,
+        structured: Some(record),
     }
 }
 

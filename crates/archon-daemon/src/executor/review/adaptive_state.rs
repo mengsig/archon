@@ -11,6 +11,8 @@ use crate::worktree;
 
 pub(super) struct Decision {
     pub heads: usize,
+    /// The full commit ids reviewed, at most the limit.
+    pub reviewed: BTreeSet<String>,
     pub outside_limit: bool,
     pub exceeded: bool,
     pub passed: bool,
@@ -69,6 +71,7 @@ pub(super) fn decide(
     Ok(Decision {
         exceeded,
         heads: heads.len(),
+        reviewed: heads.clone(),
         outside_limit: heads.len() == limit && !heads.contains(head),
         passed: passed && !open.values().any(|f| f.blocking),
         open,

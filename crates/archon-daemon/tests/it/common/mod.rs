@@ -202,6 +202,16 @@ impl Harness {
         Self::with_config(config).await
     }
 
+    /// [`Self::new`] on the roles review strategy, which `assemble` pins off.
+    pub async fn roles() -> Self {
+        let mut harness = Self::new().await;
+        let mut config = harness.ctx.config.clone();
+        config.review.strategy = archon_core::config::ReviewStrategy::Roles;
+        harness.restart_with(config);
+        assert!(harness.ctx.config.review.strategy == archon_core::config::ReviewStrategy::Roles);
+        harness
+    }
+
     pub async fn with_config(config: Config) -> Self {
         let backend = Arc::new(FakeBackend::default());
         let used = backend.clone();
@@ -231,6 +241,8 @@ impl Harness {
         make: impl FnOnce(Arc<AetherLink>) -> Arc<dyn AgentBackend>,
         lavish: Option<Lavish>,
     ) -> Self {
+        // The suite was written against the legacy review gate; `roles()` opts in.
+        config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical tempdir");
         if config.github.binary == Path::new("gh") {

@@ -1566,6 +1566,56 @@ report knobs work normally: `proposal = lavish` inserts `propose` before
 before-pr` also requires operator approval before archond ships. A
 requested report revision returns to `build`.
 
+#### Verification roles (`[review] strategy = "roles"`)
+
+By default (`[review] strategy = "roles"`) a `direct` or `adaptive` lead
+verifies with roles rather than interchangeable reviewers. `strategy =
+"legacy"` keeps the review loop described above. A run keeps the strategy
+it started with, and one started before the knob existed keeps the legacy
+gate. Every role reads the same committed head, in parallel, and never edits:
+
+- **`code`** reviews the diff for logic, correctness, security and
+  regressions. A change that touches more than docs always includes it.
+- **`tester`** builds and exercises the change: the affected tests, the
+  behaviour itself and its edge cases. It may launch the app and take
+  screenshots.
+- **`qa`** checks the result against the item's original request, pasted
+  verbatim, and against the repository's docs and conventions.
+
+The lead picks the roles, and the model and effort for each, within the
+contract. At level `none` there is no role, `standard` needs at least one and
+`strict` at least two, on different vendors where the contract names more
+than one. There are at most three roles, one agent each. Each role ends with
+`VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or
+`VERDICT: BLOCKED`. Only a blocked role's located findings are blockers.
+Recommendations go to the pull request body and never start a fix cycle.
+
+The lead fixes every blocker in one batch. Then only the roles that blocked
+re-check, each answering per finding ID. A role that accepted keeps its
+acceptance unless the fix changed a path in the `scope` it listed. The lead
+may give a re-check a stronger model.
+
+Reviewer infrastructure is not a verdict. A role that crashed, was cancelled
+or gave an unreadable result neither passes nor blocks, and gets one
+replacement. If the lead fails after committing work beyond the base on a
+clean tree, Archon decides the outcome from its own records, whatever the
+lead's failure said:
+
+- **Only infrastructure outcomes** in the review history: the stage settles
+  as delivered, with the "Review could not be completed" note.
+- **A readable review's blocker still open:** the work is delivered as a
+  draft pull request listing those finding IDs. Known blockers take
+  precedence over the outage.
+- **No committed work:** the failure stands.
+
+**Budget.** The review budget belongs to the item, not to a run. Stage
+retries, new runs, replacement reviewers and daemon restarts all draw on it.
+It allows one full review and two fix cycles: at most three reviewed heads,
+and three reviewers per head plus one round of replacements. Archon cancels
+a reviewer past the budget. Once the budget is spent, open blockers make the
+delivery a draft pull request listing their IDs. A roles draft is never
+re-entered automatically.
+
 ### `swarm`
 
 Use `swarm` for a change that splits into three or more parts that can be

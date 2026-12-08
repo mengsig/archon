@@ -9,6 +9,7 @@
 mod adaptive;
 mod adaptive_gate;
 mod adaptive_state;
+mod budget;
 use adaptive_gate::adaptive_reads;
 pub(crate) use adaptive_gate::adaptive_reviewer_slot;
 mod confirm;
@@ -20,6 +21,7 @@ mod reask;
 mod record;
 pub(super) mod recovery;
 mod restate;
+mod role_gate;
 mod rounds;
 mod trivial;
 
@@ -291,8 +293,7 @@ async fn assess_review(
     let delivery = if explicit {
         adaptive_gate::record_delivery(
             ctx,
-            run,
-            stage,
+            (run, stage, count),
             &beneath,
             shipped.as_deref(),
             &mut found,
@@ -1648,7 +1649,7 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    VerifiedRound(StageOutcome, Verdict, bool),
+    VerifiedRound(StageOutcome, Box<Verdict>, bool),
     Fresh(StageOutcome, String),
 }
 
@@ -1673,7 +1674,7 @@ impl ReviewResult {
         ) = self
             && heads.any(|head| !rounds::same_commit(head, &verdict.head))
         {
-            *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
+            **verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
         }
         Ok(())
     }
@@ -1777,7 +1778,7 @@ fn verdict_in(
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
     match outcome {
-        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(verdict.clone()),
+        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(Verdict::clone(verdict)),
         ReviewResult::Fresh(_, why) => return Err(why.clone()),
         _ => {}
     }

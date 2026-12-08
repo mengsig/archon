@@ -230,6 +230,14 @@ missing or malformed: the repair note asks for the result again, in the shape
 the stage contract shows, without redoing committed work.
 Set it to `false` to retry such items by hand with `retry_item`.
 
+`strategy` (default `"roles"`) picks how a `direct` or `adaptive` lead
+verifies its change. `"roles"` uses up to three read-only verification roles
+(`code`, `tester` and `qa`), only blocked roles re-check, and the item keeps
+one persistent review budget across retries, runs and restarts. Once it is
+spent, open blockers ship as a draft. `"legacy"` keeps the earlier review
+loop. A running item keeps the strategy it started with. See
+[Verification roles](PIPELINES.md#verification-roles-review-strategy--roles).
+
 `independent_acceptance` (default `false`) controls approved-intent
 acceptance when no permitted, connected model apart from every builder can
 judge it. Approved reference images need a vision model. Off, the strongest
@@ -243,6 +251,7 @@ default_tier = "balanced"
 default_effort = "medium"      # the default; the lead may lower it to low for a small, low-risk diff
 prefer_other_provider = true
 auto_repair = true             # one automatic retry when the review, ship record, requirement results or a fixable delivery is refused
+strategy = "roles"             # direct/adaptive review: "roles" (code, tester, qa) or "legacy"
 independent_acceptance = false # true: refuse intent acceptance with no model apart from every builder
 
 [models]                       # optional: leave it out to allow every ready model

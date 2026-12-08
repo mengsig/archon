@@ -5,6 +5,7 @@
 
 mod local_cap;
 mod review_delivery;
+mod role_delivery;
 
 use crate::common;
 

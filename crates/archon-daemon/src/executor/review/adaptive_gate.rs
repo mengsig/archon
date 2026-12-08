@@ -28,6 +28,11 @@ pub(crate) async fn adaptive_reviewer_slot(
             .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
     }
     let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
+    if role_gate::issued(ctx, stage).await? {
+        let (child, minimum) = ((agent.as_str(), beneath), owed as u32);
+        let reviewed = (reads.as_slice(), head.as_str(), &state);
+        return role_gate::slot(ctx, (&run, stage), child, reviewed, (live, minimum)).await;
+    }
     if state.heads >= REVIEW_ROUND_CAP {
         return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
     }
@@ -181,15 +186,14 @@ async fn current_verdict(
     };
     result.after_reads(prior).map_err(ArchonError::Protocol)?;
     Ok(match result {
-        ReviewResult::VerifiedRound(_, verdict, _) => Some(verdict),
+        ReviewResult::VerifiedRound(_, verdict, _) => Some(*verdict),
         _ => None,
     })
 }
 
 pub(super) async fn record_delivery(
     ctx: &DaemonContext,
-    run: &PipelineRun,
-    stage: &StageRun,
+    (run, stage, count): (&PipelineRun, &StageRun, u32),
     beneath: &[Descendant],
     shipped: Option<&str>,
     found: &mut Finding,
@@ -208,27 +212,24 @@ pub(super) async fn record_delivery(
             "The branch head is outside the permitted review rounds.",
         ));
     }
-    let capped = prior.is_some() || decision.heads >= REVIEW_ROUND_CAP;
-    let heads = decision.heads;
+    let budget = role_gate::charge(ctx, (run, stage), &decision.reviewed).await?;
+    let spent = budget.as_ref().is_some_and(budget::Budget::spent);
+    let capped = prior.is_some() || decision.heads >= REVIEW_ROUND_CAP || spent;
+    let note = match &budget {
+        Some(budget) => role_gate::draft_note(budget),
+        None => format!("{} reviewed heads", decision.heads),
+    };
     let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
     cap.before_cap = !capped;
     let pending = trivial::pending(&run.workspace, &head, &reads)?;
-    if capped {
-        for sha in pending {
-            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
-            if !cap.blockers.contains(&blocker) {
-                cap.blockers.push(blocker);
-            }
-        }
-    } else if !pending.is_empty() {
-        let why = format!(
-            "A subsequent reviewer must verify these trivial commits: {}",
-            pending.join(", ")
-        );
-        *found = Err(Refusal::new(why, Remedy::FinalReview));
-    }
+    hold_trivial(pending, capped, found, &mut cap);
     if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
         return Ok(Delivery::Ordinary(None));
+    }
+    if let Some(budget) = &budget {
+        let assessment = role_gate::assess(ctx, (run, stage), beneath, &reads, (&head, count));
+        let assessment = assessment.await?;
+        role_gate::hold(&assessment, capped.then_some(budget), found, &mut cap);
     }
     if found.is_ok() && cap.blockers.is_empty() {
         let publish = cap.fix_round || !cap.follow_ups.is_empty();
@@ -242,8 +243,39 @@ pub(super) async fn record_delivery(
     {
         return Ok(Delivery::Ordinary(None));
     }
-    record_findings(record, heads, cap);
+    record_findings(record, &note, cap);
     Ok(Delivery::Draft)
+}
+
+/// Trivial commits no reviewer verified: blockers of a capped draft, else a
+/// refusal that asks for one more reviewer.
+fn hold_trivial(
+    pending: Vec<String>,
+    capped: bool,
+    found: &mut Finding,
+    cap: &mut review::CapFindings,
+) {
+    if capped {
+        for sha in pending {
+            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
+            if !cap.blockers.contains(&blocker) {
+                cap.blockers.push(blocker);
+            }
+        }
+        return;
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let why = format!(
+        "A subsequent reviewer must verify these trivial commits: {}",
+        pending.join(", ")
+    );
+    *found = Err(Refusal::new(why, Remedy::FinalReview));
+    debug_assert!(
+        found.is_err() && cap.before_cap,
+        "an uncapped review is refused"
+    );
 }
 
 fn delivery_findings(
@@ -284,12 +316,13 @@ fn delivery_findings(
     Ok(cap)
 }
 
-fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::CapFindings) {
-    assert!(heads >= REVIEW_ROUND_CAP || cap.fix_round || !cap.follow_ups.is_empty());
+fn record_findings(record: &mut serde_json::Value, note: &str, cap: review::CapFindings) {
+    assert!(!note.is_empty(), "a draft says why");
+    assert!(!cap.blockers.is_empty() || cap.fix_round || !cap.follow_ups.is_empty());
     let prefix = if cap.fix_round {
         "Draft follow-up".into()
     } else {
-        format!("{heads} reviewed heads")
+        note.to_owned()
     };
     let listed = cap
         .blockers

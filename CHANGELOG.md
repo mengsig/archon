@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+
+- `direct` and `adaptive` leads verify with read-only roles (`code`, `tester`
+  and `qa`) under the new `[review] strategy = "roles"`, the default. Only a
+  blocked role re-checks a fix, and recommendations go to the PR body. The
+  item keeps one review budget across retries, runs and restarts. Open
+  blockers past the budget ship as a draft that is never re-entered. A lead
+  that fails after committing, with only reviewer-infrastructure outcomes on
+  record, delivers with the outage note. `strategy = "legacy"` keeps the
+  earlier loop.
+
 ### Fixed
 
 - Immediate and timed clarification fallbacks use a durable, keyed note.

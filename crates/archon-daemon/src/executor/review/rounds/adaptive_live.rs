@@ -108,25 +108,7 @@ async fn notify_role_round(
     } else {
         handoff::findings(workspace, &blockers)?
     };
-    let roles: Vec<_> = eval
-        .roles_needing_recheck
-        .iter()
-        .map(|r| r.as_str())
-        .collect();
-    let (purpose, instruction) = if eval.exhausted {
-        (
-            "review-cap".to_owned(),
-            "Persistent review budget is exhausted. Stop the review loop and submit the ship record to deliver a draft PR listing the remaining open finding IDs.".to_owned(),
-        )
-    } else {
-        (
-            format!("review-findings:{head}"),
-            format!(
-                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
-                roles.join(", ")
-            ),
-        )
-    };
+    let (purpose, instruction) = role_instruction(head, eval);
     let note = if list.is_empty() {
         instruction
     } else {
@@ -140,6 +122,36 @@ async fn notify_role_round(
         )));
     }
     Ok(())
+}
+
+fn role_instruction(head: &str, eval: &RoleEvaluation) -> (String, String) {
+    let roles: Vec<_> = eval
+        .roles_needing_recheck
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+    if eval.open_blockers.is_empty() {
+        (
+            format!("review-scope:{head}"),
+            format!(
+                "Re-check the changed scope on this committed head with the affected role(s): {}. Resume the original session where possible, otherwise give a fresh reviewer the fix diff.",
+                roles.join(", ")
+            ),
+        )
+    } else if eval.exhausted {
+        (
+            "review-cap".to_owned(),
+            "Persistent review budget is exhausted. Stop the review loop and submit the ship record to deliver a draft PR listing the remaining open finding IDs.".to_owned(),
+        )
+    } else {
+        (
+            format!("review-findings:{head}"),
+            format!(
+                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
+                roles.join(", ")
+            ),
+        )
+    }
 }
 
 async fn notify_round(

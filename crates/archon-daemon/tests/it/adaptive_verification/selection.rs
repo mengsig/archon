@@ -404,6 +404,16 @@ async fn changed_tester_scope_needs_another_read() {
             json!(["src/api.rs"]),
         ),
     );
+    executor::reviewer_settled(&h.ctx, &lead, &cr2)
+        .await
+        .unwrap();
+    let messages = h.backend.messages();
+    let (_, note) = messages.last().unwrap();
+    assert!(
+        note.contains("Re-check the changed scope") && note.contains("tester"),
+        "{note}"
+    );
+    assert!(!note.contains("Fix all open blocking findings"), "{note}");
     // Settling without re-checking invalidated tester must be refused!
     h.settle_running(|_| StageOutcome::Completed {
         summary: "Fixed CR-2.".into(),

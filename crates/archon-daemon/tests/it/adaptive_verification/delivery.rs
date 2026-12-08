@@ -47,6 +47,66 @@ async fn infra_only_history_with_committed_head_delivers_with_note() {
     assert!(!gh.is_draft(1));
 }
 
+/// An accepted head whose fix touched the accepted scope, with a re-check that ended
+/// only in an outage, delivers with a note naming the accepted and final heads.
+#[tokio::test]
+async fn accepted_head_with_an_outage_recheck_delivers_with_note() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let first = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let first = first["commit"].as_str().unwrap().to_owned();
+    let cr = h.backend.delegate(&lead, MODEL);
+    let accepted = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        &first,
+        None,
+        json!([]),
+        json!([]),
+        json!(["src/lib.rs"]),
+    );
+    h.backend.complete_delegated_with(&cr, accepted);
+    executor::reviewer_settled(&h.ctx, &lead, &cr)
+        .await
+        .unwrap();
+    let fixed = commit_file(
+        &run.workspace,
+        "src/lib.rs",
+        "pub fn ok() -> u8 { 1 }\n",
+        "fix",
+    );
+    let recheck = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.stop_delegated(
+        &recheck,
+        StageOutcome::Cancelled {
+            reason: Some("reviewer infrastructure".into()),
+        },
+    );
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "required review could not be recorded".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("accepted work must deliver: {:?}", h.state(&item.id).await)
+    };
+    let fixed = fixed["commit"].as_str().unwrap();
+    assert!(
+        summary.contains(&format!("code_reviewer accepted {}", &first[..12]))
+            && summary.contains(&format!("re-check at {}", &fixed[..12]))
+            && summary.contains("delivered unreviewed"),
+        "{summary}"
+    );
+    assert_eq!(pushed(&origin_of(&h), &run.branch).as_deref(), Some(fixed));
+    assert_eq!(gh.count("pr create"), 1);
+    assert!(!gh.is_draft(1));
+}
+
 /// Infra outcome + known open blocker + committed head -> draft PR listing open
 /// finding IDs (known open blockers take precedence over infra-only delivery).
 #[tokio::test]

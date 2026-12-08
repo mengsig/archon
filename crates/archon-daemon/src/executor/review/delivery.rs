@@ -2,6 +2,9 @@ use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
+use archon_pipeline::review::roles::{
+    ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord, RoleStatus,
+};
 use archon_pipeline::review::{self, CapFindings, Verdict};
 use archon_pipeline::spec::Owed;
 use archon_pipeline::{ShipRecord, ship};
@@ -132,17 +135,19 @@ async fn recover_roles(
         .expect("committed record has commit");
     let eval = budget::evaluate_at_head(ctx, run, stage, &ledger, head).await?;
     let fallback = reported_reason.and_then(|_| reported(outcome));
-    if !eval.open_blockers.is_empty() {
-        if !(matches!(outcome, StageOutcome::Failed { .. })
-            || ledger.has_any_infra()
-            || eval.exhausted
-            || fallback.is_some())
-        {
-            return Ok(None);
-        }
-        let Some((summary, mut record)) = ship_payload(outcome, committed) else {
-            return Ok(None);
-        };
+    let failed = matches!(outcome, StageOutcome::Failed { .. });
+    let decision = match (
+        roles_delivery(&ledger, &eval, head, failed || fallback.is_some()),
+        fallback,
+    ) {
+        (Some(decision), _) => decision,
+        (None, Some(reason)) if ledger.records.is_empty() => RolesDelivery::Note(reason.to_owned()),
+        (None, _) => return Ok(None),
+    };
+    let Some((summary, mut record)) = ship_payload(outcome, committed) else {
+        return Ok(None);
+    };
+    let RolesDelivery::Note(reason) = decision else {
         let cap = CapFindings {
             before_cap: false,
             blockers: budget::blocker_lines(&eval),
@@ -159,26 +164,60 @@ async fn recover_roles(
             summary: text,
             structured: Some(record),
         }));
-    }
-    if !(ledger.has_only_infra() || ledger.records.is_empty() && fallback.is_some()) {
-        return Ok(None);
-    }
-    let Some((summary, record)) = ship_payload(outcome, committed) else {
-        return Ok(None);
     };
-    let reason = first_infra_reason(&ledger)
-        .or_else(|| fallback.map(str::to_owned))
-        .expect("infra-only history or a reported outage");
     Ok(Some(completion(summary, record, &reason, false)))
 }
 
-fn first_infra_reason(
-    ledger: &archon_pipeline::review::roles::ReviewBudgetLedger,
-) -> Option<String> {
-    ledger.records.iter().find_map(|rec| match &rec.kind {
-        archon_pipeline::review::roles::RoleRecordKind::Infra { reason } => {
-            Some(format!("reviewer {}: {reason}", rec.agent))
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum RolesDelivery {
+    Draft,
+    Note(String),
+}
+
+/// Known open blockers give a draft; otherwise an infra-only history, or accepts whose
+/// needed re-check at `head` met only infrastructure outcomes, deliver with a note.
+fn roles_delivery(
+    ledger: &ReviewBudgetLedger,
+    eval: &RoleEvaluation,
+    head: &str,
+    reported_failure: bool,
+) -> Option<RolesDelivery> {
+    assert!(!head.is_empty(), "the committed head is known");
+    if !eval.open_blockers.is_empty() {
+        let draft = reported_failure || ledger.has_any_infra() || eval.exhausted;
+        return draft.then_some(RolesDelivery::Draft);
+    }
+    if ledger.has_only_infra() {
+        let reason = first_infra_reason(&ledger.records).expect("infra-only history");
+        return Some(RolesDelivery::Note(reason));
+    }
+    // Only a missing re-check is excused: the selected roles all reviewed and none blocks.
+    let blocked = eval
+        .role_states
+        .values()
+        .any(|status| matches!(status, RoleStatus::Blocked { .. }));
+    if blocked || eval.selection_error.is_some() || eval.roles_needing_recheck.is_empty() {
+        return None;
+    }
+    let accepted = ledger.accepted_then_infra()?;
+    let roles: Vec<_> = accepted.roles.iter().map(|role| role.as_str()).collect();
+    let infra = first_infra_reason(std::slice::from_ref(accepted.infra))
+        .expect("an infrastructure outcome follows the accept");
+    Some(RolesDelivery::Note(format!(
+        "{} accepted {}; re-check at {} got no readable verdict: {infra}",
+        roles.join(", "),
+        short(accepted.head),
+        short(head),
+    )))
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+fn first_infra_reason(records: &[RoleReviewRecord]) -> Option<String> {
+    records.iter().find_map(|rec| match &rec.kind {
+        RoleRecordKind::Infra { reason } => Some(format!("reviewer {}: {reason}", rec.agent)),
         _ => None,
     })
 }
@@ -589,5 +628,169 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    mod roles {
+        use super::super::*;
+        use archon_core::autonomy::ReviewLevel;
+        use archon_pipeline::review::roles::{
+            RoleFinding, RoleOutcome, SelectionCheck, VerificationRole, evaluate_role_rounds,
+        };
+
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const ROLE: VerificationRole = VerificationRole::CodeReviewer;
+
+        fn verdict(agent: &str, head: &str, outcome: RoleOutcome) -> RoleReviewRecord {
+            let blocking = outcome == RoleOutcome::Blocked;
+            RoleReviewRecord {
+                agent: agent.into(),
+                stage_run: "stg_1".into(),
+                role: Some(ROLE),
+                model: "codex/model".into(),
+                vendor: "codex".into(),
+                head: Some(head.into()),
+                base: (head == B).then(|| A.into()),
+                kind: RoleRecordKind::Verdict {
+                    outcome,
+                    findings: blocking
+                        .then(|| RoleFinding {
+                            id: "CR-1".into(),
+                            role: ROLE,
+                            blocking: true,
+                            summary: "empty input panics".into(),
+                            location: Some("src/lib.rs:3".into()),
+                            evidence: Some("repro".into()),
+                        })
+                        .into_iter()
+                        .collect(),
+                    resolved_findings: Vec::new(),
+                    unresolved_findings: Vec::new(),
+                    scope_paths: vec!["src/lib.rs".into()],
+                },
+            }
+        }
+
+        fn infra(agent: &str, reason: &str) -> RoleReviewRecord {
+            RoleReviewRecord {
+                agent: agent.into(),
+                stage_run: "stg_1".into(),
+                role: None,
+                model: "codex/model".into(),
+                vendor: "codex".into(),
+                head: None,
+                base: None,
+                kind: RoleRecordKind::Infra {
+                    reason: reason.into(),
+                },
+            }
+        }
+
+        fn decide(records: Vec<RoleReviewRecord>, failed: bool) -> Option<RolesDelivery> {
+            decide_at(records, B, failed)
+        }
+
+        fn decide_at(
+            records: Vec<RoleReviewRecord>,
+            head: &str,
+            failed: bool,
+        ) -> Option<RolesDelivery> {
+            let mut ledger = ReviewBudgetLedger::default();
+            for record in records {
+                ledger.record_outcome(record);
+            }
+            let check = SelectionCheck {
+                level: ReviewLevel::Standard,
+                touches_code: true,
+                multiple_vendors_available: false,
+            };
+            let ancestor = |a: &str, b: &str| Ok(a == b || (a == A && b == B));
+            let eval = evaluate_role_rounds(&ledger, head, check, &[], ancestor, |_, _| {
+                Ok(vec!["src/lib.rs".into()])
+            })
+            .unwrap();
+            roles_delivery(&ledger, &eval, head, failed)
+        }
+
+        #[test]
+        fn accept_then_only_infra_at_the_fix_delivers_with_a_note() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                infra("agt_2", "verdict unreadable"),
+                infra("agt_3", "cancelled: reviewer infrastructure"),
+            ];
+            let Some(RolesDelivery::Note(reason)) = decide(records, false) else {
+                panic!("accepted work with an infra-only re-check must deliver with a note")
+            };
+            assert_eq!(
+                reason,
+                "code_reviewer accepted aaaaaaaaaaaa; re-check at bbbbbbbbbbbb got no \
+                 readable verdict: reviewer agt_2: verdict unreadable"
+            );
+            let StageOutcome::Completed {
+                structured: Some(record),
+                ..
+            } = completion("", super::record(), &reason, false)
+            else {
+                panic!("a note delivery completes")
+            };
+            let note = review::unreviewed(Some(&record)).expect("marked not fully reviewed");
+            assert!(
+                note.contains("accepted aaaaaaaaaaaa") && note.ends_with("delivered unreviewed")
+            );
+        }
+
+        #[test]
+        fn infra_after_an_accept_needing_no_recheck_excuses_nothing() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                infra("agt_2", "verdict unreadable"),
+            ];
+            assert_eq!(decide_at(records, A, true), None);
+        }
+
+        #[test]
+        fn accept_then_a_readable_blocker_at_the_fix_gives_a_draft() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                verdict("agt_2", B, RoleOutcome::Blocked),
+            ];
+            assert_eq!(decide(records.clone(), true), Some(RolesDelivery::Draft));
+            assert_eq!(decide(records, false), None);
+        }
+
+        #[test]
+        fn accept_then_infra_then_a_readable_blocker_never_delivers_a_note() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                infra("agt_2", "verdict unreadable"),
+                verdict("agt_3", B, RoleOutcome::Blocked),
+            ];
+            assert_eq!(decide(records, false), Some(RolesDelivery::Draft));
+        }
+
+        #[test]
+        fn accept_then_a_readable_accept_at_the_fix_is_a_normal_pass() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                verdict("agt_2", B, RoleOutcome::Accepted),
+            ];
+            assert_eq!(decide(records.clone(), false), None);
+            assert_eq!(decide(records, true), None);
+        }
+
+        #[test]
+        fn infra_only_history_still_delivers_with_its_first_reason() {
+            let records = vec![
+                infra("agt_1", "stopped before returning a verdict"),
+                infra("agt_2", "verdict unreadable"),
+            ];
+            assert_eq!(
+                decide(records, false),
+                Some(RolesDelivery::Note(
+                    "reviewer agt_1: stopped before returning a verdict".into()
+                ))
+            );
+        }
     }
 }

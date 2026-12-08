@@ -7,7 +7,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
-pub use ledger::{ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
+pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
 pub use selection::{
     RoleAssignment, SelectionCheck, fix_touches_role_scope, is_doc_path, is_docs_only, min_roles,
     validate_selection,

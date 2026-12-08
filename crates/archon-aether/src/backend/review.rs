@@ -36,12 +36,13 @@ pub(super) async fn outcome(
         types: vec![kind.into()],
         ..Default::default()
     };
-    let message = match final_message(client, query("agent.message"), agent, task).await {
+    let mut messages = Assistant::new(client, query("agent.message"), agent, task);
+    let message = match messages.next().await {
         Ok(message) => message,
         Err(ArchonError::NotFound(_)) if completed.is_some() => return Ok(completed),
         Err(error) => return Err(error),
     };
-    let Some(message) = message else {
+    let Some(mut message) = message else {
         return completed.map(Some).ok_or_else(|| {
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
@@ -61,7 +62,59 @@ pub(super) async fn outcome(
     } else {
         None
     };
+    if let (Some(previous), Some(order)) = (recorded_role_verdict(completed.as_ref()), task_order) {
+        let Some(newest) = messages.past_chat(message, previous, order).await? else {
+            return Ok(completed);
+        };
+        message = newest;
+    }
     select(completed, task_order, &message).map(Some)
+}
+
+/// The summary of a completed role review, whose verdict only a newer verdict replaces.
+fn recorded_role_verdict(completed: Option<&StageOutcome>) -> Option<&str> {
+    let Some(StageOutcome::Completed {
+        summary,
+        structured: Some(data),
+    }) = completed
+    else {
+        return None;
+    };
+    let role = data["assigned_role"]
+        .as_str()
+        .or_else(|| data["role"].as_str());
+    role.is_some().then_some(summary.as_str())
+}
+
+/// Whether a later message replaces a recorded role verdict: it supplies a
+/// Review result line or a different verdict. Chat and restatements do not.
+fn supersedes(previous: &str, message: &Value) -> bool {
+    let Some(text) = message_text(message).ok() else {
+        return true;
+    };
+    text.lines()
+        .any(|line| line.trim_start().starts_with("Review result:"))
+        || final_verdict(&text).is_some_and(|said| final_verdict(previous) != Some(said))
+}
+
+fn final_verdict(text: &str) -> Option<&str> {
+    let last = text.trim_end().lines().next_back()?;
+    last.trim().strip_prefix("VERDICT:").map(str::trim)
+}
+
+fn message_text(message: &Value) -> Result<String, ArchonError> {
+    let blocks = message["kind"]["content"]
+        .as_array()
+        .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
+    blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            b["text"]
+                .as_str()
+                .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
+        })
+        .collect()
 }
 
 pub(super) fn assignment(objective: &str) -> Value {
@@ -117,33 +170,82 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     result
 }
 
-async fn final_message(
-    client: &AetherClient,
+/// Walks a reviewer's assistant messages on one task, newest first, a page at a time.
+struct Assistant<'a> {
+    client: &'a AetherClient,
     query: EventQuery,
-    agent: &AetherAgentId,
-    task: &AetherTaskId,
-) -> Result<Option<Value>, ArchonError> {
+    agent: &'a AetherAgentId,
+    task: &'a AetherTaskId,
+    before: u64,
+    page: std::collections::VecDeque<Value>,
+    last_page: bool,
+}
+
+impl<'a> Assistant<'a> {
     const PAGE: usize = 16;
-    let mut before = u64::MAX;
-    loop {
-        let page = client
-            .events_before_raw(before, query.clone(), PAGE)
-            .await?;
-        let full = page.len() == PAGE;
-        for event in page {
-            let seq = review_event_seq(&event, agent, task, "agent.message")?;
-            if seq >= before {
+
+    fn new(
+        client: &'a AetherClient,
+        query: EventQuery,
+        agent: &'a AetherAgentId,
+        task: &'a AetherTaskId,
+    ) -> Self {
+        Self {
+            client,
+            query,
+            agent,
+            task,
+            before: u64::MAX,
+            page: Default::default(),
+            last_page: false,
+        }
+    }
+
+    /// From `latest`, the newest message that is older than the task result (seq
+    /// `order`) or replaces its verdict `previous`; `None` once history runs out.
+    async fn past_chat(
+        &mut self,
+        latest: Value,
+        previous: &str,
+        order: u64,
+    ) -> Result<Option<Value>, ArchonError> {
+        assert!(order > 0, "a task result has an event sequence");
+        let mut message = latest;
+        while event_order(&message).is_some_and(|seq| seq > order)
+            && !supersedes(previous, &message)
+        {
+            let Some(older) = self.next().await? else {
+                return Ok(None);
+            };
+            message = older;
+        }
+        Ok(Some(message))
+    }
+
+    async fn next(&mut self) -> Result<Option<Value>, ArchonError> {
+        loop {
+            let Some(event) = self.page.pop_front() else {
+                if self.last_page {
+                    return Ok(None);
+                }
+                let page = self
+                    .client
+                    .events_before_raw(self.before, self.query.clone(), Self::PAGE)
+                    .await?;
+                self.last_page = page.len() < Self::PAGE;
+                self.page = page.into();
+                continue;
+            };
+            let seq = review_event_seq(&event, self.agent, self.task, "agent.message")?;
+            if seq >= self.before {
                 return Err(ArchonError::Protocol(
                     "review messages are not in descending order".into(),
                 ));
             }
-            before = seq;
+            self.before = seq;
             if event["kind"]["role"] == "assistant" {
                 return Ok(Some(event));
             }
-        }
-        if !full {
-            return Ok(None);
         }
     }
 }
@@ -171,24 +273,22 @@ fn select(
         Some(_) => unreachable!("only a completed reviewer supplies a result"),
         None => (None, None),
     };
-    let blocks = message["kind"]["content"]
-        .as_array()
-        .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
-    let summary = blocks
-        .iter()
-        .filter(|b| b["type"] == "text")
-        .map(|b| {
-            b["text"]
-                .as_str()
-                .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
-        })
-        .collect::<Result<String, _>>()?;
-    if let Some(role) = structured.as_ref().and_then(|data| {
-        data["assigned_role"]
+    let summary = message_text(message)?;
+    let role = structured.as_ref().and_then(|data| {
+        let role = data["assigned_role"]
             .as_str()
-            .or_else(|| data["role"].as_str())
-    }) {
-        let data = warm_role_result(&summary, role)?;
+            .or_else(|| data["role"].as_str());
+        role.map(str::to_owned)
+    });
+    if let Some(role) = role {
+        let previous = previous.expect("a role verdict comes from a completed task");
+        if !supersedes(&previous, message) {
+            return Ok(StageOutcome::Completed {
+                summary: previous,
+                structured,
+            });
+        }
+        let data = warm_role_result(&summary, &role)?;
         return Ok(StageOutcome::Completed {
             summary,
             structured: Some(data),
@@ -385,5 +485,56 @@ mod tests {
         let mut stale = warm;
         stale["kind"]["content"][0]["text"] = "VERDICT: ACCEPTED".into();
         assert!(select(Some(blocked), Some(41), &stale).is_err());
+    }
+
+    fn role_review(verdict: &str, findings: Value) -> StageOutcome {
+        StageOutcome::Completed {
+            summary: format!("Read the change.\nVERDICT: {verdict}"),
+            structured: Some(
+                json!({"role": "code_reviewer", "assigned_role": "code_reviewer",
+                "outcome": verdict, "head": "1234567", "findings": findings}),
+            ),
+        }
+    }
+
+    fn later(text: &str) -> Value {
+        json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}})
+    }
+
+    #[test]
+    fn chat_after_a_blocked_role_verdict_keeps_the_verdict_and_its_findings() {
+        let blocked = role_review(
+            "BLOCKED",
+            json!([{"id": "CR-1", "blocking": true, "summary": "empty input panics"}]),
+        );
+        for text in [
+            "Happy to look again once the fix lands.",
+            "To summarise the findings above:\nVERDICT: BLOCKED",
+        ] {
+            assert_eq!(
+                select(Some(blocked.clone()), Some(41), &later(text)).unwrap(),
+                blocked,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_after_an_accepted_role_verdict_keeps_the_accept() {
+        let accepted = role_review("ACCEPTED", json!([]));
+        let chat = later("Anything else you need from me?");
+        assert_eq!(
+            select(Some(accepted.clone()), Some(41), &chat).unwrap(),
+            accepted
+        );
+    }
+
+    #[test]
+    fn a_warm_recheck_without_a_result_line_is_still_a_protocol_error() {
+        let blocked = role_review("BLOCKED", json!([{"id": "CR-1", "blocking": true}]));
+        let recheck = later("CR-1 is fixed now.\nVERDICT: ACCEPTED");
+        let error = select(Some(blocked), Some(41), &recheck).unwrap_err();
+        assert!(error.to_string().contains("Review result line"), "{error}");
+        assert!(supersedes("VERDICT: BLOCKED", &recheck));
     }
 }

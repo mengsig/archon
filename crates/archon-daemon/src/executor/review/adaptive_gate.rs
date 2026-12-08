@@ -295,38 +295,48 @@ fn delivery_findings(
     Ok(cap)
 }
 
-/// Record draft delivery findings for role-based verification (budget
-/// exhaustion or infrastructure failure with known open blockers).
+/// Record draft delivery findings for role-based verification: at budget
+/// exhaustion, or before it when infrastructure failed with known open blockers.
 pub(super) fn record_role_draft(
     record: &mut serde_json::Value,
     heads: usize,
     cap: review::CapFindings,
 ) {
     assert!(!cap.blockers.is_empty(), "a role draft lists open blockers");
-    let listed = cap
-        .blockers
-        .iter()
-        .chain(&cap.follow_ups)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    review::record_cap(
-        record,
-        format!(
-            "{heads} reviewed head(s). Open findings: {}",
-            listed.chars().take(2000).collect::<String>()
-        ),
-        cap,
-    );
+    assert!(!cap.fix_round, "role reviews have no fix round");
+    let ended = if cap.before_cap {
+        "Review ended early"
+    } else {
+        "Review cap reached"
+    };
+    let prefix = format!("{ended} after {heads} reviewed head(s); delivered with open findings");
+    let note = findings_note(&prefix, &cap);
+    review::record_cap(record, note, cap);
 }
 
 fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::CapFindings) {
     assert!(heads >= REVIEW_ROUND_CAP || cap.fix_round || !cap.follow_ups.is_empty());
     let prefix = if cap.fix_round {
         "Draft follow-up".into()
+    } else if heads >= REVIEW_ROUND_CAP {
+        format!("Review cap reached after {heads} reviewed heads")
     } else {
         format!("{heads} reviewed heads")
     };
+    let note = findings_note(&prefix, &cap);
+    review::record_cap(record, note, cap);
+}
+
+/// The cap note: `prefix`, the ID of every open blocker, then the findings
+/// themselves, cut to a bounded length that says when it was cut.
+fn findings_note(prefix: &str, cap: &review::CapFindings) -> String {
+    const SHOWN_CHARS: usize = 2000;
+    assert!(!prefix.is_empty(), "a cap note says why review stopped");
+    let ids: Vec<&str> = cap
+        .blockers
+        .iter()
+        .map(|line| line.split_once(": ").map_or(line.as_str(), |(id, _)| id))
+        .collect();
     let listed = cap
         .blockers
         .iter()
@@ -334,14 +344,17 @@ fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::Ca
         .cloned()
         .collect::<Vec<_>>()
         .join("; ");
-    review::record_cap(
-        record,
-        format!(
-            "{prefix}. Open findings: {}",
-            listed.chars().take(2000).collect::<String>()
-        ),
-        cap,
-    );
+    let shown: String = listed.chars().take(SHOWN_CHARS).collect();
+    let cut = if shown.len() < listed.len() {
+        " [cut: the stage's review record lists every finding in full]"
+    } else {
+        ""
+    };
+    let blocking = match ids.is_empty() {
+        true => String::new(),
+        false => format!(" Open blocking findings: {}.", ids.join(", ")),
+    };
+    format!("{prefix}.{blocking} Open findings: {shown}{cut}")
 }
 
 fn confirmed_fixes<'a>(
@@ -371,4 +384,50 @@ fn confirmed_fixes<'a>(
         (same_range && head != base && History::new(workspace).holds(base, head)?)
             .then_some(&verdict.resolved_findings),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap(blockers: &[String], before_cap: bool) -> review::CapFindings {
+        review::CapFindings {
+            before_cap,
+            blockers: blockers.to_vec(),
+            follow_ups: vec!["F-1: a follow-up".into()],
+            fix_round: false,
+        }
+    }
+
+    #[test]
+    fn a_cut_note_still_names_every_open_blocker_and_says_it_was_cut() {
+        let blockers = [
+            format!("agt_a:1: {}", "x".repeat(2100)),
+            "agt_b:2: the last".into(),
+        ];
+        let note = findings_note("Review cap reached", &cap(&blockers, false));
+        assert!(note.starts_with("Review cap reached. Open blocking findings: agt_a:1, agt_b:2."));
+        assert!(!note.contains("the last"), "the details are cut");
+        assert!(note.ends_with("[cut: the stage's review record lists every finding in full]"));
+        let short = findings_note("Review cap reached", &cap(&blockers[1..], false));
+        assert!(
+            short.ends_with("agt_b:2: the last; F-1: a follow-up"),
+            "{short}"
+        );
+    }
+
+    #[test]
+    fn a_role_draft_note_says_whether_the_review_cap_was_reached() {
+        let blockers = ["CR-1: still broken".to_owned()];
+        for (before_cap, reason) in [(false, "Review cap reached"), (true, "Review ended early")] {
+            let mut record = serde_json::json!({});
+            record_role_draft(&mut record, 3, cap(&blockers, before_cap));
+            let note = record["review"]["archon_cap_note"].as_str().unwrap();
+            assert!(
+                note.starts_with(&format!("{reason} after 3 reviewed head(s)")),
+                "{note}"
+            );
+            assert!(note.contains("Open blocking findings: CR-1."), "{note}");
+        }
+    }
 }

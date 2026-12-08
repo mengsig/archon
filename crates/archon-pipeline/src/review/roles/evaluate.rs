@@ -144,9 +144,8 @@ where
         let RoleRecordKind::Verdict {
             outcome,
             findings,
-            resolved_findings,
-            unresolved_findings,
             scope_paths,
+            ..
         } = &record.kind
         else {
             out.has_infra = true;
@@ -162,23 +161,26 @@ where
             &mut origins,
             &mut out.recommendations,
         );
-        if !is_ancestor(commit, head)? {
+        let prior = out.role_states.get(&role);
+        let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
             continue;
-        }
-        if whole_change(record.base.as_deref(), forks, is_ancestor)? {
+        };
+        let stale = !reads_past(prior, commit, is_ancestor)?;
+        if whole {
             out.rounds
                 .entry(commit.to_owned())
                 .or_default()
                 .insert(role);
-        } else if !anchored_delta(record, out.role_states.get(&role), is_ancestor)? {
+        }
+        // A late verdict on an older head resolves nothing and keeps the newer state.
+        if stale {
             continue;
         }
         out.role_vendors.insert(role, record.vendor.clone());
-        fold_role_resolutions(
-            role,
-            resolved_findings,
-            unresolved_findings,
-            (record.base.as_deref(), commit),
+        let whole_at_head = whole && same_commit_id(commit, head);
+        resolve_findings(
+            record,
+            whole_at_head,
             &mut out.open_blockers,
             &origins,
             is_ancestor,
@@ -188,6 +190,51 @@ where
             .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
     }
     Ok(out)
+}
+
+/// Whether `record` read the whole change; `None` when it lies outside
+/// `head`'s history or is a delta that follows no earlier review of its role.
+fn read_scope<A>(
+    record: &RoleReviewRecord,
+    head: &str,
+    forks: &[String],
+    prior: Option<&RoleStatus>,
+    is_ancestor: &mut A,
+) -> Result<Option<bool>, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let commit = record.head.as_deref().expect("verdict has a head");
+    assert!(!head.is_empty(), "the history has a head");
+    if !is_ancestor(commit, head)? {
+        return Ok(None);
+    }
+    if whole_change(record.base.as_deref(), forks, is_ancestor)? {
+        return Ok(Some(true));
+    }
+    Ok(anchored_delta(record, prior, is_ancestor)?.then_some(false))
+}
+
+/// Whether a review of `commit` reads past the role's prior review, so no
+/// review of a newer head came first: a late verdict on an older head does not.
+fn reads_past<A>(
+    prior: Option<&RoleStatus>,
+    commit: &str,
+    is_ancestor: &mut A,
+) -> Result<bool, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    assert!(!commit.is_empty(), "a verdict names its head");
+    match prior {
+        None => Ok(true),
+        Some(RoleStatus::Accepted { head, .. } | RoleStatus::Blocked { head }) => {
+            is_ancestor(head, commit)
+        }
+        Some(RoleStatus::Invalidated { .. }) => {
+            unreachable!("scopes are invalidated after the fold")
+        }
+    }
 }
 
 fn whole_change<A>(
@@ -282,6 +329,53 @@ fn fold_role_findings(
     }
 }
 
+/// Apply `record`'s resolutions: the IDs it names and, for a whole-change
+/// acceptance of the evaluated head, every earlier blocker it does not raise again.
+fn resolve_findings<A>(
+    record: &RoleReviewRecord,
+    whole_at_head: bool,
+    open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
+    blocker_origins: &BTreeMap<(VerificationRole, String), Vec<String>>,
+    is_ancestor: &mut A,
+) -> Result<(), String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let RoleRecordKind::Verdict {
+        outcome,
+        resolved_findings,
+        unresolved_findings,
+        ..
+    } = &record.kind
+    else {
+        unreachable!("only a verdict resolves findings");
+    };
+    let role = record.role.expect("a folded verdict has a role");
+    let commit = record.head.as_deref().expect("a folded verdict has a head");
+    fold_role_resolutions(
+        role,
+        resolved_findings,
+        unresolved_findings,
+        (record.base.as_deref(), commit),
+        open_blockers,
+        blocker_origins,
+        is_ancestor,
+    )?;
+    // A verdict with no base may be a delta, so only an explicit whole read counts.
+    if whole_at_head && record.base.is_some() && outcome.is_accepted() {
+        let reraised = unresolved_findings.as_slice();
+        resolve_unraised(
+            role,
+            commit,
+            reraised,
+            open_blockers,
+            blocker_origins,
+            is_ancestor,
+        )?;
+    }
+    Ok(())
+}
+
 fn fold_role_resolutions<A>(
     role: VerificationRole,
     resolved_findings: &[String],
@@ -305,19 +399,64 @@ where
         let Some(origins) = blocker_origins.get(&key) else {
             continue;
         };
-        let mut covers_all = !origins.is_empty();
-        for origin in origins {
-            if same_commit_id(origin, commit) || !is_ancestor(origin, commit)? {
-                covers_all = false;
-                break;
-            }
-        }
         if let Some(last_report) = origins.last()
-            && covers_all
+            && raised_only_before(origins, commit, is_ancestor)?
             && is_ancestor(base, last_report)?
         {
             open_blockers.remove(&key);
         }
     }
     Ok(())
+}
+
+/// A whole-change acceptance at `commit` resolves every open blocker of its
+/// role it does not raise again, when only older heads of this change raised it.
+fn resolve_unraised<A>(
+    role: VerificationRole,
+    commit: &str,
+    unresolved_findings: &[String],
+    open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
+    blocker_origins: &BTreeMap<(VerificationRole, String), Vec<String>>,
+    is_ancestor: &mut A,
+) -> Result<(), String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    assert!(!commit.is_empty(), "an acceptance names its head");
+    let candidates: Vec<(VerificationRole, String)> = open_blockers
+        .keys()
+        .filter(|(r, id)| *r == role && !unresolved_findings.contains(id))
+        .cloned()
+        .collect();
+    for key in candidates {
+        let origins = blocker_origins
+            .get(&key)
+            .expect("every open blocker records where it was raised");
+        assert!(!origins.is_empty(), "a raised blocker has an origin");
+        if raised_only_before(origins, commit, is_ancestor)? {
+            open_blockers.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+/// Whether every head in `origins` is a strict ancestor of `commit`: a review
+/// of `commit` read each, and none raised the finding at `commit` itself.
+fn raised_only_before<A>(
+    origins: &[String],
+    commit: &str,
+    is_ancestor: &mut A,
+) -> Result<bool, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    if origins.is_empty() {
+        return Ok(false);
+    }
+    for origin in origins {
+        if same_commit_id(origin, commit) || !is_ancestor(origin, commit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

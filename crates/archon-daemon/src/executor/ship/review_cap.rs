@@ -323,7 +323,7 @@ impl GitHub<'_> {
         let blocked = has_blockers(cap);
         let note = if blocked {
             let preview = preview_findings(ctx, self.repo, run, pr, &findings, 3_000).await?;
-            format!("## Review blockers\n\n{preview}")
+            format!("## Review blockers\n\n{}\n\n{preview}", blocked_reason(cap))
         } else {
             format!("## Review follow-ups\n\n{findings}")
         };
@@ -596,6 +596,18 @@ impl GitHub<'_> {
     }
 }
 
+/// Why review stopped with blockers open, for the published note.
+fn blocked_reason(cap: &CapFindings) -> &'static str {
+    assert!(has_blockers(cap), "only a blocked note has a reason");
+    if cap.fix_round {
+        "Blocking findings remain after the fix round."
+    } else if cap.before_cap {
+        "Review ended before the review cap, with these blocking findings open."
+    } else {
+        "The review cap was reached with these blocking findings open."
+    }
+}
+
 fn render<'a>(findings: impl Iterator<Item = &'a String>) -> String {
     findings
         .flat_map(|finding| finding.lines())
@@ -638,4 +650,22 @@ fn without(body: &str, marker: &str, end: &str) -> String {
         }
     }
     body.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_note_says_why_review_stopped() {
+        let cap = |before_cap, fix_round| CapFindings {
+            before_cap,
+            blockers: vec!["CR-1: still broken".into()],
+            follow_ups: Vec::new(),
+            fix_round,
+        };
+        assert!(blocked_reason(&cap(false, false)).contains("review cap was reached"));
+        assert!(blocked_reason(&cap(true, false)).contains("before the review cap"));
+        assert!(blocked_reason(&cap(false, true)).contains("after the fix round"));
+    }
 }

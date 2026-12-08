@@ -149,14 +149,14 @@ async fn recover_roles(
     };
     let RolesDelivery::Note(reason) = decision else {
         let cap = CapFindings {
-            before_cap: false,
+            before_cap: !eval.exhausted,
             blockers: budget::blocker_lines(&eval),
             follow_ups: budget::recommendation_lines(&eval),
             fix_round: false,
         };
         adaptive_gate::record_role_draft(&mut record, ledger.reviewed_heads.len(), cap);
         let text = if summary.trim().is_empty() {
-            "Delivered as draft PR with open blocking findings.".to_owned()
+            "Delivered with open blocking findings.".to_owned()
         } else {
             summary.to_owned()
         };

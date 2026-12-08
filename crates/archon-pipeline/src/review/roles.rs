@@ -90,9 +90,16 @@ impl VerificationRole {
         }
     }
 
-    /// The role a result's labels name, by the rules [`RoleVerdict::parse`] applies.
-    pub fn of_result(structured: Option<&Value>) -> Result<Self, String> {
-        parse_role(structured)
+    /// The role a result is bound to: the one [`RoleVerdict::parse`] resolves, else (when
+    /// its labels conflict) its known assigned role, so a correction can still repair it.
+    pub fn of_result(structured: Option<&Value>) -> Option<Self> {
+        let assigned = || {
+            structured?
+                .get("assigned_role")?
+                .as_str()
+                .and_then(Self::parse)
+        };
+        parse_role(structured).ok().or_else(assigned)
     }
 }
 

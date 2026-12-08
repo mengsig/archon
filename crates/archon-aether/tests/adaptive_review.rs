@@ -33,7 +33,7 @@ impl RoleResultReader for Linear {
         summary: &str,
         structured: Option<&Value>,
     ) -> Result<Result<RoleRead, RoleUnread>, ArchonError> {
-        let role = VerificationRole::of_result(structured).ok();
+        let role = VerificationRole::of_result(structured);
         let unread = |why: String| {
             let role = role.map(|role| role.as_str().to_owned());
             Ok(Err(RoleUnread { role, why }))

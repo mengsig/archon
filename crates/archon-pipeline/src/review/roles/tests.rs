@@ -453,13 +453,25 @@ fn a_role_is_read_from_the_top_level_a_nested_review_or_the_assignment() {
     }
     let prose = "Role: qa\nVERDICT: ACCEPTED";
     assert_eq!(read(prose, json!({})), Ok(CodeReviewer), "never from prose");
-    for labels in [
-        json!({"role": "code_reviewer", "assigned_role": "documentation_editor"}),
-        json!({"review": {"role": "qa"}, "assigned_role": "code_reviewer"}),
-        json!({"role": "tester", "assigned_role": "qa"}),
+    for (labels, bound) in [
+        (
+            json!({"role": "code_reviewer", "assigned_role": "documentation_editor"}),
+            None,
+        ),
+        (
+            json!({"review": {"role": "qa"}, "assigned_role": "code_reviewer"}),
+            Some(CodeReviewer),
+        ),
+        (json!({"role": "tester", "assigned_role": "qa"}), Some(Qa)),
     ] {
         assert!(
             read("VERDICT: ACCEPTED", labels.clone()).is_err(),
+            "{labels}"
+        );
+        // A conflict stays bound to its assignment so a correction can repair it.
+        assert_eq!(
+            VerificationRole::of_result(Some(&labels)),
+            bound,
             "{labels}"
         );
     }

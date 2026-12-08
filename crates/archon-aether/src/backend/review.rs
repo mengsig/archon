@@ -269,10 +269,8 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
         if !data.is_object() {
             *data = json!({});
         }
+        // Only `assigned_role`: a copied `role` would mask a disagreeing nested label.
         data["assigned_role"] = role.into();
-        if data["role"].is_null() {
-            data["role"] = role.into();
-        }
     }
     for key in ["head", "base"] {
         let Some(value) = range[key].as_str() else {

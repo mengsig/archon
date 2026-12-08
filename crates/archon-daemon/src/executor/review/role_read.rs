@@ -34,7 +34,7 @@ pub(super) async fn resolve(
 ) -> Result<Result<Resolved, Unreadable>, ArchonError> {
     let verdict = match RoleVerdict::parse(agent, summary, structured) {
         Ok(verdict) => verdict,
-        Err(why) => return Ok(Err((VerificationRole::of_result(structured).ok(), why))),
+        Err(why) => return Ok(Err((VerificationRole::of_result(structured), why))),
     };
     let role = Some(verdict.role);
     if let Some(why) = verdict.coverage_error.clone() {

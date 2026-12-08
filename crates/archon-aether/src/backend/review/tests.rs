@@ -36,7 +36,7 @@ impl RoleResultReader for Linear {
         summary: &str,
         structured: Option<&Value>,
     ) -> Result<Result<RoleRead, RoleUnread>, ArchonError> {
-        let role = VerificationRole::of_result(structured).ok();
+        let role = VerificationRole::of_result(structured);
         let unread = |why: String| {
             let role = role.map(|role| role.as_str().to_owned());
             Ok(Err(RoleUnread { role, why }))
@@ -178,7 +178,51 @@ fn an_objective_role_is_assigned_to_the_review() {
         panic!("expected completed review")
     };
     assert_eq!(data["assigned_role"], "tester");
-    assert_eq!(data["role"], "tester");
+    assert!(
+        data["role"].is_null(),
+        "the reviewer's own labels stay its own"
+    );
+    let role = VerificationRole::of_result(Some(&data));
+    assert_eq!(role, Some(VerificationRole::Tester));
+}
+
+#[test]
+fn an_objective_cannot_turn_a_nested_qa_acceptance_into_code_review() {
+    let review = StageOutcome::Completed {
+        summary: "Matches the brief.\nVERDICT: ACCEPTED".into(),
+        structured: Some(json!({"review": {"role": "qa"}, "outcome": "ACCEPTED",
+            "head": "1234567", "findings": []})),
+    };
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = with_assignment(review, "Review role: code_reviewer")
+    else {
+        panic!("completed review")
+    };
+    let read = RoleVerdict::parse("agt_qa", &summary, structured.as_ref());
+    assert!(read.is_err(), "conflicting roles are unreadable: {read:?}");
+    assert_eq!(
+        VerificationRole::of_result(structured.as_ref()),
+        Some(VerificationRole::CodeReviewer),
+        "a conflict binds later results to the assigned role"
+    );
+}
+
+#[tokio::test]
+async fn a_corrected_result_matching_the_assignment_repairs_a_mislabelled_record() {
+    let mislabelled = edited(recorded("BLOCKED", blocker()), |data| {
+        data["role"] = "tester".into();
+        data["assigned_role"] = "qa".into();
+    });
+    let reviewed = role_review(&mislabelled, &Linear).await.unwrap();
+    assert!(reviewed.anchors.is_empty(), "a role conflict is unreadable");
+    assert_eq!(reviewed.role.as_deref(), Some("qa"));
+    let as_tester = result_text("ACCEPTED", "7654321", json!({"role": "tester"}));
+    assert_eq!(walk(&mislabelled, &[later(&as_tester)]).await, mislabelled);
+    let as_qa = result_text("ACCEPTED", "7654321", json!({"role": "qa"}));
+    let read = head_and_verdict(walk(&mislabelled, &[later(&as_qa)]).await);
+    assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
 }
 
 #[tokio::test]

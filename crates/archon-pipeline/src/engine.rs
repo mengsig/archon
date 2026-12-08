@@ -92,6 +92,8 @@ pub struct SpawnPlan {
     /// Set when the agent owes reviewers: the models the plan names for them,
     /// empty when the item's current model policy alone bounds them.
     pub reviewers: Option<Vec<ModelChoice>>,
+    /// The agent's review runs verification roles (`[review] strategy = "roles"`).
+    pub role_reviews: bool,
     /// What the agent's workers may run on, should it delegate; `None` leaves
     /// them to Aether's rule for a lead without a policy.
     pub workers: Option<archon_core::delegation::WorkerPolicy>,
@@ -997,6 +999,7 @@ impl RunDriver {
                 return Replay::Await { at, missing };
             }
             if let [member] = members.as_slice()
+                && !self.spec.verifies_with_roles()
                 && let Some((url, _)) = slots
                     .get(&(stage.id.as_str(), at.attempt - 1, 0))
                     .and_then(|previous| review::cap_draft(previous))
@@ -1034,7 +1037,9 @@ impl RunDriver {
     ) -> Option<Replay> {
         let stage = &self.spec.file.stages[at.stage];
         let owed = self.spec.owed(stage);
+        // Under roles a delivered draft is final: no automatic fix round.
         if let [member] = members
+            && !self.spec.verifies_with_roles()
             && let Some((url, cap)) = review::cap_draft(member)
         {
             assert!(owed.ship_record);
@@ -1595,6 +1600,7 @@ impl RunDriver {
                     keep,
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
+                    role_reviews: owed.review.is_some_and(|duty| duty.role_based),
                     workers: workers.clone(),
                     reports_requirements,
                     record_repair,

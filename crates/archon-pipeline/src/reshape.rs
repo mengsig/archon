@@ -383,6 +383,7 @@ fn take_in(
         spec.file.pipeline.review = Some(InStageReview {
             level,
             stage: stage.id.clone(),
+            strategy: None,
         });
     }
     Ok(stage)

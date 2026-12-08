@@ -362,11 +362,11 @@ Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:
 
-| Level | Reviewers the stage delegates to |
-| --- | --- |
-| `none` | 0 |
-| `standard` | 1 |
-| `strict` | 3, each working alone |
+| Level | Roles (`strategy = "roles"`, default) | Reviewers (`strategy = "legacy"`) |
+| --- | --- | --- |
+| `none` | 0 | 0 |
+| `standard` | at least 1 role (up to 3) | 1 |
+| `strict` | at least 2 roles from different vendors where available (up to 3) | 3, each working alone |
 
 Reviewers, delegated ones and a review stage's own, try mutants and repros
 in throwaway copies under `<data>/experiments/<item>`. Archon creates that
@@ -406,15 +406,54 @@ delta:
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-In the adaptive and direct pipelines, end the task summary or final message
-with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
-source, preferring the task result when it cannot establish the order. The
-last non-empty line must match exactly after trimming surrounding whitespace.
-Report the actual head, base and findings array. Put `Review head: <hash>` and
-`Review base: <hash>` on separate task objective lines to bind the assigned
-range. Repair conflicting coordinates, missing records and format slips on
-the same head. An unreachable reviewer gets one replacement. An unreadable
-replacement is an infrastructure problem and spends no review round.
+In the `adaptive` and `direct` pipelines, `[review] strategy` (default
+`"roles"`, see [configuration.md](configuration.md)) selects between role-based
+adaptive verification and the legacy gate:
+
+- **Role-based verification (`strategy = "roles"`, default).** Three read-only
+  verification roles never edit the implementation:
+  - `code_reviewer`: logic, correctness, security, concurrency, and regressions.
+  - `tester`: runs and exercises the changed behaviour, edge cases, and failure
+    modes (may launch the app and take screenshots).
+  - `qa`: checks the committed result against the **original item brief/request
+    text verbatim** (not a restatement), plus repository docs and conventions.
+  The lead picks up to three roles (one agent per role, run in parallel against
+  the same committed head) and each role's model and effort within existing
+  model routing and policy. Any change touching code (not docs-only) must
+  include `code_reviewer`; `standard` requires at least 1 role and `strict`
+  requires at least 2 roles from different vendors where available. Each role
+  returns `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS`, or
+  `VERDICT: BLOCKED` with short findings (IDs, `file:line` or evidence). Only
+  `BLOCKED` findings drive fixes; recommendations are written onto the PR body
+  and never trigger a fix cycle. An unreadable, cancelled, or crashed reviewer
+  is recorded as an infrastructure outcome — never a pass and never a defect.
+  The lead fixes all blocking findings in one batch and commits; only roles
+  that `BLOCKED` re-check (warm via messaging where possible, else a fresh
+  agent given its finding list and the fix diff; the lead may swap in a
+  stronger permitted model if a role is not converging). Accepted roles keep
+  their acceptance unless the fix materially touched their scope. A warm reply
+  puts `Review result: <structured JSON>` immediately before its final verdict.
+  Its base is the previous reviewed head and its head is the fix commit. Review
+  accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists
+  at the item level across stage retries, respawned pipelines,
+  replacement reviewers, and daemon restarts (default: 1 full review + up to 2
+  fix/re-check cycles, hard cap 3 reviewed heads). Exhausting the budget with
+  open blockers delivers a draft PR listing the open finding IDs, with no
+  automatic re-entry. When the lead has committed work beyond the base with a
+  clean tree and Archon's own review records hold only infrastructure outcomes
+  (no open blocker from a readable review), the run settles as delivered with
+  an outage note whatever text the lead failed with; known open blockers take
+  precedence and settle as a draft PR, while no committed work fails the run.
+- **Legacy gate (`strategy = "legacy"`).** End the task summary or final message
+  with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
+  source, preferring the task result when it cannot establish the order. The
+  last non-empty line must match exactly after trimming surrounding whitespace.
+  Report the actual head, base and findings array. Put `Review head: <hash>` and
+  `Review base: <hash>` on separate task objective lines to bind the assigned
+  range. Repair conflicting coordinates, missing records and format slips on
+  the same head. An unreachable reviewer gets one replacement. An unreadable
+  replacement is an infrastructure problem and spends no review round. In-flight
+  runs started before `strategy` existed keep settling under `"legacy"`.
 
 For other pipelines, the structured verdict contract applies.
 Each finding is marked `"blocking": true` or `false`. Blocking findings are

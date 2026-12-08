@@ -2754,6 +2754,7 @@ async fn owed_review(h: &Harness, item: &archon_core::queue::QueueItem) -> Strin
 #[tokio::test]
 async fn adaptive_guarded_build_delegates_within_the_stated_policy_and_archond_ships() {
     let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
     config.models.max_effort = Some(Effort::High);
     config.models.effort_sizing = Some(false);
@@ -2803,6 +2804,7 @@ async fn adaptive_guarded_build_delegates_within_the_stated_policy_and_archond_s
 #[tokio::test]
 async fn a_lead_sizes_its_children_and_reviewers_by_the_rubric_by_default() {
     let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.models.allow = vec![MODEL.parse().unwrap(), REVIEW_MODEL.parse().unwrap()];
     config.models.max_effort = Some(Effort::High);
     let h = Harness::with_config(config).await;

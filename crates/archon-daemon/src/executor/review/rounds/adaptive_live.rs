@@ -1,4 +1,4 @@
-use super::super::{Read, adaptive_reads, adaptive_state, seen_when_settled};
+use super::super::{Read, adaptive_reads, adaptive_state, budget, seen_when_settled};
 use super::record::{Report, prior_findings};
 use super::{
     Tally, Trigger, handoff, lead_finished, lead_is_fresh, load, remember_named, save, tell_note,
@@ -6,10 +6,12 @@ use super::{
 use crate::context::DaemonContext;
 use crate::executor::restatement::corrections::head_of;
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::StageRun;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
+use archon_pipeline::review::roles::RoleEvaluation;
 
 pub(super) async fn count(
     ctx: &DaemonContext,
@@ -19,6 +21,10 @@ pub(super) async fn count(
 ) -> Result<(), ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(lead));
     assert!(!stage.state.is_terminal());
+    let strategy = budget::stage_strategy(&*ctx.store.lock().await, stage)?;
+    if strategy == ReviewStrategy::Roles {
+        return count_roles(ctx, stage, lead, trigger).await;
+    }
     let beneath = ctx.backend.descendants(lead).await?;
     let mut tally = load(ctx, &stage.id).await?;
     let fresh = lead_is_fresh(ctx, stage, lead).await?;
@@ -50,6 +56,90 @@ pub(super) async fn count(
     notify_round(ctx, stage, lead, &reviewer, &workspace, &state, &pending).await?;
     tally.untold.remove(reviewer.as_str());
     save(ctx, &stage.id, &tally).await
+}
+
+async fn count_roles(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    trigger: Trigger<'_>,
+) -> Result<(), ArchonError> {
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    let beneath = ctx.backend.descendants(lead).await?;
+    let ledger = budget::sync_role_ledger(ctx, &run, stage, &beneath).await?;
+    if !trigger.live()
+        || stage.only_reviews == Some(true)
+        || super::super::confirm::reviewers(lead, &beneath)
+            .any(|c| c.state == archon_core::ports::DescendantState::Live)
+    {
+        return Ok(());
+    }
+    let Some(reviewer) = trigger.reviewer() else {
+        return Ok(());
+    };
+    let head = head_of(&run.workspace).await?;
+    let eval = budget::evaluate_at_head(ctx, &run, stage, &ledger, &head).await?;
+    notify_role_round(ctx, stage, lead, reviewer, &run.workspace, &eval).await
+}
+
+async fn notify_role_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    workspace: &std::path::Path,
+    eval: &RoleEvaluation,
+) -> Result<(), ArchonError> {
+    // Recommendations alone NEVER trigger a fix cycle or notification.
+    if eval.passed || (eval.open_blockers.is_empty() && eval.roles_needing_recheck.is_empty()) {
+        return Ok(());
+    }
+    let blocker_owned: Vec<(String, String)> = eval
+        .open_blockers
+        .values()
+        .map(|f| (f.id.clone(), f.display_line()))
+        .collect();
+    let blockers: Vec<(&str, &str)> = blocker_owned
+        .iter()
+        .map(|(id, desc)| (id.as_str(), desc.as_str()))
+        .collect();
+    let list = if blockers.is_empty() {
+        String::new()
+    } else {
+        handoff::findings(workspace, &blockers)?
+    };
+    let roles: Vec<_> = eval
+        .roles_needing_recheck
+        .iter()
+        .map(|r| r.as_str())
+        .collect();
+    let (purpose, instruction) = if eval.exhausted {
+        (
+            "review-cap".to_owned(),
+            "Persistent review budget is exhausted. Stop the review loop and submit the ship record to deliver a draft PR listing the remaining open finding IDs.".to_owned(),
+        )
+    } else {
+        (
+            format!("review-findings:{reviewer}"),
+            format!(
+                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
+                roles.join(", ")
+            ),
+        )
+    };
+    let note = if list.is_empty() {
+        instruction
+    } else {
+        format!("{instruction}\n\n{list}")
+    };
+    if let Some(why) = tell_note(ctx, stage, lead, &purpose, &note).await?
+        && !lead_finished(ctx, stage, lead).await?
+    {
+        return Err(ArchonError::Unavailable(format!(
+            "could not notify {lead}: {why}"
+        )));
+    }
+    Ok(())
 }
 
 async fn notify_round(

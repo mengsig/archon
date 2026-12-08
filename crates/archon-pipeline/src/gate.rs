@@ -637,6 +637,7 @@ mod tests {
             ship_record: true,
             review: Some(crate::spec::ReviewDuty {
                 explicit_verdict: false,
+                role_based: false,
                 reviewers: 1,
                 may_skip: false,
                 records_verdict: false,

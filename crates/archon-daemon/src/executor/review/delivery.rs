@@ -1,12 +1,13 @@
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
-use archon_pipeline::review::{self, Verdict};
+use archon_pipeline::review::{self, CapFindings, Verdict};
 use archon_pipeline::spec::Owed;
 use archon_pipeline::{ShipRecord, ship};
 use serde_json::{Value, json};
 
-use super::{Read, ReviewResult, confirm, record::RecordedIds, rounds};
+use super::{Read, ReviewResult, adaptive_gate, budget, confirm, record::RecordedIds, rounds};
 use crate::context::DaemonContext;
 use crate::executor::recover::load_run_vars;
 use crate::worktree::{self, daemon_git::DaemonGit, stack};
@@ -63,13 +64,34 @@ pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
     .then_some(first)
 }
 
-pub(in crate::executor) async fn recover(
+/// Outcome of recovering committed work from Archon's own review records.
+pub(in crate::executor) enum RecoveryOutcome {
+    /// Review history holds only infrastructure outcomes (no open blockers):
+    /// deliver through the existing outage-note path.
+    UnreviewedWithNote(StageOutcome),
+    /// Known open blockers exist alongside infrastructure failure or budget
+    /// exhaustion: deliver as a draft PR listing the open finding IDs.
+    DraftWithBlockers(StageOutcome),
+}
+
+impl RecoveryOutcome {
+    pub(in crate::executor) fn into_outcome(self) -> StageOutcome {
+        match self {
+            Self::UnreviewedWithNote(outcome) | Self::DraftWithBlockers(outcome) => outcome,
+        }
+    }
+}
+
+/// Decide recovery from Archon's own review records (with `reported_reason`
+/// only as a fallback). Committed work beyond base with a clean tree is
+/// required; known open blockers always take precedence over infra-only delivery.
+pub(in crate::executor) async fn recover_from_records(
     ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     outcome: &StageOutcome,
-    reason: Option<&str>,
-) -> Result<Option<StageOutcome>, ArchonError> {
+    reported_reason: Option<&str>,
+) -> Result<Option<RecoveryOutcome>, ArchonError> {
     assert_eq!(stage.run, run.id);
     assert!(stage.aether_agent.is_some());
     if matches!(outcome, StageOutcome::Completed { structured, .. }
@@ -81,22 +103,120 @@ pub(in crate::executor) async fn recover(
     let Some(committed) = committed_record(ctx, run).await? else {
         return Ok(None);
     };
-    let Some(reason) = outage(ctx, run, stage, reason).await? else {
+    let strategy = budget::stage_strategy(&*ctx.store.lock().await, stage)?;
+    if strategy == ReviewStrategy::Roles {
+        return recover_roles(ctx, run, stage, outcome, committed, reported_reason).await;
+    }
+    let Some(reason) = outage(ctx, run, stage, reported_reason).await? else {
         return Ok(None);
     };
-    let (summary, record) = match outcome {
+    let Some((summary, record)) = ship_payload(outcome, committed) else {
+        return Ok(None);
+    };
+    Ok(Some(RecoveryOutcome::UnreviewedWithNote(completion(
+        summary, record, &reason, false,
+    ))))
+}
+
+fn ship_payload(outcome: &StageOutcome, committed: Value) -> Option<(&str, Value)> {
+    match outcome {
         StageOutcome::Completed {
             summary,
             structured: Some(record),
         } if ShipRecord::read(Some(record)).is_ok() => {
             if record["tree"] != committed["tree"] {
-                return Ok(None);
+                return None;
             }
-            (summary.as_str(), record.clone())
+            Some((summary.as_str(), record.clone()))
         }
-        _ => ("", committed),
+        _ => Some(("", committed)),
+    }
+}
+
+async fn recover_roles(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    outcome: &StageOutcome,
+    committed: Value,
+    reported_reason: Option<&str>,
+) -> Result<Option<RecoveryOutcome>, ArchonError> {
+    let lead = super::lead_of(stage)?;
+    let beneath = ctx.backend.descendants(lead).await?;
+    if confirm::reviewers(lead, &beneath).any(|c| c.state == DescendantState::Live) {
+        return Ok(None);
+    }
+    let ledger = budget::sync_role_ledger(ctx, run, stage, &beneath).await?;
+    let head = committed["commit"]
+        .as_str()
+        .expect("committed record has commit");
+    let eval = budget::evaluate_at_head(ctx, run, stage, &ledger, head).await?;
+    let fallback = reported_reason.and_then(|_| reported(outcome));
+    if !eval.open_blockers.is_empty() {
+        if !(matches!(outcome, StageOutcome::Failed { .. })
+            || ledger.has_any_infra()
+            || eval.exhausted
+            || fallback.is_some())
+        {
+            return Ok(None);
+        }
+        let Some((summary, mut record)) = ship_payload(outcome, committed) else {
+            return Ok(None);
+        };
+        let cap = CapFindings {
+            before_cap: false,
+            blockers: budget::blocker_lines(&eval),
+            follow_ups: budget::recommendation_lines(&eval),
+            fix_round: false,
+        };
+        adaptive_gate::record_role_draft(&mut record, ledger.reviewed_heads.len(), cap);
+        let text = if summary.trim().is_empty() {
+            "Delivered as draft PR with open blocking findings.".to_owned()
+        } else {
+            summary.to_owned()
+        };
+        return Ok(Some(RecoveryOutcome::DraftWithBlockers(
+            StageOutcome::Completed {
+                summary: text,
+                structured: Some(record),
+            },
+        )));
+    }
+    if !(ledger.has_only_infra() || ledger.records.is_empty() && fallback.is_some()) {
+        return Ok(None);
+    }
+    let Some((summary, record)) = ship_payload(outcome, committed) else {
+        return Ok(None);
     };
-    Ok(Some(completion(summary, record, &reason, false)))
+    let reason = first_infra_reason(&ledger)
+        .or_else(|| fallback.map(str::to_owned))
+        .expect("infra-only history or a reported outage");
+    Ok(Some(RecoveryOutcome::UnreviewedWithNote(completion(
+        summary, record, &reason, false,
+    ))))
+}
+
+fn first_infra_reason(
+    ledger: &archon_pipeline::review::roles::ReviewBudgetLedger,
+) -> Option<String> {
+    ledger.records.iter().find_map(|rec| match &rec.kind {
+        archon_pipeline::review::roles::RoleRecordKind::Infra { reason } => {
+            Some(format!("reviewer {}: {reason}", rec.agent))
+        }
+        _ => None,
+    })
+}
+
+pub(in crate::executor) async fn recover(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    outcome: &StageOutcome,
+    reason: Option<&str>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    Ok(recover_from_records(ctx, run, stage, outcome, reason)
+        .await?
+        .map(RecoveryOutcome::into_outcome))
 }
 
 async fn committed_record(
@@ -123,7 +243,7 @@ async fn committed_record(
         let git = || DaemonGit::sealed_in(&workspace);
         if !worktree::head(&workspace)?.is_branch(&branch)
             || !git()
-                .args(["status", "--porcelain", "--untracked-files=no"])
+                .args(["status", "--porcelain", "--untracked-files=normal"])
                 .text()?
                 .trim()
                 .is_empty()
@@ -417,6 +537,7 @@ mod tests {
                 reviewers: 1,
                 may_skip: false,
                 records_verdict: false,
+                role_based: false,
             }),
         }
     }

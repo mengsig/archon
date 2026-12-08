@@ -3,7 +3,9 @@
 use super::*;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
 
-pub(crate) async fn adaptive_reviewer_slot(
+/// Check whether `lead` may run reviewer `agent` on the current branch head
+/// under its review strategy and persistent budget.
+pub async fn adaptive_reviewer_slot(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
@@ -11,7 +13,16 @@ pub(crate) async fn adaptive_reviewer_slot(
     beneath: &[Descendant],
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
-    let run = ctx.store.lock().await.run(&stage.run)?;
+    let (run, strategy) = {
+        let store = ctx.store.lock().await;
+        (
+            store.run(&stage.run)?,
+            budget::stage_strategy(&store, stage)?,
+        )
+    };
+    if strategy == archon_core::config::ReviewStrategy::Roles {
+        return budget::role_reviewer_slot(ctx, &run, stage, lead, agent, beneath).await;
+    }
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let reads = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
@@ -282,6 +293,31 @@ fn delivery_findings(
         }
     }
     Ok(cap)
+}
+
+/// Record draft delivery findings for role-based verification (budget
+/// exhaustion or infrastructure failure with known open blockers).
+pub(super) fn record_role_draft(
+    record: &mut serde_json::Value,
+    heads: usize,
+    cap: review::CapFindings,
+) {
+    assert!(!cap.blockers.is_empty(), "a role draft lists open blockers");
+    let listed = cap
+        .blockers
+        .iter()
+        .chain(&cap.follow_ups)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    review::record_cap(
+        record,
+        format!(
+            "{heads} reviewed head(s). Open findings: {}",
+            listed.chars().take(2000).collect::<String>()
+        ),
+        cap,
+    );
 }
 
 fn record_findings(record: &mut serde_json::Value, heads: usize, cap: review::CapFindings) {

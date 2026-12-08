@@ -66,7 +66,11 @@ pub(super) async fn outcome(
 
 pub(super) fn assignment(objective: &str) -> Value {
     let mut range = json!({});
-    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
+    for (key, label) in [
+        ("head", "Review head: "),
+        ("base", "Review base: "),
+        ("role", "Review role: "),
+    ] {
         if let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) {
             range[key] = value.trim().into();
         }
@@ -80,8 +84,19 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     };
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
         data.remove("assigned_range");
+        data.remove("assigned_role");
     }
     let range = assignment(objective);
+    if let Some(role) = range["role"].as_str().filter(|s| !s.is_empty()) {
+        let data = structured.get_or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        data["assigned_role"] = role.into();
+        if data["role"].is_null() {
+            data["role"] = role.into();
+        }
+    }
     for key in ["head", "base"] {
         let Some(value) = range[key].as_str() else {
             continue;
@@ -168,12 +183,25 @@ fn select(
                 .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
         })
         .collect::<Result<String, _>>()?;
+    if let Some(role) = structured.as_ref().and_then(|data| {
+        data["assigned_role"]
+            .as_str()
+            .or_else(|| data["role"].as_str())
+    }) {
+        let data = warm_role_result(&summary, role)?;
+        return Ok(StageOutcome::Completed {
+            summary,
+            structured: Some(data),
+        });
+    }
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
         && let Some(previous) = previous
     {
         let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
-            Some("VERDICT: PASS") => Some(true),
-            Some("VERDICT: FAIL") => Some(false),
+            Some(
+                "VERDICT: PASS" | "VERDICT: ACCEPTED" | "VERDICT: ACCEPTED_WITH_RECOMMENDATIONS",
+            ) => Some(true),
+            Some("VERDICT: FAIL" | "VERDICT: BLOCKED") => Some(false),
             _ => None,
         };
         if decision(&previous)
@@ -190,6 +218,39 @@ fn select(
         summary,
         structured,
     })
+}
+
+// A later message belongs to the same session, but its review range and findings
+// describe the new task. Never inherit either from the completed task.
+fn warm_role_result(summary: &str, role: &str) -> Result<Value, ArchonError> {
+    let mut lines = summary.trim_end().lines().rev();
+    let verdict = lines.next().and_then(|line| line.strip_prefix("VERDICT: "));
+    let raw = lines
+        .next()
+        .and_then(|line| line.strip_prefix("Review result: "));
+    let Some((verdict, raw)) = verdict.zip(raw) else {
+        return Err(ArchonError::Protocol(
+            "warm reviewer must supply the fixed range and findings in a Review result line".into(),
+        ));
+    };
+    let mut data: Value = serde_json::from_str(raw)
+        .map_err(|err| ArchonError::Protocol(format!("invalid warm review result: {err}")))?;
+    if data["role"] != role
+        || data["outcome"] != verdict
+        || !data["findings"].is_array()
+        || !data["base"].is_string()
+        || !data["head"].is_string()
+        || data["head"] == data["base"]
+    {
+        return Err(ArchonError::Protocol(
+            "warm review role, verdict, findings or fix coordinates are inconsistent".into(),
+        ));
+    }
+    data.as_object_mut()
+        .expect("validated role result")
+        .remove("assigned_range");
+    data["assigned_role"] = role.into();
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -281,5 +342,48 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn role_assignment_and_warm_role_verdicts_are_extracted() {
+        let review = StageOutcome::Completed {
+            summary: "VERDICT: BLOCKED".into(),
+            structured: Some(json!({"head": "aaaaaaa", "findings": []})),
+        };
+        let objective = "Review role: tester\nReview head: ccccccc\nReview base: ddddddd";
+        let StageOutcome::Completed {
+            structured: Some(data),
+            ..
+        } = with_assignment(review, objective)
+        else {
+            panic!("expected completed review")
+        };
+        assert_eq!(data["assigned_role"], "tester");
+        assert_eq!(data["role"], "tester");
+
+        let blocked = StageOutcome::Completed {
+            summary: "VERDICT: BLOCKED".into(),
+            structured: Some(
+                json!({"role": "code_reviewer", "head": "1234567", "findings": [{"id": "CR-1", "blocking": true}]}),
+            ),
+        };
+        let result = json!({"role":"code_reviewer", "outcome":"ACCEPTED", "base":"1234567",
+            "head":"7654321", "findings":[], "resolved_findings":[{"id":"CR-1","resolved":true}]});
+        let text = format!("Review result: {result}\nVERDICT: ACCEPTED");
+        let warm = json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}});
+        let latest = select(Some(blocked.clone()), Some(41), &warm).unwrap();
+        let StageOutcome::Completed {
+            structured: Some(data),
+            ..
+        } = latest
+        else {
+            panic!("warm review")
+        };
+        assert_eq!(data["head"], "7654321");
+        assert_eq!(data["base"], "1234567");
+        assert_eq!(data["resolved_findings"], result["resolved_findings"]);
+        let mut stale = warm;
+        stale["kind"]["content"][0]["text"] = "VERDICT: ACCEPTED".into();
+        assert!(select(Some(blocked), Some(41), &stale).is_err());
     }
 }

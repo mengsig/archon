@@ -158,7 +158,10 @@ async fn eligible(
         return Ok(None);
     };
     let owed = spec.owed(work);
-    let Some(duty) = owed.review.filter(|duty| duty.reviewers > 0) else {
+    let Some(duty) = owed
+        .review
+        .filter(|duty| duty.reviewers > 0 && !duty.role_based)
+    else {
         return Ok(None);
     };
     assert_eq!(stage.run, run.id);

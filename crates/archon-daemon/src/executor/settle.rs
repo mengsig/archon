@@ -205,8 +205,9 @@ async fn settle_verified(
             Err(error) => return Err(error),
         }
     }
-    if let Some(reason) = unreviewed::reported(&outcome)
-        && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reason).await?
+    let reported_reason = unreviewed::reported(&outcome);
+    if (reported_reason.is_some() || matches!(outcome, StageOutcome::Failed { .. }))
+        && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reported_reason).await?
     {
         return Ok(follow);
     }
@@ -270,7 +271,13 @@ async fn settle_verified(
         match super::review::capped_at_completion(ctx, &stage).await {
             Ok(Some(capped)) => return settle_capped(ctx, id, capped).await,
             Ok(None) => None,
-            Err(error) if unreviewed::eligible(&stage, owed) && !error.is_store() => Some(error),
+            Err(error)
+                if unreviewed::eligible(&stage, owed)
+                    && !error.is_store()
+                    && !matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. }) =>
+            {
+                Some(error)
+            }
             Err(error) => return Err(error),
         }
     } else {
@@ -360,7 +367,8 @@ async fn settle_verified(
                 else {
                     unreachable!("a verified review has a completed record");
                 };
-                if !unreviewed::eligible(&current_stage, owed)
+                if owed.review.is_some_and(|d| d.role_based)
+                    || !unreviewed::eligible(&current_stage, owed)
                     || archon_pipeline::ShipRecord::read(Some(record)).is_err()
                 {
                     return Err(error);
@@ -417,7 +425,12 @@ async fn verify_finished_review(
         return normal;
     }
     let reason = match &normal {
-        Err(error) if !error.is_store() => Some(error.to_string()),
+        Err(error)
+            if !error.is_store()
+                && !matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. }) =>
+        {
+            Some(error.to_string())
+        }
         Ok((StageOutcome::Completed { structured, .. }, None))
             if archon_pipeline::check_records(owed, structured.as_ref()).is_err() =>
         {
@@ -439,20 +452,29 @@ async fn settle_unreviewed(
     ctx: &DaemonContext,
     id: &StageRunId,
     outcome: &StageOutcome,
-    reason: &str,
+    reason: Option<&str>,
 ) -> Result<Option<FollowUp>, ArchonError> {
     let (stage, run, records_build) = {
         let table = ctx.runs.lock().await;
         let store = ctx.store.lock().await;
         let stage = store.stage_run(id)?;
         let run = store.run(&stage.run)?;
-        let Some(spec) = table.drivers.get(&run.id).map(|driver| driver.spec()) else {
+        let Some(driver) = table.drivers.get(&run.id) else {
             return Ok(None);
         };
-        let owed = spec.stage(&stage.stage_id).map(|stage| spec.owed(stage));
+        let spec = driver.spec();
+        let owed = spec.stage(&stage.stage_id).map(|s| spec.owed(s));
         if stage.state.is_terminal()
             || run.state.is_terminal()
             || !owed.is_some_and(|owed| unreviewed::eligible(&stage, owed))
+        {
+            return Ok(None);
+        }
+        // Under the legacy gate, only explicitly reported outages enter failed-stage
+        // recovery; role-based verification always decides from Archon's own records.
+        if reason.is_none()
+            && super::review::budget::stage_strategy(&store, &stage)?
+                != archon_core::config::ReviewStrategy::Roles
         {
             return Ok(None);
         }
@@ -463,10 +485,12 @@ async fn settle_unreviewed(
     assert_eq!(stage.id, *id);
     assert_eq!(stage.run, run.id);
     let outcome = ship::with_full_ids(&run, outcome.clone()).await?;
-    let Some(delivery) = unreviewed::recover(ctx, &run, &stage, &outcome, Some(reason)).await?
+    let Some(recovered) =
+        unreviewed::recover_from_records(ctx, &run, &stage, &outcome, reason).await?
     else {
         return Ok(None);
     };
+    let delivery = recovered.into_outcome();
     let delivery = super::intent::verify(ctx, &run, &stage, delivery).await?;
     let delivery = ship::verify(ctx, &run, &stage, true, delivery)
         .boxed()
@@ -483,7 +507,7 @@ async fn settle_unreviewed(
     else {
         return Ok(Some(FollowUp::default()));
     };
-    settle_as_sent(ctx, &stage, &run, delivery, None, Some(reason))
+    settle_as_sent(ctx, &stage, &run, delivery, None, reason)
         .await
         .map(Some)
 }
@@ -515,8 +539,8 @@ fn settle_marked<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<FollowUp, ArchonError>> {
     Box::pin(async move {
         assert!(matches!(outcome, StageOutcome::Failed { .. }));
-        if let Some(reason) = unreviewed::reported(&outcome)
-            && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reason).await?
+        if let Some(follow) =
+            settle_unreviewed(ctx, id, &outcome, unreviewed::reported(&outcome)).await?
         {
             return Ok(follow);
         }

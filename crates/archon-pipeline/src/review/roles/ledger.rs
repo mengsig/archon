@@ -1,0 +1,184 @@
+use super::*;
+
+/// One recorded role review outcome in the durable item ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleReviewRecord {
+    pub agent: String,
+    pub stage_run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<VerificationRole>,
+    pub model: String,
+    pub vendor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub kind: RoleRecordKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoleRecordKind {
+    Verdict {
+        outcome: RoleOutcome,
+        findings: Vec<RoleFinding>,
+        resolved_findings: Vec<String>,
+        unresolved_findings: Vec<String>,
+        scope_paths: Vec<String>,
+    },
+    Infra {
+        reason: String,
+    },
+}
+
+/// Durable item review budget and outcome history.
+/// Shared across stage retries, respawned pipelines, replacement reviewers,
+/// and daemon restarts so retries never get a fresh limit.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBudgetLedger {
+    /// Distinct committed heads that received at least one readable review verdict.
+    pub reviewed_heads: Vec<String>,
+    /// Fix/re-check batches started after the first reviewed head.
+    pub fix_batches: usize,
+    /// Distinct reviewer agent IDs spawned across all attempts and pipelines.
+    pub spawned_reviewers: Vec<String>,
+    /// Chronological review outcomes (both readable verdicts and infra outcomes).
+    pub records: Vec<RoleReviewRecord>,
+    /// True once a draft PR was delivered at budget exhaustion (blocks auto re-entry).
+    pub draft_delivered: bool,
+}
+
+impl ReviewBudgetLedger {
+    /// Verify accounting and record identities when reopening the item ledger.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut heads = std::collections::BTreeSet::new();
+        for record in &self.records {
+            if record.agent.is_empty() || !self.spawned_reviewers.contains(&record.agent) {
+                return Err("review outcome lacks a recorded spawn".into());
+            }
+            if let RoleRecordKind::Verdict {
+                outcome,
+                findings,
+                unresolved_findings,
+                ..
+            } = &record.kind
+            {
+                let head = record.head.as_deref().ok_or("verdict missing its head")?;
+                if !matches!(head.len(), 40 | 64)
+                    || !head.bytes().all(|b| b.is_ascii_hexdigit())
+                    || record.role.is_none()
+                {
+                    return Err("verdict has invalid coordinates or role".into());
+                }
+                if findings
+                    .iter()
+                    .any(|f| Some(f.role) != record.role || !valid_role_finding_id(&f.id))
+                {
+                    return Err("finding has invalid role or ID".into());
+                }
+                validate_outcome_findings(*outcome, findings, unresolved_findings)?;
+                heads.insert(head);
+            }
+        }
+        if self.fix_batches != heads.len().saturating_sub(1)
+            || heads.len() > DEFAULT_MAX_REVIEWED_HEADS
+            || heads.len() != self.reviewed_heads.len()
+            || heads != self.reviewed_heads.iter().map(String::as_str).collect()
+        {
+            return Err("reviewed heads disagree with recorded outcomes".into());
+        }
+        Ok(())
+    }
+
+    /// Record a reviewer spawn (deduped by agent ID). Returns true if newly recorded.
+    pub fn record_spawn(&mut self, agent: &str) -> bool {
+        assert!(!agent.is_empty(), "a spawned reviewer has an agent id");
+        if self.spawned_reviewers.iter().any(|a| a == agent) {
+            return false;
+        }
+        self.spawned_reviewers.push(agent.to_owned());
+        true
+    }
+
+    /// Record or update a review outcome. Readable verdicts consume a reviewed-head
+    /// slot if their head is new; infra outcomes never spend a reviewed head.
+    pub fn record_outcome(&mut self, record: RoleReviewRecord) -> bool {
+        assert!(!record.agent.is_empty(), "a review record names its agent");
+        let spawned = self.record_spawn(&record.agent);
+        if matches!(record.kind, RoleRecordKind::Verdict { .. })
+            && record
+                .head
+                .as_ref()
+                .is_some_and(|head| !self.can_review_head(head))
+        {
+            return spawned;
+        }
+        if let RoleRecordKind::Verdict { .. } = &record.kind
+            && let Some(head) = record.head.as_deref().filter(|h| !h.is_empty())
+            && !self
+                .reviewed_heads
+                .iter()
+                .any(|existing| same_commit_id(existing, head))
+        {
+            self.reviewed_heads.push(head.to_owned());
+            self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
+        }
+        if self.records.iter().any(|r| {
+            r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
+        }) {
+            return spawned;
+        }
+        self.records.push(record);
+        true
+    }
+
+    /// Whether a reviewer may review `head` without exceeding the persistent budget.
+    pub fn can_review_head(&self, head: &str) -> bool {
+        assert!(!head.is_empty(), "a head commit is non-empty");
+        if self.draft_delivered {
+            return false;
+        }
+        if self.reviewed_heads.iter().any(|h| same_commit_id(h, head)) {
+            return true;
+        }
+        self.reviewed_heads.len() < DEFAULT_MAX_REVIEWED_HEADS
+    }
+
+    /// Whether the persistent review budget has no room for any further new head.
+    pub fn is_exhausted(&self) -> bool {
+        self.draft_delivered || self.reviewed_heads.len() >= DEFAULT_MAX_REVIEWED_HEADS
+    }
+
+    /// Whether the total reviewer spawn cap has been reached.
+    pub fn spawns_exhausted(&self) -> bool {
+        self.spawned_reviewers.len() >= DEFAULT_MAX_REVIEWER_SPAWNS
+    }
+
+    /// Whether at least one infrastructure outcome was recorded.
+    pub fn has_any_infra(&self) -> bool {
+        self.records
+            .iter()
+            .any(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
+    }
+
+    /// Whether every recorded outcome is an infrastructure outcome (and at least one exists).
+    pub fn has_only_infra(&self) -> bool {
+        !self.records.is_empty()
+            && self
+                .records
+                .iter()
+                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
+    }
+
+    pub fn mark_draft_delivered(&mut self) {
+        self.draft_delivered = true;
+    }
+}
+
+fn same_opt_commit(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_commit_id(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}

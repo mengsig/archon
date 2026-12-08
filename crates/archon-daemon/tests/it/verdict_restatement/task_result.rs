@@ -26,7 +26,7 @@ use crate::executor::adaptive_item;
 use crate::review_rounds::handle;
 
 /// Aether's `task.completed` event for `reviewer`'s `outcome`.
-fn task_completed(
+pub(super) fn task_completed(
     lead: &StageRun,
     reviewer: &AetherAgentId,
     outcome: &StageOutcome,
@@ -387,7 +387,7 @@ async fn task_fails(h: &Harness, lead: &StageRun, reviewer: &AetherAgentId) {
 }
 
 /// The notes the lead was sent that name `reviewer`.
-fn told_about(h: &Harness, reviewer: &AetherAgentId) -> Vec<String> {
+pub(super) fn told_about(h: &Harness, reviewer: &AetherAgentId) -> Vec<String> {
     let notes = h.backend.messages().into_iter().map(|(_, note)| note);
     notes.filter(|n| n.contains(reviewer.as_str())).collect()
 }
@@ -514,7 +514,7 @@ async fn a_live_builder_does_not_keep_an_unreadable_lone_replacement_pending() {
 }
 
 /// A lead whose only reviewer was unreadable, so one replacement is requested: the delivery.
-async fn replacement_requested(h: &Harness, lead: &StageRun) -> Value {
+pub(super) async fn replacement_requested(h: &Harness, lead: &StageRun) -> Value {
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let delivery = change(&workspace);
     let original = spawned(h, lead, 10).await;

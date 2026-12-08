@@ -11,6 +11,7 @@ mod cleanup;
 mod delta;
 mod design_v2;
 mod endings;
+mod races;
 mod records;
 mod replaced;
 mod task_result;

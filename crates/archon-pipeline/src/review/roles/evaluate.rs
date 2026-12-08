@@ -165,21 +165,19 @@ where
         let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
             continue;
         };
-        let latest_whole = whole && reads_past(prior, commit, is_ancestor)?;
+        let stale = !reads_past(prior, commit, is_ancestor)?;
         if whole {
             out.rounds
                 .entry(commit.to_owned())
                 .or_default()
                 .insert(role);
         }
+        // A late verdict on an older head resolves nothing and keeps the newer state.
+        if stale {
+            continue;
+        }
         out.role_vendors.insert(role, record.vendor.clone());
-        resolve_findings(
-            record,
-            latest_whole,
-            &mut out.open_blockers,
-            &origins,
-            is_ancestor,
-        )?;
+        resolve_findings(record, whole, &mut out.open_blockers, &origins, is_ancestor)?;
         let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
         out.role_states
             .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
@@ -325,10 +323,10 @@ fn fold_role_findings(
 }
 
 /// Apply `record`'s resolutions: the IDs it names and, for a whole-change
-/// acceptance of the latest head, every earlier blocker it does not raise again.
+/// acceptance, every earlier blocker of its role it does not raise again.
 fn resolve_findings<A>(
     record: &RoleReviewRecord,
-    latest_whole: bool,
+    whole: bool,
     open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
     blocker_origins: &BTreeMap<(VerificationRole, String), Vec<String>>,
     is_ancestor: &mut A,
@@ -357,7 +355,7 @@ where
         is_ancestor,
     )?;
     // A verdict with no base may be a delta, so only an explicit whole read counts.
-    if latest_whole && record.base.is_some() && outcome.is_accepted() {
+    if whole && record.base.is_some() && outcome.is_accepted() {
         let reraised = unresolved_findings.as_slice();
         resolve_unraised(
             role,

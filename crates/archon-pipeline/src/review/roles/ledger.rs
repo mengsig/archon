@@ -31,6 +31,15 @@ pub enum RoleRecordKind {
     },
 }
 
+/// An accepted head whose later re-checks ended only in infrastructure outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedThenInfra<'a> {
+    pub head: &'a str,
+    pub roles: Vec<VerificationRole>,
+    /// The first infrastructure outcome after the accept.
+    pub infra: &'a RoleReviewRecord,
+}
+
 /// Durable item review budget and outcome history.
 /// Shared across stage retries, respawned pipelines, replacement reviewers,
 /// and daemon restarts so retries never get a fresh limit.
@@ -178,6 +187,41 @@ impl ReviewBudgetLedger {
                 .records
                 .iter()
                 .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
+    }
+
+    /// The last readable verdict's head and the roles whose latest verdict accepted it,
+    /// when every role's latest verdict accepts and only infrastructure outcomes follow it.
+    pub fn accepted_then_infra(&self) -> Option<AcceptedThenInfra<'_>> {
+        let is_verdict = |r: &&RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
+        let last = self.records.iter().rposition(|r| is_verdict(&r))?;
+        let infra = self.records.get(last + 1)?;
+        let head = self.records[last].head.as_deref()?;
+        let mut latest = std::collections::BTreeMap::new();
+        for record in self.records[..=last].iter().filter(is_verdict) {
+            let RoleRecordKind::Verdict { outcome, .. } = &record.kind else {
+                unreachable!("filtered to verdicts");
+            };
+            latest.insert(record.role, (*outcome, record.head.as_deref()));
+        }
+        if !latest.values().all(|(outcome, _)| outcome.is_accepted()) {
+            return None;
+        }
+        let roles: Vec<VerificationRole> = latest
+            .iter()
+            .filter(|(_, (_, at))| at.is_some_and(|at| same_commit_id(at, head)))
+            .filter_map(|(role, _)| *role)
+            .collect();
+        assert!(
+            !roles.is_empty(),
+            "the last verdict's role accepted its head"
+        );
+        assert!(
+            self.records[last + 1..]
+                .iter()
+                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. })),
+            "no readable verdict follows the last one"
+        );
+        Some(AcceptedThenInfra { head, roles, infra })
     }
 
     pub fn mark_draft_delivered(&mut self) {

@@ -18,6 +18,7 @@ mod checks;
 mod initiative;
 mod lessons;
 mod reviewers;
+mod roles;
 mod storage;
 
 pub use checks::{FastCheck, check_rules};
@@ -673,6 +674,9 @@ fn review_rules(duty: ReviewDuty) -> String {
     );
     if duty.reviewers == 0 {
         return NO_REVIEW_RULES.to_owned();
+    }
+    if duty.roles {
+        return roles::role_review_rules(duty);
     }
     let (who, named) = reviewer_roster(duty);
     let skip = if duty.may_skip { REVIEW_SKIP_RULE } else { "" };
@@ -2265,6 +2269,7 @@ mod tests {
         Owed {
             review: Some(ReviewDuty {
                 explicit_verdict: false,
+                roles: false,
                 reviewers,
                 may_skip,
                 records_verdict: false,

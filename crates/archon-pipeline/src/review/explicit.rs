@@ -82,7 +82,7 @@ fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
         .collect()
 }
 
-fn coordinate(data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
+pub(super) fn coordinate(data: Option<&Value>, label: &str) -> Result<Option<String>, String> {
     let Some(data) = data else { return Ok(None) };
     let parse = |value: &Value| {
         if value.is_null() {

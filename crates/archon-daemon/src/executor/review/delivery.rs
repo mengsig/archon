@@ -414,6 +414,7 @@ mod tests {
             ship_record: true,
             review: Some(ReviewDuty {
                 explicit_verdict: false,
+                roles: false,
                 reviewers: 1,
                 may_skip: false,
                 records_verdict: false,

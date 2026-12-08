@@ -2227,6 +2227,8 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2294,6 +2296,8 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2330,6 +2334,8 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         let base = Base {
             branch: "main",
@@ -2378,6 +2384,8 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

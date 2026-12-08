@@ -202,6 +202,9 @@ pub struct ReviewConfig {
     /// Refuse approved-intent acceptance unless a permitted, connected vision
     /// model differs from every builder; off, the strongest one judges, labelled.
     pub independent_acceptance: bool,
+    /// How adaptive and direct leads review a change; a run keeps the
+    /// strategy it started with.
+    pub strategy: ReviewStrategy,
 }
 
 impl Default for ReviewConfig {
@@ -212,8 +215,21 @@ impl Default for ReviewConfig {
             prefer_other_provider: true,
             auto_repair: true,
             independent_acceptance: false,
+            strategy: ReviewStrategy::Roles,
         }
     }
+}
+
+/// `[review] strategy`: the review gate an adaptive or direct lead runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrategy {
+    /// The reviewer-count gate with PASS/FAIL verdicts, as before roles.
+    Legacy,
+    /// Up to three verification roles (code reviewer, tester, QA) under a
+    /// review budget the item keeps across attempts and runs.
+    #[default]
+    Roles,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1580,9 +1596,13 @@ mod tests {
         assert_eq!(configured.review.default_effort, Effort::Low);
         assert!(!configured.review.prefer_other_provider);
         assert!(!configured.review.auto_repair);
+        assert_eq!(default.review.strategy, ReviewStrategy::Roles);
+        let legacy: Config = toml::from_str("[review]\nstrategy = 'legacy'").unwrap();
+        assert_eq!(legacy.review.strategy, ReviewStrategy::Legacy);
         for invalid in [
             "default_tier = 'typo'",
             "default_effort = 'typo'",
+            "strategy = 'typo'",
             "unknown = true",
         ] {
             assert!(toml::from_str::<Config>(&format!("[review]\n{invalid}")).is_err());

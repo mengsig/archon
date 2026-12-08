@@ -1161,6 +1161,8 @@ fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
         listed_findings,
         resolved_findings,
         trivial_commits,
+        role: None,
+        scope: Vec::new(),
     }
 }
 
@@ -2651,6 +2653,8 @@ mod tests {
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
             seen: None,
+            role: None,
+            scope: Vec::new(),
         };
         let reports = ["agt_r1", "agt_r2", "agt_r3", "agt_gone"].map(|a| report(a, Some(true)));
         let before = |reviewer: &str| -> Vec<String> {

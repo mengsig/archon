@@ -2,6 +2,7 @@
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
 mod explicit;
+pub mod roles;
 pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
 
 use std::collections::BTreeSet;
@@ -114,6 +115,10 @@ pub struct Verdict {
     pub resolved_findings: Vec<String>,
     /// Commits the reviewer made after reading its assigned head.
     pub trivial_commits: Vec<String>,
+    /// The verification role it ran (`code`, `tester`, `qa`) under the roles strategy.
+    pub role: Option<String>,
+    /// The paths a role's acceptance rests on; empty for the whole change.
+    pub scope: Vec<String>,
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.
@@ -529,6 +534,8 @@ impl Verdict {
             listed_findings,
             resolved_findings,
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         assert!(
             read.blocking <= read.findings,
@@ -1365,18 +1372,21 @@ mod tests {
 
     const ONE: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        roles: false,
         reviewers: 1,
         may_skip: false,
         records_verdict: false,
     };
     const ONE_OR_SKIP: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        roles: false,
         reviewers: 1,
         may_skip: true,
         records_verdict: false,
     };
     const THREE: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        roles: false,
         reviewers: 3,
         may_skip: false,
         records_verdict: false,
@@ -2306,6 +2316,8 @@ mod tests {
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
             trivial_commits: Vec::new(),
+            role: None,
+            scope: Vec::new(),
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);
         record_corrections(&mut result, &["agt_x -> agt_r".to_owned()]);

@@ -36,6 +36,11 @@ pub(super) struct Report {
     /// later was delegated after it. `None` in a tally an earlier archond kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<usize>,
+    /// The verification role it ran; `None` outside the roles strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope: Vec<String>,
 }
 
 impl Report {
@@ -56,6 +61,8 @@ impl Report {
             resolved_findings: verdict.resolved_findings.clone(),
             trivial_commits: verdict.trivial_commits.clone(),
             seen: Some(seen),
+            role: verdict.role.clone(),
+            scope: verdict.scope.clone(),
         }
     }
 
@@ -86,6 +93,8 @@ impl Report {
             listed_findings: self.findings.clone(),
             resolved_findings: self.resolved_findings.clone(),
             trivial_commits: self.trivial_commits.clone(),
+            role: self.role.clone(),
+            scope: self.scope.clone(),
         })
     }
 
@@ -131,6 +140,8 @@ impl Report {
             trivial_commits: Vec::new(),
             // A review stage is no child of a lead.
             seen: None,
+            role: None,
+            scope: Vec::new(),
         })
     }
 }

@@ -8,6 +8,7 @@ use archon_core::autonomy::ReviewLevel;
 use archon_core::catalog::{
     Gate, Nudges, PipelineSource, PipelineSummary, StageKind, StageSummary, Tier, WorkspaceMode,
 };
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan, ModelReasons};
 use archon_core::run::{BUDGET_STAGE, RECOVERY_STAGE, SHIP_STEP};
@@ -107,7 +108,9 @@ pub fn reviewers(level: ReviewLevel) -> u32 {
 pub struct ReviewDuty {
     /// Adaptive reviewers state their verdict in the final text.
     pub explicit_verdict: bool,
-    /// Independent reviewers that must pass the change; none at level `none`.
+    /// Role-based adaptive verification (`[review] strategy = "roles"`).
+    pub role_based: bool,
+    /// Independent reviewers (or minimum roles) that must pass the change; none at level `none`.
     pub reviewers: u32,
     /// Whether a reasoned `skipped` stands in for the one reviewer: only where
     /// a ship agent still judges it, as pipelines with a ship stage have.
@@ -406,17 +409,40 @@ impl PipelineSpec {
         self.review_duty(stage).is_some()
     }
 
-    /// What `stage` owes as the run's review; `None` when another stage
-    /// holds it or the pipeline declares none.
+    /// The review level declared for `stage`, if it holds the pipeline's review.
+    pub fn review_level(&self, stage: &StageSpec) -> Option<ReviewLevel> {
+        let review = self.file.pipeline.review.as_ref()?;
+        (review.stage == stage.id).then_some(review.level)
+    }
+
+    /// What `stage` owes as the run's review under the default strategy; `None`
+    /// when another stage holds it or the pipeline declares none.
     pub fn review_duty(&self, stage: &StageSpec) -> Option<ReviewDuty> {
+        self.review_duty_for(stage, ReviewStrategy::default())
+    }
+
+    /// What `stage` owes as the run's review under `strategy`; `None` when
+    /// another stage holds it or the pipeline declares none.
+    pub fn review_duty_for(
+        &self,
+        stage: &StageSpec,
+        strategy: ReviewStrategy,
+    ) -> Option<ReviewDuty> {
         let review = self.file.pipeline.review.as_ref()?;
         if review.stage != stage.id {
             return None;
         }
-        let reviewers = reviewers(review.level);
+        let explicit = uses_explicit_reviews(self.name());
+        let role_based = explicit && strategy == ReviewStrategy::Roles;
+        let reviewers = if role_based {
+            crate::review::roles::min_roles(review.level) as u32
+        } else {
+            reviewers(review.level)
+        };
         let ship_agent = self.file.stages.iter().any(|s| s.kind == StageKind::Ship);
         let duty = ReviewDuty {
-            explicit_verdict: uses_explicit_reviews(self.name()),
+            explicit_verdict: explicit,
+            role_based,
             reviewers,
             may_skip: ship_agent && reviewers == 1,
             // At level `none` nothing is reviewed, so there is no verdict to record.
@@ -508,9 +534,14 @@ impl PipelineSpec {
 
     /// What `stage` owes on its result besides passing its gate.
     pub fn owed(&self, stage: &StageSpec) -> Owed {
+        self.owed_for(stage, ReviewStrategy::default())
+    }
+
+    /// What `stage` owes on its result under `strategy`.
+    pub fn owed_for(&self, stage: &StageSpec, strategy: ReviewStrategy) -> Owed {
         let records = self.ship_record_stage();
         Owed {
-            review: self.review_duty(stage),
+            review: self.review_duty_for(stage, strategy),
             ship_record: records.is_some_and(|records| records.id == stage.id),
         }
     }

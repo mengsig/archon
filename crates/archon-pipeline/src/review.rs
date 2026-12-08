@@ -2,6 +2,7 @@
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
 mod explicit;
+pub mod roles;
 pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
 
 use std::collections::BTreeSet;
@@ -1365,18 +1366,21 @@ mod tests {
 
     const ONE: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        role_based: false,
         reviewers: 1,
         may_skip: false,
         records_verdict: false,
     };
     const ONE_OR_SKIP: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        role_based: false,
         reviewers: 1,
         may_skip: true,
         records_verdict: false,
     };
     const THREE: ReviewDuty = ReviewDuty {
         explicit_verdict: false,
+        role_based: false,
         reviewers: 3,
         may_skip: false,
         records_verdict: false,

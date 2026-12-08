@@ -1,6 +1,7 @@
 //! The daemon's integration tests, built as one binary.
 
 mod adaptive_surface;
+mod adaptive_verification;
 mod agent_messages;
 mod archive;
 mod autonomy;

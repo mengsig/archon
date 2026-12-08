@@ -66,7 +66,11 @@ pub(super) async fn outcome(
 
 pub(super) fn assignment(objective: &str) -> Value {
     let mut range = json!({});
-    for (key, label) in [("head", "Review head: "), ("base", "Review base: ")] {
+    for (key, label) in [
+        ("head", "Review head: "),
+        ("base", "Review base: "),
+        ("role", "Review role: "),
+    ] {
         if let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) {
             range[key] = value.trim().into();
         }
@@ -80,8 +84,19 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     };
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
         data.remove("assigned_range");
+        data.remove("assigned_role");
     }
     let range = assignment(objective);
+    if let Some(role) = range["role"].as_str().filter(|s| !s.is_empty()) {
+        let data = structured.get_or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        data["assigned_role"] = role.into();
+        if data["role"].is_null() {
+            data["role"] = role.into();
+        }
+    }
     for key in ["head", "base"] {
         let Some(value) = range[key].as_str() else {
             continue;
@@ -172,8 +187,10 @@ fn select(
         && let Some(previous) = previous
     {
         let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
-            Some("VERDICT: PASS") => Some(true),
-            Some("VERDICT: FAIL") => Some(false),
+            Some(
+                "VERDICT: PASS" | "VERDICT: ACCEPTED" | "VERDICT: ACCEPTED_WITH_RECOMMENDATIONS",
+            ) => Some(true),
+            Some("VERDICT: FAIL" | "VERDICT: BLOCKED") => Some(false),
             _ => None,
         };
         if decision(&previous)
@@ -279,6 +296,43 @@ mod tests {
                     summary: expected.into(),
                     structured: None
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn role_assignment_and_warm_role_verdicts_are_extracted() {
+        let review = StageOutcome::Completed {
+            summary: "VERDICT: BLOCKED".into(),
+            structured: Some(json!({"head": "aaaaaaa", "findings": []})),
+        };
+        let objective = "Review role: tester\nReview head: ccccccc\nReview base: ddddddd";
+        let StageOutcome::Completed {
+            structured: Some(data),
+            ..
+        } = with_assignment(review, objective)
+        else {
+            panic!("expected completed review")
+        };
+        assert_eq!(data["assigned_role"], "tester");
+        assert_eq!(data["role"], "tester");
+
+        let blocked = StageOutcome::Completed {
+            summary: "VERDICT: BLOCKED".into(),
+            structured: Some(
+                json!({"role": "code_reviewer", "head": "1234567", "findings": [{"id": "CR-1", "blocking": true}]}),
+            ),
+        };
+        for verdict in [
+            "VERDICT: ACCEPTED",
+            "VERDICT: ACCEPTED_WITH_RECOMMENDATIONS",
+            "VERDICT: BLOCKED",
+        ] {
+            let warm = json!({"seq": 50, "at": "2026-01-02T12:00:00Z", "kind": {"content": [{"type": "text", "text": verdict}]}});
+            let latest = select(Some(blocked.clone()), Some(41), &warm).unwrap();
+            assert!(
+                matches!(latest, StageOutcome::Completed { summary, .. } if summary == verdict),
+                "warm follow-up {verdict} should replace earlier blocked result"
             );
         }
     }

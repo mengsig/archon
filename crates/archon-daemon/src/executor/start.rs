@@ -290,7 +290,15 @@ async fn prepare(
     let assembled = approved.and_then(|approved| {
         let fork = fork?;
         let workspace = (workspace, fork.as_str());
-        assemble(item, &env, spec, run_id, workspace, (experiments, approved))
+        assemble(
+            item,
+            &env,
+            spec,
+            run_id,
+            workspace,
+            (experiments, approved),
+            ctx.config.review.strategy,
+        )
     });
     match assembled {
         Ok(prepared) => Ok(Some(prepared)),
@@ -478,6 +486,7 @@ fn assemble(
     run_id: PipelineRunId,
     (workspace, base_commit): (Workspace, &str),
     (experiments, approved): (PathBuf, Option<ApprovedProposal>),
+    review_strategy: archon_core::config::ReviewStrategy,
 ) -> Result<Prepared, ArchonError> {
     assert!(!spec.file.stages.is_empty(), "pipelines have a first stage");
     assert!(workspace.path.is_absolute(), "run workspaces are absolute");
@@ -509,7 +518,8 @@ fn assemble(
         base_vars.clone(),
     )?
     .with_gates(gates)?
-    .with_experiments(experiments);
+    .with_experiments(experiments)
+    .with_review_strategy(review_strategy);
     let driver = super::proposal::start_past(driver, approved)?;
     if let Some(approved) = driver.approved_proposal() {
         tracing::info!(item = %item.id, stage = %approved.stage_id, "starting past the proposal approved in an earlier run");
@@ -1134,6 +1144,7 @@ async fn launch(
             return Ok(FollowUp::default());
         }
         recover::save_run_vars(&mut store, &run.id, &base_vars)?;
+        super::review::budget::save_run_strategy(&mut store, &run.id, driver.review_strategy())?;
         super::proposal::save_start(&mut store, &run.id, &driver, &base_vars["task.brief"])?;
         if let Err(error) = store.insert_run(&run) {
             drop(store);

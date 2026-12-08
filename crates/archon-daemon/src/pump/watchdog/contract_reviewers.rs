@@ -29,6 +29,11 @@ pub(super) async fn violation(
     if !role.eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE) {
         return Ok(None);
     }
+    if lead_spawn(ctx, parent).await?.is_some_and(|s| {
+        s.effective_review_strategy() == archon_core::config::ReviewStrategy::Roles
+    }) {
+        return Ok(None);
+    }
     let Some(named) = named_models(ctx, parent, aliases).await? else {
         return Ok(None);
     };

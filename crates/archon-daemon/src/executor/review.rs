@@ -9,8 +9,9 @@
 mod adaptive;
 mod adaptive_gate;
 mod adaptive_state;
+pub(in crate::executor) mod budget;
 use adaptive_gate::adaptive_reads;
-pub(crate) use adaptive_gate::adaptive_reviewer_slot;
+pub use adaptive_gate::adaptive_reviewer_slot;
 mod confirm;
 mod coverage;
 pub(super) mod delivery;
@@ -223,15 +224,22 @@ pub(super) async fn verify(
         None
     };
     let count = owed.review.map_or(0, |duty| duty.reviewers);
-    let explicit = super::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
-        .is_some_and(|spawn| spawn.explicit_reviews);
+    let (explicit, strategy) = {
+        let store = ctx.store.lock().await;
+        let explicit =
+            super::issuing_spawn(&store, &stage.id)?.is_some_and(|spawn| spawn.explicit_reviews);
+        let strategy = budget::stage_strategy(&store, stage)?;
+        (explicit, strategy)
+    };
     let named = review::claimed_reviewers(&structured);
     let adaptive = explicit
         && count > 0
         && structured.is_object()
         && archon_pipeline::ship::no_change_reason(Some(&structured)).is_none();
     let mut verified = None;
-    if count > 0 && (adaptive || named.is_some()) {
+    if adaptive && strategy == archon_core::config::ReviewStrategy::Roles {
+        verified = verify_role_review(ctx, run, stage, shipped, &mut structured).await?;
+    } else if count > 0 && (adaptive || named.is_some()) {
         let ids = named.as_deref().unwrap_or_default();
         let source = recovery::source(ctx, stage, (!adaptive).then_some(ids)).await?;
         let source = source.as_ref().unwrap_or(stage);
@@ -262,6 +270,126 @@ pub(super) async fn verify(
         },
         verified,
     ))
+}
+
+async fn verify_role_review(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    shipped: Option<String>,
+    record: &mut serde_json::Value,
+) -> Result<Option<Verified>, ArchonError> {
+    assert_eq!(stage.run, run.id);
+    if record
+        .get("review")
+        .and_then(serde_json::Value::as_object)
+        .is_none()
+    {
+        record["review"] = serde_json::json!({"verdict": "pass", "reviewers": []});
+    }
+    let beneath = match lead_descendants(ctx, lead_of(stage)?).await? {
+        Ok(beneath) => beneath,
+        Err(refusal) => {
+            review::record_check(record, Some(Err(refusal)));
+            return Ok(None);
+        }
+    };
+    let ledger = budget::sync_role_ledger(ctx, run, stage, &beneath).await?;
+    let head = super::restatement::corrections::head_of(&run.workspace).await?;
+    if let Some(tree) = shipped.as_deref()
+        && let Err(why) = coverage::holds_tree(&run.workspace, &head, tree)?
+    {
+        review::record_check(record, Some(Err(Refusal::new(why, Remedy::Rewrite))));
+        return Ok(None);
+    }
+    let eval = budget::evaluate_at_head(ctx, run, stage, &ledger, &head).await?;
+    if eval.passed {
+        return record_role_pass(run, &ledger, &eval, head, record).await;
+    }
+    if (eval.exhausted || ledger.draft_delivered) && !eval.open_blockers.is_empty() {
+        let cap = review::CapFindings {
+            before_cap: false,
+            blockers: budget::blocker_lines(&eval),
+            follow_ups: budget::recommendation_lines(&eval),
+            fix_round: false,
+        };
+        budget::mark_draft_delivered(ctx, &run.item, &stage.stage_id).await?;
+        adaptive_gate::record_role_draft(record, ledger.reviewed_heads.len(), cap);
+        return Ok(None);
+    }
+    let why = role_refusal_reason(&eval);
+    review::record_check(record, Some(Err(Refusal::work(why))));
+    Ok(None)
+}
+
+async fn record_role_pass(
+    run: &PipelineRun,
+    ledger: &archon_pipeline::review::roles::ReviewBudgetLedger,
+    eval: &archon_pipeline::review::roles::RoleEvaluation,
+    head: String,
+    record: &mut serde_json::Value,
+) -> Result<Option<Verified>, ArchonError> {
+    let mut reviewers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for rec in &ledger.records {
+        if matches!(
+            rec.kind,
+            archon_pipeline::review::roles::RoleRecordKind::Verdict { .. }
+        ) && seen.insert(rec.agent.clone())
+        {
+            reviewers.push(Reviewer {
+                agent: rec.agent.clone(),
+                model: rec.model.clone(),
+            });
+        }
+    }
+    let agents: Vec<_> = reviewers.iter().map(|r| r.agent.clone()).collect();
+    record["review"] = serde_json::json!({"verdict": "pass", "reviewers": agents});
+    let rec_lines = budget::recommendation_lines(eval);
+    let publication = (!rec_lines.is_empty()).then_some(review::CapFindings {
+        before_cap: true,
+        blockers: Vec::new(),
+        follow_ups: rec_lines,
+        fix_round: false,
+    });
+    let found = Found {
+        reviewers,
+        head,
+        fork: None,
+        implicit: Vec::new(),
+        reads: Vec::new(),
+        corrections: Vec::new(),
+        inferred: BTreeMap::new(),
+    };
+    record_verified(run, record, Ok(found), publication).await
+}
+
+fn role_refusal_reason(eval: &archon_pipeline::review::roles::RoleEvaluation) -> String {
+    if eval.infra_only {
+        return "Review could not be completed: all reviewer attempts ended in infrastructure outcomes."
+            .into();
+    }
+    let mut parts = Vec::new();
+    if !eval.open_blockers.is_empty() {
+        let ids: Vec<_> = eval.open_blockers.keys().cloned().collect();
+        parts.push(format!("open blocking findings: {}", ids.join(", ")));
+    }
+    if !eval.roles_needing_recheck.is_empty() {
+        let roles: Vec<_> = eval
+            .roles_needing_recheck
+            .iter()
+            .map(|r| r.as_str())
+            .collect();
+        parts.push(format!("roles requiring re-check: {}", roles.join(", ")));
+    }
+    if let Some(err) = &eval.selection_error {
+        parts.push(err.clone());
+    }
+    if parts.is_empty() {
+        "required role verification is incomplete".into()
+    } else {
+        parts.join("; ")
+    }
 }
 
 async fn assess_review(

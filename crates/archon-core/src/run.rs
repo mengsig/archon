@@ -1389,6 +1389,19 @@ pub fn review_tally_key(stage: &StageRunId) -> String {
     format!("review_rounds:{stage}")
 }
 
+/// The kv key of the durable review budget and ledger shared across retries,
+/// respawned pipelines, replacement reviewers and restarts for `(item, stage_id)`.
+pub fn review_budget_key(item: &QueueItemId, stage_id: &str) -> String {
+    assert!(!stage_id.is_empty(), "a logical stage has an id");
+    format!("review_budget:{item}:{stage_id}")
+}
+
+/// The kv key recording which review strategy a pipeline run was started with,
+/// so in-flight runs settle under their original contract across config switches.
+pub fn run_review_strategy_key(run: &PipelineRunId) -> String {
+    format!("run_review_strategy:{run}")
+}
+
 /// The most of a field of `structured.review` that Archon reads: a verdict,
 /// a reviewer's model or a skip reason is one line of a summary.
 pub const MAX_REVIEW_FIELD_CHARS: usize = 400;

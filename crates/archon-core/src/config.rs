@@ -187,12 +187,48 @@ impl IntegrationConfig {
     }
 }
 
+/// Which verification strategy in-stage reviews use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrategy {
+    /// Legacy review gate: single-role reviewers with explicit/structured verdicts.
+    Legacy,
+    /// Role-based adaptive verification: code reviewer, tester, and QA roles with persistent budget.
+    #[default]
+    Roles,
+}
+
+impl ReviewStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Roles => "roles",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Some(Self::Legacy),
+            "roles" => Some(Self::Roles),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ReviewStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Defaults for reviewers an item's model plan leaves unnamed. The tier is a
 /// preference: when the model policy permits none at it, the best permitted
 /// model is used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReviewConfig {
+    /// In-stage review strategy: `"roles"` (default) or `"legacy"`.
+    pub strategy: ReviewStrategy,
     pub default_tier: Tier,
     pub default_effort: Effort,
     pub prefer_other_provider: bool,
@@ -207,6 +243,7 @@ pub struct ReviewConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
+            strategy: ReviewStrategy::Roles,
             default_tier: Tier::Balanced,
             default_effort: Effort::Medium,
             prefer_other_provider: true,
@@ -1568,19 +1605,22 @@ mod tests {
     #[test]
     fn review_defaults_and_overrides_are_validated() {
         let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.review.strategy, ReviewStrategy::Roles);
         assert_eq!(default.review.default_tier, Tier::Balanced);
         // Medium: 1.6.3 raised its `low` to medium, and the rubric now honours `low`.
         assert_eq!(default.review.default_effort, Effort::Medium);
         assert!(default.review.prefer_other_provider);
         assert!(default.review.auto_repair);
         let configured: Config = toml::from_str(
-            "[review]\ndefault_tier = 'strong'\ndefault_effort = 'low'\nprefer_other_provider = false\nauto_repair = false",
+            "[review]\nstrategy = 'legacy'\ndefault_tier = 'strong'\ndefault_effort = 'low'\nprefer_other_provider = false\nauto_repair = false",
         ).unwrap();
+        assert_eq!(configured.review.strategy, ReviewStrategy::Legacy);
         assert_eq!(configured.review.default_tier, Tier::Strong);
         assert_eq!(configured.review.default_effort, Effort::Low);
         assert!(!configured.review.prefer_other_provider);
         assert!(!configured.review.auto_repair);
         for invalid in [
+            "strategy = 'typo'",
             "default_tier = 'typo'",
             "default_effort = 'typo'",
             "unknown = true",

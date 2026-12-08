@@ -11,7 +11,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherRunId};
 use archon_core::autonomy::ToolsMode;
 use archon_core::catalog::{StageKind, WorkspaceMode};
-use archon_core::config::{BuildCache, Config};
+use archon_core::config::{BuildCache, Config, ReviewStrategy};
 use archon_core::cost::ItemBudget;
 use archon_core::deadline;
 use archon_core::delegation::Narrowed;
@@ -116,6 +116,10 @@ pub(crate) struct StoredSpawn {
     pub explicit_reviews: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evidenced_reviews: bool,
+    /// The review strategy this spawn's contract was rendered with; `None` on
+    /// spawns stored before role-based verification existed (treated as `Legacy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_strategy: Option<ReviewStrategy>,
     /// What a woken agent is retuned to before its findings: its slot held to
     /// the stored plan and the policy's cap, where that differs from what it
     /// ran. `None` when it runs on as it is, or 1.6.3 stored the spawn.
@@ -147,6 +151,12 @@ impl StoredSpawn {
             None => contract::stated_reviewers(&self.request.instructions)?,
         };
         Some(named).filter(|named| !named.is_empty())
+    }
+
+    /// The review strategy this spawn runs under. Pre-existing spawns without a
+    /// recorded strategy default to [`ReviewStrategy::Legacy`].
+    pub(crate) fn effective_review_strategy(&self) -> ReviewStrategy {
+        self.review_strategy.unwrap_or(ReviewStrategy::Legacy)
     }
 }
 
@@ -692,6 +702,7 @@ fn reserve_each(
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
     let existing = store.stage_runs(&run.id)?;
     let catalog = store.model_catalog();
+    let run_strategy = super::review::budget::run_strategy(store, &run.id)?;
     let mut ids = Vec::new();
     for plan in plans {
         // The driver only emits empty slots; a filled one means a bug upstream.
@@ -704,6 +715,7 @@ fn reserve_each(
             item,
             repo,
             config: &ctx.config,
+            review_strategy: run_strategy,
             references: item.intent.is_some()
                 && ctx
                     .aether
@@ -873,6 +885,8 @@ struct Target<'a> {
     repo: Option<&'a Repo>,
     /// The global `[models]` policy, which the repository's narrows.
     config: &'a Config,
+    /// Review strategy frozen for this run at start (defaults to Legacy for in-flight runs).
+    review_strategy: ReviewStrategy,
     references: bool,
     catalog: &'a archon_core::model_tier::ModelCatalog,
     /// Whether a dollar budget bounds the item, so reviewers must report cost.
@@ -948,7 +962,19 @@ fn reviewer_rules(
         plan.allow_delegation,
         "an agent owing reviewers delegates them"
     );
+    let uses_explicit = archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
+    let strategy = target.review_strategy;
     let rules = match policy {
+        Ok(policy) if uses_explicit && strategy == ReviewStrategy::Roles => {
+            contract::roles_reviewer_rules(
+                Some(named),
+                &plan.choice.model,
+                policy,
+                (&target.config.review, target.catalog),
+                target.governed,
+                effort.sized(),
+            )
+        }
         Ok(policy) => contract::governed_reviewer_rules(
             Some(named),
             &plan.choice.model,
@@ -1147,6 +1173,9 @@ fn reserve_one(
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
+    let run_strategy = target.review_strategy;
+    let uses_explicit = plan.reviewers.is_some()
+        && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
     let mut spawn = StoredSpawn {
         request,
         timeout_minutes: plan.timeout_minutes,
@@ -1166,10 +1195,9 @@ fn reserve_one(
         deadline_warned: false,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
-        explicit_reviews: plan.reviewers.is_some()
-            && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline),
-        evidenced_reviews: plan.reviewers.is_some()
-            && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline),
+        explicit_reviews: uses_explicit,
+        evidenced_reviews: uses_explicit && run_strategy == ReviewStrategy::Legacy,
+        review_strategy: uses_explicit.then_some(run_strategy),
         wake_retune,
         review_findings: None,
         item_deadline: target.item.deadline,
@@ -1428,13 +1456,24 @@ fn delegation_policy(target: &Target<'_>, plan: &SpawnPlan) -> Option<Narrowed> 
     let Some(named) = plan.reviewers.as_deref() else {
         return Some(narrowed);
     };
-    let mut models = contract::reviewer_models(
-        Some(named),
-        &plan.choice.model,
-        &policy,
-        (&target.config.review, target.catalog),
-        target.governed,
-    );
+    let uses_explicit = archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
+    let mut models = if uses_explicit && target.review_strategy == ReviewStrategy::Roles {
+        contract::roles_reviewer_models(
+            Some(named),
+            &plan.choice.model,
+            &policy,
+            (&target.config.review, target.catalog),
+            target.governed,
+        )
+    } else {
+        contract::reviewer_models(
+            Some(named),
+            &plan.choice.model,
+            &policy,
+            (&target.config.review, target.catalog),
+            target.governed,
+        )
+    };
     // A planned reviewer the policy has since denied is exempt from nothing;
     // the watchdog cancels a reviewer on it, as for any denied model.
     models.retain(|model| policy.permits_model(model));
@@ -1544,11 +1583,13 @@ pub(super) fn reserve_replacement(
         .transpose()?;
     let sections = run_sections(ctx, store, &run, &item, repo.as_ref(), plan.workspace)?;
     let experiments = experiments::item_dir(&ctx.paths, &item.id);
+    let run_strategy = super::review::budget::run_strategy(store, &run.id)?;
     let target = Target {
         run: &run,
         item: &item,
         repo: repo.as_ref(),
         config: &ctx.config,
+        review_strategy: run_strategy,
         references: item.intent.is_some()
             && ctx
                 .aether

@@ -1,10 +1,12 @@
 //! A single keyed request lets the same reviewer clarify an unreadable decision.
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
+use archon_pipeline::review::roles::RoleVerdict;
 use archon_pipeline::review::{Verdict, explicit_verdict, stated_range};
 use base64::prelude::{BASE64_STANDARD_NO_PAD, Engine};
 use serde_json::Value;
@@ -15,6 +17,12 @@ use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
 const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
+const ROLE_ASK: &str = "Restate your role verdict for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS, or VERDICT: BLOCKED, with structured role, head, and findings.";
+
+async fn is_roles_stage(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    Ok(super::budget::stage_strategy(&store, stage)? == ReviewStrategy::Roles)
+}
 
 pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
@@ -63,6 +71,14 @@ pub(super) async fn precheck(
     stage: &StageRun,
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
+    if is_roles_stage(ctx, stage).await? {
+        let parsed = RoleVerdict::parse("precheck", sent.summary, sent.structured)
+            .map_err(|why| ArchonError::Invalid(format!("{ROLE_ASK} {why}")))?;
+        if let Some(why) = parsed.coverage_error {
+            return Err(ArchonError::Invalid(format!("{ROLE_ASK} {why}")));
+        }
+        return Ok(Reply::Ok);
+    }
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
@@ -89,12 +105,19 @@ pub(super) async fn ask_while_live(
     else {
         return Ok(());
     };
-    if checked(ctx, stage, &summary, structured.as_ref())
-        .await?
-        .is_ok()
-    {
+    let roles = is_roles_stage(ctx, stage).await?;
+    let readable = if roles {
+        RoleVerdict::parse(child.agent.as_str(), &summary, structured.as_ref())
+            .is_ok_and(|v| v.coverage_error.is_none())
+    } else {
+        checked(ctx, stage, &summary, structured.as_ref())
+            .await?
+            .is_ok()
+    };
+    if readable {
         return Ok(());
     }
+    let ask_text = if roles { ROLE_ASK } else { ASK };
     let key = precheck_key(&child.agent);
     let pending = {
         let mut store = ctx.store.lock().await;
@@ -116,7 +139,11 @@ pub(super) async fn ask_while_live(
         }
     };
     let delivery = format!("archon:review-verdict:{}:{task}", child.agent);
-    match ctx.backend.send_note(&child.agent, ASK, &delivery).await {
+    match ctx
+        .backend
+        .send_note(&child.agent, ask_text, &delivery)
+        .await
+    {
         Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => return Ok(()),
         result => result?,
     }

@@ -1,8 +1,10 @@
 //! Bind an adaptive review's explicit decision to the commit it read.
 
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageOutcome, StageRun};
+use archon_pipeline::review::roles::RoleVerdict;
 
 use super::{ReviewResult, reask};
 use crate::context::DaemonContext;
@@ -34,24 +36,43 @@ pub(super) async fn result(
             (None, None)
         }
     };
-    if let Some(summary) = summary
-        && let Ok((verdict, evidenced)) =
+    if let Some(summary) = summary {
+        let is_roles = super::budget::stage_strategy(&*ctx.store.lock().await, stage)?
+            == ReviewStrategy::Roles;
+        if is_roles {
+            return Ok(Some(
+                match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
+                    Ok(parsed) if parsed.coverage_error.is_none() => {
+                        let verdict = parsed.to_verdict();
+                        let outcome = StageOutcome::Completed {
+                            summary,
+                            structured,
+                        };
+                        ReviewResult::VerifiedRound(outcome, verdict, false)
+                    }
+                    Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
+                    Err(why) => reask::unreadable(&why),
+                },
+            ));
+        }
+        if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
-    {
-        if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
-            .await?
         {
-            return Ok(Some(reask::unreadable(
-                "The replacement must cover the original assigned diff.",
+            if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
+                .await?
+            {
+                return Ok(Some(reask::unreadable(
+                    "The replacement must cover the original assigned diff.",
+                )));
+            }
+            let outcome = StageOutcome::Completed {
+                summary,
+                structured,
+            };
+            return Ok(Some(ReviewResult::VerifiedRound(
+                outcome, verdict, evidenced,
             )));
         }
-        let outcome = StageOutcome::Completed {
-            summary,
-            structured,
-        };
-        return Ok(Some(ReviewResult::VerifiedRound(
-            outcome, verdict, evidenced,
-        )));
     }
     let mut range = archon_pipeline::review::stated_range(structured.as_ref());
     if let Some(data) = &structured {

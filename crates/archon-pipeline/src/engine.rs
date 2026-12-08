@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use archon_core::catalog::{StageKind, WorkspaceMode};
+use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, StageRunId};
 use archon_core::model::{ModelChoice, ModelPlan, ModelRef};
@@ -155,6 +156,8 @@ pub struct RunDriver {
     experiments: Option<PathBuf>,
     /// The approved proposal the run started past; persisted by the daemon.
     approved_proposal: Option<ApprovedProposal>,
+    /// In-stage review strategy for this run (`roles` or `legacy`).
+    review_strategy: ReviewStrategy,
 }
 
 /// A live role of a team group another role already failed, and why it is
@@ -297,6 +300,7 @@ impl RunDriver {
             aborts: BTreeMap::new(),
             experiments: None,
             approved_proposal: None,
+            review_strategy: ReviewStrategy::default(),
         };
         driver.check_prompts_render()?;
         Ok(driver)
@@ -372,6 +376,26 @@ impl RunDriver {
         assert!(dir.is_absolute(), "the experiments directory is absolute");
         self.experiments = Some(dir);
         self
+    }
+
+    /// Select the in-stage review strategy for this run (`roles` or `legacy`).
+    pub fn with_review_strategy(mut self, strategy: ReviewStrategy) -> Self {
+        assert!(
+            self.emitted.is_empty() && !self.finished,
+            "the review strategy is set before the driver acts"
+        );
+        self.review_strategy = strategy;
+        self
+    }
+
+    /// The in-stage review strategy this run uses.
+    pub fn review_strategy(&self) -> ReviewStrategy {
+        self.review_strategy
+    }
+
+    /// What `stage` owes on its result under this run's review strategy.
+    pub fn owed(&self, stage: &StageSpec) -> crate::spec::Owed {
+        self.spec.owed_for(stage, self.review_strategy)
     }
 
     /// The pipeline the run follows, with its stages' tier floors.
@@ -582,14 +606,14 @@ impl RunDriver {
         };
         (self.redo_target(stage).is_some()
             && structured.is_some_and(|result| result.get("redo_slots").is_some()))
-            || gate::decided_as_sent(self.spec.owed(stage), summary, structured)
+            || gate::decided_as_sent(self.owed(stage), summary, structured)
     }
 
     /// How many independent reviewers stage `stage_id` owes this run as the
     /// review its pipeline declares; `0` when it holds none.
     pub fn reviewers_owed(&self, stage_id: &str) -> u32 {
         let stage = self.spec.stage(stage_id);
-        let duty = stage.and_then(|stage| self.spec.review_duty(stage));
+        let duty = stage.and_then(|stage| self.spec.review_duty_for(stage, self.review_strategy));
         duty.map_or(0, |duty| duty.reviewers)
     }
 
@@ -599,7 +623,7 @@ impl RunDriver {
         let Some(stage) = self.spec.stage(stage_id) else {
             return false;
         };
-        crate::contract::holds_verdict(stage, self.spec.owed(stage))
+        crate::contract::holds_verdict(stage, self.owed(stage))
     }
 
     /// Whether this instance cancelled `stage_run` as the live sibling of
@@ -996,14 +1020,14 @@ impl RunDriver {
             if !missing.is_empty() || members.iter().any(|m| !m.state.is_terminal()) {
                 return Replay::Await { at, missing };
             }
-            if let [member] = members.as_slice()
+            if self.review_strategy == ReviewStrategy::Legacy
+                && let [member] = members.as_slice()
                 && let Some((url, _)) = slots
                     .get(&(stage.id.as_str(), at.attempt - 1, 0))
                     .and_then(|previous| review::cap_draft(previous))
                 && (!review::CapFindings::read(member.structured.as_ref())
                     .is_some_and(|cap| cap.fix_round)
-                    || gate::check_records(self.spec.owed(stage), member.structured.as_ref())
-                        .is_err())
+                    || gate::check_records(self.owed(stage), member.structured.as_ref()).is_err())
             {
                 let detail = match &member.state {
                     StageState::Failed { error } => error,
@@ -1033,8 +1057,9 @@ impl RunDriver {
         members: &[&StageRun],
     ) -> Option<Replay> {
         let stage = &self.spec.file.stages[at.stage];
-        let owed = self.spec.owed(stage);
-        if let [member] = members
+        let owed = self.owed(stage);
+        if self.review_strategy == ReviewStrategy::Legacy
+            && let [member] = members
             && let Some((url, cap)) = review::cap_draft(member)
         {
             assert!(owed.ship_record);
@@ -1549,7 +1574,7 @@ impl RunDriver {
         let context =
             sections::context(&self.spec, stage, &at.feedback, &at.previous, &at.approved);
         let keep = self.keeps_agent(&stage.id);
-        let owed = self.spec.owed(stage);
+        let owed = self.owed(stage);
         let resume = (keep && at.attempt > 1 && !at.feedback.trim().is_empty())
             .then(|| sections::resume_message(stage, at.attempt, &at.feedback, owed));
         // The daemon advises within the policy current when it spawns.

@@ -546,10 +546,11 @@ pub(super) async fn driver_of(
         aborts,
     } = blueprint;
     assert_eq!(spec.name(), run.pipeline, "a run keeps its snapshot's name");
-    let (gates, approved) = {
+    let (gates, approved, review_strategy) = {
         let store = ctx.store.lock().await;
         let approved = super::proposal::started_past(&store, &run.id)?;
-        (store.gates_for_run(&run.id)?, approved)
+        let review_strategy = super::review::budget::run_strategy(&store, &run.id)?;
+        (store.gates_for_run(&run.id)?, approved, review_strategy)
     };
     crate::knobs::check_design_mode(&spec, item.autonomy.proposal)?;
     if let archon_core::run::RunState::Running { stage_id, .. } = &run.state
@@ -568,7 +569,8 @@ pub(super) async fn driver_of(
         vars,
     )?
     .with_gates(operator_gates)?
-    .with_experiments(experiments);
+    .with_experiments(experiments)
+    .with_review_strategy(review_strategy);
     let mut driver = super::proposal::start_past(driver, approved)?;
     for gate in gates {
         assert_eq!(gate.run, run.id, "gates_for_run returns the run's gates");

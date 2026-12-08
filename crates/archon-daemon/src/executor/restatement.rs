@@ -284,7 +284,7 @@ fn contract(table: &RunTable, stage: &StageRun) -> Result<Contract, ArchonError>
             stage.stage_id
         ))
     })?;
-    let owed = driver.spec().owed(spec);
+    let owed = driver.owed(spec);
     let verdict = archon_pipeline::contract::holds_verdict(spec, owed);
     if !verdict && !owed.requires_records() {
         return Err(ArchonError::Forbidden(format!(

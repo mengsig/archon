@@ -626,6 +626,9 @@ async fn plan_defaults(ctx: &DaemonContext, id: &QueueItemId) -> Result<PlanDefa
     let policies = delegating
         .filter_map(|stage| {
             let planned = spec.worker_policy(stage, &item.model_plan)?;
+            if !crate::executor::model_catalog::applies_worker_policy(&planned, &item, &stage.id) {
+                return None;
+            }
             let lead = item
                 .model_plan
                 .choices_for(&stage.id)

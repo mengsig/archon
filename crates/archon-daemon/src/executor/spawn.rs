@@ -1406,7 +1406,9 @@ fn delegation_policy(target: &Target<'_>, plan: &SpawnPlan) -> Option<Narrowed> 
     if !target.delegates(plan) {
         return None;
     }
-    let planned = plan.workers.as_ref()?;
+    let planned = plan.workers.as_ref().filter(|policy| {
+        super::model_catalog::applies_worker_policy(policy, target.item, &plan.stage_id)
+    })?;
     // An unreadable policy refuses this spawn when it is issued (`claim`);
     // until then nothing is permitted, as the reviewer rule says too.
     let policy = match RepoEnv::new(target.repo.cloned())

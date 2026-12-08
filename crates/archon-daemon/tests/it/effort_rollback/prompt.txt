@@ -95,8 +95,16 @@ what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.
 
 **Steering.** `steer_item` blames no model. After delivery only `note` applies.
-Direct and adaptive stages start their required reviewers. “No sub-agents”
-and “stop delegating” restrict work helpers. For `ESCALATE:`, do not retry it.
+Give running stages facts, requirements or operator decisions. Tell a running
+stage to stop or wrap up only if the operator asks to stop that item or a
+budget or policy requires it. The stage owns its review. For “no helpers” or
+“no sub-agents”, set `<stage>.workers` to `[]` before dispatch. Required
+reviewers are exempt.
+
+**Quota pace.** Hold dispatch or route unstarted work to a provider with
+headroom. Running stages finish their full scope, verification and review.
+
+For `ESCALATE:`, do not retry it.
 Use `switch_pipeline` or `insert_stage` to revive it on its branch. At the review
 cap follow the error.
 

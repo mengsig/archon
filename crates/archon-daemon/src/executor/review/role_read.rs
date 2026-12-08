@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
-use archon_core::ports::{RoleRead, RoleResultReader};
+use archon_core::ports::{RoleRead, RoleResultReader, RoleUnread};
 use archon_core::run::StageRun;
 use archon_pipeline::review::roles::{RoleVerdict, VerificationRole};
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ pub(super) async fn resolve(
 ) -> Result<Result<Resolved, Unreadable>, ArchonError> {
     let verdict = match RoleVerdict::parse(agent, summary, structured) {
         Ok(verdict) => verdict,
-        Err(why) => return Ok(Err((VerificationRole::from_structured(structured), why))),
+        Err(why) => return Ok(Err((VerificationRole::of_result(structured).ok(), why))),
     };
     let role = Some(verdict.role);
     if let Some(why) = verdict.coverage_error.clone() {
@@ -68,6 +68,13 @@ async fn commit(workspace: &Path, raw: &str) -> Result<Option<String>, ArchonErr
         .map_err(|e| ArchonError::io("resolve role review commit", std::io::Error::other(e)))?
 }
 
+async fn is_ancestor(workspace: &Path, ancestor: &str, of: &str) -> Result<bool, ArchonError> {
+    let (ws, ancestor, of) = (workspace.to_path_buf(), ancestor.to_owned(), of.to_owned());
+    tokio::task::spawn_blocking(move || worktree::is_ancestor(&ws, &ancestor, &of))
+        .await
+        .map_err(|e| ArchonError::io("check role review ancestry", std::io::Error::other(e)))?
+}
+
 async fn resolve_base(
     workspace: &Path,
     raw: Option<&str>,
@@ -79,7 +86,7 @@ async fn resolve_base(
     let base = commit(workspace, raw).await?;
     if let Some(base) = base
         && base != head
-        && super::History::new(workspace).holds(&base, head)?
+        && is_ancestor(workspace, &base, head).await?
     {
         return Ok(Ok(Some(base)));
     }
@@ -121,13 +128,17 @@ impl RoleResultReader for WorkspaceRoles {
         &self,
         summary: &str,
         structured: Option<&Value>,
-    ) -> Result<Result<RoleRead, String>, ArchonError> {
+    ) -> Result<Result<RoleRead, RoleUnread>, ArchonError> {
         let read = resolve(&self.0, "role-result", summary, structured).await?;
         Ok(read
             .map(|found| RoleRead {
                 role: found.verdict.role.as_str().to_owned(),
                 head: found.head,
+                base: found.base,
             })
-            .map_err(|(_, why)| why))
+            .map_err(|(role, why)| RoleUnread {
+                role: role.map(|role| role.as_str().to_owned()),
+                why,
+            }))
     }
 }

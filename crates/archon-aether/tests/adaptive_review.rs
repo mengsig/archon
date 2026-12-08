@@ -7,9 +7,9 @@ use archon_aether::{AetherBackend, AetherLink};
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
 use archon_core::error::ArchonError;
-use archon_core::ports::{AgentBackend, RoleRead, RoleResultReader};
+use archon_core::ports::{AgentBackend, RoleRead, RoleResultReader, RoleUnread};
 use archon_core::run::StageOutcome;
-use archon_pipeline::review::roles::RoleVerdict;
+use archon_pipeline::review::roles::{RoleVerdict, VerificationRole};
 use async_trait::async_trait;
 use common::{AGENT, RUN, TASK, connect, fake_aether};
 use serde_json::{Value, json};
@@ -32,23 +32,28 @@ impl RoleResultReader for Linear {
         &self,
         summary: &str,
         structured: Option<&Value>,
-    ) -> Result<Result<RoleRead, String>, ArchonError> {
+    ) -> Result<Result<RoleRead, RoleUnread>, ArchonError> {
+        let role = VerificationRole::of_result(structured).ok();
+        let unread = |why: String| {
+            let role = role.map(|role| role.as_str().to_owned());
+            Ok(Err(RoleUnread { role, why }))
+        };
         let verdict = match RoleVerdict::parse("agt_role", summary, structured) {
             Ok(verdict) if verdict.coverage_error.is_none() => verdict,
-            Ok(verdict) => return Ok(Err(verdict.coverage_error.unwrap_or_default())),
-            Err(why) => return Ok(Err(why)),
+            Ok(verdict) => return unread(verdict.coverage_error.unwrap_or_default()),
+            Err(why) => return unread(why),
         };
         let Some(head) = position(&verdict.head) else {
-            return Ok(Err(format!("head {} does not resolve", verdict.head)));
+            return unread(format!("head {} does not resolve", verdict.head));
         };
         let base = verdict.base.as_deref().map(position);
         if base.is_some_and(|base| base.is_none_or(|base| base >= head)) {
-            return Ok(Err("the base is not an ancestor of the head".into()));
+            return unread("the base is not an ancestor of the head".into());
         }
-        let role = verdict.role.as_str().to_owned();
         Ok(Ok(RoleRead {
-            role,
+            role: verdict.role.as_str().to_owned(),
             head: format!("abcdef{head}"),
+            base: base.flatten().map(|base| format!("abcdef{base}")),
         }))
     }
 }

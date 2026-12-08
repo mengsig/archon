@@ -418,41 +418,50 @@ fn a_readable_verdict_without_a_role_label_counts_as_the_code_review() {
 
 #[test]
 fn a_role_is_read_from_the_top_level_a_nested_review_or_the_assignment() {
-    let read = |labels: Value| {
+    let read = |summary: &str, labels: Value| {
         let mut data = json!({"outcome": "ACCEPTED", "head": H1, "findings": []});
         for (key, value) in labels.as_object().expect("role labels") {
             data[key] = value.clone();
         }
-        RoleVerdict::parse("agt_r", "VERDICT: ACCEPTED", Some(&data)).map(|v| v.role)
+        RoleVerdict::parse("agt_r", summary, Some(&data)).map(|v| v.role)
     };
+    use VerificationRole::*;
     for (labels, role) in [
-        (json!({"role": "qa"}), VerificationRole::Qa),
-        (json!({"review": {"role": "qa"}}), VerificationRole::Qa),
+        (json!({"role": "qa"}), Qa),
+        (json!({"review": {"role": "qa"}}), Qa),
         (
             json!({"role": "reviewer", "review": {"role": "tester"}}),
-            VerificationRole::Tester,
+            Tester,
         ),
         (
-            json!({"role": "reviewer", "assigned_role": "qa"}),
-            VerificationRole::Qa,
+            json!({"role": "review_agent", "review": {"role": "qa"}}),
+            Qa,
         ),
-        (
-            json!({"review": {"verdict": "pass"}}),
-            VerificationRole::CodeReviewer,
-        ),
-        (json!({"role": "reviewer"}), VerificationRole::CodeReviewer),
-        (json!({"role": ""}), VerificationRole::CodeReviewer),
+        (json!({"role": "qa", "review": {"role": "tester"}}), Qa),
+        (json!({"role": "reviewer", "assigned_role": "qa"}), Qa),
+        (json!({"review": {"verdict": "pass"}}), CodeReviewer),
+        (json!({"role": "reviewer"}), CodeReviewer),
+        (json!({"role": ""}), CodeReviewer),
+        (json!({"role": 7}), CodeReviewer),
+        (json!({"role": "documentation_editor"}), CodeReviewer),
     ] {
-        assert_eq!(read(labels.clone()), Ok(role), "{labels}");
+        assert_eq!(
+            read("VERDICT: ACCEPTED", labels.clone()),
+            Ok(role),
+            "{labels}"
+        );
     }
+    let prose = "Role: qa\nVERDICT: ACCEPTED";
+    assert_eq!(read(prose, json!({})), Ok(CodeReviewer), "never from prose");
     for labels in [
-        json!({"role": "documentation_editor", "assigned_role": "code_reviewer"}),
-        json!({"role": "documentation_editor"}),
-        json!({"role": "qa", "review": {"role": "tester"}}),
+        json!({"role": "code_reviewer", "assigned_role": "documentation_editor"}),
         json!({"review": {"role": "qa"}, "assigned_role": "code_reviewer"}),
-        json!({"role": 7}),
+        json!({"role": "tester", "assigned_role": "qa"}),
     ] {
-        assert!(read(labels.clone()).is_err(), "{labels}");
+        assert!(
+            read("VERDICT: ACCEPTED", labels.clone()).is_err(),
+            "{labels}"
+        );
     }
 }
 

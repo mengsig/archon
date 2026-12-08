@@ -335,17 +335,27 @@ pub struct RoleRead {
     pub role: String,
     /// The reviewed commit, resolved to its full id.
     pub head: String,
+    /// The start of the reviewed range, resolved to its full id, when one is stated.
+    pub base: Option<String>,
+}
+
+/// A role result the daemon would record as infrastructure: why, and the canonical
+/// role its labels name when they name one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleUnread {
+    pub role: Option<String>,
+    pub why: String,
 }
 
 /// Reads a role reviewer's result by the daemon's rules, its range resolved in the
-/// repository: `Ok(Err(why))` for a result the daemon would record as infrastructure.
+/// repository.
 #[async_trait]
 pub trait RoleResultReader: Send + Sync {
     async fn read(
         &self,
         summary: &str,
         structured: Option<&serde_json::Value>,
-    ) -> Result<Result<RoleRead, String>, ArchonError>;
+    ) -> Result<Result<RoleRead, RoleUnread>, ArchonError>;
 }
 
 #[async_trait]

@@ -90,27 +90,9 @@ impl VerificationRole {
         }
     }
 
-    /// Extract `Review role: <role>` from an objective string.
-    pub fn from_objective(objective: &str) -> Option<Self> {
-        objective.lines().find_map(|line| {
-            let trimmed = line.trim();
-            let value = trimmed
-                .strip_prefix("Review role:")
-                .or_else(|| trimmed.strip_prefix("Verification role:"))
-                .or_else(|| trimmed.strip_prefix("Role:"))?;
-            Self::parse(value)
-        })
-    }
-
-    /// Extract role from structured data (`role`, `verification_role`, or `assigned_role`).
-    pub fn from_structured(data: Option<&Value>) -> Option<Self> {
-        let data = data?;
-        for key in ["role", "verification_role", "assigned_role"] {
-            if let Some(role) = data.get(key).and_then(Value::as_str).and_then(Self::parse) {
-                return Some(role);
-            }
-        }
-        None
+    /// The role a result's labels name, by the rules [`RoleVerdict::parse`] applies.
+    pub fn of_result(structured: Option<&Value>) -> Result<Self, String> {
+        parse_role(structured)
     }
 }
 
@@ -249,7 +231,7 @@ impl RoleVerdict {
         if let Some(reason) = super::unable_to_run(summary, structured) {
             return Err(format!("reviewer reported unable: {reason}"));
         }
-        let role = parse_role(summary, structured)?;
+        let role = parse_role(structured)?;
         let stated = parse_outcome(summary, structured)?;
         let (head, base, coverage_error) = parse_coordinates(structured);
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
@@ -306,43 +288,36 @@ impl RoleVerdict {
     }
 }
 
-/// The reviewer's role, from top-level `role`, a nested `review.role`, then the assigned
-/// role; every label must agree. With none (or only the generic `reviewer`) it is the code
-/// review, which every code change has, so a missing label never discards its verdict.
-fn parse_role(summary: &str, structured: Option<&Value>) -> Result<VerificationRole, String> {
+/// The reviewer's role: the first verification role it names in top-level `role`,
+/// a nested `review.role` or `verification_role`, else its assigned role. An assigned
+/// role must be known and agree with the named one. With neither (or only the generic
+/// `reviewer`) it is the code review, which every code change has.
+fn parse_role(structured: Option<&Value>) -> Result<VerificationRole, String> {
     let label = |path: &[&str]| {
         let found = path
             .iter()
-            .try_fold(structured?, |data, key| data.get(*key));
-        found.filter(|value| !value.is_null())
+            .try_fold(structured?, |data, key| data.get(*key))?;
+        let raw = found.as_str()?.trim();
+        (!raw.is_empty() && !raw.eq_ignore_ascii_case("reviewer")).then_some(raw)
     };
-    let mut named: Option<VerificationRole> = None;
-    for path in [
-        &["role"][..],
-        &["review", "role"],
-        &["verification_role"],
-        &["assigned_role"],
-    ] {
-        let Some(value) = label(path) else {
-            continue;
-        };
-        let key = path.join(".");
-        let Some(raw) = value.as_str().map(str::trim) else {
-            return Err(format!("`{key}` is not a role name"));
-        };
-        if raw.is_empty() || raw.eq_ignore_ascii_case("reviewer") {
-            continue;
-        }
-        let role = VerificationRole::parse(raw)
-            .ok_or_else(|| format!("unknown verification role `{raw}` in `{key}`"))?;
-        if named.is_some_and(|earlier| earlier != role) {
-            return Err(format!("role labels disagree: `{key}` names {role}"));
-        }
-        named = Some(role);
+    let named = [&["role"][..], &["review", "role"], &["verification_role"]]
+        .into_iter()
+        .find_map(|path| label(path).and_then(VerificationRole::parse));
+    let assigned = match label(&["assigned_role"]) {
+        Some(raw) => Some(
+            VerificationRole::parse(raw)
+                .ok_or_else(|| format!("unknown assigned verification role `{raw}`"))?,
+        ),
+        None => None,
+    };
+    if let (Some(named), Some(assigned)) = (named, assigned)
+        && named != assigned
+    {
+        return Err(format!(
+            "reported role {named} differs from assigned role {assigned}"
+        ));
     }
-    Ok(named
-        .or_else(|| VerificationRole::from_objective(summary))
-        .unwrap_or(VerificationRole::CodeReviewer))
+    Ok(named.or(assigned).unwrap_or(VerificationRole::CodeReviewer))
 }
 
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {

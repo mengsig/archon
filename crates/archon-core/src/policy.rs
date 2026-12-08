@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ArchonError;
-use crate::model::{Effort, ModelChoice, ModelPlan, ModelRef, WORKERS_KEY_SUFFIX};
+use crate::model::{Effort, ModelChoice, ModelPlan, ModelRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelPolicy {
@@ -122,7 +122,7 @@ impl ModelPolicy {
 
     pub fn check_plan(&self, plan: &ModelPlan) -> Result<(), ArchonError> {
         for (stage, choices) in &plan.0 {
-            if choices.is_empty() && !stage.ends_with(WORKERS_KEY_SUFFIX) {
+            if choices.is_empty() {
                 return Err(ArchonError::Invalid(format!(
                     "model_plan stage {stage:?} lists no model"
                 )));
@@ -171,17 +171,6 @@ impl ModelPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_empty_worker_list_is_not_a_missing_stage_model() {
-        let policy = ModelPolicy::default();
-        let mut plan = ModelPlan(BTreeMap::from([("build.workers".into(), Vec::new())]));
-        assert!(policy.check_plan(&plan).is_ok());
-
-        plan.0.insert("build".into(), Vec::new());
-        let error = policy.check_plan(&plan).unwrap_err().to_string();
-        assert!(error.contains("stage \"build\" lists no model"), "{error}");
-    }
 
     fn m(s: &str) -> ModelRef {
         s.parse().unwrap()

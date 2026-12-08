@@ -15,11 +15,7 @@ use crate::executor::adaptive_item;
 
 const SUMMARY: &str = "Built and reviewed.";
 
-pub(super) async fn precheck(
-    h: &Harness,
-    lead: &StageRun,
-    record: Value,
-) -> Result<Reply, ArchonError> {
+async fn precheck(h: &Harness, lead: &StageRun, record: Value) -> Result<Reply, ArchonError> {
     let agent = lead
         .aether_agent
         .as_ref()
@@ -33,7 +29,7 @@ pub(super) async fn precheck(
     .expect("precheck returns without waiting on a daemon lock")
 }
 
-pub(super) fn record(outcome: StageOutcome) -> Value {
+fn record(outcome: StageOutcome) -> Value {
     let StageOutcome::Completed {
         structured: Some(record),
         ..
@@ -45,7 +41,7 @@ pub(super) fn record(outcome: StageOutcome) -> Value {
     record
 }
 
-pub(super) fn refusal(reply: Result<Reply, ArchonError>) -> String {
+fn refusal(reply: Result<Reply, ArchonError>) -> String {
     match reply {
         Err(ArchonError::Invalid(why)) => why,
         other => panic!("expected a record refusal, got {other:?}"),
@@ -96,7 +92,9 @@ async fn a_delta_only_review_has_the_settlement_refusal_and_can_be_corrected_in_
                 repeat.contains("The required work is unchanged"),
                 "{repeat}"
             );
-            let whole = super::delta::admitted_reviewer(&h, &lead).await;
+            let whole = h
+                .backend
+                .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
             h.backend.complete_delegated(
                 &whole,
                 json!({"verdict": "pass", "head": proposed["commit"], "findings":[]}),
@@ -181,14 +179,18 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
         "verdict": "pass", "head": proposed["commit"],
         "findings": [crate::common::delivery::blocker("retry loses pending write")]
     });
-    let submit_as = |summary, verdict| {
-        let request = call(Some(&reviewer), summary, verdict, false);
+    let submit = |verdict| {
+        let request = call(
+            Some(&reviewer),
+            "Only non-blocking findings remain.\nVERDICT: PASS",
+            verdict,
+            false,
+        );
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             forwarded_reply(&h, &reviewer, request),
         )
     };
-    let submit = |verdict| submit_as("Only non-blocking findings remain.\nVERDICT: PASS", verdict);
     for metadata in [
         json!(["legacy"]),
         json!({"status": "failed", "findings": null}),
@@ -198,12 +200,6 @@ async fn a_reviewer_corrects_a_contradictory_pass_before_completing() {
     let why = refusal(submit(verdict.clone()).await.unwrap());
     assert!(why.contains("lists a blocking finding"), "{why}");
     assert!(why.contains("Call `submit_verdict` again"), "{why}");
-    let recorded_only = submit_as("Reviewed every changed file.", verdict.clone());
-    let why = refusal(recorded_only.await.unwrap());
-    assert!(
-        why.contains("lists a blocking finding"),
-        "a recorded pass: {why}"
-    );
     verdict["findings"][0]
         .as_object_mut()
         .unwrap()
@@ -302,8 +298,6 @@ async fn a_reviewer_issued_the_previous_contract_keeps_its_structured_verdict() 
     assert!(matches!(precheck(&h, &lead, proposed).await, Ok(Reply::Ok)));
 }
 
-/// The precheck holds a record while a requested replacement is owed; the
-/// replacement's readable pass then completes the round.
 #[tokio::test]
 async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
     let h = Harness::new().await;
@@ -1121,7 +1115,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let middle = reporter(
         &h,
         &lead,
-        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker_at("second blocker", 2)]}),
+        json!({"head":second["commit"], "base":first["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("second blocker")]}),
     );
     handle(&h, &middle).await;
     assert!(cap_notes().is_empty());
@@ -1129,7 +1123,7 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     let last = reporter(
         &h,
         &lead,
-        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker_at("third blocker", 3)]}),
+        json!({"head":third["commit"], "base":second["commit"], "verdict":"fail","findings":[crate::common::delivery::blocker("third blocker")]}),
     );
     handle(&h, &last).await;
     handle(&h, &last).await;
@@ -1154,10 +1148,10 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     settle(&h, SUMMARY, third).await;
     assert!(matches!(
         h.state(&item.id).await,
-        QueueState::Succeeded { .. }
+        QueueState::Running { .. }
     ));
     assert!(gh.is_draft(1));
-    assert!(h.running().await.is_empty(), "the cap ends the review");
+    assert_eq!(only_running(&h, "build").await.attempt, 2);
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert!(
         saved.structured.unwrap()["review"]["archon_cap_findings"]["blockers"]
@@ -1324,11 +1318,32 @@ async fn malformed_range_repairs_the_assigned_diff_after_the_branch_moves() {
     );
     handle(&h, &unrelated).await;
     let tally = read_tally(&h, &lead).await;
-    let reports = tally["reports"].as_array().map_or(0, Vec::len);
-    assert_eq!(
-        reports, 1,
-        "a readable verdict counts whatever was requested"
+    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
+    h.backend.complete_delegated(
+        unrelated.agent.as_ref().unwrap(),
+        json!({"head":second["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
     );
+    handle(&h, &unrelated).await;
+    assert_eq!(
+        read_tally(&h, &lead).await["reports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    h.backend.complete_delegated(
+        unrelated.agent.as_ref().unwrap(),
+        json!({"head":moved["commit"],"base":first["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &unrelated).await;
+    let third = reporter(
+        &h,
+        &lead,
+        json!({"head":moved["commit"],"verdict":"pass","findings":[]}),
+    );
+    handle(&h, &third).await;
+    let tally = read_tally(&h, &lead).await;
+    assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
 }
 
 #[tokio::test]
@@ -1341,8 +1356,8 @@ async fn unreadable_replacement_with_missing_base_exhausts_one_assignment() {
     let first = change(&workspace);
     let head = change(&workspace);
     for record in [
-        json!({"head":head["commit"], "base":first["commit"], "verdict":"pass", "findings":"none"}),
-        json!({"head":head["commit"], "verdict":"pass", "findings":"none"}),
+        json!({"head":head["commit"], "base":first["commit"], "verdict":"pass"}),
+        json!({"head":head["commit"], "verdict":"pass"}),
         json!({"head":head["commit"], "verdict":"fail"}),
     ] {
         let reader = reporter(&h, &lead, record);

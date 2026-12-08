@@ -1035,7 +1035,23 @@ impl RunDriver {
     ) -> Option<Replay> {
         let stage = &self.spec.file.stages[at.stage];
         let owed = self.spec.owed(stage);
-        // A cap draft ends the review: no fix round follows it.
+        if let [member] = members
+            && let Some((url, cap)) = review::cap_draft(member)
+        {
+            assert!(owed.ship_record);
+            let commit = ShipRecord::read(member.structured.as_ref())
+                .expect("the draft was delivered")
+                .commit;
+            let blockers = gate::clip(&cap.blockers.join("\n"), gate::MAX_FEEDBACK_CHARS);
+            let feedback = format!(
+                "Archon delivered draft {url} with open blockers. Run one fix round. \
+                 Ask one reviewer to read the fix delta from {commit} to the new head. \
+                 Submit the ship record with any remaining findings.\n\n{blockers}"
+            );
+            at.repaired.insert(at.stage);
+            at.enter(at.stage, &mut counts.entries, feedback);
+            return None;
+        }
         if let Some(target) = self.redo_target(stage) {
             let [member] = members else {
                 panic!("a redo request comes from a single integrator");

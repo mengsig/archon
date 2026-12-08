@@ -47,14 +47,11 @@ your final message is that JSON object alone: no `complete_task` word, no YAML, 
 
 /// Tell `lead` at once when `reviewer`, its child that just settled, returned
 /// no verdict the review gate reads, if `lead` holds a live stage attempt that
-/// owes a review. `stopped` when the event said it failed or was cancelled, which
-/// holds even while Aether still lists it live. An Aether answer that fails is
-/// returned, so the pump repeats the event.
+/// owes a review. An Aether answer that fails is returned, so the pump repeats the event.
 pub(in crate::executor) async fn reviewer_unreadable(
     ctx: &DaemonContext,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
-    stopped: bool,
 ) -> Result<(), ArchonError> {
     let Some(stage) = owing_stage(ctx, lead).await? else {
         return Ok(());
@@ -63,7 +60,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(child) = reviewer_child(&beneath, lead, reviewer) else {
         return Ok(());
     };
-    if child.state == DescendantState::Live && !stopped {
+    if child.state == DescendantState::Live {
         let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
         if issued.is_some_and(|spawn| spawn.explicit_reviews) {
             super::reask::ask_while_live(ctx, &stage, child).await?;
@@ -80,9 +77,9 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if let Some(why) = task_failed(outcome.raw()) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    // A reviewer stopped otherwise (cancelled, out of budget) answers nothing.
+    // A reviewer stopped otherwise (cancelled, out of budget) was stopped on purpose.
     if child.state != DescendantState::Completed {
-        return super::fresh::cancelled(ctx, &stage, child).await;
+        return Ok(());
     }
     let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
@@ -193,31 +190,24 @@ async fn tell_unable(
         tracing::info!(stage = %stage.id, reviewer = %reviewer.agent, "reviewer that could not run left to the gate");
         return Ok(());
     }
+    // A replay, or a stop past a full record, records nothing new.
+    if list.len() > recorded {
+        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
+    }
     let explicit = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|spawn| spawn.explicit_reviews);
     let assignment = if explicit {
         Some(
-            super::fresh::failed_assignment(ctx, stage, reviewer, (at, seen), told == Told::Stop)
+            super::fresh::failed_assignment(ctx, stage, reviewer, at, seen, told == Told::Stop)
                 .await?,
         )
     } else {
         None
     };
-    // A spare's failure replaces nothing: its sibling's failure must still be told to stop.
-    if let Some(spare) = assignment
-        .as_deref()
-        .filter(|note| super::fresh::is_spare(note))
-    {
-        return send(ctx, stage, lead, &reviewer.agent, spare).await;
-    }
-    // A replay, or a stop past a full record, records nothing new.
-    if list.len() > recorded {
-        save(ctx, &key, &list, unable::MAX_UNABLE).await?;
-    }
     let stop = told == Told::Stop || assignment.as_deref() == Some(super::fresh::EXHAUSTED);
     let retry = retry_models(ctx, stage, &reviewer.model).await?;
     let model = reviewer.model.to_string();
-    let mut text = unable_note(&reviewer.agent, (&model, &retry), why, (stop, explicit));
+    let mut text = unable_note(&reviewer.agent, (&model, &retry), why, stop);
     if let Some(assignment) = assignment.filter(|_| !stop) {
         text.push(' ');
         text.push_str(&assignment);
@@ -329,25 +319,17 @@ fn note(reviewer: &AetherAgentId, why: &str) -> String {
     text
 }
 
-/// The note on `reviewer`, on `model`, that could not run: replace it on `retry`, or, when
-/// this is the `last` that may fail, end the stage: an `explicit` review ships as a draft.
+/// The note on `reviewer`, on `model`, that could not run: replace it on
+/// `retry`, or, when this is the `last` that may fail, end the stage.
 fn unable_note(
     reviewer: &AetherAgentId,
     (model, retry): (&str, &str),
     why: &str,
-    (last, explicit): (bool, bool),
+    last: bool,
 ) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let stop = StageOutcome::REVIEWER_INFRASTRUCTURE_PREFIX;
-    let next = if last && explicit {
-        format!(
-            "{stop} a replacement reviewer could not run either, so this review cannot \
-             complete. Delegate no other reviewer and do not call `fail_task` for it. Once \
-             no reviewer of yours still reads, \
-             complete the stage with your ship record: Archon ships the committed change as a \
-             draft pull request that lists the open review state."
-        )
-    } else if last {
+    let next = if last {
         format!(
             "A replacement reviewer could not run either, so no review can run here: call \
              `fail_task` with an error that opens `{stop}` and names each reviewer's failure. \
@@ -357,14 +339,8 @@ fn unable_note(
         format!(
             "That is its tools failing, not a verdict, and it counts for no round. Before you \
              complete, delegate one new reviewer (role `reviewer`) for the same read on {retry}, \
-             and name it instead of {reviewer} in `review.reviewers`. {}",
-            match explicit {
-                true => format!("If it cannot run either, Archon tells you how to ship ({stop})."),
-                false => format!(
-                    "If it cannot run either, call `fail_task` with an error that opens \
-                     `{stop}` and names both failures."
-                ),
-            }
+             and name it instead of {reviewer} in `review.reviewers`. If it cannot run either, \
+             call `fail_task` with an error that opens `{stop}` and names both failures."
         )
     };
     let text = format!("Archon cannot count reviewer {reviewer} on `{model}`: {why}. {next}");
@@ -427,7 +403,7 @@ mod tests {
         let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
         let why = format!("{UNABLE_REFUSAL}: bwrap: Can't mount proc on /newroot/proc");
         let models = ("codex/gpt-6.1-terra", "one of `claude-code/opus`");
-        let retry = unable_note(&reviewer, models, &why, (false, false));
+        let retry = unable_note(&reviewer, models, &why, false);
         assert!(
             retry.contains("same read on one of `claude-code/opus`, and name it"),
             "{retry}"
@@ -440,12 +416,7 @@ mod tests {
             retry.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA"),
             "{retry}"
         );
-        let draft = unable_note(&reviewer, models, &why, (true, true));
-        assert!(
-            draft.contains("do not call `fail_task`") && draft.contains("draft pull request"),
-            "an explicit review ships as a draft: {draft}"
-        );
-        let stop = unable_note(&reviewer, models, &why, (true, false));
+        let stop = unable_note(&reviewer, models, &why, true);
         assert!(
             stop.contains("`fail_task` with an error that opens `REVIEWER INFRASTRUCTURE:`"),
             "{stop}"

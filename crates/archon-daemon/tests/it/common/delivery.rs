@@ -572,16 +572,10 @@ pub fn pass_by(reviewers: &[AetherAgentId]) -> Value {
 
 /// An evidenced failure on the example change, suitable for either round.
 pub fn blocker(title: impl AsRef<str>) -> Value {
-    blocker_at(title, 1)
-}
-
-/// A blocker anchored on `change.txt` at `line`, which the `line`-th [`change`] added.
-pub fn blocker_at(title: impl AsRef<str>, line: u64) -> Value {
-    assert!(line > 0, "a blocker names a real line");
     json!({
         "title": title.as_ref(), "blocking": true, "category": "correctness",
         "failure_scenario": "A retry with an empty record loses its pending write.",
-        "path": "change.txt", "line": line,
+        "path": "change.txt", "line": 1,
         "trace": "empty record -> retry -> pending write discarded",
         "suggested_patch": "Preserve the pending write on retry.", "siblings": [],
         "severity": "major", "impact": "Pending writes are lost."

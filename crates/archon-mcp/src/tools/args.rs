@@ -10,7 +10,7 @@ use archon_core::cost::{CostGroup, CostQuery, DayBound};
 use archon_core::error::ArchonError;
 use archon_core::github::{GithubRepo, GithubThread};
 use archon_core::id::QueueItemId;
-use archon_core::model::{ModelPlanDraft, ModelReasons, WORKERS_KEY_SUFFIX, check_reason_lengths};
+use archon_core::model::{ModelPlanDraft, ModelReasons, check_reason_lengths};
 use archon_core::model_evidence::ModelEvidenceQuery;
 use archon_core::protocol::{
     EnqueueRequest, ItemPatch, ItemQuery, PauseTarget, RepoAdd, RepoRef, Request, StageQuery,
@@ -300,7 +300,7 @@ impl Args {
             .ok_or_else(|| self.error(key, "is required and must not be empty"))
     }
 
-    /// A nonempty plan. Only a workers entry can have an empty choice list.
+    /// A plan naming at least one stage, each with at least one choice.
     fn optional_plan(&mut self, key: &str) -> Result<Option<ModelPlanDraft>, ToolError> {
         if let Some(field) = self.fields.get(key).and_then(undeclared_plan_field) {
             return Err(self.error(key, format_args!("has an unknown field {field}")));
@@ -311,11 +311,7 @@ impl Args {
         if plan.0.is_empty() {
             return Err(self.error(key, "must name every stage of the pipeline; it is empty"));
         }
-        if let Some((stage, _)) = plan
-            .0
-            .iter()
-            .find(|(stage, choices)| choices.is_empty() && !stage.ends_with(WORKERS_KEY_SUFFIX))
-        {
+        if let Some((stage, _)) = plan.0.iter().find(|(_, choices)| choices.is_empty()) {
             return Err(self.error(key, format_args!("lists no model for stage {stage:?}")));
         }
         Ok(Some(plan))

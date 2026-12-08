@@ -22,7 +22,6 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 - Use the report format the stage prompt gives for your summary. If it gives none, list what changed and why, the files touched, the exact verification commands you ran with their results, and any known gaps.
 - Run checks in the foreground or wait on them: never end your turn while one runs.
 - Report the `git rev-parse HEAD^{tree}` of your last full check. A passing check of a tree holds for any later head with that tree. After a passing full check, a later diff of only prose or raster images that no build or test reads needs only the repository's link and notice checks.
-- Before asking for review (or finishing without review), audit the change against every written requirement in the task and the repository docs it names. Add targeted tests for applicable boundaries, rejected calls leaving state unchanged, ordering and ties, state invariants across sequences of operations, and round-trips of every data version. Fix what fails.
 - Check your change against each user-outcome criterion in the brief and say how. Say plainly which this environment cannot check, and why: never claim one you did not check.
 
 ## Record precheck
@@ -31,27 +30,26 @@ You are stage `build` (kind `work`) of an Archon pipeline, running unattended. A
 
 ## Review on record
 
-- Your stage holds this run's review: the change as it finally stands is reviewed by at least 1 agent(s) you delegate to, each alone and none of which wrote it; you pick how many (more for a riskier change) and each one's allowed model and effort. Earlier runs' whole-change reads of this branch count toward the 1: add only the whole-change reviewers they lack, and one check reviewer of the commits after their last reviewed head. Archon cancels only a reviewer past the last check round.
+- Your stage holds this run's review: the change as it finally stands is reviewed by an agent you delegate to that wrote none of it. No more, not even to confirm a pass: another only for a read the rules below require.
 - Paste this JSON verbatim into each reviewer's instructions as its `complete_task` `structured`, never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):
 
 ```json
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. End with `VERDICT: PASS` or `VERDICT: FAIL` alone. On FAIL include the findings array; on PASS an omitted array lists none. Precheck. Repair records on the same head. A reviewer with no readable verdict gets one replacement on the same diff; a replacement's readable verdict always counts. If an offline reviewer cannot start, use `list_models` to pick an available model your contract allows. Keep `network: false`.
+Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. End the summary with exactly `VERDICT: PASS` or `VERDICT: FAIL`. Include the findings array, empty for zero findings. Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, request one replacement on the same diff. A format slip spends no round.
 
 - List follow-ups in your summary and `pr.body`.
 - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` (`wait_for` takes `tsk_…` IDs). Name each reviewer the pass rests on, a failed one whose findings you fixed included:
 
 ```json
-{"review": {"verdict": "pass", "reviewers": ["<agent id>"], "follow_ups": ["<finding id>"]}}
+{"review": {"verdict": "pass", "reviewers": ["<agent id>"]}}
 ```
 
-- Paste these rules into each assignment. Round one reviews the whole change against the task's full written requirements and docs, not only the diff: list each documented requirement and say whether it is implemented and exercised by a test. A blocker is `blocking: true` with `path`, positive `line` and a reachable `failure_scenario`; anything less is a follow-up.
-- Merge round-one findings into one frozen list by ID (`reviewer-agent:1-based position`). Fix now only correctness on the main path, security, data loss or a crash; list every other ID in `review.follow_ups` and the `pr.body` follow-ups.
-- Commit fixes with a `Review-Fix: <id>` trailer. One check reviewer reads only the fix commits (`base` the last reviewed head) and the fix-now IDs, marking each in `resolved_findings` (`id`, `head`, `evidence`) or open by `id` in `findings`. It fails only on an unfixed ID or a new defect on a line the fixes changed; Archon makes any other blocker your follow-up. A check pass never replaces round-one coverage.
-- Reviewers may commit behaviour-neutral typo or doc fixes in an isolated workspace, listed in `trivial_commits` with the assigned head. Review each head once; round-one peers of one head are one round. After round one and two check rounds (three reviewed heads), stop and submit the ship record: Archon ships it ready when no fix-now finding is open, else as a draft listing them. If Archon tells you the review cannot complete (`REVIEWER INFRASTRUCTURE:`), never call `fail_task` for it: submit the ship record, and Archon ships a draft with the open review state.
-- Name distinct reviewers you delegated, earlier whole reads included, unless a repair supplies verified IDs. As many as the review asks must have read the whole change, passing or with findings fixed. One must have passed the branch head itself, whole or as a delta from a reviewed base. A fail stands until a pass read past it. After amend or rebase, get a whole-change pass. Never report `pass` for a review that did not run or did not pass: with a fix-now finding open after the cap, submit the ship record: never `fail_task` for review.
+- Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. Each blocker gives `blocking: true`, a `category` (correctness, safety, security, data-loss, brief, or operator-rule for an operator rule cited by the brief), reachable `failure_scenario`, `path`, positive `line`, failing `probe` (command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of `path:line` strings, empty when none). Style, extra hardening, unmeasured performance, beyond-brief work and incomplete blocker evidence are follow-ups.
+- Reviewers may commit behaviour-neutral corrections to typos, docs or formatting in an isolated workspace. List the full hashes in `trivial_commits` and report the original assigned head. Integrate accepted corrections after all readers finish. The next independent reviewer verifies those commits in the fix delta. Anything changing behaviour stays a finding.
+- Give one fresh reviewer the delta since the last reviewed head, all open stable IDs (reviewer-agent:ordinal), and their original evidence. For each fix, include its ID in a `Review-Fix: <id>` commit trailer. Mark each open ID resolved in `resolved_findings` with `id`, `head`, and `evidence` describing the code or test at that commit, or keep it unresolved in `findings` with its ID. Missing closure evidence leaves the ID open. Glance over the whole change. Only newly evidenced major defects with `severity: major`, concrete failure and material `impact` may reopen unchanged code or add a blocker. Record other observations as follow-ups. A final pass covers the delivered head. Review each head once. First-round peers reading the same head count as one round. After three reviewed heads, end the loop. Submit the ship record with any open findings listed in `pr.body`. Archon records the cap when a passing review is unavailable.
+- Name distinct reviewers you delegated, earlier whole reads included, unless a repair supplies verified IDs. As many as the review asks must have read the whole change, passing or with findings fixed. One must have passed the branch head itself, whole or as a delta from a reviewed base. A fail stands until a pass read past it. After amend or rebase, get a whole-change pass. Never report `pass` for a review that did not run or did not pass: at the cap, submit the open findings with the ship record.
 - Archon adds the review as the last line of your summary: write no `REVIEW:` line yourself.
 
 ## Ship record

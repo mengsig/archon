@@ -43,7 +43,6 @@ const RUN_TREE_BUDGET: usize = 550;
 const RISK_BUDGET: usize = 1_350;
 /// What the record stage's summary and evidence rules add.
 const EVIDENCE_BUDGET: usize = 2_100;
-const PRE_REVIEW_AUDIT_BUDGET: usize = 375;
 /// What a strict scenario stage adds: the list it records, where its own
 /// `fail` leads, and the private stack.
 const STRICT_SCENARIO_BUDGET: usize = 850;
@@ -57,8 +56,7 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal.
-/// 164,500 before the pre-review audit rule for five build leads.
-const TOTAL_BUDGET: usize = 166_375;
+const TOTAL_BUDGET: usize = 164_500;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -176,9 +174,6 @@ fn built_in_contracts_stay_within_their_byte_budgets() {
         }
         if owed.ship_record {
             budget += EVIDENCE_BUDGET;
-        }
-        if owed.ship_record && cost.kind == StageKind::Work {
-            budget += PRE_REVIEW_AUDIT_BUDGET;
         }
         if spec.stage(&cost.stage).expect("a listed stage").scenarios == Scenarios::Strict {
             budget += STRICT_SCENARIO_BUDGET;

@@ -55,15 +55,10 @@ async fn pace_news(h: &Harness) -> Vec<(String, String, u8, Vec<String>)> {
             provider,
             pace,
             providers,
-            note,
+            ..
         } => {
             // A window just opened has no rate yet; one under way runs out before it resets.
             assert!(pace.short && pace.empty_at.is_none_or(|at| at < pace.resets_at));
-            assert!(note.contains("Hold new dispatch"), "{note}");
-            assert!(
-                note.contains("full scope, verification and review"),
-                "{note}"
-            );
             let shown = providers.into_keys().collect();
             Some((provider, pace.window, pace.used_percent, shown))
         }

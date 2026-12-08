@@ -94,19 +94,11 @@ acted on is resolved when you steer or finish the item; `clear_notifications` re
 what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.
 
-**Steering.** `steer_item` blames no model. After delivery only `note` applies.
-Give running stages facts, requirements or operator decisions. Tell a running
-stage to stop or wrap up only if the operator asks to stop that item or a
-budget or policy requires it. The stage owns its review. For “no helpers” or
-“no sub-agents”, set `<stage>.workers` to `[]` before dispatch. Required
-reviewers are exempt.
-
-**Quota pace.** Hold dispatch or route unstarted work to a provider with
-headroom. Running stages finish their full scope, verification and review.
-
-For `ESCALATE:`, do not retry it.
-Use `switch_pipeline` or `insert_stage` to revive it on its branch. At the review
-cap follow the error.
+**Steering.** `steer_item` blames no model; once a run delivers, only its
+`note` reaches it. One failed with `ESCALATE:` does not fit its
+pipeline: do not retry it; `switch_pipeline` or `insert_stage` revives it on
+its branch. A stop at the review-round cap is the exception: its error lists
+your choices.
 
 **Stacking.** An item that `depends_on` an unmerged one of its repository
 stacks on its branch and pull request. Queue a chain at once; wait for no

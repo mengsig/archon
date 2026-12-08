@@ -14,8 +14,6 @@ models they may use and what each must be told; its Review on record section
 says how many reviewers this item needs, which may be none. Reading is most of what a run costs: read what
 the change needs once, and hand a child what you know instead of having it
 read again.
-Start any reviewer this stage owes, even when the brief or a steering note
-restricts delegation. A brief saying “no sub-agents” forbids work helpers.
 
 1. **Size.** Read the repository guidance, then the code the change touches
    and its callers: search first, open the part you need, reread nothing you
@@ -74,47 +72,41 @@ restricts delegation. A brief saying “no sub-agents” forbids work helpers.
    findings (path, issue, impact, remedy). Paste the contract's reviewer evidence fields and round rules into every assignment, followed by these instructions:
 
    Assign `Review head: <hash>` and `Review base: <hash>` on separate objective lines. Report `head` and `base` in the structured result.
-   End with the exact verdict line; on FAIL supply the findings array. In round one
-   review the whole change against the task's full written requirements and docs,
-   not only the diff: list each documented requirement and whether it is
-   implemented and exercised by a test. Return every finding together with its sibling sites.
+   End with the exact verdict line and supply the findings array. In round one
+   review the whole change against the brief. Return every finding together with its sibling sites.
    List any behaviour-neutral typo, documentation or formatting commits.
    Repair a missing or malformed record on the same head.
 
    Pass on your contract's bounds for reviewers and its blocking class:
-   only blocking findings fail; the rest are follow-ups. Your contract's reviewer
-   count is a minimum: add reviewers for a wider or riskier change. Prefer a model other than your own where the policy in your
+   only blocking findings fail; the rest are follow-ups. Prefer a model other than your own where the policy in your
    contract allows one; otherwise use your own and say so in the summary. Do
    not create a reviewer per worker.
 6. **Fix.** Fix blocking findings and failed checks yourself while context is
    warm, in new commits, and rerun the checks the fix affects. Run the
    pull-request tier again only for a fix whose broad impact you can name, or where the
    project's policy demands it; never because a tree that passed was
-   committed. Merge round one's findings into one frozen numbered list and
-   decide each once: fix now only correctness on the main path, security, data
-   loss or a crash; record every other ID in `review.follow_ups` and list it in
-   the `pr.body`. Archon delivers only commits a passing reviewer read, so batch
-   fixes. Only round one takes as many reviewers as your contract asks. One check
-   reviewer reads only the fix commits and listed trivial commits, given the
-   fix-now IDs and their original evidence; it fails only on an unfixed ID or a
-   new defect on a line the fixes changed. A resolution needs code or test
-   evidence at the reviewed commit. Record anything else it finds as a follow-up.
-   A check pass never stands in for round one's coverage. A new commit after a
-   pass needs a check review. Any missing whole-change read starts at the merge base.
+   committed. Leave follow-ups open and list them in the `pr.body`.
+   A second look is owed after a failed verdict and for any commit after a
+   pass: Archon delivers only commits a passing reviewer read, so batch
+   fixes. Only the first whole-change read takes as many reviewers as your
+   contract asks. Each re-review verifies the fix delta and listed trivial
+   commits, given every open ID and its original evidence. A resolution needs
+   code or test evidence at the reviewed commit. Glance over the whole change
+   for newly evidenced major blockers with material impact. No new whole-change read is owed once coverage
+   holds. A new commit after a pass needs a delta review. Any missing
+   whole-change read starts at the merge base.
    Run any review the precheck names as missing. If the
    operator adds scope while a review runs, let it finish, keep its verdict
    for the commit it read, and have the whole change read again with the
-   addition. After round one and two check rounds, end the loop and submit the
-   ship record: Archon ships it ready when no fix-now finding is open, else as a
-   draft listing them.
+   addition. After three reviewed heads, end the loop and submit the ship
+   record with any open findings listed in `pr.body`.
    Settle disputed findings with evidence.
 7. **Finish or fail.** When checks and review pass on the committed head,
    precheck the record, apply any correction it asks for, and complete the
    task. If the correction limit is reached, hand in the record so Archon
-   can check it at settlement. A failed check fails via `fail_task`. When
-   Archon says the review cannot complete (`REVIEWER INFRASTRUCTURE:`), never
-   call `fail_task` for it: complete with the ship record, and Archon ships a
-   draft with the open review state. Advice left open fails nothing.
+   can check it at settlement. Before the round cap, an unresolved blocking
+   finding fails via `fail_task`. A failed check or a required review you
+   could not run also fails via `fail_task`. Advice left open fails nothing.
    Reserve `BLOCKED:` for an action only the operator can take and
    `ESCALATE:` for work that needs another pipeline. Leave a clean working
    tree, with every child finished or cancelled.

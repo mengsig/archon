@@ -87,7 +87,7 @@ async fn notify_round(
         } else {
             (
                 format!("review-findings:{reviewer}"),
-                "These blocking findings are open. Give each finding with its original evidence and proposed fix to one fresh reviewer of the delta. Return a head-bound disposition for each ID, and fail only on an unfixed ID or a new defect on a line the fix commits changed.",
+                "These blocking findings are open. Give each finding with its original evidence and proposed fix to one fresh reviewer of the delta. Return a head-bound disposition for each ID, then glance over the whole change for new major defects.",
             )
         };
         let mut note = format!("{instruction}\n\n{list}");

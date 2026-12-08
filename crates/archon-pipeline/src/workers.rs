@@ -60,9 +60,9 @@ impl PipelineSpec {
     }
 
     /// What `stage`'s lead may delegate workers to under `plan`: the plan's
-    /// `<stage>.workers` choices, else the pipeline default. An empty list
-    /// forbids workers. Without either setting, a lead whose stage grants
-    /// delegation only for its review also works alone. Other leads are unbounded.
+    /// `<stage>.workers` choices, else the pipeline default; `None` when
+    /// neither names any, and Aether's own rule for unbounded leads stands.
+    /// An empty `<stage>.workers` list forbids workers: the lead works alone.
     pub fn worker_policy(&self, stage: &StageSpec, plan: &ModelPlan) -> Option<WorkerPolicy> {
         assert!(self.stage(&stage.id).is_some(), "a stage of this pipeline");
         let default = self.file.pipeline.workers.as_ref();
@@ -80,13 +80,7 @@ impl PipelineSpec {
                 (choices.iter().map(WorkerChoice::from_plan).collect(), tier)
             }
             (None, Some(d)) => (vec![WorkerChoice::of_tier(d.tier, d.effort)], Some(d.tier)),
-            (None, None) => {
-                let review_only = !stage.allow_delegation
-                    && self
-                        .review_duty(stage)
-                        .is_some_and(|duty| duty.reviewers > 0);
-                return review_only.then(WorkerPolicy::alone);
-            }
+            (None, None) => return None,
         };
         let policy = WorkerPolicy::new(workers, tier, parallel)
             .expect("plan keys and [pipeline.workers] were validated");

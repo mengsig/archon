@@ -285,7 +285,7 @@ async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_marker
 }
 
 #[tokio::test]
-async fn capped_blockers_publish_a_draft_and_end_the_review() {
+async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice() {
     let mut h = Harness::new().await;
     let gh = FakeGh::install(&h);
     let item = crate::executor::adaptive_item(&h).await;
@@ -294,6 +294,7 @@ async fn capped_blockers_publish_a_draft_and_end_the_review() {
         .map(|i| format!("drops the tail {i}: {}", "x".repeat(100)))
         .collect::<Vec<_>>();
     let built = capped_review(&h, &run, true, &titles).await;
+    let head = built["commit"].clone();
     gh.open(&run.branch, "main");
     let operator_body = format!(
         "{}\n```html\n<!-- archon-summary -->\nOperator release criteria\n<!-- /archon-summary -->\n```",
@@ -314,9 +315,26 @@ async fn capped_blockers_publish_a_draft_and_end_the_review() {
     assert_eq!(full_review_findings(&origin, &note), initial);
     let refs = git(&origin, &["for-each-ref", "refs/archon/evidence/"]);
     assert_eq!(refs.lines().count(), 1);
-    assert!(h.running().await.is_empty(), "the cap ends the review");
-    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":head, "verdict":"fail",
+        "findings":[common::delivery::blocker("second blocker")]}),
+    );
+    settle_with(&h, built).await;
+    assert!(failed(&h, &item).await.contains("/pull/7"));
+    assert!(h.running().await.is_empty());
+    assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
     assert!(gh.is_draft(7));
+    assert_eq!(gh.count("pr ready"), 1, "only the conversion to draft");
+    assert_eq!(gh.pr_labels(7).1, operator_body);
+    let update = gh.review_entry("issue-3");
+    assert_eq!(update.matches("## Review blockers").count(), 1);
+    assert!(full_review_findings(&origin, &update).contains("second blocker"));
+    assert_eq!(gh.review_entry("issue-1"), note);
 }
 
 #[tokio::test]
@@ -337,7 +355,7 @@ async fn a_lost_inline_blocker_note_reply_keeps_the_operator_text_on_retry() {
     let body = gh.pr_labels(7).1;
     assert_eq!(body.matches("## Review blockers").count(), 1);
     assert!(body.contains(original));
-    assert!(h.running().await.is_empty(), "the cap ends the review");
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
 }
 
 #[tokio::test]
@@ -372,7 +390,7 @@ async fn capped_blocker_note_publishes_when_origin_rejects_evidence_refs() {
     )
     .unwrap();
     assert!(full.contains("finding 44"));
-    assert!(h.running().await.is_empty(), "the cap ends the review");
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
 }
 
 fn full_review_findings(origin: &Path, body: &str) -> String {
@@ -389,20 +407,67 @@ fn full_review_findings(origin: &Path, body: &str) -> String {
     text
 }
 
+#[tokio::test]
+async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.pop().unwrap();
+    let agent = lead.aether_agent.as_ref().unwrap();
+    let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    let readers = h.ctx.backend.descendants(agent).await.unwrap();
+    assert_eq!(readers.len(), 3);
+    executor::reviewer_settled(&h.ctx, agent, &readers[2].agent)
+        .await
+        .unwrap();
+    let base = built["commit"].clone();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    let body = gh.pr_labels(1).1;
+    let id = format!("{}:1", readers[2].agent);
+    assert!(body.contains(&id), "the draft lists the blocker to resolve");
+    let padding = "x".repeat(65_536 - body.chars().count() - 2);
+    gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(&id, &built["commit"])]}),
+    );
+    h.backend.forget_delegated(&readers[0].agent);
+    settle_with(&h, built).await;
+    let saved = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
+    assert!(
+        matches!(
+            h.state(&item.id).await,
+            archon_core::queue::QueueState::Succeeded { .. }
+        ),
+        "{:?} {:?}",
+        saved.state,
+        saved.structured
+    );
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 1);
+    assert!(!gh.pr_labels(1).1.contains("## Review blockers"));
+    assert!(h.notices(NotificationKind::Blocker).await.is_empty());
+}
+
 async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &[String]) -> Value {
     let lead = h.running().await.pop().unwrap();
     for round in 1..=3 {
         let built = change(&run.workspace);
-        // A check round's blocker sits on the line its fix added.
-        let added = std::fs::read_to_string(run.workspace.join("change.txt")).unwrap();
-        let added = added.lines().count() as u64;
         let findings = if round == 3 {
             Value::Array(
                 titles
                     .iter()
                     .map(|title| {
                         if blocking {
-                            common::delivery::blocker_at(title, added)
+                            common::delivery::blocker(title)
                         } else {
                             json!({"title":title, "blocking":false})
                         }
@@ -411,7 +476,7 @@ async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &
             )
         } else if round == 2 && blocking {
             let mut advisory = common::delivery::blocker("bounded retry");
-            advisory.as_object_mut().unwrap().remove("line");
+            advisory.as_object_mut().unwrap().remove("severity");
             json!([advisory])
         } else {
             json!([])
@@ -1417,12 +1482,12 @@ async fn the_review_level_decides_how_many_reviewers_adaptive_must_show() {
         (
             ReviewLevel::Standard,
             1,
-            "reviewed by at least 1 agent(s) you delegate to",
+            "reviewed by an agent you delegate to",
         ),
         (
             ReviewLevel::Strict,
             3,
-            "reviewed by at least 3 agent(s) you delegate to",
+            "reviewed by 3 agents you delegate to",
         ),
     ] {
         let (h, gh) = delivering().await;

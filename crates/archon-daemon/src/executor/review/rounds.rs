@@ -1329,7 +1329,6 @@ impl Fail {
                     blocking: true,
                     id: None,
                     path: None,
-                    line: None,
                     category: None,
                 })
                 .collect(),

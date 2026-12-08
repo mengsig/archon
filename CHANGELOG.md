@@ -2,46 +2,8 @@
 
 ## Unreleased
 
-### Changed
-
-- Adaptive and direct reviews follow review design v2. The level is the
-  minimum number of round-one reviewers; the lead may add more on any allowed
-  model and effort, and Archon cancels none of them. Round one reviews
-  against the task's full written requirements and docs. The lead freezes
-  one list of findings and fixes only correctness on the main path,
-  security, data loss and crashes; it lists the rest in `review.follow_ups`
-  and the pull request body, and they no longer block. A check reviewer
-  reads only the fix commits and blocks only on an unfixed ID or a new
-  defect on a line the fix changed; Archon counts any other new blocker as a
-  follow-up. A blocker needs only `path`, `line` and `failure_scenario`, and
-  a pass may omit `findings`.
-
 ### Fixed
 
-- A finished, verified adaptive or direct change is never failed for
-  reviewer infrastructure. A completed reviewer's readable verdict always
-  counts, whichever replacement request was open. When a reviewer and its
-  one replacement return no readable verdict, Archon tells the lead to
-  complete rather than call `fail_task`, and ships the change as a draft pull
-  request listing the open review state. A replacement that settles
-  unreadable while a sibling replacement still reads waits for that sibling,
-  and one cancelled before it answered spends its request, unless Archon
-  cancelled it for its model or effort. The review cap ships a draft with
-  any blockers left and starts no further fix round.
-
-- The review gate counts the common review sequence: a first reviewer whose
-  record marks a blocking finding and states no `verdict` reads as a fail,
-  and a delta reviewer's structured pass, with or without a `findings` array,
-  closes the IDs its `resolved_findings` names. Neither spends the
-  replacement budget, and a replacement reviewer Archon or a refused record
-  asked for is no longer cancelled as it spawns.
-- An adaptive or direct reviewer's verdict is read from the end of its final
-  message: a `VERDICT: PASS|FAIL` line with markdown emphasis, case or a
-  `Review` prefix, or one top-level JSON object with a `verdict`. Its
-  structured record decides when it states one, and the end must agree.
-  A replacement for a whole-change read whose original named no base now
-  counts its readable verdict instead of ending the stage as a reviewer
-  infrastructure failure.
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether

@@ -358,13 +358,6 @@ recorded, as nothing was narrowed. This is how an operator's "no sub-agents"
 constraint in a brief is enforced at delegation rather than left as prose; an
 absent key keeps the pipeline default.
 
-The stage owns its review and starts its required reviewers. When the stage
-has no worker plan or default and gains delegation solely through its review
-(as in direct), Archon applies the same works-alone policy. Set
-`<stage>.workers` to `[]` before dispatch for a brief that forbids helpers.
-Steering notes give running stages facts, requirements or operator decisions
-they can use to continue the work.
-
 Such a pipeline takes its review level from the item, not from its
 manifest. An item's `review` knob chooses `none`, `standard` or `strict`,
 and the stage delegates that many independent reviewers:
@@ -413,39 +406,15 @@ delta:
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-In the adaptive and direct pipelines, a reviewer ends its final message with
-the line `VERDICT: PASS` or `VERDICT: FAIL`. Archon uses the later of the task
-result and the last message, preferring the task result when it cannot
-establish the order, and reads only its end: trailing whitespace and one
-closing code fence are ignored, and the end must be that line (markdown
-emphasis, case and a leading `Review` ignored) or one top-level JSON object
-with a `verdict` of `pass` or `fail`. A verdict line and a JSON object
-directly beside it, in either order, are read together and must agree. Other
-prose supplies no verdict. The structured record's `verdict`, when present,
-decides, and the message's end must not contradict it; a JSON end serves as the record when the reviewer recorded none, and
-must list the same findings as the record when both list them. A record with
-no `verdict` and no verdict at the message's end that marks a finding
-`"blocking": true` is a fail; a pass that omits `findings` lists none. A
-passing delta resolves each ID its `resolved_findings` names at its head; a
-fail's resolution, or a pass's that keeps a blocker, must also give its `evidence`. Every
-head and base named in the record or that JSON must be the assigned ones.
-An unreadable reviewer still running is asked once to restate its verdict.
-Report the actual head, base and findings array (a pass may omit an empty one). Put `Review head: <hash>` and
+In the adaptive and direct pipelines, end the task summary or final message
+with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
+source, preferring the task result when it cannot establish the order. The
+last non-empty line must match exactly after trimming surrounding whitespace.
+Report the actual head, base and findings array. Put `Review head: <hash>` and
 `Review base: <hash>` on separate task objective lines to bind the assigned
 range. Repair conflicting coordinates, missing records and format slips on
-the same head. A completed reviewer's readable verdict always counts. A
-reviewer with no readable verdict gets one replacement on the same diff, and
-Archon cancels a reviewer only for a model or effort its contract does not
-allow, or one past the last check round; such a cancel spends no replacement. An unreadable
-replacement is not counted while another replacement of the same reviewer may
-still answer, or after one did, and spends no review round. While a
-replacement is owed, the precheck refuses the record with the request. When
-every replacement of a request returned no readable verdict or was stopped
-before it answered, the review cannot complete: Archon tells the lead
-(`REVIEWER INFRASTRUCTURE:`) to complete with its ship record, never to fail,
-and ships the committed change as a draft pull request whose body lists the
-open review state under "Review incomplete", with no fix round. A lead that
-completes with a replacement still owed is refused, as it skipped the review.
+the same head. An unreachable reviewer gets one replacement. An unreadable
+replacement is an infrastructure problem and spends no review round.
 
 For other pipelines, the structured verdict contract applies.
 Each finding is marked `"blocking": true` or `false`. Blocking findings are
@@ -524,43 +493,37 @@ whose outcome was recorded before repair turns existed keeps the decision
 taken then. At `none` the contract tells the agent to delegate no
 reviewer and record no review.
 
-For `adaptive` and `direct` builds that owe review, the level sets the
-minimum number of round-one reviewers (`none` 0, `standard` 1, `strict` 3).
-The lead may delegate more, on any reviewer model and effort its contract
-allows, and Archon cancels none of them. Round one reads the whole change
-against the task's full written requirements and docs, not only the diff: it
-lists each documented requirement and whether it is implemented and exercised
-by a test. A blocker is a finding marked `"blocking": true` with a
-repository-relative `path`, a positive `line` and a reachable
-`failure_scenario`; anything less is a follow-up. A pass may omit `findings`.
+For `adaptive` and `direct` builds that owe review, round one reads the whole
+change against the brief. A blocker concerns correctness, safety, security,
+data loss, the brief or an operator rule it cites. Record the reachable failure,
+file and line, a failing test or concrete trace, a suggested patch, and all
+known sibling sites grouped under the same invariant. Incomplete evidence,
+style, extra hardening, unmeasured performance and work beyond the brief go
+to the follow-up list.
+
+A first-round finding can use this record. Each sibling is a repository-relative
+file and line for another occurrence of the same failure.
 
 ```json
 {
   "title": "An empty retry discards the pending write",
   "blocking": true,
+  "category": "correctness",
   "failure_scenario": "A retry runs before the replacement record arrives.",
   "path": "src/retry.rs",
-  "line": 41
+  "line": 41,
+  "trace": "pending write -> retry with no record -> queue cleared",
+  "suggested_patch": "Keep the write pending until a replacement is available.",
+  "siblings": ["src/recovery.rs:18"]
 }
 ```
 
-The lead merges round one's findings into one frozen list by ID
-(`reviewer-agent:1-based position`) and decides each once. It fixes now only
-correctness on the main path, security, data loss or a crash. Every other ID
-goes in its record's `review.follow_ups` and in the pull request body's
-follow-up list, and Archon counts that finding as a follow-up wherever it
-appears. The first list recorded stays: a later record cannot defer a blocker.
-
-A check round reads only the fix commits: Archon takes the last reviewed head
-before the check's head from the review tally as its base, and the reviewer gets the
-fix-now IDs with their evidence. A
-resolution names the ID and reviewed commit and gives evidence; without it the
-finding stays open. A check reviewer fails only on a fix-now ID left unfixed
-or a new defect on a line the fix commits changed: Archon reads the fix
-commits' diff and counts any other new blocker as a follow-up for the lead. A
-check pass never stands in for round one's coverage. After round one and two
-check rounds (three reviewed heads), the lead submits its ship record. Archon
-ships it ready when no fix-now finding is open, else as a draft listing them.
+Later rounds verify the delta since the last reviewed head. The reviewer gets
+each open ID with its original evidence. A resolution names the ID and reviewed
+commit and gives code or test evidence. Missing evidence keeps the finding
+open. The reviewer then glances over the whole change. A new major defect can
+block, including on unchanged code, when evidence shows a concrete failure and
+material impact. Other new observations go to a follow-up issue linked in the pull request.
 
 Reviewers may commit behaviour-neutral typo, documentation or formatting fixes
 in isolation. They list their commits in `trivial_commits` and report the head
@@ -606,8 +569,7 @@ Archon can use a later completed pass at the branch head if it verifies the
 required coverage. A stage that completes before any required review ran
 gets one repair turn to run it.
 
-Outside the adaptive and direct pipelines, standard review admits one
-active reviewer and one successor after a fix.
+Standard review admits one active reviewer and one successor after a fix.
 Give the successor the open finding IDs and the fix delta. A reviewer checks
 its verdict before completing and reports open blockers with a fail. Every
 finding on a pass must explicitly set `"blocking": false`. Report paths
@@ -628,8 +590,8 @@ that issue. On other hosts, overflow from the fix gets its own issue.
 If Issues access is unavailable, Archon keeps the verified pass and the
 findings in the stage record. It uses the pull request body or, for overflow
 on github.com, a pull request comment.
-Open blockers keep the pull request in draft;
-the cap ends the review and no fix round follows. For local delivery, open blockers leave the branch
+Open blockers keep the pull request in draft
+and trigger one fix round. For local delivery, open blockers leave the branch
 and findings available to the operator and prevent landing the change.
 Before marking its draft ready, Archon re-reads the pull request head and
 checks it against the reviewed commit. It checks the head again after the
@@ -1575,8 +1537,8 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   at the new head, is owed after a failed verdict, and after a pass only
   when a later commit changes the reviewed head. Give the next reviewer the
   delta, the original evidence for all open IDs, and any reviewer commits to
-  verify. It checks closure evidence and reads only the fix commits for new
-  defects on the lines they change. Keep the remaining follow-ups in the pull request body. A round covers one distinct reviewed head. Three peers
+  verify. It checks closure evidence and glances over the whole change for new
+  major blockers. Keep the remaining follow-ups in the pull request body. A round covers one distinct reviewed head. Three peers
   reading the same head together spend one round. The third reviewed head
   ends the adaptive review loop. The lead submits the ship record with any
   remaining findings listed in the pull request body. A

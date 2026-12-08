@@ -1990,7 +1990,8 @@ fn a_run_s_review_level_sets_how_many_reviewers_its_lead_owes() {
         let contract = &spawn_plans(&first)[0].instructions;
         let said = match owed {
             0 => "review level is `none`: delegate no reviewer".to_owned(),
-            n => format!("reviewed by at least {n} agent(s) you delegate to, each alone"),
+            1 => "reviewed by an agent you delegate to".to_owned(),
+            n => format!("reviewed by {n} agents you delegate to, each working alone"),
         };
         assert!(contract.contains(&said), "{level:?}: {contract}");
         let models = ["a/1", "b/2", "c/3"];

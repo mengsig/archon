@@ -3,7 +3,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun};
 use archon_pipeline::review::roles::{
-    ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord, RoleStatus,
+    ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord, RoleStatus, RoleVerdict,
 };
 use archon_pipeline::review::{self, CapFindings, Verdict};
 use archon_pipeline::spec::Owed;
@@ -421,7 +421,9 @@ async fn read_reviewer(
         return Ok(Err("has no review task".into()));
     };
     let read = if explicit {
-        ctx.backend.review_outcome(&child.agent, task).await
+        ctx.backend
+            .review_outcome(&child.agent, task, RoleVerdict::readable_head)
+            .await
     } else {
         ctx.backend.task_outcome(task).await
     };

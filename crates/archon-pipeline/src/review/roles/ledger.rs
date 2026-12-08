@@ -87,7 +87,9 @@ impl ReviewBudgetLedger {
                 {
                     return Err("finding has invalid role or ID".into());
                 }
-                validate_outcome_findings(*outcome, findings, unresolved_findings)?;
+                if settle_outcome(*outcome, findings, unresolved_findings)? != *outcome {
+                    return Err("an accepted verdict lists blocking findings".into());
+                }
                 heads.insert(head);
             }
         }

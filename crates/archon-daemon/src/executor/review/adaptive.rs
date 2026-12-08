@@ -18,7 +18,11 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
-    let (summary, structured) = match ctx.backend.review_outcome(&reviewer.agent, task).await {
+    let (summary, structured) = match ctx
+        .backend
+        .review_outcome(&reviewer.agent, task, RoleVerdict::readable_head)
+        .await
+    {
         Ok(Some(StageOutcome::Completed {
             summary,
             structured,

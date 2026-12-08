@@ -271,7 +271,11 @@ async fn read_role_child(
         };
         return Ok(infra(None, reason));
     }
-    let outcome = match ctx.backend.review_outcome(&child.agent, task).await {
+    let outcome = match ctx
+        .backend
+        .review_outcome(&child.agent, task, RoleVerdict::readable_head)
+        .await
+    {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Err(ArchonError::Unavailable(format!(

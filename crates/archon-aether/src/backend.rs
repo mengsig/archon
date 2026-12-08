@@ -13,7 +13,7 @@ use archon_core::model::{Effort, ModelChoice};
 use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
     AgentBackend, AgentUpdate, CheckedOn, CostBilling, CreatedNode, Descendant, DescendantState,
-    OpenToolCall, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
+    OpenToolCall, RoleResultCheck, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -1054,8 +1054,9 @@ impl AgentBackend for AetherBackend {
         &self,
         agent: &AetherAgentId,
         task: &AetherTaskId,
+        role_check: RoleResultCheck,
     ) -> Result<Option<StageOutcome>, ArchonError> {
-        review::outcome(&*self.link.client()?, agent, task).await
+        review::outcome(&*self.link.client()?, agent, task, role_check).await
     }
 
     async fn review_assignment(

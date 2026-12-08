@@ -328,6 +328,11 @@ pub struct CheckedOn {
     pub aliases: std::collections::BTreeMap<ModelRef, ModelRef>,
 }
 
+/// Reads a role reviewer's result as the daemon will: the reviewed head, lowercased,
+/// when the result is readable, else why it is not.
+pub type RoleResultCheck =
+    fn(summary: &str, structured: Option<&serde_json::Value>) -> Result<String, String>;
+
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
     /// Create and start a stage agent. Safe to retry with the same
@@ -515,10 +520,12 @@ pub trait AgentBackend: Send + Sync {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
     /// The final text of a settled reviewer, using task-scoped history when available.
+    /// `role_check` decides which role results may stand, as the caller would read them.
     async fn review_outcome(
         &self,
         _agent: &AetherAgentId,
         task: &AetherTaskId,
+        _role_check: RoleResultCheck,
     ) -> Result<Option<StageOutcome>, ArchonError> {
         self.task_outcome(task).await
     }

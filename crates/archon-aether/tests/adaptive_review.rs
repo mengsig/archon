@@ -8,6 +8,7 @@ use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
 use archon_core::ports::AgentBackend;
 use archon_core::run::StageOutcome;
+use archon_pipeline::review::roles::RoleVerdict;
 use common::{AGENT, RUN, TASK, connect, fake_aether};
 use serde_json::json;
 
@@ -41,7 +42,10 @@ async fn unavailable_history_preserves_the_task_and_its_assigned_diff() {
         let Some(StageOutcome::Completed {
             summary,
             structured,
-        }) = backend.review_outcome(&agent, &task).await.unwrap()
+        }) = backend
+            .review_outcome(&agent, &task, RoleVerdict::readable_head)
+            .await
+            .unwrap()
         else {
             panic!("expected task result")
         };
@@ -103,7 +107,10 @@ async fn chat_after_a_role_verdict_never_replaces_the_newest_readable_verdict() 
         let Some(StageOutcome::Completed {
             summary,
             structured: Some(data),
-        }) = backend.review_outcome(&agent, &task).await.unwrap()
+        }) = backend
+            .review_outcome(&agent, &task, RoleVerdict::readable_head)
+            .await
+            .unwrap()
         else {
             panic!("expected a readable role verdict")
         };
@@ -115,4 +122,105 @@ async fn chat_after_a_role_verdict_never_replaces_the_newest_readable_verdict() 
             assert!(summary.ends_with("VERDICT: ACCEPTED"), "{summary}");
         }
     }
+}
+
+/// A backend over `fake` whose task holds a readable code_reviewer BLOCKED on abcdef1,
+/// settled at event seq 5.
+async fn blocked_role_review(fake: &fake::FakeAether) -> (AetherBackend, serde_json::Value) {
+    let findings = json!([{"id":"CR-1","blocking":true,"summary":"empty input panics"}]);
+    let result = json!({"state":"completed", "result":{"summary":"Panics.\nVERDICT: BLOCKED",
+        "artifacts":[], "structured":{"role":"code_reviewer","outcome":"BLOCKED","head":"abcdef1",
+        "findings":findings}}});
+    let mut task = fake::task(TASK, Some(AGENT), RUN, result);
+    task["objective"] = "Review role: code_reviewer\nReview head: abcdef1".into();
+    fake.set_default("get_task", Scripted::reply("task", task));
+    let link = Arc::new(AetherLink::new());
+    link.replace(Some(Arc::new(connect(fake).await))).unwrap();
+    let mut completed = fake::event(Some(AGENT), Some(TASK), json!({"type":"task.completed"}));
+    completed["seq"] = 5.into();
+    completed["at"] = "2026-01-02T12:00:00Z".into();
+    let backend = AetherBackend::new(link, ModelsConfig::default().policy());
+    (backend, completed)
+}
+
+/// The head, final line and first finding ID of the role verdict the backend reads.
+async fn read_role_verdict(backend: &AetherBackend) -> (String, String, serde_json::Value) {
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let task = AetherTaskId::parse(TASK).unwrap();
+    let Some(StageOutcome::Completed {
+        summary,
+        structured: Some(data),
+    }) = backend
+        .review_outcome(&agent, &task, RoleVerdict::readable_head)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a readable role verdict")
+    };
+    let last = summary.lines().next_back().unwrap_or_default().to_owned();
+    let head = data["head"].as_str().unwrap_or_default().to_owned();
+    (head, last, data["findings"][0]["id"].clone())
+}
+
+fn warm(outcome: &str, head: &str, findings: serde_json::Value) -> String {
+    let data = json!({"role":"code_reviewer","outcome":outcome,"base":"abcdef1","head":head,
+        "findings":findings});
+    format!("Review result: {data}\nVERDICT: {outcome}")
+}
+
+#[tokio::test]
+async fn the_walk_skips_invalid_results_and_keeps_the_newest_valid_one() {
+    let (_dir, fake) = fake_aether().await;
+    let (backend, completed) = blocked_role_review(&fake).await;
+    let unknown_word = message(12, &warm("MAYBE", "abcdef4", json!([])));
+    let contradiction = message(11, &warm("BLOCKED", "abcdef4", json!([])));
+    let bad_head = message(10, &warm("ACCEPTED", "not-a-commit", json!([])));
+    let newest = message(9, &warm("ACCEPTED", "abcdef3", json!([])));
+    let older = message(
+        8,
+        &warm("BLOCKED", "abcdef2", json!([{"id":"CR-2","summary":"x"}])),
+    );
+    for (messages, expected) in [
+        (
+            json!([unknown_word, contradiction, bad_head, newest, older]),
+            ("abcdef3", "VERDICT: ACCEPTED", json!(null)),
+        ),
+        (
+            json!([unknown_word, contradiction, bad_head]),
+            ("abcdef1", "VERDICT: BLOCKED", json!("CR-1")),
+        ),
+        (
+            json!([unknown_word, older]),
+            ("abcdef2", "VERDICT: BLOCKED", json!("CR-2")),
+        ),
+    ] {
+        fake.script("get_events", Scripted::reply("events", messages));
+        fake.script(
+            "get_events",
+            Scripted::reply("events", json!([completed.clone()])),
+        );
+        let (head, last, finding) = read_role_verdict(&backend).await;
+        assert_eq!((head.as_str(), last.as_str(), finding), expected);
+    }
+}
+
+#[tokio::test]
+async fn history_expiring_mid_walk_keeps_the_head_and_its_blocker() {
+    let (_dir, fake) = fake_aether().await;
+    let (backend, completed) = blocked_role_review(&fake).await;
+    let page: Vec<_> = (15..31)
+        .rev()
+        .map(|seq| message(seq, "Still thinking about CR-1."))
+        .collect();
+    assert_eq!(page.len(), 16, "a full first page");
+    fake.script("get_events", Scripted::reply("events", json!(page)));
+    fake.script("get_events", Scripted::reply("events", json!([completed])));
+    fake.script(
+        "get_events",
+        Scripted::refuse("history_expired", "history expired"),
+    );
+    let (head, last, finding) = read_role_verdict(&backend).await;
+    assert_eq!(head, "abcdef1");
+    assert_eq!(last, "VERDICT: BLOCKED");
+    assert_eq!(finding, "CR-1");
 }

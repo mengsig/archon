@@ -98,7 +98,11 @@ async fn warm_reply(
     .unwrap();
     let backend = AetherBackend::new(link, h.ctx.config.models.policy());
     backend
-        .review_outcome(reviewer, task)
+        .review_outcome(
+            reviewer,
+            task,
+            archon_pipeline::review::roles::RoleVerdict::readable_head,
+        )
         .await
         .unwrap()
         .unwrap()

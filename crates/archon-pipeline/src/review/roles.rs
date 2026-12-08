@@ -49,7 +49,20 @@ impl VerificationRole {
         }
     }
 
+    /// Reads a role name, also when quoted, emphasised or followed by a description
+    /// such as `code reviewer (logic, security)`.
     pub fn parse(raw: &str) -> Option<Self> {
+        fn unquoted(text: &str) -> &str {
+            text.trim().trim_matches(['`', '*', '"', '\'']).trim()
+        }
+        let cleaned = unquoted(raw);
+        Self::parse_name(cleaned).or_else(|| {
+            let name = cleaned.split(['(', ',', ';', '\u{2014}']).next()?;
+            Self::parse_name(unquoted(name))
+        })
+    }
+
+    fn parse_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         match normalized.as_str() {
             "code_reviewer" | "code" | "code_review" => Some(Self::CodeReviewer),
@@ -133,9 +146,9 @@ impl RoleOutcome {
     pub fn parse_word(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
         match normalized.as_str() {
-            "ACCEPTED" => Some(Self::Accepted),
+            "ACCEPTED" | "PASS" => Some(Self::Accepted),
             "ACCEPTED_WITH_RECOMMENDATIONS" => Some(Self::AcceptedWithRecommendations),
-            "BLOCKED" => Some(Self::Blocked),
+            "BLOCKED" | "FAIL" => Some(Self::Blocked),
             _ => None,
         }
     }
@@ -230,28 +243,18 @@ pub struct RoleVerdict {
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
+    /// An accepted outcome that lists blockers counts as BLOCKED.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
             return Err(format!("reviewer reported unable: {reason}"));
         }
-        let role = VerificationRole::from_structured(structured)
-            .or_else(|| VerificationRole::from_objective(summary))
-            .ok_or_else(|| {
-                "missing verification role (`role`: code_reviewer, tester, or qa)".to_owned()
-            })?;
-        if let Some(assigned) = structured.and_then(|s| s["assigned_role"].as_str())
-            && VerificationRole::parse(assigned) != Some(role)
-        {
-            return Err(format!(
-                "reported role {role} differs from assigned role {assigned}"
-            ));
-        }
-        let outcome = parse_outcome(summary, structured)?;
+        let role = parse_role(summary, structured)?;
+        let stated = parse_outcome(summary, structured)?;
         let (head, base, coverage_error) = parse_coordinates(structured);
-        let (findings, scope_paths) = parse_findings(agent, role, outcome, structured)?;
+        let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
-        validate_outcome_findings(outcome, &findings, &unresolved_findings)?;
+        let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
         Ok(Self {
             role,
             outcome,
@@ -263,6 +266,21 @@ impl RoleVerdict {
             scope_paths,
             coverage_error,
         })
+    }
+
+    /// The lowercased reviewed head of a result that [`Self::parse`] reads with
+    /// valid coordinates; what makes it unreadable otherwise.
+    pub fn readable_head(summary: &str, structured: Option<&Value>) -> Result<String, String> {
+        let verdict = Self::parse("role-result", summary, structured)?;
+        if let Some(why) = verdict.coverage_error {
+            return Err(why);
+        }
+        assert!(
+            verdict.head.len() >= 7 && verdict.head.bytes().all(|b| b.is_ascii_hexdigit()),
+            "a readable head is an abbreviated commit id"
+        );
+        debug_assert_eq!(verdict.head, verdict.head.to_ascii_lowercase());
+        Ok(verdict.head)
     }
 
     /// Convert into Archon's standard [`Verdict`] representation for reporting.
@@ -300,6 +318,21 @@ impl RoleVerdict {
             resolved_findings: self.resolved_findings.clone(),
             trivial_commits: Vec::new(),
         }
+    }
+}
+
+/// The reviewer's role; a result that names none anywhere is the code review,
+/// which every code change has, so a missing label never discards its verdict.
+fn parse_role(summary: &str, structured: Option<&Value>) -> Result<VerificationRole, String> {
+    let assigned = structured.and_then(|s| s["assigned_role"].as_str());
+    let role = VerificationRole::from_structured(structured)
+        .or_else(|| VerificationRole::from_objective(summary))
+        .unwrap_or(VerificationRole::CodeReviewer);
+    match assigned.map(|raw| (raw, VerificationRole::parse(raw))) {
+        Some((raw, Some(named))) if named != role => Err(format!(
+            "reported role {role} differs from assigned role {raw}"
+        )),
+        _ => Ok(role),
     }
 }
 
@@ -441,22 +474,22 @@ fn parse_one_finding(
     })
 }
 
-fn validate_outcome_findings(
-    outcome: RoleOutcome,
+/// The outcome that counts: an accepted outcome with a blocking finding or an
+/// unresolved ID counts as BLOCKED so its findings get fixed.
+fn settle_outcome(
+    stated: RoleOutcome,
     findings: &[RoleFinding],
     unresolved: &[String],
-) -> Result<(), String> {
-    let has_blocking = findings.iter().any(|f| f.blocking);
-    match outcome {
-        RoleOutcome::Accepted | RoleOutcome::AcceptedWithRecommendations
-            if has_blocking || !unresolved.is_empty() =>
-        {
-            Err("an accepted outcome cannot list blocking findings; return BLOCKED".to_owned())
+) -> Result<RoleOutcome, String> {
+    let blocks = findings.iter().any(|f| f.blocking) || !unresolved.is_empty();
+    match stated {
+        RoleOutcome::Accepted | RoleOutcome::AcceptedWithRecommendations if blocks => {
+            Ok(RoleOutcome::Blocked)
         }
-        RoleOutcome::Blocked if !has_blocking && unresolved.is_empty() => {
+        RoleOutcome::Blocked if !blocks => {
             Err("BLOCKED requires at least one blocking finding or unresolved ID".to_owned())
         }
-        _ => Ok(()),
+        _ => Ok(stated),
     }
 }
 

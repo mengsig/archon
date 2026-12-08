@@ -6,7 +6,7 @@ use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::protocol::Reply;
 use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::roles::RoleVerdict;
+use archon_pipeline::review::roles::{RoleOutcome, RoleVerdict};
 use archon_pipeline::review::{Verdict, explicit_verdict, stated_range};
 use base64::prelude::{BASE64_STANDARD_NO_PAD, Engine};
 use serde_json::Value;
@@ -77,6 +77,14 @@ pub(super) async fn precheck(
         if let Some(why) = parsed.coverage_error {
             return Err(ArchonError::Invalid(format!("{ROLE_ASK} {why}")));
         }
+        // It would count as BLOCKED; let the reviewer say so itself.
+        let stated = RoleOutcome::from_final_line(sent.summary)
+            .or_else(|| RoleOutcome::from_structured(sent.structured));
+        if parsed.outcome == RoleOutcome::Blocked && stated.is_some_and(RoleOutcome::is_accepted) {
+            return Err(ArchonError::Invalid(format!(
+                "{ROLE_ASK} An accepted outcome cannot list blocking findings; return BLOCKED."
+            )));
+        }
         return Ok(Reply::Ok);
     }
     let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
@@ -101,7 +109,10 @@ pub(super) async fn ask_while_live(
     let Some(StageOutcome::Completed {
         summary,
         structured,
-    }) = ctx.backend.review_outcome(&child.agent, task).await?
+    }) = ctx
+        .backend
+        .review_outcome(&child.agent, task, RoleVerdict::readable_head)
+        .await?
     else {
         return Ok(());
     };

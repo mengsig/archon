@@ -34,8 +34,9 @@ read again. This never applies to the request or what it cites.
    research it. Use leaf workers unless a bounded subproblem benefits from
    another level allowed by the contract; each works in an isolated
    workspace. Give each child the model and effort its own task needs, and
-   tell it never to touch the operator's checkout at `{{repo.path}}`. Never
-   copy build caches or source trees into `/tmp`.
+   tell it never to touch the operator's checkout at `{{repo.path}}`. Keep
+   generated outputs ignored and check disk headroom before costly builds;
+   never copy build caches or source trees into `/tmp`.
 3. **Integrate.** Wait for every worker, integrate the changes you accept
    and resolve conflicts yourself. While you edit, run the checks and tests
    the edit affects, and add regression coverage where useful. A blocking or
@@ -98,7 +99,8 @@ read again. This never applies to the request or what it cites.
 Call `complete_task` with the `structured` data your contract requires: the
 ship record and, where reviewers were asked for, the review record naming the
 agent id of each reviewer the pass rests on, with `pr.summary`, `pr.body` and
-`evidence` as its Summary and evidence section says. The `pr.body` also names
+`evidence`, captured on the final head, as its Summary and evidence section
+says. The `pr.body` also names
 the commits each reviewer read and the follow-ups left open, and names no
 model or tool: no `Co-Authored-By` or "Generated with" line. Keep the summary
 to a few lines: what changed, the verification commands with their results,

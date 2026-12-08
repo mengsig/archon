@@ -27,12 +27,13 @@ files not to touch) override this process and your contract's default one.
 5. Self-check before committing: re-read the request and every spec, doc or
    example it cites, rule by rule against your diff and tests; list each rule
    not yet met, fix it and rerun the affected tests.
-6. Run the pull-request checks, not the release tier (the fast checks where
-   your Checks section says so), once, on the final tree, in the foreground:
-   never end your turn while a check runs. Capture the `after`. Commit on
-   `{{branch}}` under the repository's commit rules and its configured git
-   identity; do not push. A commit message, like the `pr.body`, names no
-   model or tool: no `Co-Authored-By` or "Generated with" line.
+6. Commit on `{{branch}}` under the repository's commit rules and its
+   configured git identity; do not push. A commit message, like the
+   `pr.body`, names no model or tool: no `Co-Authored-By` or "Generated
+   with" line. Run the pull-request checks, not the release tier (the fast
+   checks where your Checks section says so), once, on the final head, in
+   the foreground: never end your turn while a check runs. Capture the
+   `after`.
 7. When review is required, delegate it with `wait: false` on committed
    changes, even when the request forbids sub-agents: reviewers are the
    gate, not workers. Give the base (`{{base_commit}}`) and head commits,

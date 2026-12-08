@@ -1017,9 +1017,13 @@ fn direct_escalates_on_risk_not_size() {
 #[test]
 fn building_leads_self_check_the_request_and_obey_its_constraints() {
     let catalog = Catalog::builtin();
-    for (pipeline, prompt, commit_step) in [
-        ("direct", "implement.md", "6. Run the pull-request checks"),
-        ("adaptive", "build.md", "5. **Commit**"),
+    let direct_once =
+        "Reread no code you hold; that never applies to the request or what it cites.";
+    let adaptive_once = "read code once, and hand a child what you know instead of having it \
+                         read again. This never applies to the request or what it cites.";
+    for (pipeline, prompt, commit_step, read_once) in [
+        ("direct", "implement.md", "6. Commit on", direct_once),
+        ("adaptive", "build.md", "5. **Commit**", adaptive_once),
     ] {
         let text = &catalog.get(pipeline).unwrap().prompts[prompt];
         let mut vars: BTreeMap<String, String> = template::placeholders(text)
@@ -1040,8 +1044,12 @@ fn building_leads_self_check_the_request_and_obey_its_constraints() {
         );
         assert!(flat.contains("override this process and your contract's default"));
         assert!(
-            flat.contains("never applies to the request or what it cites"),
+            flat.contains(read_once),
             "{pipeline}: reading once is for code only"
+        );
+        assert!(
+            flat.contains("reread no code you hold") || pipeline == "direct",
+            "{pipeline}: the sizing step rereads no code"
         );
         assert!(!flat.contains("reread nothing you hold"), "{pipeline}");
         let check = flat

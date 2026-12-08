@@ -421,7 +421,9 @@ async fn read_reviewer(
         return Ok(Err("has no review task".into()));
     };
     let read = if explicit {
-        ctx.backend.review_outcome(&child.agent, task).await
+        let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+        let reader = roles.as_ref().map(|r| r as _);
+        ctx.backend.review_outcome(&child.agent, task, reader).await
     } else {
         ctx.backend.task_outcome(task).await
     };

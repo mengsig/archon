@@ -111,6 +111,7 @@ version = "1.7.0"
 dependencies = [
  "archon-aether",
  "archon-core",
+ "archon-pipeline",
  "async-trait",
  "chrono",
  "serde",

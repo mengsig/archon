@@ -389,3 +389,125 @@ fn resolving_a_blocker_requires_a_delta_that_includes_the_fix() {
         assert_eq!(eval.open_blockers.is_empty(), eval.passed);
     }
 }
+
+#[test]
+fn a_readable_verdict_without_a_role_label_counts_as_the_code_review() {
+    for (summary, data) in [
+        (
+            "Looks good.\nVERDICT: ACCEPTED_WITH_RECOMMENDATIONS",
+            json!({"outcome": "ACCEPTED_WITH_RECOMMENDATIONS", "head": H1, "findings": []}),
+        ),
+        (
+            "Nothing found.",
+            json!({"outcome": "pass", "head": H1, "findings": []}),
+        ),
+        (
+            "VERDICT: ACCEPTED",
+            json!({"assigned_role": "reviewer", "head": H1, "findings": []}),
+        ),
+    ] {
+        let verdict = RoleVerdict::parse("agt_cr", summary, Some(&data)).unwrap();
+        assert_eq!(verdict.role, VerificationRole::CodeReviewer, "{data}");
+        assert!(verdict.outcome.is_accepted(), "{data}");
+        assert_eq!((verdict.head.as_str(), verdict.coverage_error), (H1, None));
+    }
+    let named = json!({"role": "tester", "assigned_role": "qa", "outcome": "ACCEPTED",
+        "head": H1, "findings": []});
+    assert!(RoleVerdict::parse("agt_t", "VERDICT: ACCEPTED", Some(&named)).is_err());
+}
+
+#[test]
+fn a_role_is_read_from_the_top_level_a_nested_review_or_the_assignment() {
+    let read = |summary: &str, labels: Value| {
+        let mut data = json!({"outcome": "ACCEPTED", "head": H1, "findings": []});
+        for (key, value) in labels.as_object().expect("role labels") {
+            data[key] = value.clone();
+        }
+        RoleVerdict::parse("agt_r", summary, Some(&data)).map(|v| v.role)
+    };
+    use VerificationRole::*;
+    for (labels, role) in [
+        (json!({"role": "qa"}), Qa),
+        (json!({"review": {"role": "qa"}}), Qa),
+        (
+            json!({"role": "reviewer", "review": {"role": "tester"}}),
+            Tester,
+        ),
+        (
+            json!({"role": "review_agent", "review": {"role": "qa"}}),
+            Qa,
+        ),
+        (json!({"role": "qa", "review": {"role": "tester"}}), Qa),
+        (json!({"role": "reviewer", "assigned_role": "qa"}), Qa),
+        (json!({"review": {"verdict": "pass"}}), CodeReviewer),
+        (json!({"role": "reviewer"}), CodeReviewer),
+        (json!({"role": ""}), CodeReviewer),
+        (json!({"role": 7}), CodeReviewer),
+        (json!({"role": "documentation_editor"}), CodeReviewer),
+    ] {
+        assert_eq!(
+            read("VERDICT: ACCEPTED", labels.clone()),
+            Ok(role),
+            "{labels}"
+        );
+    }
+    let prose = "Role: qa\nVERDICT: ACCEPTED";
+    assert_eq!(read(prose, json!({})), Ok(CodeReviewer), "never from prose");
+    for (labels, bound) in [
+        (
+            json!({"role": "code_reviewer", "assigned_role": "documentation_editor"}),
+            None,
+        ),
+        (
+            json!({"review": {"role": "qa"}, "assigned_role": "code_reviewer"}),
+            Some(CodeReviewer),
+        ),
+        (json!({"role": "tester", "assigned_role": "qa"}), Some(Qa)),
+    ] {
+        assert!(
+            read("VERDICT: ACCEPTED", labels.clone()).is_err(),
+            "{labels}"
+        );
+        // A conflict stays bound to its assignment so a correction can repair it.
+        assert_eq!(
+            VerificationRole::of_result(Some(&labels)),
+            bound,
+            "{labels}"
+        );
+    }
+}
+
+#[test]
+fn role_labels_with_markup_or_a_description_are_read() {
+    for (raw, role) in [
+        ("`qa`", VerificationRole::Qa),
+        ("**tester**", VerificationRole::Tester),
+        (
+            "code reviewer (logic, security)",
+            VerificationRole::CodeReviewer,
+        ),
+        ("QA \u{2014} brief check", VerificationRole::Qa),
+        ("\"code_reviewer\"", VerificationRole::CodeReviewer),
+    ] {
+        assert_eq!(VerificationRole::parse(raw), Some(role), "{raw}");
+    }
+    assert_eq!(VerificationRole::parse("reviewer"), None);
+}
+
+#[test]
+fn an_accepted_verdict_that_lists_a_blocker_counts_as_blocked() {
+    let blocker = json!([{"id": "QA-1", "blocking": true, "summary": "brief not met"}]);
+    let unresolved = json!([{"id": "QA-0", "resolved": false}]);
+    for (findings, resolved) in [(blocker, json!([])), (json!([]), unresolved)] {
+        let data = json!({"role": "qa", "outcome": "ACCEPTED", "head": H1,
+            "findings": findings, "resolved_findings": resolved});
+        let verdict = RoleVerdict::parse("agt_qa", "VERDICT: ACCEPTED", Some(&data)).unwrap();
+        assert_eq!(verdict.outcome, RoleOutcome::Blocked, "{data}");
+        assert_eq!(verdict.findings.len(), findings_len(&data));
+        assert!(!verdict.to_verdict().pass, "{data}");
+    }
+}
+
+fn findings_len(data: &Value) -> usize {
+    data["findings"].as_array().map_or(0, Vec::len)
+}

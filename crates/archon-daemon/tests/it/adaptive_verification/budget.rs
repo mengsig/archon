@@ -1,3 +1,7 @@
+use archon_pipeline::review::roles::{
+    ReviewBudgetLedger, RoleOutcome, RoleRecordKind, VerificationRole,
+};
+
 use super::*;
 
 async fn blocked_head(
@@ -172,4 +176,83 @@ async fn overlapping_reviewer_callbacks_keep_both_item_reservations() {
         ledger.spawned_reviewers.contains(&a.to_string())
             && ledger.spawned_reviewers.contains(&b.to_string())
     );
+}
+
+/// A readable verdict is never infra: a missing role label counts as the code
+/// review, and an accepted outcome that lists a blocker counts as BLOCKED.
+#[tokio::test]
+async fn unlabelled_and_contradictory_role_verdicts_are_recorded_as_verdicts() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn v() {}", "change");
+    let head = built["commit"].as_str().unwrap();
+    let blocker = json!([{"id": "QA-1", "blocking": true, "summary": "brief not met"}]);
+    let cases = [
+        (json!({}), "ACCEPTED_WITH_RECOMMENDATIONS", json!([])),
+        (json!({"role": "reviewer"}), "ACCEPTED", json!([])),
+        (json!({"review": {"role": "qa"}}), "ACCEPTED", json!([])),
+        (json!({"role": "qa"}), "ACCEPTED", blocker),
+    ];
+    let mut agents = Vec::new();
+    for (labels, outcome, findings) in cases {
+        let agent = h.backend.delegate(&lead, REVIEW_MODEL);
+        h.backend
+            .complete_delegated_with(&agent, labelled(head, outcome, findings, labels));
+        executor::reviewer_settled(&h.ctx, &lead, &agent)
+            .await
+            .unwrap();
+        agents.push(agent);
+    }
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ledger.records.len(), agents.len(), "{ledger:?}");
+    let read: Vec<_> = agents
+        .iter()
+        .map(|agent| recorded(&ledger, agent))
+        .collect();
+    use RoleOutcome::*;
+    use VerificationRole::*;
+    assert_eq!(
+        read,
+        [
+            (Some(CodeReviewer), AcceptedWithRecommendations, 0),
+            (Some(CodeReviewer), Accepted, 0),
+            (Some(Qa), Accepted, 0),
+            (Some(Qa), Blocked, 1),
+        ]
+    );
+}
+
+/// A readable role result on `head` whose role labels are exactly `labels`.
+fn labelled(head: &str, outcome: &str, findings: Value, labels: Value) -> StageOutcome {
+    let mut result = role_outcome("qa", outcome, head, None, findings, json!([]), json!([]));
+    let StageOutcome::Completed {
+        structured: Some(data),
+        ..
+    } = &mut result
+    else {
+        unreachable!("a role outcome is completed with data")
+    };
+    data.as_object_mut().unwrap().remove("role");
+    for (key, value) in labels.as_object().expect("role labels") {
+        data[key] = value.clone();
+    }
+    result
+}
+
+/// The role, outcome and finding count `agent`'s verdict was recorded with.
+fn recorded(
+    ledger: &ReviewBudgetLedger,
+    agent: &AetherAgentId,
+) -> (Option<VerificationRole>, RoleOutcome, usize) {
+    let found = ledger.records.iter().find(|r| r.agent == agent.as_str());
+    let record = found.expect("a record per reviewer");
+    match &record.kind {
+        RoleRecordKind::Verdict {
+            outcome, findings, ..
+        } => (record.role, *outcome, findings.len()),
+        other => panic!("readable verdict recorded as {other:?}"),
+    }
 }

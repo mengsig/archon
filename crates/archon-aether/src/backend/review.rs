@@ -3,6 +3,7 @@
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
+use archon_core::ports::RoleResultReader;
 use archon_core::run::StageOutcome;
 use serde_json::{Value, json};
 
@@ -12,6 +13,7 @@ pub(super) async fn outcome(
     client: &AetherClient,
     agent: &AetherAgentId,
     task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
     let completed = match client.get_task(task).await {
         Ok(record) => {
@@ -30,76 +32,187 @@ pub(super) async fn outcome(
         Err(ArchonError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
-    let query = |kind: &str| EventQuery {
-        agent: Some(agent.clone()),
-        task: Some(task.clone()),
-        types: vec![kind.into()],
-        ..Default::default()
-    };
-    let mut messages = Assistant::new(client, query("agent.message"), agent, task);
+    let mut messages = Assistant::new(client, query(agent, task, "agent.message"), agent, task);
     let message = match messages.next().await {
         Ok(message) => message,
         Err(ArchonError::NotFound(_)) if completed.is_some() => return Ok(completed),
         Err(error) => return Err(error),
     };
-    let Some(mut message) = message else {
+    let Some(message) = message else {
         return completed.map(Some).ok_or_else(|| {
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
     };
-    let task_order = if completed.is_some() {
-        let events = match client.latest_events_raw(query("task.completed"), 1).await {
-            Ok(events) => events,
-            Err(ArchonError::NotFound(_)) => return Ok(completed),
-            Err(error) => return Err(error),
-        };
-        if let Some(event) = events.first() {
-            review_event_seq(event, agent, task, "task.completed")?;
-            event_order(event)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let (Some(previous), Some(order)) = (recorded_role_verdict(completed.as_ref()), task_order) {
-        let Some(newest) = messages.past_chat(message, previous, order).await? else {
-            return Ok(completed);
-        };
-        message = newest;
+    match completed {
+        Some(completed) => latest_word(&mut messages, completed, message, roles)
+            .await
+            .map(Some),
+        None => select(None, None, &message).map(Some),
     }
-    select(completed, task_order, &message).map(Some)
 }
 
-/// The summary of a completed role review, whose verdict only a newer verdict replaces.
-fn recorded_role_verdict(completed: Option<&StageOutcome>) -> Option<&str> {
-    let Some(StageOutcome::Completed {
+fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
+    EventQuery {
+        agent: Some(agent.clone()),
+        task: Some(task.clone()),
+        types: vec![kind.into()],
+        ..Default::default()
+    }
+}
+
+/// The completed task's result, or the later message (newest first from `latest`)
+/// whose text replaces it; under role review only a valid warm re-check result does.
+async fn latest_word(
+    messages: &mut Assistant<'_>,
+    completed: StageOutcome,
+    latest: Value,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<StageOutcome, ArchonError> {
+    let (client, agent, task) = (messages.client, messages.agent, messages.task);
+    let events = match client
+        .latest_events_raw(query(agent, task, "task.completed"), 1)
+        .await
+    {
+        Ok(events) => events,
+        Err(ArchonError::NotFound(_)) => return Ok(completed),
+        Err(error) => return Err(error),
+    };
+    let Some(event) = events.first() else {
+        return Ok(completed);
+    };
+    review_event_seq(event, agent, task, "task.completed")?;
+    // Without a proven order the task result wins.
+    let Some(order) = event_order(event) else {
+        return Ok(completed);
+    };
+    let Some(reader) = roles else {
+        return select(Some(completed), Some(order), &latest);
+    };
+    let reviewed = role_review(&completed, reader).await?;
+    match messages.past_chat(latest, reviewed, order, reader).await {
+        Ok(Some((summary, data))) => Ok(StageOutcome::Completed {
+            summary,
+            structured: Some(data),
+        }),
+        Ok(None) | Err(ArchonError::NotFound(_)) => Ok(completed),
+        Err(error) => Err(error),
+    }
+}
+
+/// A completed role review: the canonical role its labels name, and the heads a later
+/// warm result may start from (the recorded head when the daemon reads the verdict,
+/// then each accepted warm head). With no anchor, the first valid result repairs it.
+struct RoleReview {
+    role: Option<String>,
+    anchors: Vec<String>,
+}
+
+async fn role_review(
+    completed: &StageOutcome,
+    reader: &dyn RoleResultReader,
+) -> Result<RoleReview, ArchonError> {
+    let StageOutcome::Completed {
         summary,
-        structured: Some(data),
-    }) = completed
+        structured,
+    } = completed
     else {
-        return None;
+        unreachable!("only a completed task holds a role verdict");
     };
-    let role = data["assigned_role"]
-        .as_str()
-        .or_else(|| data["role"].as_str());
-    role.is_some().then_some(summary.as_str())
+    let reviewed = match reader.read(summary, structured.as_ref()).await? {
+        Ok(read) => RoleReview {
+            role: Some(read.role),
+            anchors: vec![read.head],
+        },
+        Err(unread) => RoleReview {
+            role: unread.role,
+            anchors: Vec::new(),
+        },
+    };
+    assert!(
+        reviewed.anchors.iter().all(|head| !head.is_empty()),
+        "an anchor is a resolved head"
+    );
+    assert!(
+        reviewed.role.as_ref().is_none_or(|role| !role.is_empty()),
+        "a named role is canonical"
+    );
+    Ok(reviewed)
 }
 
-/// Whether a later message replaces a recorded role verdict: it supplies a
-/// Review result line or a different verdict. Chat and restatements do not.
-fn supersedes(previous: &str, message: &Value) -> bool {
-    let Some(text) = message_text(message).ok() else {
-        return true;
-    };
-    text.lines()
-        .any(|line| line.trim_start().starts_with("Review result:"))
-        || final_verdict(&text).is_some_and(|said| final_verdict(previous) != Some(said))
+const RESULT_LINE: &str = "Review result:";
+
+/// What a later message does to a recorded role verdict.
+#[derive(Debug)]
+enum Recheck {
+    /// A valid warm result for this role from an anchored head; carries its resolved head.
+    Replaces(String, Value, String),
+    /// Chat, an unreadable message, or no `Review result:` line.
+    Stands,
+    /// A `Review result:` the daemon would not record for this review; it replaces nothing.
+    Rejected(String),
 }
 
-fn final_verdict(text: &str) -> Option<&str> {
-    let last = text.trim_end().lines().next_back()?;
-    last.trim().strip_prefix("VERDICT:").map(str::trim)
+async fn recheck(
+    message: &Value,
+    reviewed: &RoleReview,
+    reader: &dyn RoleResultReader,
+) -> Result<Recheck, ArchonError> {
+    let Ok(summary) = message_text(message) else {
+        return Ok(Recheck::Stands);
+    };
+    let explicit = summary
+        .lines()
+        .any(|line| line.trim_start().starts_with(RESULT_LINE));
+    if !explicit {
+        return Ok(Recheck::Stands);
+    }
+    let Some(role) = reviewed.role.as_deref() else {
+        let why = "the recorded verdict's role labels name no verification role";
+        return Ok(Recheck::Rejected(why.into()));
+    };
+    let data = match warm_role_result(&summary, role) {
+        Ok(data) => data,
+        Err(error) => return Ok(Recheck::Rejected(error.to_string())),
+    };
+    let read = match reader.read(&summary, Some(&data)).await? {
+        Ok(read) => read,
+        Err(unread) => return Ok(Recheck::Rejected(unread.why)),
+    };
+    assert!(!read.head.is_empty(), "a read result names its head");
+    if read.role != role {
+        let why = format!("a {} result cannot replace a {role} verdict", read.role);
+        return Ok(Recheck::Rejected(why));
+    }
+    let base = read.base.expect("a warm result states its base");
+    if !reviewed.anchors.is_empty() && !reviewed.anchors.contains(&base) {
+        let why = format!("its range starts at {base}, which this reviewer never reviewed");
+        return Ok(Recheck::Rejected(why));
+    }
+    Ok(Recheck::Replaces(summary, data, read.head))
+}
+
+/// The newest valid warm result among later messages, read oldest first so each range
+/// must start at the recorded head or an earlier accepted one; `None` when none replaces it.
+async fn chain(
+    mut reviewed: RoleReview,
+    oldest_first: &[Value],
+    reader: &dyn RoleResultReader,
+) -> Result<Option<(String, Value)>, ArchonError> {
+    let mut newest = None;
+    for message in oldest_first {
+        match recheck(message, &reviewed, reader).await? {
+            Recheck::Replaces(summary, data, head) => {
+                reviewed.anchors.push(head);
+                newest = Some((summary, data));
+            }
+            Recheck::Stands => {}
+            Recheck::Rejected(why) => tracing::warn!(
+                agent = %message["agent_id"], seq = %message["seq"], role = ?reviewed.role,
+                %why, "a Review result line is not a valid role result; it replaces no verdict"
+            ),
+        }
+    }
+    Ok(newest)
 }
 
 fn message_text(message: &Value) -> Result<String, ArchonError> {
@@ -117,15 +230,26 @@ fn message_text(message: &Value) -> Result<String, ArchonError> {
         .collect()
 }
 
+/// The `Review head:`, `Review base:` and `Review role:` (or `Verification role:`) lines
+/// of an objective, also as list items or with Markdown emphasis; quoted lines are examples.
 pub(super) fn assignment(objective: &str) -> Value {
     let mut range = json!({});
-    for (key, label) in [
-        ("head", "Review head: "),
-        ("base", "Review base: "),
-        ("role", "Review role: "),
+    for (key, labels) in [
+        ("head", &["Review head:"][..]),
+        ("base", &["Review base:"]),
+        ("role", &["Review role:", "Verification role:"]),
     ] {
-        if let Some(value) = objective.lines().find_map(|line| line.strip_prefix(label)) {
-            range[key] = value.trim().into();
+        let labelled = |line: &str| {
+            let plain = line.replace(['`', '*'], "");
+            let plain = plain.trim_start().trim_start_matches(['-', ' ']);
+            labels
+                .iter()
+                .find_map(|label| plain.strip_prefix(label))
+                .map(|value| value.trim().to_owned())
+        };
+        if let Some(value) = objective.lines().find_map(labelled) {
+            assert!(!value.contains('\n'), "one objective line holds one value");
+            range[key] = value.into();
         }
     }
     range
@@ -145,10 +269,8 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
         if !data.is_object() {
             *data = json!({});
         }
+        // Only `assigned_role`: a copied `role` would mask a disagreeing nested label.
         data["assigned_role"] = role.into();
-        if data["role"].is_null() {
-            data["role"] = role.into();
-        }
     }
     for key in ["head", "base"] {
         let Some(value) = range[key].as_str() else {
@@ -201,25 +323,32 @@ impl<'a> Assistant<'a> {
         }
     }
 
-    /// From `latest`, the newest message that is older than the task result (seq
-    /// `order`) or replaces its verdict `previous`; `None` once history runs out.
+    /// The valid warm result among the messages after the task result (seq `order`),
+    /// from `latest` back, that replaces `reviewed`; `None` when none does.
     async fn past_chat(
         &mut self,
         latest: Value,
-        previous: &str,
+        reviewed: RoleReview,
         order: u64,
-    ) -> Result<Option<Value>, ArchonError> {
+        reader: &dyn RoleResultReader,
+    ) -> Result<Option<(String, Value)>, ArchonError> {
         assert!(order > 0, "a task result has an event sequence");
+        let mut later = Vec::new();
         let mut message = latest;
-        while event_order(&message).is_some_and(|seq| seq > order)
-            && !supersedes(previous, &message)
-        {
+        while let Some(seq) = event_order(&message).filter(|&seq| seq > order) {
+            later.push(message);
             let Some(older) = self.next().await? else {
-                return Ok(None);
+                break;
             };
+            let older_seq = event_order(&older);
+            assert!(
+                older_seq.is_none_or(|older| older < seq),
+                "messages walk newest first"
+            );
             message = older;
         }
-        Ok(Some(message))
+        later.reverse();
+        chain(reviewed, &later, reader).await
     }
 
     async fn next(&mut self) -> Result<Option<Value>, ArchonError> {
@@ -264,8 +393,11 @@ fn select(
     let newer = event_order(message)
         .zip(task_order)
         .is_some_and(|(message, result)| message > result);
-    let (previous, mut structured) = match completed {
+    let completed = match completed {
         Some(result) if !newer => return Ok(result),
+        other => other,
+    };
+    let (previous, mut structured) = match completed {
         Some(StageOutcome::Completed {
             summary,
             structured,
@@ -274,26 +406,6 @@ fn select(
         None => (None, None),
     };
     let summary = message_text(message)?;
-    let role = structured.as_ref().and_then(|data| {
-        let role = data["assigned_role"]
-            .as_str()
-            .or_else(|| data["role"].as_str());
-        role.map(str::to_owned)
-    });
-    if let Some(role) = role {
-        let previous = previous.expect("a role verdict comes from a completed task");
-        if !supersedes(&previous, message) {
-            return Ok(StageOutcome::Completed {
-                summary: previous,
-                structured,
-            });
-        }
-        let data = warm_role_result(&summary, &role)?;
-        return Ok(StageOutcome::Completed {
-            summary,
-            structured: Some(data),
-        });
-    }
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
         && let Some(previous) = previous
     {
@@ -322,219 +434,33 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
-fn warm_role_result(summary: &str, role: &str) -> Result<Value, ArchonError> {
+fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
     let mut lines = summary.trim_end().lines().rev();
-    let verdict = lines.next().and_then(|line| line.strip_prefix("VERDICT: "));
+    let verdict = lines
+        .next()
+        .map(str::trim)
+        .filter(|line| line.starts_with("VERDICT:"));
     let raw = lines
         .next()
-        .and_then(|line| line.strip_prefix("Review result: "));
-    let Some((verdict, raw)) = verdict.zip(raw) else {
+        .and_then(|line| line.trim().strip_prefix("Review result: "));
+    let Some(raw) = raw.filter(|_| verdict.is_some()) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
         ));
     };
     let mut data: Value = serde_json::from_str(raw)
         .map_err(|err| ArchonError::Protocol(format!("invalid warm review result: {err}")))?;
-    if data["role"] != role
-        || data["outcome"] != verdict
-        || !data["findings"].is_array()
-        || !data["base"].is_string()
-        || !data["head"].is_string()
-        || data["head"] == data["base"]
-    {
+    // The daemon's reader judges the outcome and findings; a warm range needs both ends.
+    if !data.is_object() || !data["base"].is_string() || !data["head"].is_string() {
         return Err(ArchonError::Protocol(
-            "warm review role, verdict, findings or fix coordinates are inconsistent".into(),
+            "a warm review result names its base and head".into(),
         ));
     }
-    data.as_object_mut()
-        .expect("validated role result")
-        .remove("assigned_range");
-    data["assigned_role"] = role.into();
+    let fields = data.as_object_mut().expect("checked to be an object");
+    fields.remove("assigned_range");
+    fields.insert("assigned_role".into(), assigned_role.into());
     Ok(data)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_reviewed_range_is_never_replaced_by_the_assigned_range() {
-        let review = StageOutcome::Completed {
-            summary: "VERDICT: PASS".into(),
-            structured: Some(json!({"head":"aaaaaaa","base":"bbbbbbb","assigned_range":"legacy"})),
-        };
-        let assigned = "Review head: ccccccc\nReview base: ddddddd";
-        let StageOutcome::Completed {
-            structured: Some(data),
-            ..
-        } = with_assignment(review, assigned)
-        else {
-            panic!("completed review")
-        };
-        assert_eq!(data["head"], "aaaaaaa");
-        assert_eq!(data["base"], "bbbbbbb");
-        assert_eq!(
-            data["assigned_range"],
-            json!({"head":"ccccccc","base":"ddddddd"})
-        );
-    }
-
-    #[test]
-    fn only_the_objective_can_supply_an_assignment() {
-        let review = StageOutcome::Completed {
-            summary: "VERDICT: PASS".into(),
-            structured: Some(json!({"assigned_range":{"head":"aaaaaaa"}, "findings":[]})),
-        };
-        let StageOutcome::Completed {
-            summary,
-            structured,
-        } = with_assignment(review, "")
-        else {
-            panic!("expected completed review")
-        };
-        assert_eq!(summary, "VERDICT: PASS");
-        assert_eq!(structured, Some(json!({"findings":[]})));
-    }
-
-    #[test]
-    fn later_text_wins_and_the_task_wins_unproven_order() {
-        let result = StageOutcome::Completed {
-            summary: "VERDICT: FAIL".into(),
-            structured: Some(json!({"head":"1234567", "findings":[{"blocking":true}]})),
-        };
-        let message = json!({"seq":42, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":"VERDICT: PASS"}]}});
-        for order in [None, Some(42), Some(43)] {
-            assert_eq!(
-                select(Some(result.clone()), order, &message).unwrap(),
-                result
-            );
-        }
-        let earlier = Some(41);
-        let latest = select(Some(result.clone()), earlier, &message).unwrap();
-        assert!(
-            matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none() && data["head"] == "1234567")
-        );
-        assert!(
-            matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")
-        );
-        let missing_time = json!({"seq":42, "kind": message["kind"]});
-        assert_eq!(
-            select(Some(result.clone()), earlier, &missing_time).unwrap(),
-            result
-        );
-    }
-
-    #[test]
-    fn assistant_text_blocks_preserve_existing_line_boundaries() {
-        for (parts, expected) in [
-            (["VERDICT: PASS", " if fixed"], "VERDICT: PASS if fixed"),
-            (["VERDICT: ", "PASS"], "VERDICT: PASS"),
-        ] {
-            let message = json!({"kind":{"content":[
-                {"type":"text","text":parts[0]},
-                {"type":"text","text":parts[1]}
-            ]}});
-            assert_eq!(
-                select(None, None, &message).unwrap(),
-                StageOutcome::Completed {
-                    summary: expected.into(),
-                    structured: None
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn role_assignment_and_warm_role_verdicts_are_extracted() {
-        let review = StageOutcome::Completed {
-            summary: "VERDICT: BLOCKED".into(),
-            structured: Some(json!({"head": "aaaaaaa", "findings": []})),
-        };
-        let objective = "Review role: tester\nReview head: ccccccc\nReview base: ddddddd";
-        let StageOutcome::Completed {
-            structured: Some(data),
-            ..
-        } = with_assignment(review, objective)
-        else {
-            panic!("expected completed review")
-        };
-        assert_eq!(data["assigned_role"], "tester");
-        assert_eq!(data["role"], "tester");
-
-        let blocked = StageOutcome::Completed {
-            summary: "VERDICT: BLOCKED".into(),
-            structured: Some(
-                json!({"role": "code_reviewer", "head": "1234567", "findings": [{"id": "CR-1", "blocking": true}]}),
-            ),
-        };
-        let result = json!({"role":"code_reviewer", "outcome":"ACCEPTED", "base":"1234567",
-            "head":"7654321", "findings":[], "resolved_findings":[{"id":"CR-1","resolved":true}]});
-        let text = format!("Review result: {result}\nVERDICT: ACCEPTED");
-        let warm = json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}});
-        let latest = select(Some(blocked.clone()), Some(41), &warm).unwrap();
-        let StageOutcome::Completed {
-            structured: Some(data),
-            ..
-        } = latest
-        else {
-            panic!("warm review")
-        };
-        assert_eq!(data["head"], "7654321");
-        assert_eq!(data["base"], "1234567");
-        assert_eq!(data["resolved_findings"], result["resolved_findings"]);
-        let mut stale = warm;
-        stale["kind"]["content"][0]["text"] = "VERDICT: ACCEPTED".into();
-        assert!(select(Some(blocked), Some(41), &stale).is_err());
-    }
-
-    fn role_review(verdict: &str, findings: Value) -> StageOutcome {
-        StageOutcome::Completed {
-            summary: format!("Read the change.\nVERDICT: {verdict}"),
-            structured: Some(
-                json!({"role": "code_reviewer", "assigned_role": "code_reviewer",
-                "outcome": verdict, "head": "1234567", "findings": findings}),
-            ),
-        }
-    }
-
-    fn later(text: &str) -> Value {
-        json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}})
-    }
-
-    #[test]
-    fn chat_after_a_blocked_role_verdict_keeps_the_verdict_and_its_findings() {
-        let blocked = role_review(
-            "BLOCKED",
-            json!([{"id": "CR-1", "blocking": true, "summary": "empty input panics"}]),
-        );
-        for text in [
-            "Happy to look again once the fix lands.",
-            "To summarise the findings above:\nVERDICT: BLOCKED",
-        ] {
-            assert_eq!(
-                select(Some(blocked.clone()), Some(41), &later(text)).unwrap(),
-                blocked,
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn chat_after_an_accepted_role_verdict_keeps_the_accept() {
-        let accepted = role_review("ACCEPTED", json!([]));
-        let chat = later("Anything else you need from me?");
-        assert_eq!(
-            select(Some(accepted.clone()), Some(41), &chat).unwrap(),
-            accepted
-        );
-    }
-
-    #[test]
-    fn a_warm_recheck_without_a_result_line_is_still_a_protocol_error() {
-        let blocked = role_review("BLOCKED", json!([{"id": "CR-1", "blocking": true}]));
-        let recheck = later("CR-1 is fixed now.\nVERDICT: ACCEPTED");
-        let error = select(Some(blocked), Some(41), &recheck).unwrap_err();
-        assert!(error.to_string().contains("Review result line"), "{error}");
-        assert!(supersedes("VERDICT: BLOCKED", &recheck));
-    }
-}
+mod tests;

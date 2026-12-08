@@ -1,6 +1,5 @@
 //! Bind an adaptive review's explicit decision to the commit it read.
 
-use archon_core::config::ReviewStrategy;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::{StageOutcome, StageRun};
@@ -18,7 +17,11 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
-    let (summary, structured) = match ctx.backend.review_outcome(&reviewer.agent, task).await {
+    let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+    let is_roles = roles.is_some();
+    let reader = roles.as_ref().map(|r| r as _);
+    let read = ctx.backend.review_outcome(&reviewer.agent, task, reader);
+    let (summary, structured) = match read.await {
         Ok(Some(StageOutcome::Completed {
             summary,
             structured,
@@ -37,23 +40,8 @@ pub(super) async fn result(
         }
     };
     if let Some(summary) = summary {
-        let is_roles = super::budget::stage_strategy(&*ctx.store.lock().await, stage)?
-            == ReviewStrategy::Roles;
         if is_roles {
-            return Ok(Some(
-                match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
-                    Ok(parsed) if parsed.coverage_error.is_none() => {
-                        let verdict = parsed.to_verdict();
-                        let outcome = StageOutcome::Completed {
-                            summary,
-                            structured,
-                        };
-                        ReviewResult::VerifiedRound(outcome, verdict, false)
-                    }
-                    Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
-                    Err(why) => reask::unreadable(&why),
-                },
-            ));
+            return Ok(Some(role_round(reviewer, summary, structured)));
         }
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
@@ -74,15 +62,42 @@ pub(super) async fn result(
             )));
         }
     }
-    let mut range = archon_pipeline::review::stated_range(structured.as_ref());
-    if let Some(data) = &structured {
-        for key in ["head", "base"] {
-            if let Some(assigned) = data["assigned_range"][key].as_str() {
-                range[key] = assigned.into();
-            }
-        }
-    }
+    let range = assigned_range(structured.as_ref());
     super::fresh::unreachable(ctx, stage, reviewer, range)
         .await
         .map(Some)
+}
+
+/// A role reviewer's result as a verified round, or the ask for a readable one.
+fn role_round(
+    reviewer: &Descendant,
+    summary: String,
+    structured: Option<serde_json::Value>,
+) -> ReviewResult {
+    match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
+        Ok(parsed) if parsed.coverage_error.is_none() => {
+            let verdict = parsed.to_verdict();
+            let outcome = StageOutcome::Completed {
+                summary,
+                structured,
+            };
+            ReviewResult::VerifiedRound(outcome, verdict, false)
+        }
+        Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
+        Err(why) => reask::unreadable(&why),
+    }
+}
+
+/// The range a reviewer stated, with its assignment's head and base taking precedence.
+fn assigned_range(structured: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut range = archon_pipeline::review::stated_range(structured);
+    let Some(data) = structured else {
+        return range;
+    };
+    for key in ["head", "base"] {
+        if let Some(assigned) = data["assigned_range"][key].as_str() {
+            range[key] = assigned.into();
+        }
+    }
+    range
 }

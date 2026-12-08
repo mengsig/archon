@@ -49,7 +49,20 @@ impl VerificationRole {
         }
     }
 
+    /// Reads a role name, also when quoted, emphasised or followed by a description
+    /// such as `code reviewer (logic, security)`.
     pub fn parse(raw: &str) -> Option<Self> {
+        fn unquoted(text: &str) -> &str {
+            text.trim().trim_matches(['`', '*', '"', '\'']).trim()
+        }
+        let cleaned = unquoted(raw);
+        Self::parse_name(cleaned).or_else(|| {
+            let name = cleaned.split(['(', ',', ';', '\u{2014}']).next()?;
+            Self::parse_name(unquoted(name))
+        })
+    }
+
+    fn parse_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         match normalized.as_str() {
             "code_reviewer" | "code" | "code_review" => Some(Self::CodeReviewer),
@@ -77,27 +90,16 @@ impl VerificationRole {
         }
     }
 
-    /// Extract `Review role: <role>` from an objective string.
-    pub fn from_objective(objective: &str) -> Option<Self> {
-        objective.lines().find_map(|line| {
-            let trimmed = line.trim();
-            let value = trimmed
-                .strip_prefix("Review role:")
-                .or_else(|| trimmed.strip_prefix("Verification role:"))
-                .or_else(|| trimmed.strip_prefix("Role:"))?;
-            Self::parse(value)
-        })
-    }
-
-    /// Extract role from structured data (`role`, `verification_role`, or `assigned_role`).
-    pub fn from_structured(data: Option<&Value>) -> Option<Self> {
-        let data = data?;
-        for key in ["role", "verification_role", "assigned_role"] {
-            if let Some(role) = data.get(key).and_then(Value::as_str).and_then(Self::parse) {
-                return Some(role);
-            }
-        }
-        None
+    /// The role a result is bound to: the one [`RoleVerdict::parse`] resolves, else (when
+    /// its labels conflict) its known assigned role, so a correction can still repair it.
+    pub fn of_result(structured: Option<&Value>) -> Option<Self> {
+        let assigned = || {
+            structured?
+                .get("assigned_role")?
+                .as_str()
+                .and_then(Self::parse)
+        };
+        parse_role(structured).ok().or_else(assigned)
     }
 }
 
@@ -133,9 +135,9 @@ impl RoleOutcome {
     pub fn parse_word(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_uppercase().replace(['-', ' '], "_");
         match normalized.as_str() {
-            "ACCEPTED" => Some(Self::Accepted),
+            "ACCEPTED" | "PASS" => Some(Self::Accepted),
             "ACCEPTED_WITH_RECOMMENDATIONS" => Some(Self::AcceptedWithRecommendations),
-            "BLOCKED" => Some(Self::Blocked),
+            "BLOCKED" | "FAIL" => Some(Self::Blocked),
             _ => None,
         }
     }
@@ -230,28 +232,18 @@ pub struct RoleVerdict {
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
+    /// An accepted outcome that lists blockers counts as BLOCKED.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
             return Err(format!("reviewer reported unable: {reason}"));
         }
-        let role = VerificationRole::from_structured(structured)
-            .or_else(|| VerificationRole::from_objective(summary))
-            .ok_or_else(|| {
-                "missing verification role (`role`: code_reviewer, tester, or qa)".to_owned()
-            })?;
-        if let Some(assigned) = structured.and_then(|s| s["assigned_role"].as_str())
-            && VerificationRole::parse(assigned) != Some(role)
-        {
-            return Err(format!(
-                "reported role {role} differs from assigned role {assigned}"
-            ));
-        }
-        let outcome = parse_outcome(summary, structured)?;
+        let role = parse_role(structured)?;
+        let stated = parse_outcome(summary, structured)?;
         let (head, base, coverage_error) = parse_coordinates(structured);
-        let (findings, scope_paths) = parse_findings(agent, role, outcome, structured)?;
+        let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
-        validate_outcome_findings(outcome, &findings, &unresolved_findings)?;
+        let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
         Ok(Self {
             role,
             outcome,
@@ -301,6 +293,38 @@ impl RoleVerdict {
             trivial_commits: Vec::new(),
         }
     }
+}
+
+/// The reviewer's role: the first verification role it names in top-level `role`,
+/// a nested `review.role` or `verification_role`, else its assigned role. An assigned
+/// role must be known and agree with the named one. With neither (or only the generic
+/// `reviewer`) it is the code review, which every code change has.
+fn parse_role(structured: Option<&Value>) -> Result<VerificationRole, String> {
+    let label = |path: &[&str]| {
+        let found = path
+            .iter()
+            .try_fold(structured?, |data, key| data.get(*key))?;
+        let raw = found.as_str()?.trim();
+        (!raw.is_empty() && !raw.eq_ignore_ascii_case("reviewer")).then_some(raw)
+    };
+    let named = [&["role"][..], &["review", "role"], &["verification_role"]]
+        .into_iter()
+        .find_map(|path| label(path).and_then(VerificationRole::parse));
+    let assigned = match label(&["assigned_role"]) {
+        Some(raw) => Some(
+            VerificationRole::parse(raw)
+                .ok_or_else(|| format!("unknown assigned verification role `{raw}`"))?,
+        ),
+        None => None,
+    };
+    if let (Some(named), Some(assigned)) = (named, assigned)
+        && named != assigned
+    {
+        return Err(format!(
+            "reported role {named} differs from assigned role {assigned}"
+        ));
+    }
+    Ok(named.or(assigned).unwrap_or(VerificationRole::CodeReviewer))
 }
 
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
@@ -441,22 +465,22 @@ fn parse_one_finding(
     })
 }
 
-fn validate_outcome_findings(
-    outcome: RoleOutcome,
+/// The outcome that counts: an accepted outcome with a blocking finding or an
+/// unresolved ID counts as BLOCKED so its findings get fixed.
+fn settle_outcome(
+    stated: RoleOutcome,
     findings: &[RoleFinding],
     unresolved: &[String],
-) -> Result<(), String> {
-    let has_blocking = findings.iter().any(|f| f.blocking);
-    match outcome {
-        RoleOutcome::Accepted | RoleOutcome::AcceptedWithRecommendations
-            if has_blocking || !unresolved.is_empty() =>
-        {
-            Err("an accepted outcome cannot list blocking findings; return BLOCKED".to_owned())
+) -> Result<RoleOutcome, String> {
+    let blocks = findings.iter().any(|f| f.blocking) || !unresolved.is_empty();
+    match stated {
+        RoleOutcome::Accepted | RoleOutcome::AcceptedWithRecommendations if blocks => {
+            Ok(RoleOutcome::Blocked)
         }
-        RoleOutcome::Blocked if !has_blocking && unresolved.is_empty() => {
+        RoleOutcome::Blocked if !blocks => {
             Err("BLOCKED requires at least one blocking finding or unresolved ID".to_owned())
         }
-        _ => Ok(()),
+        _ => Ok(stated),
     }
 }
 

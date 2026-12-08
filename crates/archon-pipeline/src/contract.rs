@@ -750,10 +750,11 @@ fn role_review_rules(duty: ReviewDuty) -> String {
          - `qa`: {qa}\n\
          - Selection: pick {level_rule}. Any change touching code (not docs-only) includes `code_reviewer`. \
          Pick each role's model and effort within model policy. Delegate with `role: \"reviewer\"`, `wait: false`, \
-         and objective lines `Review role: <code_reviewer|tester|qa>`, `Review head: <full commit>`, `Review base: <full commit>`. \
-         Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and instruct it to read only, with no edits, commits or stashes.\n\
+         and objective lines `Review role: <code_reviewer|tester|qa>`, `Review head: <full commit>`, `Review base: <full commit>`; \
+         every reviewer objective needs its own `Review role:` line, since the prose, agent name and instructions do not name a role. \
+         Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and the `structured` shape below, and instruct it to read only, with no edits, commits or stashes.\n\
          - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
-         and `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
+         and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
          Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
          An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
          - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \

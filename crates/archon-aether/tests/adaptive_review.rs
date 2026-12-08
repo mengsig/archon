@@ -6,11 +6,52 @@ use archon_aether::fake::{self, Scripted};
 use archon_aether::{AetherBackend, AetherLink};
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
-use archon_core::ports::AgentBackend;
+use archon_core::error::ArchonError;
+use archon_core::ports::{AgentBackend, RoleRead, RoleResultReader};
 use archon_core::run::StageOutcome;
 use archon_pipeline::review::roles::RoleVerdict;
+use async_trait::async_trait;
 use common::{AGENT, RUN, TASK, connect, fake_aether};
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// Reads role results as the daemon does over a linear history abcdef0 → abcdef4.
+struct Linear;
+
+fn position(raw: &str) -> Option<u8> {
+    let at = raw
+        .to_ascii_lowercase()
+        .strip_prefix("abcdef")?
+        .parse()
+        .ok()?;
+    (at <= 4).then_some(at)
+}
+
+#[async_trait]
+impl RoleResultReader for Linear {
+    async fn read(
+        &self,
+        summary: &str,
+        structured: Option<&Value>,
+    ) -> Result<Result<RoleRead, String>, ArchonError> {
+        let verdict = match RoleVerdict::parse("agt_role", summary, structured) {
+            Ok(verdict) if verdict.coverage_error.is_none() => verdict,
+            Ok(verdict) => return Ok(Err(verdict.coverage_error.unwrap_or_default())),
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(head) = position(&verdict.head) else {
+            return Ok(Err(format!("head {} does not resolve", verdict.head)));
+        };
+        let base = verdict.base.as_deref().map(position);
+        if base.is_some_and(|base| base.is_none_or(|base| base >= head)) {
+            return Ok(Err("the base is not an ancestor of the head".into()));
+        }
+        let role = verdict.role.as_str().to_owned();
+        Ok(Ok(RoleRead {
+            role,
+            head: format!("abcdef{head}"),
+        }))
+    }
+}
 
 #[tokio::test]
 async fn unavailable_history_preserves_the_task_and_its_assigned_diff() {
@@ -42,10 +83,7 @@ async fn unavailable_history_preserves_the_task_and_its_assigned_diff() {
         let Some(StageOutcome::Completed {
             summary,
             structured,
-        }) = backend
-            .review_outcome(&agent, &task, RoleVerdict::readable_head)
-            .await
-            .unwrap()
+        }) = backend.review_outcome(&agent, &task, None).await.unwrap()
         else {
             panic!("expected task result")
         };
@@ -108,7 +146,7 @@ async fn chat_after_a_role_verdict_never_replaces_the_newest_readable_verdict() 
             summary,
             structured: Some(data),
         }) = backend
-            .review_outcome(&agent, &task, RoleVerdict::readable_head)
+            .review_outcome(&agent, &task, Some(&Linear))
             .await
             .unwrap()
         else {
@@ -151,7 +189,7 @@ async fn read_role_verdict(backend: &AetherBackend) -> (String, String, serde_js
         summary,
         structured: Some(data),
     }) = backend
-        .review_outcome(&agent, &task, RoleVerdict::readable_head)
+        .review_outcome(&agent, &task, Some(&Linear))
         .await
         .unwrap()
     else {

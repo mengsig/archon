@@ -409,14 +409,51 @@ fn a_readable_verdict_without_a_role_label_counts_as_the_code_review() {
         let verdict = RoleVerdict::parse("agt_cr", summary, Some(&data)).unwrap();
         assert_eq!(verdict.role, VerificationRole::CodeReviewer, "{data}");
         assert!(verdict.outcome.is_accepted(), "{data}");
-        assert_eq!(
-            RoleVerdict::readable_head(summary, Some(&data)),
-            Ok(H1.into())
-        );
+        assert_eq!((verdict.head.as_str(), verdict.coverage_error), (H1, None));
     }
     let named = json!({"role": "tester", "assigned_role": "qa", "outcome": "ACCEPTED",
         "head": H1, "findings": []});
     assert!(RoleVerdict::parse("agt_t", "VERDICT: ACCEPTED", Some(&named)).is_err());
+}
+
+#[test]
+fn a_role_is_read_from_the_top_level_a_nested_review_or_the_assignment() {
+    let read = |labels: Value| {
+        let mut data = json!({"outcome": "ACCEPTED", "head": H1, "findings": []});
+        for (key, value) in labels.as_object().expect("role labels") {
+            data[key] = value.clone();
+        }
+        RoleVerdict::parse("agt_r", "VERDICT: ACCEPTED", Some(&data)).map(|v| v.role)
+    };
+    for (labels, role) in [
+        (json!({"role": "qa"}), VerificationRole::Qa),
+        (json!({"review": {"role": "qa"}}), VerificationRole::Qa),
+        (
+            json!({"role": "reviewer", "review": {"role": "tester"}}),
+            VerificationRole::Tester,
+        ),
+        (
+            json!({"role": "reviewer", "assigned_role": "qa"}),
+            VerificationRole::Qa,
+        ),
+        (
+            json!({"review": {"verdict": "pass"}}),
+            VerificationRole::CodeReviewer,
+        ),
+        (json!({"role": "reviewer"}), VerificationRole::CodeReviewer),
+        (json!({"role": ""}), VerificationRole::CodeReviewer),
+    ] {
+        assert_eq!(read(labels.clone()), Ok(role), "{labels}");
+    }
+    for labels in [
+        json!({"role": "documentation_editor", "assigned_role": "code_reviewer"}),
+        json!({"role": "documentation_editor"}),
+        json!({"role": "qa", "review": {"role": "tester"}}),
+        json!({"review": {"role": "qa"}, "assigned_role": "code_reviewer"}),
+        json!({"role": 7}),
+    ] {
+        assert!(read(labels.clone()).is_err(), "{labels}");
+    }
 }
 
 #[test]

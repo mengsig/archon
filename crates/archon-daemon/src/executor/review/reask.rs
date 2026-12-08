@@ -17,7 +17,7 @@ use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
 const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
-const ROLE_ASK: &str = "Restate your role verdict for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS, or VERDICT: BLOCKED, with structured role, head, and findings.";
+const ROLE_ASK: &str = "Restate your role verdict for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS, or VERDICT: BLOCKED, with top-level structured role, outcome, head and findings.";
 
 async fn is_roles_stage(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
     let store = ctx.store.lock().await;
@@ -106,17 +106,17 @@ pub(super) async fn ask_while_live(
     child: &Descendant,
 ) -> Result<(), ArchonError> {
     let task = child.task.as_ref().expect("a reviewer has a task");
+    let reader = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+    let roles = reader.is_some();
+    let reader = reader.as_ref().map(|r| r as _);
+    let read = ctx.backend.review_outcome(&child.agent, task, reader);
     let Some(StageOutcome::Completed {
         summary,
         structured,
-    }) = ctx
-        .backend
-        .review_outcome(&child.agent, task, RoleVerdict::readable_head)
-        .await?
+    }) = read.await?
     else {
         return Ok(());
     };
-    let roles = is_roles_stage(ctx, stage).await?;
     let readable = if roles {
         RoleVerdict::parse(child.agent.as_str(), &summary, structured.as_ref())
             .is_ok_and(|v| v.coverage_error.is_none())
@@ -130,24 +130,8 @@ pub(super) async fn ask_while_live(
     }
     let ask_text = if roles { ROLE_ASK } else { ASK };
     let key = precheck_key(&child.agent);
-    let pending = {
-        let mut store = ctx.store.lock().await;
-        match store.kv_get(&key)? {
-            None => {
-                let pending = format!("note:{}", fingerprint(&summary));
-                store.kv_set(&key, &pending)?;
-                pending
-            }
-            Some(state) if state == "note" || state.starts_with("note:") => state,
-            Some(state) if state == "asked" || state == "failed" || state.starts_with("sent:") => {
-                return Ok(());
-            }
-            Some(other) => {
-                return Err(ArchonError::Corrupt(format!(
-                    "unknown reviewer clarification state {other}"
-                )));
-            }
-        }
+    let Some(pending) = pending_note(ctx, &key, &summary).await? else {
+        return Ok(());
     };
     let delivery = format!("archon:review-verdict:{}:{task}", child.agent);
     match ctx
@@ -166,6 +150,30 @@ pub(super) async fn ask_while_live(
         store.kv_set(&key, &format!("sent:{original}"))?;
     }
     Ok(())
+}
+
+/// The clarification note owed to a reviewer under `key`, claimed for `summary`;
+/// `None` once it was asked, sent or failed.
+async fn pending_note(
+    ctx: &DaemonContext,
+    key: &str,
+    summary: &str,
+) -> Result<Option<String>, ArchonError> {
+    let mut store = ctx.store.lock().await;
+    match store.kv_get(key)? {
+        None => {
+            let pending = format!("note:{}", fingerprint(summary));
+            store.kv_set(key, &pending)?;
+            Ok(Some(pending))
+        }
+        Some(state) if state == "note" || state.starts_with("note:") => Ok(Some(state)),
+        Some(state) if state == "asked" || state == "failed" || state.starts_with("sent:") => {
+            Ok(None)
+        }
+        Some(other) => Err(ArchonError::Corrupt(format!(
+            "unknown reviewer clarification state {other}"
+        ))),
+    }
 }
 
 pub(super) fn unreadable(reason: &str) -> ReviewResult {

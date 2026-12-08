@@ -12,6 +12,7 @@ mod adaptive_state;
 pub(in crate::executor) mod budget;
 use adaptive_gate::adaptive_reads;
 pub use adaptive_gate::adaptive_reviewer_slot;
+pub use role_read::WorkspaceRoles;
 mod confirm;
 mod coverage;
 pub(super) mod delivery;
@@ -21,6 +22,7 @@ mod reask;
 mod record;
 pub(super) mod recovery;
 mod restate;
+mod role_read;
 mod rounds;
 mod trivial;
 

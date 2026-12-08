@@ -268,21 +268,6 @@ impl RoleVerdict {
         })
     }
 
-    /// The lowercased reviewed head of a result that [`Self::parse`] reads with
-    /// valid coordinates; what makes it unreadable otherwise.
-    pub fn readable_head(summary: &str, structured: Option<&Value>) -> Result<String, String> {
-        let verdict = Self::parse("role-result", summary, structured)?;
-        if let Some(why) = verdict.coverage_error {
-            return Err(why);
-        }
-        assert!(
-            verdict.head.len() >= 7 && verdict.head.bytes().all(|b| b.is_ascii_hexdigit()),
-            "a readable head is an abbreviated commit id"
-        );
-        debug_assert_eq!(verdict.head, verdict.head.to_ascii_lowercase());
-        Ok(verdict.head)
-    }
-
     /// Convert into Archon's standard [`Verdict`] representation for reporting.
     pub fn to_verdict(&self) -> Verdict {
         let listed_findings: Vec<ReviewFinding> = self
@@ -321,19 +306,43 @@ impl RoleVerdict {
     }
 }
 
-/// The reviewer's role; a result that names none anywhere is the code review,
-/// which every code change has, so a missing label never discards its verdict.
+/// The reviewer's role, from top-level `role`, a nested `review.role`, then the assigned
+/// role; every label must agree. With none (or only the generic `reviewer`) it is the code
+/// review, which every code change has, so a missing label never discards its verdict.
 fn parse_role(summary: &str, structured: Option<&Value>) -> Result<VerificationRole, String> {
-    let assigned = structured.and_then(|s| s["assigned_role"].as_str());
-    let role = VerificationRole::from_structured(structured)
-        .or_else(|| VerificationRole::from_objective(summary))
-        .unwrap_or(VerificationRole::CodeReviewer);
-    match assigned.map(|raw| (raw, VerificationRole::parse(raw))) {
-        Some((raw, Some(named))) if named != role => Err(format!(
-            "reported role {role} differs from assigned role {raw}"
-        )),
-        _ => Ok(role),
+    let label = |path: &[&str]| {
+        let found = path
+            .iter()
+            .try_fold(structured?, |data, key| data.get(*key));
+        found.filter(|value| !value.is_null())
+    };
+    let mut named: Option<VerificationRole> = None;
+    for path in [
+        &["role"][..],
+        &["review", "role"],
+        &["verification_role"],
+        &["assigned_role"],
+    ] {
+        let Some(value) = label(path) else {
+            continue;
+        };
+        let key = path.join(".");
+        let Some(raw) = value.as_str().map(str::trim) else {
+            return Err(format!("`{key}` is not a role name"));
+        };
+        if raw.is_empty() || raw.eq_ignore_ascii_case("reviewer") {
+            continue;
+        }
+        let role = VerificationRole::parse(raw)
+            .ok_or_else(|| format!("unknown verification role `{raw}` in `{key}`"))?;
+        if named.is_some_and(|earlier| earlier != role) {
+            return Err(format!("role labels disagree: `{key}` names {role}"));
+        }
+        named = Some(role);
     }
+    Ok(named
+        .or_else(|| VerificationRole::from_objective(summary))
+        .unwrap_or(VerificationRole::CodeReviewer))
 }
 
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {

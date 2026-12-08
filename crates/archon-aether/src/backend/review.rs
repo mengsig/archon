@@ -3,7 +3,7 @@
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
-use archon_core::ports::RoleResultCheck;
+use archon_core::ports::{RoleRead, RoleResultReader};
 use archon_core::run::StageOutcome;
 use serde_json::{Value, json};
 
@@ -13,7 +13,7 @@ pub(super) async fn outcome(
     client: &AetherClient,
     agent: &AetherAgentId,
     task: &AetherTaskId,
-    check: RoleResultCheck,
+    roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
     let completed = match client.get_task(task).await {
         Ok(record) => {
@@ -44,10 +44,10 @@ pub(super) async fn outcome(
         });
     };
     match completed {
-        Some(completed) => latest_word(&mut messages, completed, message, check)
+        Some(completed) => latest_word(&mut messages, completed, message, roles)
             .await
             .map(Some),
-        None => select(None, None, &message, check).map(Some),
+        None => select(None, None, &message).map(Some),
     }
 }
 
@@ -61,12 +61,12 @@ fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
 }
 
 /// The completed task's result, or the later message (newest first from `latest`)
-/// whose text replaces it.
+/// whose text replaces it; under role review only a valid warm re-check result does.
 async fn latest_word(
     messages: &mut Assistant<'_>,
     completed: StageOutcome,
     latest: Value,
-    check: RoleResultCheck,
+    roles: Option<&dyn RoleResultReader>,
 ) -> Result<StageOutcome, ArchonError> {
     let (client, agent, task) = (messages.client, messages.agent, messages.task);
     let events = match client
@@ -85,39 +85,53 @@ async fn latest_word(
     let Some(order) = event_order(event) else {
         return Ok(completed);
     };
-    let mut message = latest;
-    if let Some(reviewed) = role_review(&completed, check) {
-        message = match messages.past_chat(message, &reviewed, order, check).await {
-            Ok(Some(newest)) => newest,
-            Ok(None) | Err(ArchonError::NotFound(_)) => return Ok(completed),
-            Err(error) => return Err(error),
-        };
+    let Some(reader) = roles else {
+        return select(Some(completed), Some(order), &latest);
+    };
+    let reviewed = role_review(&completed, reader).await?;
+    match messages.past_chat(latest, &reviewed, order, reader).await {
+        Ok(Some((summary, data))) => Ok(StageOutcome::Completed {
+            summary,
+            structured: Some(data),
+        }),
+        Ok(None) | Err(ArchonError::NotFound(_)) => Ok(completed),
+        Err(error) => Err(error),
     }
-    select(Some(completed), Some(order), &message, check)
 }
 
-/// The role of a completed role review and, when the daemon can read it, its head:
-/// a readable verdict holds for that head until a warm re-check result for a new head replaces it.
+/// A completed role review: the role label it was given and, when the daemon reads
+/// it, its verdict. A readable verdict holds until a warm result for a new head replaces it.
 struct RoleReview {
-    role: String,
-    readable_head: Option<String>,
+    label: Option<String>,
+    readable: Option<RoleRead>,
 }
 
-fn role_review(completed: &StageOutcome, check: RoleResultCheck) -> Option<RoleReview> {
+async fn role_review(
+    completed: &StageOutcome,
+    reader: &dyn RoleResultReader,
+) -> Result<RoleReview, ArchonError> {
     let StageOutcome::Completed {
         summary,
-        structured: Some(data),
+        structured,
     } = completed
     else {
-        return None;
+        unreachable!("only a completed task holds a role verdict");
     };
-    let role = data["assigned_role"]
-        .as_str()
-        .or_else(|| data["role"].as_str())?;
-    Some(RoleReview {
-        role: role.to_owned(),
-        readable_head: check(summary, Some(data)).ok(),
-    })
+    let readable = reader.read(summary, structured.as_ref()).await?.ok();
+    let named = structured.as_ref().and_then(|data| {
+        let label = |key: &str| data[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        label("assigned_role").or_else(|| label("role"))
+    });
+    let label = named
+        .map(str::to_owned)
+        .or_else(|| readable.as_ref().map(|read| read.role.clone()));
+    assert!(
+        readable
+            .as_ref()
+            .is_none_or(|read| !read.role.is_empty() && !read.head.is_empty()),
+        "a readable role verdict names its role and head"
+    );
+    Ok(RoleReview { label, readable })
 }
 
 const RESULT_LINE: &str = "Review result:";
@@ -125,83 +139,85 @@ const RESULT_LINE: &str = "Review result:";
 /// What a later message does to a recorded role verdict.
 #[derive(Debug)]
 enum Recheck {
-    /// A warm re-check result for a new head, or the repair of an unreadable verdict.
+    /// A valid warm re-check result for a new head, or the repair of an unreadable verdict.
     Replaces(String, Value),
-    /// Chat, a restatement, an unreadable message or a result for the readable head.
+    /// Chat, an unreadable message, or no `Review result:` line.
     Stands,
-    /// A `Review result:` line that does not parse; the verdict stands.
-    Unparsed(ArchonError),
+    /// A valid result for the readable verdict's own head: the newest word restates it.
+    Restates,
+    /// A `Review result:` the daemon would not record for this role; it replaces nothing.
+    Rejected(String),
 }
 
-fn recheck(message: &Value, reviewed: &RoleReview, check: RoleResultCheck) -> Recheck {
-    let Ok(summary) = message_text(message) else {
-        return Recheck::Stands;
-    };
-    let (data, head) = match recheck_result(&summary, &reviewed.role, check) {
-        Ok(valid) => valid,
-        Err(error) => {
-            let explicit = summary
-                .lines()
-                .any(|line| line.trim_start().starts_with(RESULT_LINE));
-            return if explicit {
-                Recheck::Unparsed(error)
-            } else {
-                Recheck::Stands
-            };
-        }
-    };
-    let same_head = reviewed
-        .readable_head
-        .as_deref()
-        .is_some_and(|old| same_commit(old, &head));
-    if same_head {
-        return Recheck::Stands;
-    }
-    Recheck::Replaces(summary, data)
-}
-
-/// A later message's warm re-check result replacing the recorded role verdict;
-/// an unparsed result line is reported and replaces nothing.
-fn warm_recheck(
+async fn recheck(
     message: &Value,
     reviewed: &RoleReview,
-    check: RoleResultCheck,
-) -> Option<(String, Value)> {
-    match recheck(message, reviewed, check) {
-        Recheck::Replaces(summary, data) => Some((summary, data)),
-        Recheck::Stands => None,
-        Recheck::Unparsed(error) => {
-            tracing::warn!(
-                agent = %message["agent_id"], seq = %message["seq"], role = %reviewed.role,
-                %error, "a Review result line did not parse; it replaces no role verdict"
-            );
-            None
-        }
+    reader: &dyn RoleResultReader,
+) -> Result<Recheck, ArchonError> {
+    let Ok(summary) = message_text(message) else {
+        return Ok(Recheck::Stands);
+    };
+    let explicit = summary
+        .lines()
+        .any(|line| line.trim_start().starts_with(RESULT_LINE));
+    if !explicit {
+        return Ok(Recheck::Stands);
     }
-}
-
-/// A warm role result the daemon reads, with its lowercased reviewed head.
-fn recheck_result(
-    summary: &str,
-    role: &str,
-    check: RoleResultCheck,
-) -> Result<(Value, String), ArchonError> {
-    let data = warm_role_result(summary, role)?;
-    let head = check(summary, Some(&data))
-        .map_err(|why| ArchonError::Protocol(format!("unreadable warm role result: {why}")))?;
-    assert!(!head.is_empty(), "a readable role result names its head");
-    assert_eq!(
-        head,
-        head.to_ascii_lowercase(),
-        "a checked head is lowercased"
+    let data = match warm_role_result(&summary, reviewed.label.as_deref()) {
+        Ok(data) => data,
+        Err(error) => return Ok(Recheck::Rejected(error.to_string())),
+    };
+    let read = match reader.read(&summary, Some(&data)).await? {
+        Ok(read) => read,
+        Err(why) => return Ok(Recheck::Rejected(why)),
+    };
+    assert!(
+        !read.role.is_empty() && !read.head.is_empty(),
+        "a read result names its role and head"
     );
-    Ok((data, head))
+    let Some(recorded) = &reviewed.readable else {
+        return Ok(Recheck::Replaces(summary, data));
+    };
+    if read.role != recorded.role {
+        let why = format!(
+            "a {} result cannot replace a {} verdict",
+            read.role, recorded.role
+        );
+        return Ok(Recheck::Rejected(why));
+    }
+    if read.head == recorded.head {
+        return Ok(Recheck::Restates);
+    }
+    Ok(Recheck::Replaces(summary, data))
 }
 
-/// Whether two hex commit ids, either abbreviated, name the same commit.
-fn same_commit(a: &str, b: &str) -> bool {
-    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
-    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+/// Where the newest-first walk goes after reading one later message.
+enum Step {
+    /// The message replaces the recorded verdict.
+    Found(String, Value),
+    /// The newest valid result restates the recorded verdict; nothing older counts.
+    Done,
+    /// The message replaces nothing; read the one before it.
+    Older,
+}
+
+async fn step(
+    message: &Value,
+    reviewed: &RoleReview,
+    reader: &dyn RoleResultReader,
+) -> Result<Step, ArchonError> {
+    Ok(match recheck(message, reviewed, reader).await? {
+        Recheck::Replaces(summary, data) => Step::Found(summary, data),
+        Recheck::Restates => Step::Done,
+        Recheck::Stands => Step::Older,
+        Recheck::Rejected(why) => {
+            tracing::warn!(
+                agent = %message["agent_id"], seq = %message["seq"], role = ?reviewed.label,
+                %why, "a Review result line is not a valid role result; it replaces no verdict"
+            );
+            Step::Older
+        }
+    })
 }
 
 fn message_text(message: &Value) -> Result<String, ArchonError> {
@@ -219,20 +235,21 @@ fn message_text(message: &Value) -> Result<String, ArchonError> {
         .collect()
 }
 
-/// The `Review head:`, `Review base:` and `Review role:` lines of an objective, also
-/// when a lead writes them as list items or with Markdown emphasis or code spans.
+/// The `Review head:`, `Review base:` and `Review role:` (or `Verification role:`) lines
+/// of an objective, also as list items or with Markdown emphasis; quoted lines are examples.
 pub(super) fn assignment(objective: &str) -> Value {
     let mut range = json!({});
-    for (key, label) in [
-        ("head", "Review head:"),
-        ("base", "Review base:"),
-        ("role", "Review role:"),
+    for (key, labels) in [
+        ("head", &["Review head:"][..]),
+        ("base", &["Review base:"]),
+        ("role", &["Review role:", "Verification role:"]),
     ] {
         let labelled = |line: &str| {
             let plain = line.replace(['`', '*'], "");
-            let plain = plain.trim_start().trim_start_matches(['-', '>', ' ']);
-            plain
-                .strip_prefix(label)
+            let plain = plain.trim_start().trim_start_matches(['-', ' ']);
+            labels
+                .iter()
+                .find_map(|label| plain.strip_prefix(label))
                 .map(|value| value.trim().to_owned())
         };
         if let Some(value) = objective.lines().find_map(labelled) {
@@ -313,25 +330,31 @@ impl<'a> Assistant<'a> {
         }
     }
 
-    /// From `latest`, the newest message after the task result (seq `order`) that
-    /// is a warm re-check result replacing `reviewed`; `None` when no message is.
+    /// From `latest`, the newest message after the task result (seq `order`) that is
+    /// a valid warm re-check result replacing `reviewed`; `None` when no message is.
     async fn past_chat(
         &mut self,
         latest: Value,
         reviewed: &RoleReview,
         order: u64,
-        check: RoleResultCheck,
-    ) -> Result<Option<Value>, ArchonError> {
+        reader: &dyn RoleResultReader,
+    ) -> Result<Option<(String, Value)>, ArchonError> {
         assert!(order > 0, "a task result has an event sequence");
-        assert!(!reviewed.role.is_empty(), "a role review names its role");
         let mut message = latest;
-        while event_order(&message).is_some_and(|seq| seq > order) {
-            if warm_recheck(&message, reviewed, check).is_some() {
-                return Ok(Some(message));
+        while let Some(seq) = event_order(&message).filter(|&seq| seq > order) {
+            match step(&message, reviewed, reader).await? {
+                Step::Found(summary, data) => return Ok(Some((summary, data))),
+                Step::Done => return Ok(None),
+                Step::Older => {}
             }
             let Some(older) = self.next().await? else {
                 return Ok(None);
             };
+            let older_seq = event_order(&older);
+            assert!(
+                older_seq.is_none_or(|older| older < seq),
+                "messages walk newest first"
+            );
             message = older;
         }
         Ok(None)
@@ -374,7 +397,6 @@ fn select(
     completed: Option<StageOutcome>,
     task_order: Option<u64>,
     message: &Value,
-    check: RoleResultCheck,
 ) -> Result<StageOutcome, ArchonError> {
     // The event sequence orders events even when their clocks tie or move backward.
     let newer = event_order(message)
@@ -384,18 +406,6 @@ fn select(
         Some(result) if !newer => return Ok(result),
         other => other,
     };
-    if let Some(result) = completed.as_ref()
-        && let Some(reviewed) = role_review(result, check)
-    {
-        // Only a warm re-check result replaces it; chat or a malformed re-check never does.
-        return Ok(match warm_recheck(message, &reviewed, check) {
-            Some((summary, data)) => StageOutcome::Completed {
-                summary,
-                structured: Some(data),
-            },
-            None => completed.expect("a role review comes from a completed task"),
-        });
-    }
     let (previous, mut structured) = match completed {
         Some(StageOutcome::Completed {
             summary,
@@ -433,12 +443,14 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
-fn warm_role_result(summary: &str, role: &str) -> Result<Value, ArchonError> {
+fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value, ArchonError> {
     let mut lines = summary.trim_end().lines().rev();
-    let verdict = lines.next().and_then(|line| line.strip_prefix("VERDICT: "));
+    let verdict = lines
+        .next()
+        .and_then(|line| line.trim().strip_prefix("VERDICT: "));
     let raw = lines
         .next()
-        .and_then(|line| line.strip_prefix("Review result: "));
+        .and_then(|line| line.trim().strip_prefix("Review result: "));
     let Some((verdict, raw)) = verdict.zip(raw) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
@@ -446,24 +458,22 @@ fn warm_role_result(summary: &str, role: &str) -> Result<Value, ArchonError> {
     };
     let mut data: Value = serde_json::from_str(raw)
         .map_err(|err| ArchonError::Protocol(format!("invalid warm review result: {err}")))?;
-    if data["role"] != role
-        || data["outcome"] != verdict
+    if !data.is_object()
+        || data["outcome"] != verdict.trim()
         || !data["findings"].is_array()
         || !data["base"].is_string()
         || !data["head"].is_string()
-        || same_commit(
-            data["head"].as_str().unwrap_or_default(),
-            data["base"].as_str().unwrap_or_default(),
-        )
     {
         return Err(ArchonError::Protocol(
-            "warm review role, verdict, findings or fix coordinates are inconsistent".into(),
+            "warm review verdict, findings or fix coordinates are missing or inconsistent".into(),
         ));
     }
-    data.as_object_mut()
-        .expect("validated role result")
-        .remove("assigned_range");
-    data["assigned_role"] = role.into();
+    let fields = data.as_object_mut().expect("checked to be an object");
+    fields.remove("assigned_range");
+    fields.remove("assigned_role");
+    if let Some(role) = assigned_role {
+        fields.insert("assigned_role".into(), role.into());
+    }
     Ok(data)
 }
 

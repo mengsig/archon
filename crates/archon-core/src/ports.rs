@@ -328,10 +328,25 @@ pub struct CheckedOn {
     pub aliases: std::collections::BTreeMap<ModelRef, ModelRef>,
 }
 
-/// Reads a role reviewer's result as the daemon will: the reviewed head, lowercased,
-/// when the result is readable, else why it is not.
-pub type RoleResultCheck =
-    fn(summary: &str, structured: Option<&serde_json::Value>) -> Result<String, String>;
+/// A role reviewer's result as the daemon reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRead {
+    /// The canonical verification role, such as `code_reviewer`.
+    pub role: String,
+    /// The reviewed commit, resolved to its full id.
+    pub head: String,
+}
+
+/// Reads a role reviewer's result by the daemon's rules, its range resolved in the
+/// repository: `Ok(Err(why))` for a result the daemon would record as infrastructure.
+#[async_trait]
+pub trait RoleResultReader: Send + Sync {
+    async fn read(
+        &self,
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+    ) -> Result<Result<RoleRead, String>, ArchonError>;
+}
 
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
@@ -520,12 +535,12 @@ pub trait AgentBackend: Send + Sync {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
     /// The final text of a settled reviewer, using task-scoped history when available.
-    /// `role_check` decides which role results may stand, as the caller would read them.
+    /// `roles` reads role results under the role strategy; `None` keeps the latest text.
     async fn review_outcome(
         &self,
         _agent: &AetherAgentId,
         task: &AetherTaskId,
-        _role_check: RoleResultCheck,
+        _roles: Option<&dyn RoleResultReader>,
     ) -> Result<Option<StageOutcome>, ArchonError> {
         self.task_outcome(task).await
     }

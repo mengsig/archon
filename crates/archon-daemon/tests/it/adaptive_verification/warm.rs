@@ -31,7 +31,7 @@ async fn original_reviewer_session_can_clear_its_blocker_only_on_the_fixed_head(
         .unwrap();
     let fixed = commit_file(&run.workspace, "src/lib.rs", "fn checked() {}", "fix");
     let result = json!({"role":"code_reviewer","outcome":"ACCEPTED","base":first,"head":fixed["commit"],"findings":[],"resolved_findings":[{"id":"CR-1","resolved":true}]});
-    let reply = warm_reply(&h, &reviewer, task, first, &result).await;
+    let reply = warm_reply(&h, (&reviewer, task), &run.workspace, first, &result).await;
     h.backend.complete_delegated_with(&reviewer, reply);
     h.settle_running(|_| StageOutcome::Completed {
         summary: "fixed".into(),
@@ -52,8 +52,8 @@ async fn original_reviewer_session_can_clear_its_blocker_only_on_the_fixed_head(
 
 async fn warm_reply(
     h: &Harness,
-    reviewer: &AetherAgentId,
-    task: &archon_core::aether_ids::AetherTaskId,
+    (reviewer, task): (&AetherAgentId, &archon_core::aether_ids::AetherTaskId),
+    workspace: &std::path::Path,
     first: &str,
     result: &Value,
 ) -> StageOutcome {
@@ -101,7 +101,7 @@ async fn warm_reply(
         .review_outcome(
             reviewer,
             task,
-            archon_pipeline::review::roles::RoleVerdict::readable_head,
+            Some(&executor::WorkspaceRoles::new(workspace.to_path_buf())),
         )
         .await
         .unwrap()

@@ -426,9 +426,11 @@ adaptive verification and the legacy gate:
   `VERDICT: BLOCKED` with short findings (IDs, `file:line` or evidence). Only
   `BLOCKED` findings drive fixes; recommendations are written onto the PR body
   and never trigger a fix cycle. An accepted outcome that lists a blocking
-  finding counts as `BLOCKED` with its findings. A readable verdict that names
-  no role (in its result or a `Review role:` line of its assignment) counts as
-  the `code_reviewer`. An unreadable, cancelled, or crashed reviewer
+  finding counts as `BLOCKED` with its findings. Archon reads the role from the
+  result's top-level `role`, then a nested `review.role`, then the assignment's
+  `Review role:` line; these must agree, an unknown role name is unreadable, and
+  a verdict that names none (or only the generic `reviewer`) counts as the
+  `code_reviewer`. An unreadable, cancelled, or crashed reviewer
   is recorded as an infrastructure outcome — never a pass and never a defect.
   The lead fixes all blocking findings in one batch and commits; only roles
   that `BLOCKED` re-check (warm via messaging where possible, else a fresh
@@ -437,10 +439,12 @@ adaptive verification and the legacy gate:
   their acceptance unless the fix materially touched their scope. A warm reply
   puts `Review result: <structured JSON>` immediately before its final verdict.
   Its base is the previous reviewed head and its head is the fix commit. Only
-  such a result, readable by the same rules, for the same role and a new head
-  (hex ids compared case-insensitively) replaces a reviewer's readable verdict,
-  and a valid result for the same head repairs an unreadable one; chat, restatements, a bare new verdict or a malformed
-  result line leave the earlier verdict for its head in place. Review
+  such a result that the item ledger would record (its role, findings, and a
+  head and base that resolve in the run's repository, the base a strict
+  ancestor) for the same role and a new head replaces a reviewer's readable
+  verdict, and a valid result repairs an unreadable one; the newest valid result
+  wins and invalid ones are skipped. Chat, restatements, a bare new verdict or a
+  malformed result line leave the earlier verdict for its head in place. Review
   accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists
   at the item level across stage retries, respawned pipelines,
   replacement reviewers, and daemon restarts (default: 1 full review + up to 2

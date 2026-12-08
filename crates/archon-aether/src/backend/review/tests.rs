@@ -1,8 +1,79 @@
 use archon_pipeline::review::roles::RoleVerdict;
+use async_trait::async_trait;
 
 use super::*;
 
-const CHECK: RoleResultCheck = RoleVerdict::readable_head;
+/// Full commit ids, each the parent of the next.
+const HISTORY: [&str; 6] = [
+    "0000000000000000000000000000000000000000",
+    "1234567fffffffffffffffffffffffffffffffff",
+    "7654321ab0000000000000000000000000000000",
+    "abcdef1234000000000000000000000000000000",
+    "abcdef2000000000000000000000000000000000",
+    "abcdef3000000000000000000000000000000000",
+];
+
+/// Reads role results as the daemon does over the linear [`HISTORY`].
+struct Linear;
+
+impl Linear {
+    fn resolve(raw: &str) -> Option<usize> {
+        let raw = raw.to_ascii_lowercase();
+        let mut matches = HISTORY
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| id.starts_with(&raw));
+        let found = matches.next().map(|(at, _)| at);
+        matches.next().is_none().then_some(found).flatten()
+    }
+}
+
+#[async_trait]
+impl RoleResultReader for Linear {
+    async fn read(
+        &self,
+        summary: &str,
+        structured: Option<&Value>,
+    ) -> Result<Result<RoleRead, String>, ArchonError> {
+        let verdict = match RoleVerdict::parse("agt_role", summary, structured) {
+            Ok(verdict) => verdict,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let Some(why) = verdict.coverage_error {
+            return Ok(Err(why));
+        }
+        let Some(head) = Self::resolve(&verdict.head) else {
+            return Ok(Err(format!("head {} does not resolve", verdict.head)));
+        };
+        let base = verdict.base.as_deref().map(Self::resolve);
+        if base.is_some_and(|base| base.is_none_or(|base| base >= head)) {
+            return Ok(Err("the base is not an ancestor of the head".into()));
+        }
+        let role = verdict.role.as_str().to_owned();
+        Ok(Ok(RoleRead {
+            role,
+            head: HISTORY[head].into(),
+        }))
+    }
+}
+
+/// The role walk over `messages`, newest first, all after the task result.
+async fn walk(completed: &StageOutcome, messages: &[Value]) -> StageOutcome {
+    let reviewed = role_review(completed, &Linear).await.unwrap();
+    for message in messages {
+        match step(message, &reviewed, &Linear).await.unwrap() {
+            Step::Found(summary, data) => {
+                return StageOutcome::Completed {
+                    summary,
+                    structured: Some(data),
+                };
+            }
+            Step::Done => break,
+            Step::Older => {}
+        }
+    }
+    completed.clone()
+}
 
 #[test]
 fn a_reviewed_range_is_never_replaced_by_the_assigned_range() {
@@ -52,21 +123,21 @@ fn later_text_wins_and_the_task_wins_unproven_order() {
     let message = json!({"seq":42, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":"VERDICT: PASS"}]}});
     for order in [None, Some(42), Some(43)] {
         assert_eq!(
-            select(Some(result.clone()), order, &message, CHECK).unwrap(),
+            select(Some(result.clone()), order, &message).unwrap(),
             result
         );
     }
     let earlier = Some(41);
-    let latest = select(Some(result.clone()), earlier, &message, CHECK).unwrap();
+    let latest = select(Some(result.clone()), earlier, &message).unwrap();
     assert!(
         matches!(latest, StageOutcome::Completed {summary, structured:Some(data)} if summary == "VERDICT: PASS" && data.get("findings").is_none() && data["head"] == "1234567")
     );
     assert!(
-        matches!(select(None, None, &message, CHECK).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")
+        matches!(select(None, None, &message).unwrap(), StageOutcome::Completed {summary, ..} if summary == "VERDICT: PASS")
     );
     let missing_time = json!({"seq":42, "kind": message["kind"]});
     assert_eq!(
-        select(Some(result.clone()), earlier, &missing_time, CHECK).unwrap(),
+        select(Some(result.clone()), earlier, &missing_time).unwrap(),
         result
     );
 }
@@ -82,7 +153,7 @@ fn assistant_text_blocks_preserve_existing_line_boundaries() {
             {"type":"text","text":parts[1]}
         ]}});
         assert_eq!(
-            select(None, None, &message, CHECK).unwrap(),
+            select(None, None, &message).unwrap(),
             StageOutcome::Completed {
                 summary: expected.into(),
                 structured: None
@@ -92,7 +163,7 @@ fn assistant_text_blocks_preserve_existing_line_boundaries() {
 }
 
 #[test]
-fn role_assignment_and_warm_role_verdicts_are_extracted() {
+fn an_objective_role_is_assigned_to_the_review() {
     let review = StageOutcome::Completed {
         summary: "VERDICT: BLOCKED".into(),
         structured: Some(json!({"head": "aaaaaaa", "findings": []})),
@@ -107,34 +178,31 @@ fn role_assignment_and_warm_role_verdicts_are_extracted() {
     };
     assert_eq!(data["assigned_role"], "tester");
     assert_eq!(data["role"], "tester");
+}
 
-    let blocked = StageOutcome::Completed {
-        summary: "VERDICT: BLOCKED".into(),
-        structured: Some(
-            json!({"role": "code_reviewer", "head": "1234567", "findings": blocker()}),
-        ),
-    };
-    let result = json!({"role":"code_reviewer", "outcome":"ACCEPTED", "base":"1234567",
-        "head":"7654321", "findings":[], "resolved_findings":[{"id":"CR-1","resolved":true}]});
-    let text = format!("Review result: {result}\nVERDICT: ACCEPTED");
-    let warm = json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}});
-    let latest = select(Some(blocked.clone()), Some(41), &warm, CHECK).unwrap();
+#[tokio::test]
+async fn a_warm_result_on_a_new_head_carries_its_own_range_and_resolutions() {
+    let blocked = recorded("BLOCKED", blocker());
+    let resolved = json!([{"id": "CR-1", "status": "resolved"}]);
+    let text = result_text(
+        "ACCEPTED",
+        "7654321",
+        json!({"base": "1234567",
+        "resolved_findings": resolved}),
+    );
     let StageOutcome::Completed {
         structured: Some(data),
         ..
-    } = latest
+    } = walk(&blocked, &[later(&text)]).await
     else {
         panic!("warm review")
     };
-    assert_eq!(data["head"], "7654321");
-    assert_eq!(data["base"], "1234567");
-    assert_eq!(data["resolved_findings"], result["resolved_findings"]);
-    let mut stale = warm;
-    stale["kind"]["content"][0]["text"] = "VERDICT: ACCEPTED".into();
     assert_eq!(
-        select(Some(blocked.clone()), Some(41), &stale, CHECK).unwrap(),
-        blocked
+        (data["head"].as_str(), data["base"].as_str()),
+        (Some("7654321"), Some("1234567"))
     );
+    assert_eq!(data["resolved_findings"], resolved);
+    assert_eq!(data["assigned_role"], "code_reviewer");
 }
 
 fn recorded(verdict: &str, findings: Value) -> StageOutcome {
@@ -151,133 +219,24 @@ fn later(text: &str) -> Value {
     json!({"seq":50, "at":"2026-01-02T12:00:00Z", "kind":{"content":[{"type":"text","text":text}]}})
 }
 
-#[test]
-fn chat_after_a_blocked_role_verdict_keeps_the_verdict_and_its_findings() {
-    let blocked = recorded(
-        "BLOCKED",
-        json!([{"id": "CR-1", "blocking": true, "summary": "empty input panics"}]),
-    );
-    for text in [
-        "Happy to look again once the fix lands.",
-        "To summarise the findings above:\nVERDICT: BLOCKED",
-    ] {
-        assert_eq!(
-            select(Some(blocked.clone()), Some(41), &later(text), CHECK).unwrap(),
-            blocked,
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn chat_after_an_accepted_role_verdict_keeps_the_accept() {
-    let accepted = recorded("ACCEPTED", json!([]));
-    let chat = later("Anything else you need from me?");
-    assert_eq!(
-        select(Some(accepted.clone()), Some(41), &chat, CHECK).unwrap(),
-        accepted
-    );
-}
-
-#[test]
-fn a_blocked_verdict_without_a_verdict_line_survives_a_restatement() {
-    let mut blocked = recorded("BLOCKED", blocker());
-    let StageOutcome::Completed { summary, .. } = &mut blocked else {
-        unreachable!("a role review is completed")
-    };
-    *summary = "Empty input panics; see CR-1.".into();
-    let restated = later("As I said, CR-1 stands.\nVERDICT: BLOCKED");
-    assert_eq!(
-        select(Some(blocked.clone()), Some(41), &restated, CHECK).unwrap(),
-        blocked
-    );
-}
-
-#[test]
-fn a_later_verdict_without_a_valid_result_line_never_replaces_the_verdict() {
-    let accepted = recorded("ACCEPTED", json!([]));
-    let blocked = recorded("BLOCKED", blocker());
-    let result = |head: &str, outcome: &str| {
-        json!({"role":"code_reviewer", "outcome":outcome, "base":"1234567", "head":head,
-            "findings":[]})
-    };
-    for (earlier, text) in [
-        (
-            &accepted,
-            "Thinking again, this is risky.\nVERDICT: BLOCKED".to_owned(),
-        ),
-        (
-            &accepted,
-            "All good, as above. Nothing else.\nVERDICT: ACCEPTED".to_owned(),
-        ),
-        (&blocked, "CR-1 is fixed now.\nVERDICT: ACCEPTED".to_owned()),
-        (
-            &blocked,
-            format!(
-                "Review result: {}\n\nVERDICT: ACCEPTED",
-                result("7654321", "ACCEPTED")
-            ),
-        ),
-        (
-            &blocked,
-            format!(
-                "Review result: {}\nVERDICT: ACCEPTED",
-                result("7654321", "BLOCKED")
-            ),
-        ),
-        (
-            &blocked,
-            format!(
-                "Review result: {}\nVERDICT: ACCEPTED",
-                result("1234567abc", "ACCEPTED")
-            ),
-        ),
-        (
-            &blocked,
-            "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
-        ),
-    ] {
-        assert_eq!(
-            select(Some(earlier.clone()), Some(41), &later(&text), CHECK).unwrap(),
-            *earlier,
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn an_unreadable_later_message_keeps_the_verdict() {
-    let blocked = recorded("BLOCKED", blocker());
-    let mut unreadable = later("");
-    unreadable["kind"]["content"] = json!([{"type": "text", "text": 7}]);
-    assert_eq!(
-        select(Some(blocked.clone()), Some(41), &unreadable, CHECK).unwrap(),
-        blocked
-    );
-    unreadable["kind"] = json!({"role": "assistant"});
-    assert_eq!(
-        select(Some(blocked.clone()), Some(41), &unreadable, CHECK).unwrap(),
-        blocked
-    );
-}
-
 fn blocker() -> Value {
     json!([{"id": "CR-1", "blocking": true, "summary": "empty input panics"}])
 }
 
-fn recorded_at(head: &str, verdict: &str, findings: Value) -> StageOutcome {
-    let mut review = recorded(verdict, findings);
-    if let StageOutcome::Completed {
+/// `review` with its structured data edited by `edit`.
+fn edited(mut review: StageOutcome, edit: impl FnOnce(&mut Value)) -> StageOutcome {
+    let StageOutcome::Completed {
         structured: Some(data),
         ..
     } = &mut review
-    {
-        data["head"] = head.into();
-    }
+    else {
+        unreachable!("a role review is completed with data")
+    };
+    edit(data);
     review
 }
 
-/// A warm re-check result for `head`, with `extra` keys over a readable result.
+/// A warm re-check result for `head` from base 0000000, with `extra` keys over a readable result.
 fn result_text(outcome: &str, head: &str, extra: Value) -> String {
     let mut data = json!({"role": "code_reviewer", "outcome": outcome, "base": "0000000",
         "head": head, "findings": []});
@@ -305,44 +264,121 @@ fn head_and_verdict(outcome: StageOutcome) -> (String, String) {
     )
 }
 
-#[test]
-fn results_the_daemon_would_reject_never_replace_a_readable_blocker() {
+#[tokio::test]
+async fn chat_and_restatements_keep_a_role_verdict_and_its_findings() {
     let blocked = recorded("BLOCKED", blocker());
+    let mut no_verdict_line = blocked.clone();
+    if let StageOutcome::Completed { summary, .. } = &mut no_verdict_line {
+        *summary = "Empty input panics; see CR-1.".into();
+    }
+    let accepted = recorded("ACCEPTED", json!([]));
+    for (earlier, text) in [
+        (&blocked, "Happy to look again once the fix lands."),
+        (
+            &blocked,
+            "To summarise the findings above:\nVERDICT: BLOCKED",
+        ),
+        (&blocked, "CR-1 is fixed now.\nVERDICT: ACCEPTED"),
+        (
+            &no_verdict_line,
+            "As I said, CR-1 stands.\nVERDICT: BLOCKED",
+        ),
+        (&accepted, "Anything else you need from me?"),
+        (
+            &accepted,
+            "Thinking again, this is risky.\nVERDICT: BLOCKED",
+        ),
+    ] {
+        assert_eq!(walk(earlier, &[later(text)]).await, *earlier, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_later_message_keeps_the_verdict() {
+    let blocked = recorded("BLOCKED", blocker());
+    let mut unreadable = later("");
+    unreadable["kind"]["content"] = json!([{"type": "text", "text": 7}]);
+    assert_eq!(walk(&blocked, &[unreadable.clone()]).await, blocked);
+    unreadable["kind"] = json!({"role": "assistant"});
+    assert_eq!(walk(&blocked, &[unreadable]).await, blocked);
+}
+
+#[tokio::test]
+async fn results_the_daemon_would_reject_never_replace_a_readable_blocker() {
+    let blocked = recorded("BLOCKED", blocker());
+    let accepted = |extra| result_text("ACCEPTED", "7654321", extra);
     for text in [
         result_text("MAYBE", "7654321", json!({})),
         result_text("BLOCKED", "7654321", json!({"findings": []})),
-        result_text("ACCEPTED", "7654321", json!({"findings": [{"id": "CR-2"}]})),
+        result_text("ACCEPTED", "7654321", json!({"outcome": "BLOCKED"})),
+        accepted(json!({"findings": [{"id": "CR-2"}]})),
         result_text("ACCEPTED", "not-a-commit", json!({})),
         result_text("ACCEPTED", "76543", json!({})),
-        result_text("ACCEPTED", "7654321", json!({"base": "zzzzzzz"})),
-        result_text("ACCEPTED", "7654321", json!({"base": "7654321ab"})),
-        result_text("ACCEPTED", "7654321", json!({"role": "tester"})),
+        result_text("ACCEPTED", "fedcba9", json!({})),
+        accepted(json!({"base": "zzzzzzz"})),
+        accepted(json!({"base": "7654321ab"})),
+        accepted(json!({"base": "abcdef2"})),
+        accepted(json!({"role": "tester"})),
+        accepted(json!({"role": "documentation_editor"})),
+        format!(
+            "Review result: {}\n\nVERDICT: ACCEPTED",
+            json!({"role": "code_reviewer",
+            "outcome": "ACCEPTED", "base": "0000000", "head": "7654321", "findings": []})
+        ),
+        "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
     ] {
+        assert_eq!(walk(&blocked, &[later(&text)]).await, blocked, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_result_is_skipped_and_an_older_valid_one_wins() {
+    let blocked = recorded("BLOCKED", blocker());
+    let newer_invalid = [
+        result_text("ACCEPTED", "fedcba9", json!({})),
+        result_text("ACCEPTED", "abcdef3", json!({"base": "abcdef3"})),
+        result_text("ACCEPTED", "7654321", json!({"base": "abcdef2"})),
+        result_text("ACCEPTED", "abcdef3", json!({"role": "qa"})),
+    ];
+    let valid = later(&result_text("BLOCKED", "abcdef2", json!({})));
+    for invalid in newer_invalid {
+        let read = walk(&blocked, &[later(&invalid), valid.clone()]).await;
+        let read = head_and_verdict(read);
         assert_eq!(
-            select(Some(blocked.clone()), Some(41), &later(&text), CHECK).unwrap(),
-            blocked,
-            "{text}"
+            read,
+            ("abcdef2".into(), "VERDICT: BLOCKED".into()),
+            "{invalid}"
         );
     }
 }
 
-#[test]
-fn a_head_in_another_case_is_the_same_head() {
+#[tokio::test]
+async fn the_newest_of_two_valid_results_wins() {
+    let blocked = recorded("BLOCKED", blocker());
+    let newest = later(&result_text("ACCEPTED", "abcdef3", json!({})));
+    let older = later(&result_text("BLOCKED", "abcdef2", json!({})));
+    let read = head_and_verdict(walk(&blocked, &[newest, older.clone()]).await);
+    assert_eq!(read, ("abcdef3".into(), "VERDICT: ACCEPTED".into()));
+    let restated = later(&result_text("BLOCKED", "1234567", json!({})));
+    assert_eq!(walk(&blocked, &[restated, older]).await, blocked);
+}
+
+#[tokio::test]
+async fn a_head_in_another_case_is_the_same_head() {
     for (recorded_head, spellings) in [
         ("abcdef1", ["ABCDEF1", "ABCDEF1234", "AbCdEf1..."]),
         ("ABCDEF1", ["abcdef1", "abcdef1234", "ABCDEF1"]),
     ] {
-        let blocked = recorded_at(recorded_head, "BLOCKED", blocker());
+        let blocked = edited(recorded("BLOCKED", blocker()), |data| {
+            data["head"] = recorded_head.into();
+        });
         for head in spellings {
             let text = result_text("ACCEPTED", head, json!({}));
-            assert_eq!(
-                select(Some(blocked.clone()), Some(41), &later(&text), CHECK).unwrap(),
-                blocked,
-                "{recorded_head} then {head}"
-            );
+            let read = walk(&blocked, &[later(&text)]).await;
+            assert_eq!(read, blocked, "{recorded_head} then {head}");
         }
         let text = result_text("ACCEPTED", "ABCDEF2", json!({}));
-        let replaced = select(Some(blocked), Some(41), &later(&text), CHECK).unwrap();
+        let replaced = walk(&blocked, &[later(&text)]).await;
         assert_eq!(
             head_and_verdict(replaced),
             ("ABCDEF2".into(), "VERDICT: ACCEPTED".into())
@@ -350,25 +386,23 @@ fn a_head_in_another_case_is_the_same_head() {
     }
 }
 
-#[test]
-fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
-    let mut missing_findings = recorded("BLOCKED", json!([]));
-    if let StageOutcome::Completed {
-        structured: Some(data),
-        ..
-    } = &mut missing_findings
-    {
+#[tokio::test]
+async fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
+    let missing_findings = edited(recorded("BLOCKED", json!([])), |data| {
         data.as_object_mut().unwrap().remove("findings");
-    }
-    for unreadable in [recorded("BLOCKED", json!([])), missing_findings] {
-        assert!(
-            role_review(&unreadable, CHECK)
-                .unwrap()
-                .readable_head
-                .is_none()
-        );
+    });
+    let missing_head = edited(recorded("ACCEPTED", json!([])), |data| {
+        data.as_object_mut().unwrap().remove("head");
+    });
+    for unreadable in [
+        recorded("BLOCKED", json!([])),
+        missing_findings,
+        missing_head,
+    ] {
+        let reviewed = role_review(&unreadable, &Linear).await.unwrap();
+        assert!(reviewed.readable.is_none());
         let text = result_text("ACCEPTED", "1234567", json!({}));
-        let repaired = select(Some(unreadable), Some(41), &later(&text), CHECK).unwrap();
+        let repaired = walk(&unreadable, &[later(&text)]).await;
         assert_eq!(
             head_and_verdict(repaired),
             ("1234567".into(), "VERDICT: ACCEPTED".into())
@@ -376,11 +410,11 @@ fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
     }
 }
 
-#[test]
-fn a_blocked_result_on_a_new_head_replaces_an_accept() {
+#[tokio::test]
+async fn a_blocked_result_on_a_new_head_replaces_an_accept() {
     let accepted = recorded("ACCEPTED", json!([]));
     let text = result_text("BLOCKED", "7654321", json!({}));
-    let replaced = select(Some(accepted), Some(41), &later(&text), CHECK).unwrap();
+    let replaced = walk(&accepted, &[later(&text)]).await;
     let StageOutcome::Completed {
         structured: Some(data),
         ..
@@ -395,34 +429,69 @@ fn a_blocked_result_on_a_new_head_replaces_an_accept() {
     );
 }
 
-#[test]
-fn a_result_for_another_role_is_ignored() {
+#[tokio::test]
+async fn a_result_for_another_role_is_ignored() {
     let accepted = recorded("ACCEPTED", json!([]));
-    let text = result_text("BLOCKED", "7654321", json!({"role": "tester"}));
-    assert_eq!(
-        select(Some(accepted.clone()), Some(41), &later(&text), CHECK).unwrap(),
-        accepted
-    );
+    let unlabelled = edited(accepted.clone(), |data| {
+        let fields = data.as_object_mut().unwrap();
+        fields.remove("role");
+        fields.remove("assigned_role");
+    });
+    for earlier in [accepted, unlabelled] {
+        let text = result_text("BLOCKED", "7654321", json!({"role": "tester"}));
+        assert_eq!(walk(&earlier, &[later(&text)]).await, earlier);
+    }
 }
 
-#[test]
-fn a_result_line_that_fails_to_parse_is_reported_and_the_verdict_kept() {
+#[tokio::test]
+async fn an_unlabelled_or_described_role_still_holds_and_takes_warm_results() {
     let blocked = recorded("BLOCKED", blocker());
-    let reviewed = role_review(&blocked, CHECK).expect("a role review");
+    let unlabelled = |role: Option<&str>| {
+        edited(blocked.clone(), |data| {
+            let fields = data.as_object_mut().unwrap();
+            fields.remove("assigned_role");
+            match role {
+                Some(role) => data["role"] = role.into(),
+                None => drop(fields.remove("role")),
+            }
+        })
+    };
+    for earlier in [
+        unlabelled(None),
+        unlabelled(Some("")),
+        unlabelled(Some("code reviewer (logic)")),
+    ] {
+        let bare = later("Fixed it.\nVERDICT: ACCEPTED");
+        assert_eq!(
+            walk(&earlier, &[bare]).await,
+            earlier,
+            "a bare verdict keeps CR-1"
+        );
+        for role in [json!(null), json!("Code Reviewer"), json!("code_reviewer")] {
+            let text = result_text("ACCEPTED", "7654321", json!({"role": role}));
+            let read = head_and_verdict(walk(&earlier, &[later(&text)]).await);
+            assert_eq!(
+                read,
+                ("7654321".into(), "VERDICT: ACCEPTED".into()),
+                "{role}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_line_that_fails_to_parse_is_rejected_and_chat_is_not() {
+    let blocked = recorded("BLOCKED", blocker());
+    let reviewed = role_review(&blocked, &Linear).await.unwrap();
     for text in [
         "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
         result_text("BLOCKED", "7654321", json!({"findings": []})),
     ] {
-        let message = later(&text);
-        let read = recheck(&message, &reviewed, CHECK);
-        assert!(matches!(read, Recheck::Unparsed(_)), "{text}: {read:?}");
-        assert_eq!(
-            select(Some(blocked.clone()), Some(41), &message, CHECK).unwrap(),
-            blocked
-        );
+        let read = recheck(&later(&text), &reviewed, &Linear).await.unwrap();
+        assert!(matches!(read, Recheck::Rejected(_)), "{text}: {read:?}");
     }
     let chat = later("CR-1 is fixed.\nVERDICT: ACCEPTED");
-    let read = recheck(&chat, &reviewed, CHECK);
+    let read = recheck(&chat, &reviewed, &Linear).await.unwrap();
     assert!(
         matches!(read, Recheck::Stands),
         "chat is no result line: {read:?}"
@@ -431,7 +500,7 @@ fn a_result_line_that_fails_to_parse_is_reported_and_the_verdict_kept() {
 
 #[test]
 fn an_assignment_written_as_markdown_still_names_its_role_and_range() {
-    let objective = "Verify the change.\n- **Review role:** `qa`\n* Review head: `abcdef1`\n> Review base: 1234567\n";
+    let objective = "Verify the change.\n> Review role: tester\n- **Verification role:** `qa`\n* Review head: `abcdef1`\nReview base: 1234567\n> Review base: 0000000\n";
     assert_eq!(
         assignment(objective),
         json!({"role": "qa", "head": "abcdef1", "base": "1234567"})

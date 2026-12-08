@@ -16,14 +16,14 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, review_budget_key};
 use archon_pipeline::review::roles::{
     MAX_VERIFICATION_ROLES, ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord,
-    RoleVerdict, SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
+    SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
 };
 use archon_queue::Store;
 
 use super::{Base, confirm, coverage, rounds};
 use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
-use crate::worktree::{self, daemon_git::DaemonGit};
+use crate::worktree::daemon_git::DaemonGit;
 
 /// Load the persistent review budget ledger for the item.
 pub(in crate::executor) fn load(
@@ -236,14 +236,6 @@ fn outcome_infra_reason(outcome: StageOutcome) -> String {
     }
 }
 
-async fn resolve_opt_commit(workspace: &Path, raw: &str) -> Result<Option<String>, ArchonError> {
-    let ws = workspace.to_path_buf();
-    let sha = raw.to_owned();
-    tokio::task::spawn_blocking(move || worktree::commit_id(&ws, &sha))
-        .await
-        .map_err(|e| ArchonError::io("resolve role review commit", std::io::Error::other(e)))?
-}
-
 async fn read_role_child(
     ctx: &DaemonContext,
     run: &PipelineRun,
@@ -271,11 +263,9 @@ async fn read_role_child(
         };
         return Ok(infra(None, reason));
     }
-    let outcome = match ctx
-        .backend
-        .review_outcome(&child.agent, task, RoleVerdict::readable_head)
-        .await
-    {
+    let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
+    let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
+    let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Err(ArchonError::Unavailable(format!(
@@ -304,26 +294,6 @@ async fn read_role_child(
     parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await
 }
 
-async fn resolve_base(
-    workspace: &Path,
-    raw: Option<&str>,
-    head: &str,
-) -> Result<Result<Option<String>, String>, ArchonError> {
-    let Some(raw) = raw else {
-        return Ok(Ok(None));
-    };
-    let base = resolve_opt_commit(workspace, raw).await?;
-    if let Some(base) = base
-        && base != head
-        && super::History::new(workspace).holds(&base, head)?
-    {
-        return Ok(Ok(Some(base)));
-    }
-    Ok(Err(format!(
-        "review base {raw} is not an ancestor of {head}"
-    )))
-}
-
 async fn parse_role_verdict(
     run: &PipelineRun,
     stage: &StageRun,
@@ -341,24 +311,15 @@ async fn parse_role_verdict(
             RoleRecordKind::Infra { reason },
         )
     };
-    let parsed = match RoleVerdict::parse(child.agent.as_str(), summary, structured) {
-        Ok(verdict) => verdict,
-        Err(why) => return Ok(infra(VerificationRole::from_structured(structured), why)),
-    };
-    if let Some(why) = parsed.coverage_error {
-        return Ok(infra(Some(parsed.role), why));
-    }
-    let Some(full_head) = resolve_opt_commit(&run.workspace, &parsed.head).await? else {
-        return Ok(infra(
-            Some(parsed.role),
-            format!("reviewed commit {} does not resolve", parsed.head),
-        ));
-    };
-    let resolved_base =
-        match resolve_base(&run.workspace, parsed.base.as_deref(), &full_head).await? {
-            Ok(base) => base,
-            Err(why) => return Ok(infra(Some(parsed.role), why)),
+    let workspace = &run.workspace;
+    let found =
+        match super::role_read::resolve(workspace, child.agent.as_str(), summary, structured)
+            .await?
+        {
+            Ok(found) => found,
+            Err((role, why)) => return Ok(infra(role, why)),
         };
+    let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
     Ok(make_record(
         child,
         stage,

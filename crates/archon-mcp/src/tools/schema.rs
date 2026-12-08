@@ -428,7 +428,8 @@ fn model_plan(what: &str) -> Value {
          fan-out cycles fewer choices. No effort = the stage default; above it needs a \
          model_reasons entry. A tier, on `provider` if given, resolves at dispatch; tradeoffs: \
          guide(topic=models). \
-         `<stage>.review`: reviewers a stage delegates."
+         `<stage>.review`: reviewers a stage delegates. `<stage>.workers`: worker choices; \
+         [] forbids workers and preserves review. Other entries need at least one choice."
     ))
 }
 
@@ -458,7 +459,7 @@ fn described_model_plan(description: &str) -> Value {
         "type": "object",
         "description": description,
         "minProperties": 1,
-        "additionalProperties": {"type": "array", "minItems": 1, "items": choice},
+        "additionalProperties": {"type": "array", "items": choice},
     })
 }
 

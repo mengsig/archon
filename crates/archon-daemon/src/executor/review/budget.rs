@@ -372,7 +372,7 @@ pub(super) async fn evaluate_at_head(
     head: &str,
 ) -> Result<RoleEvaluation, ArchonError> {
     assert!(!head.is_empty());
-    let selection = selection_check(ctx, run, stage, head).await?;
+    let (selection, forks) = selection_check(ctx, run, stage, head).await?;
     let workspace = run.workspace.clone();
     let head_owned = head.to_owned();
     let ledger_cloned = ledger.clone();
@@ -382,6 +382,7 @@ pub(super) async fn evaluate_at_head(
             &ledger_cloned,
             &head_owned,
             selection,
+            &forks,
             |ancestor, of| history.holds(ancestor, of).map_err(|e| e.to_string()),
             |from, to| diff_names(&workspace, from, to).map_err(|e| e.to_string()),
         )
@@ -396,7 +397,7 @@ async fn selection_check(
     run: &PipelineRun,
     stage: &StageRun,
     head: &str,
-) -> Result<SelectionCheck, ArchonError> {
+) -> Result<(SelectionCheck, Vec<String>), ArchonError> {
     let (level, repo, catalog, governed, allowed) = {
         let store = ctx.store.lock().await;
         let item = store.item(&run.item)?;
@@ -437,7 +438,7 @@ async fn selection_check(
             })
         })
         .unwrap_or(level);
-    let touches_code = change_touches_code(ctx, run, head).await?;
+    let (touches_code, forks) = change_scope(ctx, run, head).await?;
     let multiple_vendors_available = match allowed {
         Some(models) => {
             models
@@ -449,20 +450,23 @@ async fn selection_check(
         }
         None => multiple_vendors(ctx, stage, repo.as_ref(), &catalog, governed)?,
     };
-    Ok(SelectionCheck {
-        level,
-        touches_code,
-        multiple_vendors_available,
-    })
+    Ok((
+        SelectionCheck {
+            level,
+            touches_code,
+            multiple_vendors_available,
+        },
+        forks,
+    ))
 }
 
-async fn change_touches_code(
+async fn change_scope(
     ctx: &DaemonContext,
     run: &PipelineRun,
     head: &str,
-) -> Result<bool, ArchonError> {
+) -> Result<(bool, Vec<String>), ArchonError> {
     if !run.workspace.join(".git").exists() {
-        return Ok(true);
+        return Ok((true, Vec::new()));
     }
     let resolved = super::base_of(ctx, run).await?;
     let workspace = run.workspace.clone();
@@ -475,10 +479,10 @@ async fn change_touches_code(
         };
         let forks = coverage::fork_points(&workspace, starts, &head)?;
         let Some(fork) = forks.first() else {
-            return Ok(true);
+            return Ok((true, Vec::new()));
         };
         let files = diff_names(&workspace, fork, &head)?;
-        Ok(!is_docs_only(&files))
+        Ok((!is_docs_only(&files), forks))
     })
     .await
     .map_err(|e| {

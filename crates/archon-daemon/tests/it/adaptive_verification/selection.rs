@@ -419,3 +419,41 @@ async fn changed_tester_scope_needs_another_read() {
         "refusal should name invalidated role: {unverified}"
     );
 }
+
+#[tokio::test]
+async fn initial_review_of_only_the_last_commit_cannot_ship() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let first = commit_file(
+        &run.workspace,
+        "first.rs",
+        "fn first() {}",
+        "unreviewed work",
+    );
+    let last = commit_file(&run.workspace, "second.rs", "fn second() {}", "last commit");
+    let reader = h.backend.delegate(&lead_agent(&stage), MODEL);
+    h.backend.complete_delegated_with(
+        &reader,
+        role_outcome(
+            "code_reviewer",
+            "ACCEPTED",
+            last["commit"].as_str().unwrap(),
+            first["commit"].as_str(),
+            json!([]),
+            json!([]),
+            json!([]),
+        ),
+    );
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "reviewed delta".into(),
+        structured: Some(last.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0);
+    let settled = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+    assert!(settled.structured.unwrap()["review"]["unverified"].is_string());
+}

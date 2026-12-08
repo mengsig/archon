@@ -18,6 +18,21 @@ pub enum RoleStatus {
     },
 }
 
+impl RoleStatus {
+    fn reviewed(accepted: bool, head: &str, scope_paths: &[String]) -> Self {
+        if accepted {
+            Self::Accepted {
+                head: head.to_owned(),
+                scope_paths: scope_paths.to_vec(),
+            }
+        } else {
+            Self::Blocked {
+                head: head.to_owned(),
+            }
+        }
+    }
+}
+
 /// Summary of role-based verification state at a branch `head`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleEvaluation {
@@ -41,6 +56,7 @@ pub fn evaluate_role_rounds<A, D>(
     ledger: &ReviewBudgetLedger,
     head: &str,
     selection_check: SelectionCheck,
+    forks: &[String],
     mut is_ancestor: A,
     changed_paths_between: D,
 ) -> Result<RoleEvaluation, String>
@@ -49,7 +65,7 @@ where
     D: FnMut(&str, &str) -> Result<Vec<String>, String>,
 {
     assert!(!head.is_empty(), "evaluation requires a head commit");
-    let mut folded = fold_records(&ledger.records, head, &mut is_ancestor)?;
+    let mut folded = fold_records(&ledger.records, head, forks, &mut is_ancestor)?;
     let mut roles_needing_recheck =
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
@@ -72,7 +88,7 @@ where
                 .then(|| "initial verification roles must review the same committed head".into())
         });
     let exhausted = ledger.is_exhausted() || ledger.spawns_exhausted();
-    let infra_only = folded.has_infra && folded.open_blockers.is_empty() && !folded.has_readable;
+    let infra_only = ledger.has_only_infra();
     let passed = !ledger.draft_delivered
         && ledger.reviewed_heads.len() <= DEFAULT_MAX_REVIEWED_HEADS
         && selection_error.is_none()
@@ -110,12 +126,12 @@ struct FoldedRecords {
     open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
     recommendations: Vec<RoleFinding>,
     has_infra: bool,
-    has_readable: bool,
 }
 
 fn fold_records<A>(
     records: &[RoleReviewRecord],
     head: &str,
+    forks: &[String],
     is_ancestor: &mut A,
 ) -> Result<FoldedRecords, String>
 where
@@ -125,64 +141,90 @@ where
 
     let mut origins: BTreeMap<(VerificationRole, String), Vec<String>> = BTreeMap::new();
     for record in records {
-        match &record.kind {
-            RoleRecordKind::Infra { .. } => out.has_infra = true,
-            RoleRecordKind::Verdict {
-                outcome,
-                findings,
-                resolved_findings,
-                unresolved_findings,
-                scope_paths,
-            } => {
-                let Some(commit) = record.head.as_deref() else {
-                    out.has_infra = true;
-                    continue;
-                };
-                fold_role_findings(
-                    findings,
-                    commit,
-                    &mut out.open_blockers,
-                    &mut origins,
-                    &mut out.recommendations,
-                );
-                if !is_ancestor(commit, head)? {
-                    continue;
-                }
-                out.has_readable = true;
-                let Some(role) = record.role else {
-                    out.has_infra = true;
-                    continue;
-                };
-                out.rounds
-                    .entry(commit.to_owned())
-                    .or_default()
-                    .insert(role);
-                out.role_vendors.insert(role, record.vendor.clone());
-                fold_role_resolutions(
-                    role,
-                    resolved_findings,
-                    unresolved_findings,
-                    (record.base.as_deref(), commit),
-                    &mut out.open_blockers,
-                    &origins,
-                    is_ancestor,
-                )?;
-                let has_open = out.open_blockers.values().any(|f| f.role == role);
-                let status = if outcome.is_accepted() && !has_open {
-                    RoleStatus::Accepted {
-                        head: commit.to_owned(),
-                        scope_paths: scope_paths.clone(),
-                    }
-                } else {
-                    RoleStatus::Blocked {
-                        head: commit.to_owned(),
-                    }
-                };
-                out.role_states.insert(role, status);
-            }
+        let RoleRecordKind::Verdict {
+            outcome,
+            findings,
+            resolved_findings,
+            unresolved_findings,
+            scope_paths,
+        } = &record.kind
+        else {
+            out.has_infra = true;
+            continue;
+        };
+        let (Some(commit), Some(role)) = (record.head.as_deref(), record.role) else {
+            return Err("verdict missing its role or reviewed head".into());
+        };
+        fold_role_findings(
+            findings,
+            commit,
+            &mut out.open_blockers,
+            &mut origins,
+            &mut out.recommendations,
+        );
+        if !is_ancestor(commit, head)? {
+            continue;
         }
+        if whole_change(record.base.as_deref(), forks, is_ancestor)? {
+            out.rounds
+                .entry(commit.to_owned())
+                .or_default()
+                .insert(role);
+        } else if !anchored_delta(record, out.role_states.get(&role), is_ancestor)? {
+            continue;
+        }
+        out.role_vendors.insert(role, record.vendor.clone());
+        fold_role_resolutions(
+            role,
+            resolved_findings,
+            unresolved_findings,
+            (record.base.as_deref(), commit),
+            &mut out.open_blockers,
+            &origins,
+            is_ancestor,
+        )?;
+        let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
+        out.role_states
+            .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
     }
     Ok(out)
+}
+
+fn whole_change<A>(
+    base: Option<&str>,
+    forks: &[String],
+    is_ancestor: &mut A,
+) -> Result<bool, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let Some(base) = base else {
+        return Ok(true);
+    };
+    for fork in forks {
+        if is_ancestor(base, fork)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn anchored_delta<A>(
+    record: &RoleReviewRecord,
+    prior: Option<&RoleStatus>,
+    is_ancestor: &mut A,
+) -> Result<bool, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let Some(RoleStatus::Accepted { head: prior, .. } | RoleStatus::Blocked { head: prior }) =
+        prior
+    else {
+        return Ok(false);
+    };
+    let base = record.base.as_deref().expect("a delta has a base");
+    let head = record.head.as_deref().expect("verdict has a head");
+    Ok(is_ancestor(base, prior)? && is_ancestor(prior, head)?)
 }
 
 fn invalidate_accepted_scopes<D>(

@@ -226,6 +226,7 @@ fn recommendations_never_trigger_a_fix_cycle() {
             touches_code: true,
             multiple_vendors_available: false,
         },
+        &[],
         linear_ancestor,
         |_, _| Ok(vec![]),
     )
@@ -278,6 +279,7 @@ fn only_blocking_roles_recheck_when_fix_stays_outside_accepted_scopes() {
             touches_code: true,
             multiple_vendors_available: true,
         },
+        &[],
         linear_ancestor,
         |_, _| Ok(vec!["src/internal.rs".into()]),
     )
@@ -305,6 +307,7 @@ fn only_blocking_roles_recheck_when_fix_stays_outside_accepted_scopes() {
             touches_code: true,
             multiple_vendors_available: true,
         },
+        &[],
         linear_ancestor,
         |_, _| Ok(vec!["src/internal.rs".into()]),
     )
@@ -365,6 +368,7 @@ fn acceptance_is_invalidated_when_fix_touches_accepted_role_scope() {
             touches_code: true,
             multiple_vendors_available: true,
         },
+        &[],
         linear_ancestor,
         |_, _| Ok(vec!["src/engine.rs".into(), "tests/smoke.rs".into()]),
     )
@@ -472,6 +476,7 @@ fn resolving_a_blocker_requires_a_delta_that_includes_the_fix() {
                 touches_code: true,
                 multiple_vendors_available: false,
             },
+            &[],
             linear_ancestor,
             |_, _| Ok(vec![]),
         )

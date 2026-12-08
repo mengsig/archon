@@ -113,7 +113,7 @@ pub(in crate::executor) async fn deliver(
         Some(outcome) => Ok(Carried::Done(outcome, None)),
         None => fresh(ctx, &claimed, gate).await,
     };
-    let Claimed { plan, run, cap, .. } = claimed;
+    let Claimed { plan, run, .. } = claimed;
     let mut table = ctx.runs.lock().await;
     let released = table.shipping.remove(run_id);
     assert!(released, "a claimed delivery is in flight until it ends");
@@ -131,13 +131,8 @@ pub(in crate::executor) async fn deliver(
         Err(error) => Err(error),
     };
     table.ships.remove(run_id);
+    // The review cap ends the review: a draft with blockers left ships, and no round follows.
     let result = match delivered {
-        Ok(ShipOutcome::Shipped {
-            pr_url: Some(_), ..
-        }) if cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) => {
-            let stages = ctx.store.lock().await.stage_runs(&run.id)?;
-            recover::resume_run(ctx, &mut table, run, &stages).await
-        }
         Ok(outcome) => apply(ctx, &mut table, run, outcome).await,
         Err(error) => retry_or_fail(ctx, &mut table, run, &plan, error).await,
     };
@@ -799,10 +794,7 @@ fn persist(
         persist_record(store, run, plan, pr_url.as_deref(), commit, cap.is_some())?;
         if let Some(url) = pr_url {
             super::super::pull_requests::record_delivery(store, &run.id, url, observed)?;
-            if let Some(cap) = cap.filter(|cap| review_cap::has_blockers(cap)) {
-                if !cap.fix_round {
-                    return Ok(outcome.clone());
-                }
+            if cap.is_some_and(|cap| cap.fix_round && review_cap::has_blockers(cap)) {
                 let blocked = ShipOutcome::Failed {
                     error: format!(
                         "BLOCKED: Review blockers remain after the fix round. See the draft at {url}."

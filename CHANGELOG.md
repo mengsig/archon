@@ -25,7 +25,9 @@
   complete rather than call `fail_task`, and ships the change as a draft pull
   request listing the open review state. A replacement that settles
   unreadable while a sibling replacement still reads waits for that sibling,
-  and one cancelled before it answered spends its request.
+  and one cancelled before it answered spends its request, unless Archon
+  cancelled it for its model or effort. The review cap ships a draft with
+  any blockers left and starts no further fix round.
 
 - The review gate counts the common review sequence: a first reviewer whose
   record marks a blocking finding and states no `verdict` reads as a fail,

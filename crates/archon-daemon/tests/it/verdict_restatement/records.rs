@@ -1154,10 +1154,10 @@ async fn strict_peers_share_one_head_and_the_third_head_hands_off_open_blockers(
     settle(&h, SUMMARY, third).await;
     assert!(matches!(
         h.state(&item.id).await,
-        QueueState::Running { .. }
+        QueueState::Succeeded { .. }
     ));
     assert!(gh.is_draft(1));
-    assert_eq!(only_running(&h, "build").await.attempt, 2);
+    assert!(h.running().await.is_empty(), "the cap ends the review");
     let saved = h.ctx.store.lock().await.stage_run(&lead.id).unwrap();
     assert!(
         saved.structured.unwrap()["review"]["archon_cap_findings"]["blockers"]

@@ -92,10 +92,16 @@ async fn round_one_reviewers_beyond_the_minimum_run_and_count() {
 }
 
 /// FAIL, fix, then a check reviewer of the fix commits: a new blocker outside the lines the
-/// fix changed becomes a follow-up, so the check passes; one on a changed line blocks.
+/// fix changed becomes a follow-up, so the check passes; one on a changed line blocks. An ID
+/// no earlier round listed does not exempt a blocker outside the fix.
 #[tokio::test]
 async fn a_check_round_blocks_only_on_lines_its_fix_commits_changed() {
-    for (path, line, blocks) in [("src/other.rs", 3, false), ("change.txt", 1, true)] {
+    let cases = [
+        ("src/other.rs", 3, None, false),
+        ("src/other.rs", 3, Some("agt_other:42"), false),
+        ("change.txt", 1, None, true),
+    ];
+    for (path, line, invented, blocks) in cases {
         let h = Harness::new().await;
         adaptive_item(&h).await;
         let lead = only_running(&h, "build").await;
@@ -104,6 +110,9 @@ async fn a_check_round_blocks_only_on_lines_its_fix_commits_changed() {
         let mut finding = blocker("a new defect");
         finding["path"] = path.into();
         finding["line"] = line.into();
+        if let Some(invented) = invented {
+            finding["id"] = invented.into();
+        }
         let check = spawned(&h, &lead, 11).await;
         let read = check_fail(&id, (&delivery["commit"], &reviewed), finding);
         completes(&h, &lead, &check, read).await;
@@ -202,4 +211,29 @@ async fn a_round_one_blocker_the_lead_defers_is_a_follow_up() {
         let reply = precheck(&h, &lead, proposed).await;
         assert_eq!(matches!(reply, Ok(Reply::Ok)), deferred, "{reply:?}");
     }
+}
+
+/// The list freezes at round one: a check blocker the lead names under `review.follow_ups`
+/// after the check failed still blocks the record.
+#[tokio::test]
+async fn a_lead_cannot_defer_a_check_round_blocker() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let _aether = watched(&h).await;
+    let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+    let mut finding = blocker("the fix drops the trailing newline");
+    finding["line"] = 1.into();
+    let check = spawned(&h, &lead, 11).await;
+    let read = check_fail(&id, (&delivery["commit"], &reviewed), finding);
+    completes(&h, &lead, &check, read).await;
+    let blocker_id = format!("{check}:1");
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(&[first, check.clone()])["review"].clone();
+    proposed["review"]["follow_ups"] = json!([blocker_id]);
+    let why = refusal(precheck(&h, &lead, proposed).await);
+    assert!(
+        why.contains(&format!("Open blocking finding IDs: {blocker_id}")),
+        "a check blocker cannot be deferred: {why}"
+    );
 }

@@ -1325,7 +1325,7 @@ async fn an_upgraded_tally_restores_already_counted_findings_and_their_ordinals(
         &lead,
         &next["commit"],
         Some(&initial["commit"]),
-        json!([crate::common::delivery::blocker("another blocker")]),
+        json!([crate::common::delivery::blocker_at("another blocker", 2)]),
     );
     handle(&h, &second).await;
     let notes = h.backend.messages();

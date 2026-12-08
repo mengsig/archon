@@ -39,11 +39,15 @@ pub(super) async fn result(
         }
     };
     if let Some(text) = summary.as_deref()
-        && let Ok(mut verdict) = reask::checked(ctx, stage, text, structured.as_ref()).await?
+        && let Ok((mut verdict, check_round)) =
+            reask::checked(ctx, stage, text, structured.as_ref()).await?
     {
         super::fresh::answered(ctx, stage, reviewer).await?;
-        let deferred = follow_ups(&*ctx.store.lock().await, stage)?;
-        defer(&mut verdict, reviewer.agent.as_str(), &deferred);
+        // A check round's blockers are held to the fix; the lead defers round-one findings only.
+        if !check_round {
+            let deferred = follow_ups(&*ctx.store.lock().await, stage)?;
+            defer(&mut verdict, reviewer.agent.as_str(), &deferred);
+        }
         let outcome = StageOutcome::Completed {
             summary: text.to_owned(),
             structured,
@@ -74,27 +78,28 @@ fn follow_ups_key(stage: &StageRun) -> String {
 }
 
 /// Keep the finding IDs the lead's `record` lists in `review.follow_ups`: findings it decided
-/// to leave for later, which then block nothing. Each record replaces the earlier list.
+/// to leave for later, which then block nothing. The first list stays: the decision is frozen.
 pub(super) fn record_follow_ups(
     store: &mut Store,
     stage: &StageRun,
     record: &Value,
 ) -> Result<(), ArchonError> {
     assert!(record.is_object(), "a ship record is an object");
-    let listed = record["review"]["follow_ups"].as_array();
+    let Some(listed) = record["review"]["follow_ups"].as_array() else {
+        return Ok(());
+    };
+    let key = follow_ups_key(stage);
+    if store.kv_get(&key)?.is_some() {
+        return Ok(());
+    }
     let ids: Vec<&str> = listed
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .take(MAX_FOLLOW_UPS)
         .collect();
     assert!(ids.len() <= MAX_FOLLOW_UPS);
-    let key = follow_ups_key(stage);
-    if ids.is_empty() && store.kv_get(&key)?.is_none() {
-        return Ok(());
-    }
     let raw = serde_json::to_string(&ids).map_err(|e| ArchonError::Store(e.to_string()))?;
     store.kv_set(&key, &raw)
 }

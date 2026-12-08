@@ -162,6 +162,17 @@ pub(super) fn spent(store: &Store, stage: &StageRun) -> Result<Option<String>, A
     Ok((!missing.is_empty()).then(|| missing.join("; ")))
 }
 
+/// Whether the reviewer `at` its lead's children was delegated while a request of `stage`
+/// stood open: it is that request's replacement, which always runs.
+pub(super) fn replaces_open(
+    store: &Store,
+    stage: &StageRun,
+    at: usize,
+) -> Result<bool, ArchonError> {
+    let list = read(store, stage)?;
+    Ok(list.iter().any(|r| !r.exhausted && r.replaced_by(at)))
+}
+
 /// The instruction of `stage`'s first request still open to a replacement: the lead can still
 /// delegate it, so the stage may not complete before it does.
 pub(super) fn open_request(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
@@ -204,7 +215,13 @@ pub(super) async fn answered(
     }
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = position(child, &beneath)?;
-    let children = own_children(&child.parent, &beneath).len();
+    // Those delegated before it completed, not before this read: a queued completion is late.
+    let children = match seen_when_settled(ctx, child, &beneath).await {
+        Ok(seen) => seen,
+        Err(ArchonError::NotFound(_)) => own_children(&child.parent, &beneath).len(),
+        Err(error) => return Err(error),
+    };
+    assert!(at < children, "the reader existed when it answered");
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
     let agent = child.agent.as_str();
@@ -262,15 +279,21 @@ async fn repair_range(
 }
 
 /// A reviewer stopped before it answered (cancelled, out of budget) answers nothing. When it
-/// was delegated while a request stood open, that request is spent and the lead is told so.
+/// was delegated while a request stood open, that request is spent and the lead is told so;
+/// one Archon cancelled for its model or effort spends nothing, as the lead may delegate again.
 pub(super) async fn cancelled(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
 ) -> Result<(), ArchonError> {
-    let open = |r: &Replacement| r.reader.is_none();
-    if !read(&*ctx.store.lock().await, stage)?.iter().any(open) {
-        return Ok(());
+    {
+        let store = ctx.store.lock().await;
+        let open = |r: &Replacement| r.reader.is_none();
+        if !read(&store, stage)?.iter().any(open)
+            || crate::pump::cancelled_by_policy(&store, &child.agent)?
+        {
+            return Ok(());
+        }
     }
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = position(child, &beneath)?;

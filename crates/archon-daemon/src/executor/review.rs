@@ -518,6 +518,10 @@ pub(super) fn replacement_owed(
     store: &archon_queue::Store,
     stage: &StageRun,
 ) -> Result<Option<Refusal>, ArchonError> {
+    // A spent request ends the review: the lead was told to ship, so another open one is moot.
+    if fresh::spent(store, stage)?.is_some() {
+        return Ok(None);
+    }
     Ok(fresh::open_request(store, stage)?.map(Refusal::work))
 }
 

@@ -433,8 +433,8 @@ Report the actual head, base and findings array (a pass may omit an empty one). 
 range. Repair conflicting coordinates, missing records and format slips on
 the same head. A completed reviewer's readable verdict always counts. A
 reviewer with no readable verdict gets one replacement on the same diff, and
-Archon cancels no reviewer the lead delegates in round one, no check reviewer
-and no replacement: only one past the last check round. An unreadable
+Archon cancels a reviewer only for a model or effort its contract does not
+allow, or one past the last check round; such a cancel spends no replacement. An unreadable
 replacement is not counted while another replacement of the same reviewer may
 still answer, or after one did, and spends no review round. While a
 replacement is owed, the precheck refuses the record with the request. When
@@ -547,10 +547,11 @@ The lead merges round one's findings into one frozen list by ID
 correctness on the main path, security, data loss or a crash. Every other ID
 goes in its record's `review.follow_ups` and in the pull request body's
 follow-up list, and Archon counts that finding as a follow-up wherever it
-appears.
+appears. The first list recorded stays: a later record cannot defer a blocker.
 
-A check round reads only the fix commits: the check reviewer's `base` is the
-last reviewed head, and it gets the fix-now IDs with their evidence. A
+A check round reads only the fix commits: Archon takes the last reviewed head
+before the check's head from the review tally as its base, and the reviewer gets the
+fix-now IDs with their evidence. A
 resolution names the ID and reviewed commit and gives evidence; without it the
 finding stays open. A check reviewer fails only on a fix-now ID left unfixed
 or a new defect on a line the fix commits changed: Archon reads the fix
@@ -625,8 +626,8 @@ that issue. On other hosts, overflow from the fix gets its own issue.
 If Issues access is unavailable, Archon keeps the verified pass and the
 findings in the stage record. It uses the pull request body or, for overflow
 on github.com, a pull request comment.
-Open blockers keep the pull request in draft
-and trigger one fix round. For local delivery, open blockers leave the branch
+Open blockers keep the pull request in draft;
+the cap ends the review and no fix round follows. For local delivery, open blockers leave the branch
 and findings available to the operator and prevent landing the change.
 Before marking its draft ready, Archon re-reads the pull request head and
 checks it against the reviewed commit. It checks the head again after the
@@ -1572,8 +1573,8 @@ verifies and fixes the change. Its prompt has it spend where spending pays:
   at the new head, is owed after a failed verdict, and after a pass only
   when a later commit changes the reviewed head. Give the next reviewer the
   delta, the original evidence for all open IDs, and any reviewer commits to
-  verify. It checks closure evidence and glances over the whole change for new
-  major blockers. Keep the remaining follow-ups in the pull request body. A round covers one distinct reviewed head. Three peers
+  verify. It checks closure evidence and reads only the fix commits for new
+  defects on the lines they change. Keep the remaining follow-ups in the pull request body. A round covers one distinct reviewed head. Three peers
   reading the same head together spend one round. The third reviewed head
   ends the adaptive review loop. The lead submits the ship record with any
   remaining findings listed in the pull request body. A

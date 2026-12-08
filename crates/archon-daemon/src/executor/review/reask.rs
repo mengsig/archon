@@ -27,29 +27,24 @@ async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<boo
     )
 }
 
+/// The verdict a reviewer's `summary` and `data` give, and whether it is a check round:
+/// a read of a head past one an earlier reviewer read, held to that fix's changed lines.
 pub(super) async fn checked(
     ctx: &DaemonContext,
     stage: &StageRun,
     summary: &str,
     data: Option<&Value>,
-) -> Result<Result<Verdict, String>, ArchonError> {
+) -> Result<Result<(Verdict, bool), String>, ArchonError> {
     let range = stated_range(summary, data);
     if !evidenced_contract(ctx, stage).await? {
-        return Ok(Verdict::legacy_explicit(summary, data));
+        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
     }
     let delta = match super::adaptive_gate::fix_delta(ctx, stage, &range).await? {
         Ok(delta) => delta,
         Err(reason) => return Ok(Err(reason)),
     };
-    let changed = match &delta {
-        Some((base, head)) => {
-            let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
-            Some(super::fix_delta::changed_lines(&workspace, base, head)?)
-        }
-        None => None,
-    };
     let record = explicit_record(summary, data);
-    let parsed = Verdict::explicit_round(summary, data, delta.is_some()).and_then(|mut verdict| {
+    let parsed = Verdict::explicit_round(summary, data, delta.is_some()).and_then(|verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
@@ -65,12 +60,13 @@ pub(super) async fn checked(
                 "a failed review must identify its finding; repair unreadable entries".into(),
             );
         }
-        if let Some(changed) = &changed {
-            super::fix_delta::confine(&mut verdict, changed);
-        }
         Ok(verdict)
     });
-    Ok(parsed)
+    let Ok(mut verdict) = parsed else {
+        return Ok(parsed.map(|v| (v, false)));
+    };
+    let check_round = super::fix_delta::hold_to_fix(ctx, stage, &mut verdict).await?;
+    Ok(Ok((verdict, check_round)))
 }
 
 pub(super) async fn precheck(
@@ -78,7 +74,7 @@ pub(super) async fn precheck(
     stage: &StageRun,
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
-    let verdict = checked(ctx, stage, sent.summary, sent.structured)
+    let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
     if !verdict.pass && explicit_decision(sent.summary, sent.structured) == Ok(true) {

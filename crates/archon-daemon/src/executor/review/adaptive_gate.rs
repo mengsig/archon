@@ -29,6 +29,13 @@ pub(crate) async fn adaptive_reviewer_slot(
         return Ok((!reads.is_empty() || live > 0)
             .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
     }
+    let children = own_children(lead, beneath);
+    let at = children.iter().position(|id| *id == agent);
+    if let Some(at) = at
+        && fresh::replaces_open(&*ctx.store.lock().await, stage, at)?
+    {
+        return Ok(None);
+    }
     let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
     if state.outside_limit {
         return Ok(Some(format!(

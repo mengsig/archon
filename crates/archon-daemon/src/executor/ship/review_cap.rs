@@ -321,8 +321,9 @@ impl GitHub<'_> {
         if findings.is_empty() {
             return Ok(body);
         }
-        let blocked = has_blockers(cap);
-        let note = if cap.unreviewed && cap.blockers.is_empty() {
+        // An incomplete review lists its open state as follow-ups do: it needs no Issues access.
+        let blocked = !cap.blockers.is_empty();
+        let note = if cap.unreviewed && !blocked {
             format!("## Review incomplete\n\n{findings}")
         } else if blocked {
             let preview = preview_findings(ctx, self.repo, run, pr, &findings, 3_000).await?;
@@ -332,7 +333,7 @@ impl GitHub<'_> {
         };
         let inline = section(&note);
         let fits = inline.chars().count() <= MAX_BODY_CHARS;
-        if fits && (blocked || cap.before_cap) {
+        if fits && (blocked || cap.before_cap || cap.unreviewed) {
             return Ok(inline);
         }
         let link = match self.issue(ctx, run, pr, &note, cap.fix_round).await {

@@ -1,6 +1,14 @@
-//! One replacement for an unreachable reviewer, on the same commit and in the same round.
+//! One replacement for each reviewer whose result has no readable verdict.
+//!
+//! A reviewer that completed with a readable verdict always counts, whoever it
+//! replaced: these records never refuse one. They only decide what the lead is told.
+//! A reviewer that settles unreadable opens a request for one fresh reviewer, unless
+//! it was itself delegated while an earlier request stood unanswered: then it was
+//! that request's replacement. Once no other replacement of it still reads, the request
+//! is spent and the lead is told to ship; Archon delivers a draft with the review open.
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
@@ -8,7 +16,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ReviewResult, own_children, reask, rounds::same_commit, seen_when_settled};
+use super::{ReviewResult, own_children, reask, seen_when_settled};
 use crate::context::DaemonContext;
 
 #[derive(Serialize, Deserialize)]
@@ -17,100 +25,109 @@ struct Replacement {
     head: String,
     #[serde(default)]
     base: Option<String>,
+    /// How many of the lead's children existed when the original settled: later ones replace it.
     seen: usize,
+    /// The first reviewer delegated after the request that returned a readable verdict.
     reader: Option<String>,
+    /// How many of the lead's children existed when `reader` answered: later ones are no spares.
+    #[serde(default)]
+    answered_at: Option<usize>,
     #[serde(default)]
     exhausted: bool,
-    /// Reviewers spawned while this request was open, and those of them that settled unreadable.
-    #[serde(default)]
-    admitted: Vec<String>,
+    /// Replacements that settled with no readable verdict either.
     #[serde(default)]
     unread: Vec<String>,
 }
 
-struct WholeBases {
-    workspace: std::path::PathBuf,
-    forks: Vec<String>,
-}
-
-impl WholeBases {
-    async fn load(ctx: &DaemonContext, stage: &StageRun, head: &str) -> Result<Self, ArchonError> {
-        assert!(!head.is_empty());
-        let run = ctx.store.lock().await.run(&stage.run)?;
-        let resolved = super::base_of(ctx, &run).await?;
-        let forks = match crate::worktree::commit_id(&run.workspace, head)? {
-            Some(resolved_head) => {
-                let starts = super::coverage::Base {
-                    branch: &resolved.branch,
-                    onto_head: resolved.onto_head.as_deref(),
-                    merged_from: resolved.merged_from.as_deref(),
-                };
-                super::coverage::fork_points(&run.workspace, starts, &resolved_head)?
-            }
-            None => Vec::new(),
-        };
-        assert!(
-            forks.iter().all(|fork| !fork.is_empty()),
-            "fork points are commit ids"
-        );
-        Ok(Self {
-            workspace: run.workspace,
-            forks,
-        })
-    }
-
-    fn is_whole(&self, base: Option<&str>) -> Result<bool, ArchonError> {
-        let Some(sha) = base else {
-            return Ok(true);
-        };
-        let Some(commit) = crate::worktree::commit_id(&self.workspace, sha)? else {
-            return Ok(false);
-        };
-        let mut history = super::History::new(&self.workspace);
-        for fork in &self.forks {
-            if history.holds(&commit, fork)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
 impl Replacement {
-    /// Whether a read of `head` from `base` is this diff: the same head and
-    /// either the same base commit or two whole-change bases (none or at/behind a fork).
-    fn covers(
-        &self,
-        head: &str,
-        base: Option<&str>,
-        whole: &WholeBases,
-    ) -> Result<bool, ArchonError> {
-        assert!(!self.head.is_empty() && !head.is_empty());
-        if !same_commit(&self.head, head) {
-            return Ok(false);
-        }
-        if let (Some(expected), Some(actual)) = (self.base.as_deref(), base)
-            && same_commit(expected, actual)
-        {
-            return Ok(true);
-        }
-        Ok(whole.is_whole(self.base.as_deref())? && whole.is_whole(base)?)
-    }
-
     fn instruction(&self) -> String {
         format!(
-            "Reviewer {} has no readable verdict and cannot clarify. Delegate one fresh reviewer for the same diff at {} in this round (diff base: {}). Name the fresh reviewer in the review record. If the replacement cannot supply a record, report reviewer infrastructure failure.",
+            "Reviewer {} has no readable verdict and cannot clarify. Delegate one fresh reviewer for the same diff at {} (diff base: {}). Its readable verdict counts as soon as it completes.",
             self.original,
             self.head,
             self.base.as_deref().unwrap_or("whole change")
         )
     }
+
+    /// Whether a reviewer `at` its lead's children was delegated while this request stood open.
+    fn replaced_by(&self, at: usize) -> bool {
+        self.reader.is_none() && at >= self.seen
+    }
+
+    /// Whether a reviewer `at` its lead's children was delegated while this request stood
+    /// open but was answered by another: its own failure leaves nothing missing.
+    fn spared_by(&self, at: usize) -> bool {
+        self.reader.is_some() && at >= self.seen && self.answered_at.is_none_or(|end| at < end)
+    }
+
+    /// Whether a reviewer of `lead`'s other than `settled`, delegated while this request stood
+    /// open, may still answer it: one not stopped and not recorded unreadable.
+    fn still_answerable(
+        &self,
+        lead: &AetherAgentId,
+        settled: &str,
+        beneath: &[Descendant],
+    ) -> bool {
+        let mut later = beneath.iter().filter(|d| d.parent == *lead).skip(self.seen);
+        later.any(|d| {
+            let agent = d.agent.as_str();
+            d.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+                && d.state != DescendantState::Stopped
+                && agent != settled
+                && agent != self.original
+                && !self.unread.iter().any(|id| id == agent)
+        })
+    }
 }
 
-pub(super) const EXHAUSTED: &str = "REVIEWER INFRASTRUCTURE: the replacement could not supply a review record. End the stage without counting this review.";
+/// What a replacement that settled unreadable leaves of the requests it was delegated for.
+#[derive(Debug, PartialEq)]
+enum Unread {
+    /// It replaced no open request.
+    Nothing,
+    /// Another replacement of each request it replaced still reads.
+    Waiting,
+    /// A request it replaced has no replacement left to answer it.
+    Spent,
+}
+
+/// Record `agent`, `at`-th among `lead`'s children, as unreadable on each open request it
+/// replaced; a request with no other replacement still reading is spent.
+fn settle_unread(
+    list: &mut [Replacement],
+    (lead, agent, at): (&AetherAgentId, &str, usize),
+    beneath: &[Descendant],
+) -> Unread {
+    let mut outcome = Unread::Nothing;
+    for r in list.iter_mut().filter(|r| r.replaced_by(at)) {
+        if !r.unread.iter().any(|id| id == agent) {
+            r.unread.push(agent.to_owned());
+        }
+        r.exhausted = r.exhausted || !r.still_answerable(lead, agent, beneath);
+        outcome = match (r.exhausted, outcome) {
+            (true, _) | (false, Unread::Spent) => Unread::Spent,
+            (false, _) => Unread::Waiting,
+        };
+    }
+    assert!(
+        outcome == Unread::Nothing || list.iter().any(|r| r.unread.iter().any(|id| id == agent)),
+        "a replacement that settled unreadable is recorded"
+    );
+    outcome
+}
+
+pub(super) const EXHAUSTED: &str = "REVIEWER INFRASTRUCTURE: a replacement reviewer returned no readable verdict either, so this review cannot complete. Do not call `fail_task` for it. Once no reviewer of yours still reads, complete the stage with your ship record: Archon ships the committed change as a draft pull request that lists the open review state.";
+
+const SPARE: &str = "has no readable verdict and is not counted: the reviewer it replaced was already answered by another.";
+
+const WAITING: &str = "has no readable verdict and is not counted: another replacement of the same reviewer still reads, and its readable verdict counts.";
+
+fn key(stage: &StageRun) -> String {
+    format!("review_replacements:{}", stage.id)
+}
 
 fn read(store: &Store, stage: &StageRun) -> Result<Vec<Replacement>, ArchonError> {
-    let key = format!("review_replacements:{}", stage.id);
+    let key = key(stage);
     let Some(raw) = store.kv_get(&key)? else {
         return Ok(Vec::new());
     };
@@ -118,38 +135,49 @@ fn read(store: &Store, stage: &StageRun) -> Result<Vec<Replacement>, ArchonError
 }
 
 fn save(store: &mut Store, stage: &StageRun, list: &[Replacement]) -> Result<(), ArchonError> {
+    assert!(!list.is_empty(), "only a stage with a request saves one");
     let raw = serde_json::to_string(list).map_err(|e| ArchonError::Store(e.to_string()))?;
-    store.kv_set(&format!("review_replacements:{}", stage.id), &raw)
+    store.kv_set(&key(stage), &raw)
 }
 
-pub(super) fn pending(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
+/// Why `stage`'s review cannot complete: each request whose replacements were all spent
+/// without a readable verdict. A request still open is the lead's to answer.
+pub(super) fn spent(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
     let list = read(store, stage)?;
-    if list.iter().any(|r| r.exhausted) {
-        return Ok(Some(EXHAUSTED.to_owned()));
-    }
-    Ok(list
+    let missing: Vec<String> = list
         .iter()
-        .find(|r| r.reader.is_none())
-        .map(Replacement::instruction))
+        .filter(|r| r.reader.is_none() && r.exhausted)
+        .map(|r| {
+            let replacements = match r.unread.is_empty() {
+                true => "and its replacement could not run".to_owned(),
+                false => format!("nor did its replacement(s) {}", r.unread.join(", ")),
+            };
+            format!(
+                "reviewer {} returned no readable verdict on {}, {replacements}",
+                r.original, r.head
+            )
+        })
+        .collect();
+    assert!(missing.len() <= list.len());
+    Ok((!missing.is_empty()).then(|| missing.join("; ")))
 }
 
-fn replacement_slot<'a>(
-    list: &'a mut [Replacement],
-    at: usize,
-    head: &str,
-    base: Option<&str>,
-    whole: &WholeBases,
-) -> Result<Option<&'a mut Replacement>, ArchonError> {
-    let eligible = |r: &Replacement| r.reader.is_none() && at >= r.seen;
-    let mut matched = None;
-    for (index, r) in list.iter().enumerate() {
-        if eligible(r) && r.covers(head, base, whole)? {
-            matched = Some(index);
-            break;
-        }
-    }
-    let index = matched.or_else(|| list.iter().position(eligible));
-    Ok(index.map(|i| &mut list[i]))
+/// The instruction of `stage`'s first request still open to a replacement: the lead can still
+/// delegate it, so the stage may not complete before it does.
+pub(super) fn open_request(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
+    let list = read(store, stage)?;
+    let open = list.iter().find(|r| r.reader.is_none() && !r.exhausted);
+    let note = open.map(Replacement::instruction);
+    assert!(
+        note.as_ref()
+            .is_none_or(|n| n.contains("Delegate one fresh reviewer"))
+    );
+    Ok(note)
+}
+
+/// Whether `note` tells of a replacement whose failure leaves its request answered or answerable.
+pub(super) fn is_spare(note: &str) -> bool {
+    note.ends_with(SPARE) || note.ends_with(WAITING)
 }
 
 /// Where `child` stands among its lead's own children, oldest first.
@@ -163,71 +191,33 @@ fn position(child: &Descendant, beneath: &[Descendant]) -> Result<usize, ArchonE
     Ok(at)
 }
 
-pub(super) async fn readable(
+/// Record that `child` returned a readable verdict: it answers each request it was
+/// delegated for. The verdict counts whatever this records.
+pub(super) async fn answered(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-    head: &str,
-    base: Option<&str>,
-) -> Result<bool, ArchonError> {
-    assert!(!head.is_empty());
-    let list = read(&*ctx.store.lock().await, stage)?;
-    if list.is_empty() {
-        return Ok(true);
-    }
-    // A replay after a failed note finds the request this reviewer's answer spent.
-    let agent = child.agent.as_str();
-    if list
-        .iter()
-        .any(|r| r.exhausted && r.admitted.iter().any(|id| id == agent))
-    {
-        tell_spent(ctx, stage, &child.parent).await?;
+) -> Result<(), ArchonError> {
+    let open = |r: &Replacement| r.reader.is_none();
+    if !read(&*ctx.store.lock().await, stage)?.iter().any(open) {
+        return Ok(());
     }
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = position(child, &beneath)?;
-    let whole = WholeBases::load(ctx, stage, head).await?;
+    let children = own_children(&child.parent, &beneath).len();
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
-    if let Some(r) = list.iter_mut().find(|r| {
-        r.reader.as_deref() == Some(child.agent.as_str()) || r.original == child.agent.as_str()
-    }) {
-        if r.reader
-            .as_deref()
-            .is_some_and(|id| id != child.agent.as_str())
-        {
-            return Ok(false);
-        }
-        if !r.covers(head, base, &whole)? {
-            if r.reader.is_some() && !r.exhausted {
-                r.exhausted = true;
-                save(&mut store, stage, &list)?;
-            }
-            return Ok(false);
-        }
-        if r.exhausted || r.reader.is_none() {
-            r.reader = Some(child.agent.to_string());
-            r.exhausted = false;
-            save(&mut store, stage, &list)?;
-        }
-        return Ok(true);
+    let agent = child.agent.as_str();
+    let mut changed = false;
+    for r in list.iter_mut().filter(|r| r.replaced_by(at)) {
+        r.reader = Some(agent.to_owned());
+        r.answered_at = Some(children);
+        changed = true;
     }
-    if list.iter().any(|r| r.exhausted && at >= r.seen) {
-        return Ok(false);
-    }
-    if let Some(r) = replacement_slot(&mut list, at, head, base, &whole)? {
-        let covers = r.covers(head, base, &whole)?;
-        r.reader = Some(child.agent.to_string());
-        r.exhausted = !covers;
-        admit_spawned(&mut list, (child, at), &beneath);
-        let spent = spend_settled(&mut list);
+    if changed {
         save(&mut store, stage, &list)?;
-        drop(store);
-        if spent {
-            tell_spent(ctx, stage, &child.parent).await?;
-        }
-        return Ok(covers);
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn repair_range(
@@ -271,6 +261,40 @@ async fn repair_range(
     Ok((head, None))
 }
 
+/// A reviewer stopped before it answered (cancelled, out of budget) answers nothing. When it
+/// was delegated while a request stood open, that request is spent and the lead is told so.
+pub(super) async fn cancelled(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+) -> Result<(), ArchonError> {
+    let open = |r: &Replacement| r.reader.is_none();
+    if !read(&*ctx.store.lock().await, stage)?.iter().any(open) {
+        return Ok(());
+    }
+    let beneath = ctx.backend.descendants(&child.parent).await?;
+    let at = position(child, &beneath)?;
+    let agent = child.agent.as_str();
+    let unread = {
+        let mut store = ctx.store.lock().await;
+        let mut list = read(&store, stage)?;
+        let unread = settle_unread(&mut list, (&child.parent, agent, at), &beneath);
+        if unread != Unread::Nothing {
+            save(&mut store, stage, &list)?;
+        }
+        unread
+    };
+    // A replay finds it recorded and tells the lead again.
+    if unread != Unread::Spent {
+        return Ok(());
+    }
+    let key = format!("archon:fresh-review-exhausted:{}", stage.id);
+    match ctx.backend.send_note(&child.parent, EXHAUSTED, &key).await {
+        Ok(()) | Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) async fn unreachable(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -303,206 +327,35 @@ pub(super) async fn unreachable(
     Ok(reask::unreadable(&instruction))
 }
 
+/// The note on a reviewer whose task failed; with `stop`, its own request is spent at once.
 pub(super) async fn failed_assignment(
     ctx: &DaemonContext,
     stage: &StageRun,
-    (child, beneath): (&Descendant, &[Descendant]),
+    child: &Descendant,
     (at, seen): (usize, usize),
     stop: bool,
 ) -> Result<String, ArchonError> {
     let task = child.task.as_ref().expect("a failed reviewer had a task");
     let assignment = ctx.backend.review_assignment(task).await?;
     let range = repair_range(ctx, stage, &assignment).await?;
-    let note = replacement_note(ctx, stage, (child, beneath), (at, seen), range).await?;
-    if stop && note != EXHAUSTED && !is_spare(&note) {
-        let mut store = ctx.store.lock().await;
-        let mut list = read(&store, stage)?;
-        let original = list
-            .iter_mut()
-            .find(|r| r.original == child.agent.as_str())
-            .expect("the failed assignment was recorded");
-        original.exhausted = true;
-        save(&mut store, stage, &list)?;
-        return Ok(EXHAUSTED.to_owned());
-    }
-    Ok(note)
-}
-
-const SPARE: &str = "has no readable verdict and is not counted: another reviewer admitted for its replacement can still answer it.";
-
-/// What the lead is told of a spare replacement's unreadable read; the same on every read.
-fn spare_note(child: &Descendant) -> String {
-    format!("Reviewer {} {SPARE}", child.agent)
-}
-
-pub(super) fn is_spare(note: &str) -> bool {
-    note.ends_with(SPARE)
-}
-
-/// Admit `agent`, spawned while a replacement is requested, to every open request but its own.
-pub(super) fn admit(
-    store: &mut Store,
-    stage: &StageRun,
-    agent: &AetherAgentId,
-) -> Result<(), ArchonError> {
-    let mut list = read(store, stage)?;
-    let mut changed = false;
-    let open =
-        |r: &&mut Replacement| r.reader.is_none() && !r.exhausted && r.original != agent.as_str();
-    for r in list.iter_mut().filter(open) {
-        if !r.admitted.iter().any(|id| id == agent.as_str()) {
-            r.admitted.push(agent.to_string());
-            changed = true;
-        }
-    }
-    assert!(
-        list.iter()
-            .all(|r| r.admitted.iter().all(|id| *id != r.original)),
-        "an original reviewer never waits on its own replacement"
-    );
-    if changed {
-        save(store, stage, &list)?;
-    }
-    Ok(())
-}
-
-/// Record admitted `agent` unreadable in every request it was admitted to; whether that spent one.
-fn settle_unread(list: &mut [Replacement], agent: &str) -> bool {
-    assert!(
-        !list.iter().any(|r| r.exhausted),
-        "a spent request ends the stage first"
-    );
-    let mut member = false;
-    for r in list
-        .iter_mut()
-        .filter(|r| r.admitted.iter().any(|id| id == agent))
-    {
-        member = true;
-        if !r.unread.iter().any(|id| id == agent) {
-            r.unread.push(agent.to_owned());
-        }
-    }
-    assert!(member, "only an admitted reviewer settles as one");
-    spend_settled(list)
-}
-
-/// Spend each open request whose admitted reviewers all settled unreadable or answered another
-/// request: none of them can still answer it. Whether any request is spent.
-fn spend_settled(list: &mut [Replacement]) -> bool {
-    let readers: Vec<String> = list.iter().filter_map(|r| r.reader.clone()).collect();
-    let open = |r: &&mut Replacement| r.reader.is_none() && !r.exhausted && !r.admitted.is_empty();
-    for r in list.iter_mut().filter(open) {
-        assert!(
-            r.unread.iter().all(|id| r.admitted.contains(id)),
-            "only admitted reviewers settle unread"
-        );
-        let settled = |id: &String| r.unread.contains(id) || readers.contains(id);
-        if r.admitted.iter().all(settled) {
-            r.exhausted = true;
-        }
-    }
-    list.iter().any(|r| r.exhausted)
-}
-
-/// Withdraw `child`, stopped on purpose, from the requests it was admitted to: it will not answer.
-/// When that leaves only unreadable siblings, the slot is spent and the lead is told so.
-pub(super) async fn withdrawn(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    child: &Descendant,
-) -> Result<(), ArchonError> {
     let beneath = ctx.backend.descendants(&child.parent).await?;
-    let (changed, spent) = withdraw(&mut read(&*ctx.store.lock().await, stage)?, child, &beneath);
-    if !changed {
-        return Ok(());
-    }
-    // Told before it is saved: a replay after a failed note withdraws, and tells, again.
-    if spent {
-        tell_spent(ctx, stage, &child.parent).await?;
+    let note = replacement_note(ctx, stage, (child, &beneath), (at, seen), range).await?;
+    if !stop || note == EXHAUSTED || is_spare(&note) {
+        return Ok(note);
     }
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
-    if withdraw(&mut list, child, &beneath).0 {
-        save(&mut store, stage, &list)?;
-    }
-    Ok(())
-}
-
-/// Withdraw `child` from the open requests it was admitted to; whether that changed any, and
-/// whether it spent one.
-fn withdraw(list: &mut [Replacement], child: &Descendant, beneath: &[Descendant]) -> (bool, bool) {
-    if list.iter().any(|r| r.exhausted) {
-        return (false, true);
-    }
-    admit_spawned(list, (child, usize::MAX), beneath);
-    let agent = child.agent.as_str();
-    let mut changed = false;
-    for r in list.iter_mut().filter(|r| r.reader.is_none()) {
-        let before = r.admitted.len();
-        r.admitted.retain(|id| id != agent);
-        r.unread.retain(|id| id != agent);
-        changed |= r.admitted.len() != before;
-    }
-    assert!(
-        list.iter()
-            .all(|r| !r.admitted.iter().any(|id| id == agent) || r.reader.is_some()),
-        "a withdrawn reviewer waits on no open request"
-    );
-    (changed, changed && spend_settled(list))
-}
-
-/// Tell `lead` its replacement slot is spent, under the one key every such note shares.
-async fn tell_spent(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    lead: &AetherAgentId,
-) -> Result<(), ArchonError> {
-    let key = format!("archon:fresh-review-exhausted:{}", stage.id);
-    match ctx.backend.send_note(lead, EXHAUSTED, &key).await {
-        Ok(()) | Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Admit to each open request the reviewers its lead spawned since it opened that may still
-/// answer, and `child`, settling `at`-th, when it is one: a queued creation check must not
-/// leave a request spent while such a reviewer runs. Whether any was admitted.
-fn admit_spawned(
-    list: &mut [Replacement],
-    (child, at): (&Descendant, usize),
-    beneath: &[Descendant],
-) -> bool {
-    let children: Vec<&Descendant> = beneath
-        .iter()
-        .filter(|d| d.parent == child.parent)
-        .collect();
-    assert!(
-        at == usize::MAX || children.get(at).is_some_and(|d| d.agent == child.agent),
-        "the settling reviewer is its lead's `at`-th child"
-    );
-    let mut changed = false;
-    for r in list
+    let original = list
         .iter_mut()
-        .filter(|r| r.reader.is_none() && !r.exhausted)
-    {
-        let may_answer = |(i, d): &(usize, &&Descendant)| {
-            let running = d.state != DescendantState::Stopped || *i == at;
-            running && d.role.eq_ignore_ascii_case("reviewer") && d.agent.as_str() != r.original
-        };
-        for (_, d) in children.iter().enumerate().skip(r.seen).filter(may_answer) {
-            if !r.admitted.iter().any(|id| id == d.agent.as_str()) {
-                r.admitted.push(d.agent.to_string());
-                changed = true;
-            }
-        }
-        assert!(
-            r.admitted.iter().all(|id| *id != r.original),
-            "an original reviewer never waits on its own replacement"
-        );
-    }
-    changed
+        .find(|r| r.original == child.agent.as_str())
+        .expect("the failed assignment was recorded");
+    original.exhausted = true;
+    save(&mut store, stage, &list)?;
+    Ok(EXHAUSTED.to_owned())
 }
 
+/// What the lead is told of `child`, `at`-th among its children, which settled with no
+/// readable verdict when `seen` children existed. Recorded first; a replay reads the same note.
 async fn replacement_note(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -510,118 +363,95 @@ async fn replacement_note(
     (at, seen): (usize, usize),
     (head, base): (String, Option<String>),
 ) -> Result<String, ArchonError> {
-    let whole = WholeBases::load(ctx, stage, &head).await?;
-    let instruction = {
-        let mut store = ctx.store.lock().await;
-        let mut list = read(&store, stage)?;
-        if list.iter().any(|r| r.exhausted) {
+    assert!(at < seen, "a reviewer existed when it settled");
+    let agent = child.agent.as_str();
+    let mut store = ctx.store.lock().await;
+    let mut list = read(&store, stage)?;
+    if let Some(own) = list.iter().find(|r| r.original == agent) {
+        return Ok(match own.exhausted {
+            true => EXHAUSTED.to_owned(),
+            false => own.instruction(),
+        });
+    }
+    // A replay repeats the note it was given; a spent request stays spent.
+    if let Some(r) = list.iter().find(|r| r.unread.iter().any(|id| id == agent)) {
+        return Ok(match r.exhausted {
+            true => EXHAUSTED.to_owned(),
+            false => format!("Reviewer {agent} {WAITING}"),
+        });
+    }
+    match settle_unread(&mut list, (&child.parent, agent, at), beneath) {
+        Unread::Spent => {
+            save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
         }
-        admit_spawned(&mut list, (child, at), beneath);
-        if let Some(r) = list.iter().find(|r| r.original == child.agent.as_str()) {
-            r.instruction()
-        } else if let Some(r) = list
-            .iter_mut()
-            .find(|r| r.reader.as_deref() == Some(child.agent.as_str()))
-        {
-            r.exhausted = true;
+        Unread::Waiting => {
             save(&mut store, stage, &list)?;
-            return Ok(EXHAUSTED.to_owned());
-        } else if list
-            .iter()
-            .any(|r| r.admitted.iter().any(|id| id == child.agent.as_str()))
-        {
-            let spent = settle_unread(&mut list, child.agent.as_str());
-            save(&mut store, stage, &list)?;
-            return Ok(match spent {
-                true => EXHAUSTED.to_owned(),
-                false => spare_note(child),
-            });
-        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref(), &whole)? {
-            r.reader = Some(child.agent.to_string());
-            r.exhausted = true;
-            save(&mut store, stage, &list)?;
-            return Ok(EXHAUSTED.to_owned());
-        } else {
-            let request = Replacement {
-                original: child.agent.to_string(),
-                head,
-                base,
-                seen,
-                reader: None,
-                exhausted: false,
-                admitted: Vec::new(),
-                unread: Vec::new(),
-            };
-            let note = request.instruction();
-            list.push(request);
-            save(&mut store, stage, &list)?;
-            note
+            return Ok(format!("Reviewer {agent} {WAITING}"));
         }
+        Unread::Nothing => {}
+    }
+    // A spare of an answered request replaces nothing that is still missing.
+    if list.iter().any(|r| r.spared_by(at)) {
+        return Ok(format!("Reviewer {agent} {SPARE}"));
+    }
+    let request = Replacement {
+        original: agent.to_owned(),
+        head,
+        base,
+        seen,
+        reader: None,
+        answered_at: None,
+        exhausted: false,
+        unread: Vec::new(),
     };
-    Ok(instruction)
+    let note = request.instruction();
+    list.push(request);
+    save(&mut store, stage, &list)?;
+    Ok(note)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn request(original: &str, admitted: &[&str]) -> Replacement {
+    fn request(original: &str, seen: usize) -> Replacement {
         Replacement {
             original: original.into(),
             head: "1234567890abcdef".into(),
             base: None,
-            seen: 1,
+            seen,
             reader: None,
+            answered_at: None,
             exhausted: false,
-            admitted: admitted.iter().map(|id| (*id).to_owned()).collect(),
             unread: Vec::new(),
         }
     }
 
     #[test]
-    fn an_unreadable_sibling_is_a_spare_until_the_last_one_settles() {
-        let mut list = vec![request("agt_o", &["agt_a", "agt_b"])];
-        assert!(!settle_unread(&mut list, "agt_b"), "agt_a can still answer");
+    fn only_a_reviewer_delegated_after_an_open_request_replaces_it() {
+        let mut open = request("agt_o", 2);
         assert!(
-            settle_unread(&mut list, "agt_a"),
-            "no admitted reviewer is left"
+            !open.replaced_by(1),
+            "delegated before the original settled"
         );
+        assert!(open.replaced_by(2) && open.replaced_by(5));
+        open.reader = Some("agt_r".into());
+        open.answered_at = Some(4);
+        assert!(
+            !open.replaced_by(3),
+            "an answered request is replaced by nobody"
+        );
+        assert!(open.spared_by(3) && !open.spared_by(1));
+        assert!(!open.spared_by(4), "delegated after the answer: no spare");
     }
 
     #[test]
-    fn a_reviewer_that_answered_one_request_cannot_answer_another() {
-        let mut list = vec![
-            request("agt_o1", &["agt_a", "agt_b"]),
-            request("agt_o2", &["agt_a", "agt_b"]),
-        ];
-        list[0].reader = Some("agt_a".into());
-        assert!(
-            settle_unread(&mut list, "agt_b"),
-            "agt_a filled the first request, so the second is spent"
-        );
-        assert!(list[1].exhausted && !list[0].exhausted);
-    }
-
-    #[test]
-    fn answering_one_request_spends_another_whose_other_members_were_unreadable() {
-        let mut list = vec![
-            request("agt_o1", &["agt_a", "agt_b"]),
-            request("agt_o2", &["agt_a", "agt_b"]),
-        ];
-        assert!(!settle_unread(&mut list, "agt_b"));
-        list[0].reader = Some("agt_a".into());
-        assert!(
-            spend_settled(&mut list),
-            "the second request has no candidate left"
-        );
-        assert!(list[1].exhausted);
-    }
-
-    #[test]
-    fn a_request_nobody_was_admitted_to_stays_open() {
-        let mut list = vec![request("agt_o", &[])];
-        assert!(!spend_settled(&mut list));
-        assert!(!list[0].exhausted && list[0].reader.is_none());
+    fn the_instruction_names_the_original_and_its_diff() {
+        let mut r = request("agt_o", 1);
+        assert!(r.instruction().contains("agt_o") && r.instruction().contains("whole change"));
+        r.base = Some("abcdef1".into());
+        assert!(r.instruction().contains("diff base: abcdef1"));
+        assert!(!EXHAUSTED.contains("fail the stage") && EXHAUSTED.contains("draft"));
     }
 }

@@ -476,7 +476,7 @@ async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &
             )
         } else if round == 2 && blocking {
             let mut advisory = common::delivery::blocker("bounded retry");
-            advisory.as_object_mut().unwrap().remove("severity");
+            advisory.as_object_mut().unwrap().remove("line");
             json!([advisory])
         } else {
             json!([])
@@ -1482,12 +1482,12 @@ async fn the_review_level_decides_how_many_reviewers_adaptive_must_show() {
         (
             ReviewLevel::Standard,
             1,
-            "reviewed by an agent you delegate to",
+            "reviewed by at least 1 agent(s) you delegate to",
         ),
         (
             ReviewLevel::Strict,
             3,
-            "reviewed by 3 agents you delegate to",
+            "reviewed by at least 3 agent(s) you delegate to",
         ),
     ] {
         let (h, gh) = delivering().await;

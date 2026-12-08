@@ -9,6 +9,7 @@ mod bindings;
 mod callers;
 mod cleanup;
 mod delta;
+mod design_v2;
 mod endings;
 mod records;
 mod replaced;

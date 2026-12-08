@@ -56,7 +56,7 @@ fn task_completed(
 }
 
 /// An Aether that answers reviewer lookups and records cancellations.
-async fn watched(h: &Harness) -> FakeAether {
+pub(super) async fn watched(h: &Harness) -> FakeAether {
     let fake = connect_aether_for_delegations(h).await;
     let reviewer = json!({"role":"reviewer", "config":{"effort":"medium"}});
     fake.set_default("get_agent", Scripted::reply("agent", reviewer));
@@ -65,7 +65,7 @@ async fn watched(h: &Harness) -> FakeAether {
 }
 
 /// A reviewer the lead delegates on the contract's model, announced as Aether creates it.
-async fn spawned(h: &Harness, lead: &StageRun, seq: u64) -> AetherAgentId {
+pub(super) async fn spawned(h: &Harness, lead: &StageRun, seq: u64) -> AetherAgentId {
     let (reviewer, created) = delegated(h, lead, seq);
     handle(h, &created).await;
     reviewer
@@ -171,12 +171,17 @@ async fn served(
     completes(h, lead, reviewer, outcome).await;
 }
 
-async fn completes(h: &Harness, lead: &StageRun, reviewer: &AetherAgentId, outcome: StageOutcome) {
+pub(super) async fn completes(
+    h: &Harness,
+    lead: &StageRun,
+    reviewer: &AetherAgentId,
+    outcome: StageOutcome,
+) {
     h.backend.complete_delegated_with(reviewer, outcome.clone());
     handle(h, &task_completed(lead, reviewer, &outcome)).await;
 }
 
-fn asked_for_replacement(h: &Harness) -> Vec<String> {
+pub(super) fn asked_for_replacement(h: &Harness) -> Vec<String> {
     let notes = h.backend.notes().into_iter().map(|(_, note)| note);
     let fresh =
         |note: &String| note.contains("no readable verdict") || note.contains("INFRASTRUCTURE");
@@ -250,7 +255,7 @@ async fn a_findings_only_fail_then_a_delta_pass_resolving_it_is_accepted() {
     );
 }
 
-fn whole_pass(head: &Value, base: &str) -> StageOutcome {
+pub(super) fn whole_pass(head: &Value, base: &str) -> StageOutcome {
     let pass = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
     StageOutcome::Completed {
         summary: "Whole change read.\nVERDICT: PASS".into(),
@@ -526,7 +531,7 @@ async fn replacement_requested(h: &Harness, lead: &StageRun) -> Value {
     delivery
 }
 
-fn unreadable(head: &Value) -> StageOutcome {
+pub(super) fn unreadable(head: &Value) -> StageOutcome {
     StageOutcome::Completed {
         summary: "Done.".into(),
         structured: Some(json!({"head": head})),

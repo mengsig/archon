@@ -819,7 +819,10 @@ async fn a_replay_after_the_open_list_changed_sends_no_second_note() {
     handle(&h, &first_read).await;
 
     let second = change(&workspace);
-    let findings = json!([crate::common::delivery::blocker("malformed record panics")]);
+    let findings = json!([crate::common::delivery::blocker_at(
+        "malformed record panics",
+        2
+    )]);
     let second_read = fail(
         &h,
         &lead,
@@ -862,7 +865,10 @@ async fn a_verdict_read_when_its_agent_completes_is_told_then() {
     assert!(notes[0].contains(&format!("{reviewer}:1")), "{}", notes[0]);
 
     let second = change(&workspace);
-    let findings = json!([crate::common::delivery::blocker("malformed record panics")]);
+    let findings = json!([crate::common::delivery::blocker_at(
+        "malformed record panics",
+        2
+    )]);
     let verdict = json!({"verdict": "fail", "head": second["commit"], "base": first["commit"], "findings": findings});
     let later = review_settling_live(&h, &lead, verdict).await;
     assert_eq!(
@@ -1374,7 +1380,7 @@ async fn a_forgotten_legacy_verdict_retains_its_blocker_without_an_extra_round()
         &lead,
         &second_head["commit"],
         Some(&initial["commit"]),
-        json!([crate::common::delivery::blocker("new blocker")]),
+        json!([crate::common::delivery::blocker_at("new blocker", 2)]),
     );
     assert_ne!(second.agent.as_ref(), Some(&reviewer));
     h.backend.forget_delegated(&reviewer);

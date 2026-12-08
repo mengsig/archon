@@ -332,7 +332,7 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         json!({
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "findings": [
-                crate::common::delivery::blocker("deadlock when both writers retry"),
+                crate::common::delivery::blocker_at("deadlock when both writers retry", 2),
                 {"title": "lost update still reachable", "blocking": true, "id": first_id}
             ]
         }),

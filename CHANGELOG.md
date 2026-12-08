@@ -2,7 +2,30 @@
 
 ## Unreleased
 
+### Changed
+
+- Adaptive and direct reviews follow review design v2. The level is the
+  minimum number of round-one reviewers; the lead may add more on any allowed
+  model and effort, and Archon cancels none of them. Round one reviews
+  against the task's full written requirements and docs. The lead freezes
+  one list of findings and fixes only correctness on the main path,
+  security, data loss and crashes; it lists the rest in `review.follow_ups`
+  and the pull request body, and they no longer block. A check reviewer
+  reads only the fix commits and blocks only on an unfixed ID or a new
+  defect on a line the fix changed; Archon counts any other new blocker as a
+  follow-up. A blocker needs only `path`, `line` and `failure_scenario`, and
+  a pass may omit `findings`.
+
 ### Fixed
+
+- A finished, verified adaptive or direct change is never failed for
+  reviewer infrastructure. A completed reviewer's readable verdict always
+  counts, whichever replacement request was open. When a reviewer and its
+  one replacement return no readable verdict, Archon tells the lead to
+  complete rather than call `fail_task`, and ships the change as a draft pull
+  request listing the open review state. A replacement that settles
+  unreadable while a sibling replacement still reads waits for that sibling,
+  and one cancelled before it answered spends its request.
 
 - The review gate counts the common review sequence: a first reviewer whose
   record marks a blocking finding and states no `verdict` reads as a fail,

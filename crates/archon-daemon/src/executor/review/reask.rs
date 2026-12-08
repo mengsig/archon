@@ -32,17 +32,24 @@ pub(super) async fn checked(
     stage: &StageRun,
     summary: &str,
     data: Option<&Value>,
-) -> Result<Result<(Verdict, bool), String>, ArchonError> {
+) -> Result<Result<Verdict, String>, ArchonError> {
     let range = stated_range(summary, data);
     if !evidenced_contract(ctx, stage).await? {
-        return Ok(Verdict::legacy_explicit(summary, data).map(|v| (v, false)));
+        return Ok(Verdict::legacy_explicit(summary, data));
     }
-    let later = match super::adaptive_gate::is_fix_delta(ctx, stage, &range).await? {
-        Ok(later) => later,
+    let delta = match super::adaptive_gate::fix_delta(ctx, stage, &range).await? {
+        Ok(delta) => delta,
         Err(reason) => return Ok(Err(reason)),
     };
+    let changed = match &delta {
+        Some((base, head)) => {
+            let workspace = ctx.store.lock().await.run(&stage.run)?.workspace;
+            Some(super::fix_delta::changed_lines(&workspace, base, head)?)
+        }
+        None => None,
+    };
     let record = explicit_record(summary, data);
-    let parsed = Verdict::explicit_round(summary, data, later).and_then(|verdict| {
+    let parsed = Verdict::explicit_round(summary, data, delta.is_some()).and_then(|mut verdict| {
         if let Some(why) = &verdict.coverage_error {
             return Err(why.clone());
         }
@@ -58,9 +65,12 @@ pub(super) async fn checked(
                 "a failed review must identify its finding; repair unreadable entries".into(),
             );
         }
+        if let Some(changed) = &changed {
+            super::fix_delta::confine(&mut verdict, changed);
+        }
         Ok(verdict)
     });
-    Ok(parsed.map(|v| (v, true)))
+    Ok(parsed)
 }
 
 pub(super) async fn precheck(
@@ -68,7 +78,7 @@ pub(super) async fn precheck(
     stage: &StageRun,
     sent: Submitted<'_>,
 ) -> Result<Reply, ArchonError> {
-    let (verdict, _) = checked(ctx, stage, sent.summary, sent.structured)
+    let verdict = checked(ctx, stage, sent.summary, sent.structured)
         .await?
         .map_err(|why| ArchonError::Invalid(format!("{ASK} {why}")))?;
     if !verdict.pass && explicit_decision(sent.summary, sent.structured) == Ok(true) {

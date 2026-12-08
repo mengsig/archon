@@ -1,0 +1,205 @@
+//! Review design v2 on an adaptive lead, end to end: every completed verdict counts,
+//! Archon cancels no reviewer the lead delegates within its rounds, a check round blocks
+//! only on the lines its fix commits changed, and a review that cannot complete ships the
+//! finished work as a draft instead of failing the stage.
+
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::protocol::Reply;
+use archon_core::queue::QueueState;
+use archon_core::run::{StageOutcome, StageRun};
+use serde_json::{Value, json};
+
+use super::only_running;
+use super::records::{precheck, refusal};
+use super::task_result::{
+    asked_for_replacement, completes, spawned, unreadable, watched, whole_pass,
+};
+use crate::common::delivery::{FakeGh, blocker, change, pass_by, record};
+use crate::common::{Harness, git};
+use crate::executor::adaptive_item;
+
+/// The lead's workspace and the merge base its whole-change readers start from.
+async fn workspace_of(h: &Harness, lead: &StageRun) -> (std::path::PathBuf, String) {
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    let base = git(&h.repo, &["rev-parse", "main"]);
+    assert!(workspace.is_dir() && base.len() == 40);
+    (workspace, base)
+}
+
+/// Round one fails on one evidenced blocker at the change's head; the lead commits its fix.
+/// The first reviewer, its blocker's ID, the reviewed head and the fixed delivery.
+async fn failed_then_fixed(h: &Harness, lead: &StageRun) -> (AetherAgentId, String, Value, Value) {
+    let (workspace, base) = workspace_of(h, lead).await;
+    let reviewed = change(&workspace)["commit"].clone();
+    let first = spawned(h, lead, 10).await;
+    let findings = json!([blocker("retry loses pending writes")]);
+    let failed = StageOutcome::Completed {
+        summary: "VERDICT: FAIL".into(),
+        structured: Some(json!({"verdict":"fail","head":reviewed,"base":base,"findings":findings})),
+    };
+    completes(h, lead, &first, failed).await;
+    let id = format!("{first}:1");
+    std::fs::write(workspace.join("change.txt"), "preserve pending writes\n").unwrap();
+    git(&workspace, &["add", "change.txt"]);
+    let trailer = format!("Review-Fix: {id}");
+    git(
+        &workspace,
+        &["commit", "-qm", "Keep pending writes", "-m", &trailer],
+    );
+    let delivery = record(&workspace);
+    assert_ne!(delivery["commit"], reviewed, "the fix is a new head");
+    (first, id, reviewed, delivery)
+}
+
+/// A check reviewer's fail of the fix commits that resolves `id` and raises `finding`.
+fn check_fail(id: &str, (head, base): (&Value, &Value), finding: Value) -> StageOutcome {
+    let resolved = json!([{"id": id, "head": head, "evidence": "change.txt keeps the write"}]);
+    StageOutcome::Completed {
+        summary: "VERDICT: FAIL".into(),
+        structured: Some(json!({
+            "verdict": "fail", "head": head, "base": base,
+            "findings": [finding], "resolved_findings": resolved,
+        })),
+    }
+}
+
+/// Failure 2: round one may run more reviewers than the level's minimum. Archon cancels
+/// none of them, and every pass counts.
+#[tokio::test]
+async fn round_one_reviewers_beyond_the_minimum_run_and_count() {
+    let h = Harness::new().await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let fake = watched(&h).await;
+    let (workspace, base) = workspace_of(&h, &lead).await;
+    let delivery = change(&workspace);
+    let mut readers = Vec::new();
+    for seq in 10..13 {
+        readers.push(spawned(&h, &lead, seq).await);
+    }
+    for reader in &readers {
+        completes(&h, &lead, reader, whole_pass(&delivery["commit"], &base)).await;
+    }
+    let cancels = fake.received_named("cancel");
+    assert!(
+        cancels.is_empty(),
+        "no round-one reviewer is cancelled: {cancels:?}"
+    );
+    let mut proposed = delivery.clone();
+    proposed["review"] = pass_by(&readers)["review"].clone();
+    let reply = precheck(&h, &lead, proposed).await;
+    assert!(matches!(reply, Ok(Reply::Ok)), "{reply:?}");
+}
+
+/// FAIL, fix, then a check reviewer of the fix commits: a new blocker outside the lines the
+/// fix changed becomes a follow-up, so the check passes; one on a changed line blocks.
+#[tokio::test]
+async fn a_check_round_blocks_only_on_lines_its_fix_commits_changed() {
+    for (path, line, blocks) in [("src/other.rs", 3, false), ("change.txt", 1, true)] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let _aether = watched(&h).await;
+        let (first, id, reviewed, delivery) = failed_then_fixed(&h, &lead).await;
+        let mut finding = blocker("a new defect");
+        finding["path"] = path.into();
+        finding["line"] = line.into();
+        let check = spawned(&h, &lead, 11).await;
+        let read = check_fail(&id, (&delivery["commit"], &reviewed), finding);
+        completes(&h, &lead, &check, read).await;
+        let mut proposed = delivery.clone();
+        proposed["review"] = pass_by(&[first, check.clone()])["review"].clone();
+        let reply = precheck(&h, &lead, proposed).await;
+        match blocks {
+            true => {
+                let why = refusal(reply);
+                let open = format!("Open blocking finding IDs: {check}:1");
+                assert!(why.contains(&open), "{path}:{line}: {why}");
+            }
+            false => assert!(matches!(reply, Ok(Reply::Ok)), "{path}:{line}: {reply:?}"),
+        }
+    }
+}
+
+/// Failure 4: round one fails, the lead fixes it, and the check reviewer and its one
+/// replacement both return no readable verdict. Archon cancels neither, tells the lead to
+/// complete rather than fail, and ships the fixed head as a draft listing the open review.
+#[tokio::test]
+async fn an_unreadable_check_and_replacement_ship_the_fix_as_a_draft() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let fake = watched(&h).await;
+    let (first, id, _, delivery) = failed_then_fixed(&h, &lead).await;
+    let check = spawned(&h, &lead, 11).await;
+    completes(&h, &lead, &check, unreadable(&delivery["commit"])).await;
+    let replacement = spawned(&h, &lead, 12).await;
+    completes(&h, &lead, &replacement, unreadable(&delivery["commit"])).await;
+
+    let asked = asked_for_replacement(&h);
+    let stop = asked.iter().find(|n| n.contains("INFRASTRUCTURE"));
+    let stop = stop.unwrap_or_else(|| panic!("the lead learns the review is spent: {asked:?}"));
+    assert!(
+        stop.contains("Do not call `fail_task`") && stop.contains("draft"),
+        "{stop}"
+    );
+    let cancels = fake.received_named("cancel");
+    assert!(cancels.is_empty(), "requested reviewers run: {cancels:?}");
+
+    let mut shipped = delivery.clone();
+    shipped["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+    let reply = precheck(&h, &lead, shipped.clone()).await;
+    assert!(
+        matches!(reply, Ok(Reply::Ok)),
+        "the record is accepted: {reply:?}"
+    );
+    let outcome = StageOutcome::Completed {
+        summary: "Fixed it".into(),
+        structured: Some(shipped),
+    };
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Failed { .. }),
+        "never failed: {state:?}"
+    );
+    assert!(gh.is_draft(1), "the finished work ships as a draft");
+    let body = gh.pr_labels(1).1;
+    assert!(
+        body.contains("Review incomplete") && body.contains(&id),
+        "{body}"
+    );
+    assert!(h.running().await.is_empty(), "no fix round follows");
+}
+
+/// The lead's frozen list: a round-one blocker it records under `review.follow_ups` is a
+/// follow-up, so the change ships without a fix round; one it leaves off still blocks.
+#[tokio::test]
+async fn a_round_one_blocker_the_lead_defers_is_a_follow_up() {
+    for deferred in [true, false] {
+        let h = Harness::new().await;
+        adaptive_item(&h).await;
+        let lead = only_running(&h, "build").await;
+        let _aether = watched(&h).await;
+        let (workspace, base) = workspace_of(&h, &lead).await;
+        let delivery = change(&workspace);
+        let first = spawned(&h, &lead, 10).await;
+        let findings = json!([blocker("an edge case worth a follow-up")]);
+        let failed = StageOutcome::Completed {
+            summary: "VERDICT: FAIL".into(),
+            structured: Some(json!({
+                "verdict": "fail", "head": delivery["commit"], "base": base, "findings": findings,
+            })),
+        };
+        completes(&h, &lead, &first, failed).await;
+        let mut proposed = delivery.clone();
+        proposed["review"] = pass_by(std::slice::from_ref(&first))["review"].clone();
+        if deferred {
+            proposed["review"]["follow_ups"] = json!([format!("{first}:1")]);
+        }
+        let reply = precheck(&h, &lead, proposed).await;
+        assert_eq!(matches!(reply, Ok(Reply::Ok)), deferred, "{reply:?}");
+    }
+}

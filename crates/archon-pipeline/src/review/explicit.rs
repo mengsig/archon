@@ -90,7 +90,7 @@ pub fn explicit_record(message: &str, structured: Option<&Value>) -> Option<Valu
 pub fn explicit_blocker(data: &Value) -> bool {
     data.get("findings")
         .and_then(Value::as_array)
-        .is_some_and(|list| list.iter().any(|f| evidenced_blocker(f, false)))
+        .is_some_and(|list| list.iter().any(evidenced_blocker))
 }
 
 fn blocking_flag(finding: &Value) -> Option<bool> {
@@ -105,37 +105,21 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn evidenced_blocker(finding: &Value, later: bool) -> bool {
-    let eligible = matches!(
-        text(finding, "category"),
-        Some("correctness" | "safety" | "security" | "data-loss" | "brief" | "operator-rule")
-    );
-    let major = text(finding, "severity") == Some("major") && text(finding, "impact").is_some();
-    let proof = text(finding, "trace").is_some()
-        || ["command", "expected", "observed"]
-            .iter()
-            .all(|k| text(&finding["probe"], k).is_some());
+/// A blocker counts only with its evidence: what fails (`failure_scenario`) and where
+/// (`path` and a positive `line`). Anything less is a follow-up.
+fn evidenced_blocker(finding: &Value) -> bool {
     blocking_flag(finding) == Some(true)
-        && eligible
-        && (!later || major)
         && text(finding, "failure_scenario").is_some()
         && text(finding, "path").is_some()
         && finding["line"].as_u64().is_some_and(|n| n > 0)
-        && proof
-        && text(finding, "suggested_patch").is_some()
-        && finding["siblings"].as_array().is_some_and(|sites| {
-            sites
-                .iter()
-                .all(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
-        })
 }
 
-fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
+fn finding(value: &Value) -> Option<ReviewFinding> {
     if blocking_flag(value).is_none() && super::describe(value).is_none() {
         return None;
     }
     let mut finding = ReviewFinding::from_value(value);
-    finding.blocking = evidenced_blocker(value, later);
+    finding.blocking = evidenced_blocker(value);
     if finding.blocking {
         finding
             .description
@@ -250,7 +234,7 @@ impl Verdict {
             .into_iter()
             .flatten()
             .filter_map(|value| {
-                let mut f = finding(value, later.unwrap_or(false))?;
+                let mut f = finding(value)?;
                 if later.is_none() {
                     f.blocking = blocking_flag(value) == Some(true);
                 }
@@ -494,33 +478,24 @@ VERDICT: PASS"#;
     }
 
     #[test]
-    fn every_required_piece_of_blocker_evidence_is_checked() {
-        let classify = |f: Value, later| {
+    fn a_blocker_needs_only_a_path_a_line_and_a_failure_scenario() {
+        let classify = |f: Value| {
             let record = json!({"head":HEAD,"findings":[f]});
-            Verdict::explicit_round("VERDICT: FAIL", Some(&record), later).unwrap()
+            Verdict::explicit_round("VERDICT: FAIL", Some(&record), false).unwrap()
         };
-        for field in [
-            "failure_scenario",
-            "path",
-            "line",
-            "trace",
-            "suggested_patch",
-            "siblings",
-            "category",
-        ] {
+        for field in ["failure_scenario", "path", "line"] {
             let mut finding = major();
             finding.as_object_mut().unwrap().remove(field);
-            let verdict = classify(finding, false);
+            let verdict = classify(finding);
             assert!(verdict.pass, "{field}");
             assert_eq!(verdict.blocking, Some(0));
         }
-        let mut observed = major();
-        observed.as_object_mut().unwrap().remove("impact");
-        assert!(!classify(observed.clone(), false).pass);
-        assert!(classify(observed, true).pass);
-        let verified = classify(major(), true);
-        assert!(!verified.pass);
-        assert!(verified.blocking_findings[0].contains("src/recovery.rs:18"));
+        let bare = json!({"blocking":true,"title":"write lost",
+            "failure_scenario":"a retry discards pending writes","path":"src/retry.rs","line":12});
+        let verdict = classify(bare);
+        assert!(!verdict.pass, "path, line and scenario are evidence enough");
+        assert_eq!(verdict.blocking, Some(1));
+        assert_eq!(verdict.listed_findings[0].line, Some(12));
     }
 
     #[test]

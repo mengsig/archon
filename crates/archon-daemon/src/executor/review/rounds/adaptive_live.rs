@@ -74,19 +74,19 @@ async fn count_roles(
     {
         return Ok(());
     }
-    let Some(reviewer) = trigger.reviewer() else {
+    if trigger.reviewer().is_none() {
         return Ok(());
-    };
+    }
     let head = head_of(&run.workspace).await?;
     let eval = budget::evaluate_at_head(ctx, &run, stage, &ledger, &head).await?;
-    notify_role_round(ctx, stage, lead, reviewer, &run.workspace, &eval).await
+    notify_role_round(ctx, stage, lead, &head, &run.workspace, &eval).await
 }
 
 async fn notify_role_round(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
+    head: &str,
     workspace: &std::path::Path,
     eval: &RoleEvaluation,
 ) -> Result<(), ArchonError> {
@@ -120,7 +120,7 @@ async fn notify_role_round(
         )
     } else {
         (
-            format!("review-findings:{reviewer}"),
+            format!("review-findings:{head}"),
             format!(
                 "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
                 roles.join(", ")

@@ -485,12 +485,9 @@ async fn settle_unreviewed(
     assert_eq!(stage.id, *id);
     assert_eq!(stage.run, run.id);
     let outcome = ship::with_full_ids(&run, outcome.clone()).await?;
-    let Some(recovered) =
-        unreviewed::recover_from_records(ctx, &run, &stage, &outcome, reason).await?
-    else {
+    let Some(delivery) = unreviewed::recover(ctx, &run, &stage, &outcome, reason).await? else {
         return Ok(None);
     };
-    let delivery = recovered.into_outcome();
     let delivery = super::intent::verify(ctx, &run, &stage, delivery).await?;
     let delivery = ship::verify(ctx, &run, &stage, true, delivery)
         .boxed()

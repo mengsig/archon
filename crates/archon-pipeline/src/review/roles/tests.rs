@@ -32,7 +32,11 @@ fn verdict_record(
         model: format!("{vendor}/model"),
         vendor: vendor.into(),
         head: Some(head.into()),
-        base: None,
+        base: match head {
+            H2 => Some(H1.into()),
+            H3 => Some(H2.into()),
+            _ => None,
+        },
         kind: RoleRecordKind::Verdict {
             outcome,
             findings,
@@ -421,4 +425,58 @@ fn persistent_budget_caps_at_three_reviewed_heads_and_infra_spends_no_head() {
     assert!(ledger.is_exhausted());
     assert!(!ledger.can_review_head(H4));
     assert!(!ledger.has_only_infra());
+}
+
+#[test]
+fn conflicting_or_malformed_replies_are_infrastructure() {
+    let data = json!({"role":"tester", "head":H1, "outcome":"ACCEPTED", "findings":[]});
+    assert!(RoleVerdict::parse("reader", "VERDICT: FAIL", Some(&data)).is_err());
+    let mut malformed = data.clone();
+    malformed["findings"] = json!([{"summary":"regression", "blocking":"yes"}]);
+    assert!(RoleVerdict::parse("reader", "VERDICT: ACCEPTED", Some(&malformed)).is_err());
+    malformed = data;
+    malformed["outcome"] = json!("unknown");
+    assert!(RoleVerdict::parse("reader", "VERDICT: ACCEPTED", Some(&malformed)).is_err());
+}
+
+#[test]
+fn resolving_a_blocker_requires_a_delta_that_includes_the_fix() {
+    let role = VerificationRole::CodeReviewer;
+    let reader = ("reader", role, "vendor");
+    let mut ledger = ReviewBudgetLedger::default();
+    ledger.record_outcome(verdict_record(
+        reader,
+        H1,
+        RoleOutcome::Blocked,
+        vec![finding("CR-1", role, true, "src/lib.rs:3")],
+        vec![],
+        vec![],
+    ));
+    for base in [None, Some(H2.to_owned()), Some(H1.to_owned())] {
+        let mut history = ledger.clone();
+        let mut fix = verdict_record(
+            reader,
+            H3,
+            RoleOutcome::Accepted,
+            vec![],
+            vec!["CR-1"],
+            vec![],
+        );
+        fix.base = base.clone();
+        history.record_outcome(fix);
+        let eval = evaluate_role_rounds(
+            &history,
+            H3,
+            SelectionCheck {
+                level: ReviewLevel::Standard,
+                touches_code: true,
+                multiple_vendors_available: false,
+            },
+            linear_ancestor,
+            |_, _| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(eval.passed, base.as_deref() == Some(H1));
+        assert_eq!(eval.open_blockers.is_empty(), eval.passed);
+    }
 }

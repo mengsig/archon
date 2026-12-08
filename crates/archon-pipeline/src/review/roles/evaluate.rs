@@ -162,7 +162,7 @@ where
                     role,
                     resolved_findings,
                     unresolved_findings,
-                    commit,
+                    (record.base.as_deref(), commit),
                     &mut out.open_blockers,
                     &origins,
                     is_ancestor,
@@ -244,7 +244,7 @@ fn fold_role_resolutions<A>(
     role: VerificationRole,
     resolved_findings: &[String],
     unresolved_findings: &[String],
-    commit: &str,
+    (base, commit): (Option<&str>, &str),
     open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
     blocker_origins: &BTreeMap<(VerificationRole, String), Vec<String>>,
     is_ancestor: &mut A,
@@ -252,6 +252,9 @@ fn fold_role_resolutions<A>(
 where
     A: FnMut(&str, &str) -> Result<bool, String>,
 {
+    let Some(base) = base else {
+        return Ok(());
+    };
     for id in resolved_findings {
         let key = (role, id.clone());
         if unresolved_findings.iter().any(|u| u == id) {
@@ -267,7 +270,10 @@ where
                 break;
             }
         }
-        if covers_all {
+        if let Some(last_report) = origins.last()
+            && covers_all
+            && is_ancestor(base, last_report)?
+        {
             open_blockers.remove(&key);
         }
     }

@@ -1,0 +1,199 @@
+use super::*;
+
+/// Infra-only review history + committed head + clean tree -> delivered with
+/// outage note, whatever arbitrary text the lead failed with.
+#[tokio::test]
+async fn infra_only_history_with_committed_head_delivers_with_note() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+
+    let h1 = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.stop_delegated(
+        &reviewer,
+        StageOutcome::Failed {
+            error: "provider HTTP 503 upstream timeout".into(),
+            infra: true,
+        },
+    );
+
+    // Lead fails with arbitrary text that does NOT match any `delivery::reported` prefix!
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "bailing out because my subagent died unexpectedly".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!(
+            "infra-only history + committed head must deliver with note: {:?}",
+            h.state(&item.id).await
+        );
+    };
+    assert!(
+        summary.contains("Review could not be completed")
+            && summary.contains("delivered unreviewed"),
+        "summary must carry outage note: {summary}"
+    );
+    assert_eq!(
+        pushed(&origin_of(&h), &run.branch).as_deref(),
+        h1["commit"].as_str()
+    );
+    assert_eq!(gh.count("pr create"), 1);
+    assert!(!gh.is_draft(1));
+}
+
+/// Infra outcome + known open blocker + committed head -> draft PR listing open
+/// finding IDs (known open blockers take precedence over infra-only delivery).
+#[tokio::test]
+async fn infra_plus_open_blocker_delivers_draft_pr() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+
+    let h1 = commit_file(&run.workspace, "src/lib.rs", "pub fn buggy() {}\n", "work");
+    let cr = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.complete_delegated_with(
+        &cr,
+        role_outcome(
+            "code_reviewer",
+            "BLOCKED",
+            h1["commit"].as_str().unwrap(),
+            None,
+            json!([{"id": "CR-42", "blocking": true, "location": "src/lib.rs:1", "summary": "missing check"}]),
+            json!([]),
+            json!(["src/lib.rs"]),
+        ),
+    );
+    let tester = h.backend.delegate(&lead, MODEL);
+    h.backend.stop_delegated(
+        &tester,
+        StageOutcome::Failed {
+            error: "sandbox crashed".into(),
+            infra: true,
+        },
+    );
+
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "tester crashed while code_reviewer had blockers".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        "infra + open blocker delivers as draft PR: {:?}",
+        h.state(&item.id).await
+    );
+    assert!(
+        gh.is_draft(1),
+        "must open as draft PR when open blockers exist"
+    );
+    let (_, body) = gh.pr_labels(1);
+    assert!(
+        body.contains("CR-42"),
+        "draft PR must list open finding ID: {body}"
+    );
+    assert_eq!(h.running().await.len(), 0, "no auto re-entry after draft");
+}
+
+/// Infra-only history with NO committed work beyond base (or dirty tree) stays Failed.
+#[tokio::test]
+async fn no_committed_work_stays_failed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+
+    // No commit beyond base; reviewer crashes.
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.stop_delegated(
+        &reviewer,
+        StageOutcome::Failed {
+            error: "provider outage".into(),
+            infra: true,
+        },
+    );
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "reviewer died".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+    assert_eq!(gh.count("pr create"), 0);
+    assert!(pushed(&origin_of(&h), &run.branch).is_none());
+}
+
+#[tokio::test]
+async fn mixed_readable_and_infra_results_do_not_excuse_a_failed_lead() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let ship = commit_file(&run.workspace, "src/lib.rs", "fn a() {}", "work");
+    let cr = h.backend.delegate(&lead, MODEL);
+    h.backend.complete_delegated_with(
+        &cr,
+        role_outcome(
+            "code_reviewer",
+            "ACCEPTED",
+            ship["commit"].as_str().unwrap(),
+            None,
+            json!([]),
+            json!([]),
+            json!([]),
+        ),
+    );
+    let tester = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend
+        .stop_delegated(&tester, StageOutcome::Cancelled { reason: None });
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "Reviewer infrastructure: outage".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
+    assert_eq!(gh.count("pr create"), 0);
+}
+
+#[tokio::test]
+async fn corrupt_item_review_records_propagate_through_outage_recovery() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    commit_file(&run.workspace, "docs/a.md", "work", "work");
+    let key = review_budget_key(&item.id);
+    h.ctx.store.lock().await.kv_set(&key, "{}").unwrap();
+    let error = executor::stage_settled(
+        &h.ctx,
+        &lead,
+        StageOutcome::Failed {
+            error: "Reviewer infrastructure: unavailable".into(),
+            infra: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, archon_core::error::ArchonError::Corrupt(_)),
+        "{error}"
+    );
+    assert_eq!(h.kv(&key).await.as_deref(), Some("{}"));
+    assert_eq!(gh.count("pr create"), 0);
+}

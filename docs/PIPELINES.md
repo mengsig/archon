@@ -1530,7 +1530,7 @@ stage contract and prompt are the shortest of any pipeline that ships.
 Review is the item's choice. `direct` declares
 `[pipeline.review] level = "none"`, so an item that says nothing runs with
 no reviewer and the agent is a leaf that cannot delegate. An item enqueued
-with `review = standard` or `strict` makes the agent delegate one or three
+with `review = standard` or `strict` makes the agent delegate at least one or at least two (three for strict legacy review)
 independent reviewers of its committed change, and Archon verifies them
 (see "A declared review"). Under an operator ceiling of `standard` or
 `strict`, every `direct` item is reviewed at least at that level.
@@ -1598,7 +1598,7 @@ Select it with `pipeline = "adaptive"` or as a repository's
 `default_pipeline`. The `review` knob alone never selects it: without a
 named pipeline, an item runs `direct` at the level it asks. With
 `adaptive` named, `review` sets how much review the lead owes: leave it out
-for one reviewer, say `strict` for three, or `none` for a change that needs
+for at least one role, say `strict` for at least two (three legacy reviewers), or `none` for a change that needs
 no second reader, where the operator's ceiling allows it. Proposal and
 report knobs work normally: `proposal = lavish` inserts `propose` before
 `build`, `report = with-pr` inserts `report` after it, and `report =

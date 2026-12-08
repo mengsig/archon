@@ -42,6 +42,8 @@ pub struct ReviewBudgetLedger {
     pub fix_batches: usize,
     /// Distinct reviewer agent IDs spawned across all attempts and pipelines.
     pub spawned_reviewers: Vec<String>,
+    /// Active spawn reservations by reviewer, bound to the issuing stage and head.
+    pub reservations: std::collections::BTreeMap<String, (String, String)>,
     /// Chronological review outcomes (both readable verdicts and infra outcomes).
     pub records: Vec<RoleReviewRecord>,
     /// True once a draft PR was delivered at budget exhaustion (blocks auto re-entry).
@@ -80,6 +82,13 @@ impl ReviewBudgetLedger {
                 heads.insert(head);
             }
         }
+        if self
+            .reservations
+            .keys()
+            .any(|agent| !self.spawned_reviewers.contains(agent))
+        {
+            return Err("review reservation lacks its spawn".into());
+        }
         if self.fix_batches != heads.len().saturating_sub(1)
             || heads.len() > DEFAULT_MAX_REVIEWED_HEADS
             || heads.len() != self.reviewed_heads.len()
@@ -105,13 +114,14 @@ impl ReviewBudgetLedger {
     pub fn record_outcome(&mut self, record: RoleReviewRecord) -> bool {
         assert!(!record.agent.is_empty(), "a review record names its agent");
         let spawned = self.record_spawn(&record.agent);
+        let released = self.reservations.remove(&record.agent).is_some();
         if matches!(record.kind, RoleRecordKind::Verdict { .. })
             && record
                 .head
                 .as_ref()
                 .is_some_and(|head| !self.can_review_head(head))
         {
-            return spawned;
+            return spawned || released;
         }
         if let RoleRecordKind::Verdict { .. } = &record.kind
             && let Some(head) = record.head.as_deref().filter(|h| !h.is_empty())
@@ -126,7 +136,7 @@ impl ReviewBudgetLedger {
         if self.records.iter().any(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
-            return spawned;
+            return spawned || released;
         }
         self.records.push(record);
         true

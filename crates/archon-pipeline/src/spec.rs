@@ -57,6 +57,10 @@ pub struct PipelineHeader {
     pub workspace: WorkspaceMode,
     #[serde(default = "default_true")]
     pub requires_repo: bool,
+    /// The review strategy archond froze into the run; `None` on a manifest
+    /// from before strategies, which runs the legacy gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_strategy: Option<ReviewStrategy>,
     /// The review one of the pipeline's own stages holds, when its gates
     /// do not show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,10 +85,6 @@ fn default_true() -> bool {
 pub struct InStageReview {
     pub level: ReviewLevel,
     pub stage: String,
-    /// The review strategy archond froze into the run; `None` on a manifest
-    /// from before strategies, which runs the legacy gate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<ReviewStrategy>,
 }
 
 /// `[pipeline.ship]`: once every stage passed, archond delivers the commits
@@ -423,7 +423,7 @@ impl PipelineSpec {
         }
         let explicit_verdict = uses_explicit_reviews(self.name());
         let roles = explicit_verdict
-            && review.strategy == Some(ReviewStrategy::Roles)
+            && self.file.pipeline.review_strategy == Some(ReviewStrategy::Roles)
             && review.level != ReviewLevel::None;
         let reviewers = if roles {
             crate::review::roles::min_roles(review.level) as u32
@@ -453,25 +453,16 @@ impl PipelineSpec {
     /// Whether this run's review runs verification roles under the item's
     /// review budget: a delivered draft then ends the stage, never re-enters it.
     pub fn verifies_with_roles(&self) -> bool {
-        let review = self.file.pipeline.review.as_ref();
         uses_explicit_reviews(self.name())
-            && review.is_some_and(|r| r.strategy == Some(ReviewStrategy::Roles))
+            && self.file.pipeline.review_strategy == Some(ReviewStrategy::Roles)
     }
 
     /// Freeze `strategy` into a run's manifest where its pipeline's review
     /// takes one (adaptive and direct); other pipelines keep their own gate.
     pub fn freeze_review_strategy(&mut self, strategy: ReviewStrategy) {
-        let explicit = uses_explicit_reviews(self.name());
-        let Some(review) = self.file.pipeline.review.as_mut() else {
-            return;
-        };
-        if explicit && review.strategy.is_none() {
-            review.strategy = Some(strategy);
+        if uses_explicit_reviews(self.name()) {
+            self.file.pipeline.review_strategy.get_or_insert(strategy);
         }
-        debug_assert!(
-            explicit || review.strategy.is_none(),
-            "only explicit reviews take one"
-        );
     }
 
     /// The effort a plan key gets when it names none: a stage's, or, for the

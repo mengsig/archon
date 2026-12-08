@@ -54,13 +54,13 @@ read again.
    wait on it: never end your turn while a check runs. With no reviewer
    asked for, that run is the whole of this step. Hand a reviewer this and
    nothing more:
-   - the acceptance criteria, in the few lines that settle what done means;
+   - the acceptance criteria and, for QA, the original item request verbatim;
    - the exact base and head commits (`{{base_commit}}`
      and `git rev-parse HEAD`; for a change stacked on another item's
      branch, the base your contract's Dependencies section defines) and the
      changed paths;
    - the checks you ran, their results and the commit they ran on, which
-     the reviewer reads and does not rerun;
+     the reviewer reads and does not rerun. Testers exercise changed behaviour separately;
    - the risks you know of;
    - the repository guidance it must apply and only the parts of a spec that
      bear on the change: no conversation, no project history.
@@ -88,7 +88,8 @@ read again.
    committed. Leave follow-ups open and list them in the `pr.body`.
    A second look is owed after a failed verdict and for any commit after a
    pass: Archon delivers only commits a passing reviewer read, so batch
-   fixes. Only the first whole-change read takes as many reviewers as your
+   fixes. With role reviews, re-check only blocked or affected roles, in their original
+   sessions where supported. Only the first whole-change read takes as many reviewers as your
    contract asks. Each re-review verifies the fix delta and listed trivial
    commits, given every open ID and its original evidence. A resolution needs
    code or test evidence at the reviewed commit. Glance over the whole change

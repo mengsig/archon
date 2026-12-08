@@ -305,7 +305,24 @@ impl RoleVerdict {
 
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
     let from_line = RoleOutcome::from_final_line(summary);
+    if summary
+        .trim_end()
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.trim().starts_with("VERDICT:"))
+        && from_line.is_none()
+    {
+        return Err("unreadable verdict line".into());
+    }
     let from_data = RoleOutcome::from_structured(structured);
+    for key in ["outcome", "verdict"] {
+        if let Some(raw) = structured.and_then(|s| s.get(key)) {
+            let word = raw.as_str().and_then(RoleOutcome::parse_word);
+            if word.is_none() || word != from_data {
+                return Err(format!("invalid or conflicting structured {key}"));
+            }
+        }
+    }
     match (from_line, from_data) {
         (Some(a), Some(b)) if a != b => Err(format!(
             "verdict line `{a}` disagrees with structured outcome `{b}`"
@@ -408,10 +425,12 @@ fn parse_one_finding(
         }
     });
     let evidence = str_field("evidence").or_else(|| str_field("failure_scenario"));
-    let blocking = item
-        .get("blocking")
-        .and_then(Value::as_bool)
-        .unwrap_or(outcome == RoleOutcome::Blocked);
+    let blocking = match item.get("blocking") {
+        None => outcome == RoleOutcome::Blocked,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("finding {id} needs a boolean blocking flag"))?,
+    };
     Ok(RoleFinding {
         id,
         role,

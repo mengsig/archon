@@ -121,50 +121,32 @@ pub(super) async fn role_reviewer_slot(
     assert_ne!(lead, agent);
     let ledger = sync_role_ledger_except(ctx, run, stage, beneath, Some(agent)).await?;
     let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
-    let live = confirm::reviewers(lead, beneath)
+    let mut live: BTreeSet<_> = confirm::reviewers(lead, beneath)
         .take_while(|c| c.agent != *agent)
         .filter(|c| c.state == DescendantState::Live)
-        .count();
+        .map(|c| c.agent.to_string())
+        .collect();
     if !ledger.can_review_head(&head) {
         return Ok(Some(
             "Persistent review budget exhausted. Submit the ship record.".into(),
         ));
     }
     let eval = evaluate_at_head(ctx, run, stage, &ledger, &head).await?;
-    let readable_here = ledger
-        .records
-        .iter()
-        .filter(|r| {
-            r.head
-                .as_deref()
-                .is_some_and(|h| rounds::same_commit(h, &head))
-                && matches!(r.kind, RoleRecordKind::Verdict { .. })
-        })
-        .count();
-    let is_initial = ledger.reviewed_heads.is_empty()
-        || (ledger.reviewed_heads.len() == 1
-            && rounds::same_commit(&ledger.reviewed_heads[0], &head))
-        || (eval.selection_error.is_some() && eval.open_blockers.is_empty());
-    let allowed = if is_initial {
-        MAX_VERIFICATION_ROLES
-    } else {
-        eval.roles_needing_recheck.len()
-    };
-    if allowed == 0 {
-        return Ok(Some(
-            "No blocking or invalidated role needs a re-check on this head. Submit the ship record."
-                .into(),
-        ));
-    }
-    if live + if is_initial { readable_here } else { 0 } >= allowed {
-        return Ok(Some(format!(
-            "This head already has its {allowed} role reviewer(s). Wait for them or submit the ship record."
-        )));
-    }
     let mut store = ctx.store.lock().await;
     let mut ledger = load(&store, &run.item)?;
     if !ledger.can_review_head(&head) {
         return Ok(Some("Persistent review budget exhausted. Submit the ship record with the remaining blocker IDs.".into()));
+    }
+    if ledger.reservations.contains_key(agent.as_str()) {
+        return Ok(None);
+    }
+    for (reserved, (issued_stage, issued_head)) in &ledger.reservations {
+        if issued_stage == stage.id.as_str() && issued_head == &head {
+            live.insert(reserved.clone());
+        }
+    }
+    if let Some(reason) = role_capacity(&ledger, &eval, &head, live.len()) {
+        return Ok(Some(reason));
     }
     if !ledger
         .spawned_reviewers
@@ -176,10 +158,52 @@ pub(super) async fn role_reviewer_slot(
             "Persistent reviewer spawn budget exhausted. Submit the ship record.".into(),
         ));
     }
-    if ledger.record_spawn(agent.as_str()) {
-        save(&mut store, &run.item, &ledger)?;
-    }
+    ledger.record_spawn(agent.as_str());
+    ledger
+        .reservations
+        .insert(agent.to_string(), (stage.id.to_string(), head));
+    save(&mut store, &run.item, &ledger)?;
     Ok(None)
+}
+
+fn role_capacity(
+    ledger: &ReviewBudgetLedger,
+    eval: &RoleEvaluation,
+    head: &str,
+    live: usize,
+) -> Option<String> {
+    let readable_here = ledger
+        .records
+        .iter()
+        .filter(|r| {
+            r.head
+                .as_deref()
+                .is_some_and(|h| rounds::same_commit(h, head))
+                && matches!(r.kind, RoleRecordKind::Verdict { .. })
+        })
+        .count();
+    let is_initial = ledger.reviewed_heads.is_empty()
+        || (ledger.reviewed_heads.len() == 1
+            && rounds::same_commit(&ledger.reviewed_heads[0], head))
+        || (eval.selection_error.is_some() && eval.open_blockers.is_empty());
+    let allowed = if is_initial {
+        MAX_VERIFICATION_ROLES
+    } else {
+        eval.roles_needing_recheck.len()
+    };
+    if allowed == 0 {
+        return Some(
+            "No blocking or invalidated role needs a re-check on this head. Submit the ship record."
+                .into(),
+        );
+    }
+    let completed = if is_initial { readable_here } else { 0 };
+    if live >= allowed.saturating_sub(completed) {
+        return Some(format!(
+            "This head already has its {allowed} role reviewer(s). Wait for them or submit the ship record."
+        ));
+    }
+    None
 }
 
 fn make_record(
@@ -373,7 +397,7 @@ async fn selection_check(
     stage: &StageRun,
     head: &str,
 ) -> Result<SelectionCheck, ArchonError> {
-    let (level, repo, catalog, governed) = {
+    let (level, repo, catalog, governed, allowed) = {
         let store = ctx.store.lock().await;
         let item = store.item(&run.item)?;
         let repo = item
@@ -389,7 +413,11 @@ async fn selection_check(
             ctx.config.limits.count_estimated_cost,
         )?
         .is_some();
-        (item.autonomy.review, repo, catalog, governed)
+        let allowed = crate::executor::issuing_spawn(&store, &stage.id)?
+            .and_then(|s| s.request.delegation_policy)
+            .map(|p| p.exempt_models)
+            .filter(|models| !models.is_empty());
+        (item.autonomy.review, repo, catalog, governed, allowed)
     };
     let level = ctx
         .runs
@@ -410,8 +438,17 @@ async fn selection_check(
         })
         .unwrap_or(level);
     let touches_code = change_touches_code(ctx, run, head).await?;
-    let multiple_vendors_available =
-        multiple_vendors(ctx, stage, repo.as_ref(), &catalog, governed)?;
+    let multiple_vendors_available = match allowed {
+        Some(models) => {
+            models
+                .iter()
+                .map(|model| &model.provider)
+                .collect::<BTreeSet<_>>()
+                .len()
+                >= 2
+        }
+        None => multiple_vendors(ctx, stage, repo.as_ref(), &catalog, governed)?,
+    };
     Ok(SelectionCheck {
         level,
         touches_code,

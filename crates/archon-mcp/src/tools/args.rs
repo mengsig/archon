@@ -559,6 +559,7 @@ fn model_evidence(args: &mut Args) -> Result<Request, ToolError> {
 fn retry_item(args: &mut Args) -> Result<Request, ToolError> {
     Ok(Request::RetryItem {
         item: args.required("item")?,
+        autonomy: args.optional("autonomy")?,
         model_plan: args.optional_plan("model_plan")?,
         model_reasons: args.optional_reasons()?,
         fresh: args.optional("fresh")?.unwrap_or(false),

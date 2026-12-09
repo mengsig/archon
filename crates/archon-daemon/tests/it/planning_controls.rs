@@ -230,6 +230,7 @@ async fn retrying_with_above_default_effort_requires_a_reason() {
     .await
     .unwrap();
     let retry = |reasons| Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: Some(draft("implement", Some(Effort::High))),
         model_reasons: reasons,
@@ -477,6 +478,7 @@ async fn retry_refuses_a_new_blind_reviewer_plan_on_a_budgeted_item() {
     let message = refusal(
         &h,
         Request::RetryItem {
+            autonomy: None,
             item: queued.id.clone(),
             model_plan: Some(blind_reviewers()),
             model_reasons: None,

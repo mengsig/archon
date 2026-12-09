@@ -1152,6 +1152,7 @@ async fn routing_misses_follow_each_failed_run_s_effective_pipeline_without_lear
     h.dispatch().await;
     fail_for_routing(&h, &item, escalated).await;
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

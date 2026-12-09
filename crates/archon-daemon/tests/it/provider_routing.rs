@@ -177,6 +177,7 @@ async fn every_stage_dispatch_and_retry_of_an_item_keeps_its_weighted_provider()
         QueueState::Cancelled { .. }
     ));
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: Some(tier_plan()),
         model_reasons: None,
@@ -1340,6 +1341,7 @@ async fn a_retry_after_its_pipeline_gained_a_stage_notes_the_catalog_move() {
     assert_ne!(grown, ROUTED_TOML, "a stage is added");
     h.add_pipeline(ROUTED, &grown);
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -1369,6 +1371,7 @@ async fn a_retry_keeps_a_pinned_tier_that_resolves_on_another_weighted_provider(
         };
         h.cli(cancel).await.expect("cancel");
         let retry = Request::RetryItem {
+            autonomy: None,
             item: item.id.clone(),
             model_plan: None,
             model_reasons: None,
@@ -1499,6 +1502,7 @@ async fn a_steered_model_runs_on_every_fan_out_slot_loop_and_retry_off_quota() {
     .expect("cancel");
     read(&h, TimeDelta::zero(), spent_codex());
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

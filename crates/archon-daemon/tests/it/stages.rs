@@ -215,6 +215,7 @@ async fn a_named_run_is_read_instead_of_the_latest() {
     };
     h.cli(cancel).await.expect("cancel");
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

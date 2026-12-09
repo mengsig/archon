@@ -261,6 +261,7 @@ async fn a_steer_that_moves_no_sizing_input_leaves_a_retried_plan_frozen() {
     let queued = enqueue(&h, "Add a button", &[]).await;
     cancel(&h, &queued.id).await;
     let request = Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: None,
         model_reasons: None,

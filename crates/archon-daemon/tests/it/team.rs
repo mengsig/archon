@@ -392,6 +392,7 @@ async fn a_retried_item_forks_its_roles_afresh() {
     assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -439,6 +440,7 @@ async fn a_fresh_retried_team_item_starts_from_the_base_branch() {
     std::fs::write(first.workspace.join("notes.txt"), "left\n").expect("notes");
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

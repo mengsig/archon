@@ -12,7 +12,8 @@
   review record and the watchdog cancels reviewer-role children. This
   policy follows the stage through switches, insertions and recovery.
   Explicit requests for standard or strict review on direct point to adaptive.
-  Direct ignores default review levels. Queued and running legacy direct
+  Protocol 28 carries an optional autonomy confirmation on retries, so a
+  retry with incompatible settings is refused. Direct ignores default review levels. Queued and running legacy direct
   items drop retired reviewer choices and record any level decrease.
   A refresh of a reviewed direct owner uses built-in adaptive when review
   is still due. Atomic initiative members still open draft pull requests.

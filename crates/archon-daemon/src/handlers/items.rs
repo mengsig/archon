@@ -1182,6 +1182,7 @@ pub(super) async fn refresh(
 
 /// What a retry changes besides the item's state.
 pub(super) struct Retry {
+    pub autonomy: Option<archon_core::autonomy::AutonomyPatch>,
     pub model_plan: Option<ModelPlanDraft>,
     pub model_reasons: Option<ModelReasons>,
     /// Start from the base branch on a new branch, not in the old worktree.
@@ -1201,110 +1202,173 @@ pub(super) async fn retry(
     retry: Retry,
     by: Authority,
 ) -> Result<Reply, ArchonError> {
-    let kept_catalog = match retry.model_plan {
-        None => Some(learned::request_catalog(ctx).await?),
-        Some(_) => None,
-    };
     let current = ctx.store.lock().await.item(id)?;
-    let replaces_plan = retry.model_plan.is_some();
     let (env, base, spec) = item_pipeline(ctx, &current).await?;
+    let prepared = prepare_retry(ctx, &current, (&env, &base, &spec), retry, by).await?;
+    let brief_append = prepared.retry.brief_append.clone();
+    let reserved = match prepared.retry.fresh {
+        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
+        false => None,
+    };
+    let (item, fresh_note, dropped) =
+        queue_retry(ctx, &current, &spec, prepared, reserved.as_ref()).await?;
+    drop(reserved);
+    if let Some(note) = &fresh_note {
+        post_note(ctx, id, note).await;
+    }
+    if let Some(text) = &brief_append {
+        note_amendment(ctx, id, text, "retry_item").await;
+    }
+    if let Some(level) = dropped {
+        note_dropped_review(ctx, &item, level).await;
+    }
+    ctx.dispatch.notify_one();
+    Ok(Reply::Item(item))
+}
+
+struct PreparedRetry {
+    retry: Retry,
+    plan: PlannedPlan,
+    provider: Option<String>,
+    repaired: Vec<crate::quota::Moved>,
+    replaces_plan: bool,
+}
+
+async fn prepare_retry(
+    ctx: &DaemonContext,
+    current: &QueueItem,
+    specs: (&RepoEnv, &PipelineSpec, &PipelineSpec),
+    mut retry: Retry,
+    by: Authority,
+) -> Result<PreparedRetry, ArchonError> {
+    let (env, base, spec) = specs;
+    let id = &current.id;
+    let replaces_plan = retry.model_plan.is_some();
     let mut normalised = current.clone();
-    let dropped = knobs::drop_unheld_review((&base, &spec), &mut normalised, archon_core::now())?;
-    let provider = routed_provider(ctx, &env, ItemRoute::new(&current)).await?;
+    knobs::drop_unheld_review(spec, &mut normalised, archon_core::now())?;
+    super::retry_autonomy::check_retry_autonomy(retry.autonomy, &normalised, spec)?;
+    let provider = routed_provider(ctx, env, ItemRoute::new(current)).await?;
     let route = ItemRoute {
         id,
         held: provider.as_deref(),
     };
-    let (plan, repaired) = match retry.model_plan {
+    let (plan, repaired) = match retry.model_plan.take() {
         Some(draft) => {
             let reasons = retry.model_reasons.as_ref();
             let resolved =
-                resolve_draft(ctx, (&env, route), &spec, (draft, reasons), (by, None)).await?;
+                resolve_draft(ctx, (env, route), spec, (draft, reasons), (by, None)).await?;
             (resolved, Vec::new())
         }
         None => {
-            let catalog = kept_catalog
-                .as_ref()
-                .expect("read before loading the kept plan");
-            kept_plan_writer(ctx, &normalised, catalog, (&env, &spec)).await?
+            let catalog = learned::request_catalog(ctx).await?;
+            kept_plan_writer(ctx, &normalised, &catalog, (env, spec)).await?
         }
     };
-    let plan = filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
-    check_plan(ctx, &env, &spec, &plan)?;
+    let plan = filled_plan(ctx, route, env, base, spec, plan, None).await?;
+    check_plan(ctx, env, spec, &plan)?;
     if replaces_plan {
         let budgeted = Budgeted {
             budget_usd: current.budget_usd,
             review: normalised.autonomy.review,
             repo: env.repo.as_ref(),
         };
-        check_budget_models(ctx, &env, id, &spec, (&plan, &budgeted))?;
+        check_budget_models(ctx, env, id, spec, (&plan, &budgeted))?;
     }
-    check_reasons(&spec, retry.model_reasons.as_ref())?;
-    check_stage_timeouts(ctx, &spec, &retry.stage_timeouts)?;
-    check_runs_here(ctx, &env, &spec).await?;
-    let reserved = match retry.fresh {
-        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
-        false => None,
-    };
-    let (item, fresh_note) = {
-        let _table = ctx.runs.lock().await;
-        let store = ctx.store.lock().await;
-        let loaded = store.item(id)?;
-        check_retryable(&store, &loaded)?;
-        if !replaces_plan {
-            let mut read = current.model_plan;
-            if let Some(catalog) = store.fresh_model_catalog() {
-                read.canonicalize_aliases(&catalog);
-            }
-            check_plan_unchanged(id, &read, &loaded.model_plan)?;
-        }
-        drop(store);
-        let mut item = loaded.clone();
-        if dropped.is_some() {
-            knobs::drop_unheld_review((&base, &spec), &mut item, archon_core::now())?;
-        }
-        item.model_plan = plan;
-        item.routed_provider = provider;
-        item.stage_timeouts.extend(retry.stage_timeouts);
-        if replaces_plan || retry.model_reasons.is_some() {
-            item.model_reasons = retry.model_reasons;
-        }
-        spec.drop_retired_ship(&mut item.model_plan, item.model_reasons.as_mut());
-        if let Some(text) = &retry.brief_append {
-            item.amend_brief(text, archon_core::now())?;
-        }
-        // Git runs under the run table on purpose, so run starts and gc passes wait for this one
-        // move; without it a gc pass could remove the worktree mid-move, or a second retry move it.
-        let fresh = match &reserved {
-            Some(reserved) => Some(start_fresh(ctx, &reserved.repo, &mut item).await?),
-            None => None,
-        };
-        let kept = fresh.as_ref().and_then(|f| f.kept.as_deref());
-        let mut store = ctx.store.lock().await;
-        let now = archon_core::now();
-        if item != loaded {
-            item.updated_at = now.max(item.updated_at);
-        }
-        let mut queued = store.requeue_item(&item, now).map_err(|error| match kept {
-            Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
-            None => error,
-        })?;
-        note_kept_repair(ctx, &mut store, &mut queued, &repaired)?;
-        (queued, fresh.map(|f| f.note))
-    };
-    // Queued under the table: dispatch starts it once the mark goes.
-    drop(reserved);
-    if let Some(note) = &fresh_note {
-        post_note(ctx, id, note).await;
+    check_reasons(spec, retry.model_reasons.as_ref())?;
+    check_stage_timeouts(ctx, spec, &retry.stage_timeouts)?;
+    check_runs_here(ctx, env, spec).await?;
+    Ok(PreparedRetry {
+        retry,
+        plan,
+        provider,
+        repaired,
+        replaces_plan,
+    })
+}
+
+async fn queue_retry(
+    ctx: &DaemonContext,
+    current: &QueueItem,
+    spec: &PipelineSpec,
+    prepared: PreparedRetry,
+    reserved: Option<&Reserved>,
+) -> Result<(QueueItem, Option<String>, Option<ReviewLevel>), ArchonError> {
+    let id = &current.id;
+    let PreparedRetry {
+        retry,
+        plan,
+        provider,
+        repaired,
+        replaces_plan,
+    } = prepared;
+    let _table = ctx.runs.lock().await;
+    let store = ctx.store.lock().await;
+    let loaded = store.item(id)?;
+    check_retry_snapshot(
+        &store,
+        current,
+        &loaded,
+        retry.autonomy.is_some(),
+        !replaces_plan,
+    )?;
+    drop(store);
+    let mut item = loaded.clone();
+    let dropped = knobs::drop_unheld_review(spec, &mut item, archon_core::now())?;
+    let dropped = dropped.and_then(|unheld| unheld.level);
+    item.model_plan = plan;
+    item.routed_provider = provider;
+    item.stage_timeouts.extend(retry.stage_timeouts.clone());
+    if replaces_plan || retry.model_reasons.is_some() {
+        item.model_reasons.clone_from(&retry.model_reasons);
     }
+    spec.drop_retired_ship(&mut item.model_plan, item.model_reasons.as_mut());
     if let Some(text) = &retry.brief_append {
-        note_amendment(ctx, id, text, "retry_item").await;
+        item.amend_brief(text, archon_core::now())?;
     }
-    if let Some(level) = dropped.and_then(|unheld| unheld.level) {
-        note_dropped_review(ctx, &item, level).await;
+    // Git runs under the run table on purpose, so run starts and gc passes wait for this one
+    // move; without it a gc pass could remove the worktree mid-move, or a second retry move it.
+    let fresh = match reserved {
+        Some(reserved) => Some(start_fresh(ctx, &reserved.repo, &mut item).await?),
+        None => None,
+    };
+    let kept = fresh.as_ref().and_then(|f| f.kept.as_deref());
+    let mut store = ctx.store.lock().await;
+    let now = archon_core::now();
+    if item != loaded {
+        item.updated_at = now.max(item.updated_at);
     }
-    ctx.dispatch.notify_one();
-    Ok(Reply::Item(item))
+    let mut queued = store.requeue_item(&item, now).map_err(|error| match kept {
+        Some(kept) => error.with_detail(&format!("the retry was not queued, but: {kept}")),
+        None => error,
+    })?;
+    note_kept_repair(ctx, &mut store, &mut queued, &repaired)?;
+    Ok((queued, fresh.map(|f| f.note), dropped))
+}
+
+fn check_retry_snapshot(
+    store: &archon_queue::Store,
+    current: &QueueItem,
+    loaded: &QueueItem,
+    check_autonomy: bool,
+    keep_plan: bool,
+) -> Result<(), ArchonError> {
+    check_retryable(store, loaded)?;
+    if check_autonomy
+        && (current.autonomy != loaded.autonomy || current.updated_at != loaded.updated_at)
+    {
+        return Err(ArchonError::InvalidTransition(format!(
+            "item {} changed while its retry was prepared; retry with the current settings",
+            loaded.id
+        )));
+    }
+    if keep_plan {
+        let mut read = current.model_plan.clone();
+        if let Some(catalog) = store.fresh_model_catalog() {
+            read.canonicalize_aliases(&catalog);
+        }
+        check_plan_unchanged(&loaded.id, &read, &loaded.model_plan)?;
+    }
+    Ok(())
 }
 
 /// Tell the feed a retried `item`'s run only builds, so its review `level` went.

@@ -43,6 +43,7 @@ fn lead_agent(stage: &StageRun) -> AetherAgentId {
 
 fn retry(item: &QueueItem) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

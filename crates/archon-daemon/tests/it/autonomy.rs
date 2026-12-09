@@ -365,6 +365,7 @@ async fn an_open_gate_survives_a_restart_without_asking_twice() {
 
 fn retry(item: &QueueItemId, fresh: bool, brief_append: Option<&str>) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.clone(),
         model_plan: None,
         model_reasons: None,

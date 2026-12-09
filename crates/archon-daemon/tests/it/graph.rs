@@ -304,6 +304,7 @@ async fn a_finished_runs_plan_outlives_its_snapshot_and_a_retry_with_other_model
     let mut other = plan();
     other.0.get_mut("implement").unwrap()[0] = common::choice(common::REVIEW_MODEL, Effort::Low);
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: Some(other.clone().into()),
         model_reasons: None,

@@ -156,6 +156,7 @@ async fn a_retried_1_0_item_keeps_its_plan_without_the_ship_stage() {
     h.cli(cancel).await.expect("cancel");
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

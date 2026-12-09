@@ -811,6 +811,10 @@ fn cancel_item() -> ToolDefinition {
 }
 
 fn retry_item() -> ToolDefinition {
+    let mut retry_autonomy = autonomy_change();
+    retry_autonomy["description"] = json!(
+        "Confirms the item's effective settings for the retry. Omit any knobs you do not need to confirm."
+    );
     define(
         "retry_item",
         "Retry queue item",
@@ -820,6 +824,7 @@ fn retry_item() -> ToolDefinition {
         object(
             json!({
                 "item": item_id(""),
+                "autonomy": retry_autonomy,
                 "model_reasons": model_reasons(),
                 "model_plan": new_model_plan("Replaces the plan for the new run."),
                 "fresh": {"type": "boolean", "description": "New branch from the base head, when the earlier work is a dead end or the base moved on. The old branch stays and its worktree, uncommitted work included, is set aside until worktree gc. A new pull request is opened and the old one stays open: close it with a note."},

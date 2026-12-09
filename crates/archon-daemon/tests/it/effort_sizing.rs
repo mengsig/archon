@@ -242,6 +242,7 @@ pub(crate) async fn cancel(h: &Harness, id: &QueueItemId) {
 
 pub(crate) async fn retry(h: &Harness, id: &QueueItemId) -> Result<QueueItem, ArchonError> {
     let request = Request::RetryItem {
+        autonomy: None,
         item: id.clone(),
         model_plan: None,
         model_reasons: None,

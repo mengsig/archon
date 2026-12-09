@@ -776,6 +776,7 @@ async fn run_harness(docker: &FakeDocker) -> common::Harness {
 
 fn retry(item: &QueueItem, fresh: bool) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

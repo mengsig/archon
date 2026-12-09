@@ -1563,7 +1563,9 @@ observes one. As defense in depth, the stage gate also refuses a
 Direct always runs at review level `none`. Repository and global default
 levels apply to reviewed pipelines. A request for `standard` or `strict`
 on direct is refused with directions to use `adaptive`, including on a
-retry. An operator ceiling requiring at least `standard` requires a
+retry. The optional `retry_item.autonomy` patch confirms effective
+settings. To change those settings, enqueue new work. An operator ceiling
+requiring at least `standard` requires a
 reviewed pipeline.
 
 Before admitting a queued legacy direct item or recovering a running one,

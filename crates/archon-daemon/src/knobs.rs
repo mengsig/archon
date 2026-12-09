@@ -131,7 +131,7 @@ fn review_of(
     if base.forbids_item_review() {
         return match patch.review {
             None | Some(ReviewLevel::None) => Ok(ReviewLevel::None),
-            Some(asked) => Err(ArchonError::Invalid(build_only_refusal(base.name(), asked))),
+            Some(asked) => Err(ArchonError::Invalid(build_only_refusal(asked))),
         };
     }
     if review_is_chosen(base) {
@@ -149,12 +149,12 @@ fn review_of(
     )))
 }
 
-/// Why `review=asked` cannot run on the build-only pipeline `name`.
-pub(crate) fn build_only_refusal(name: &str, asked: ReviewLevel) -> String {
+/// Why the selected stages cannot satisfy a request for review.
+pub(crate) fn build_only_refusal(asked: ReviewLevel) -> String {
     format!(
-        "pipeline {name:?} only builds and holds no review, so review={asked} cannot \
+        "the selected pipeline only builds and holds no review, so review={asked} cannot \
          apply; use `adaptive` for reviewed work (`--pipeline adaptive --review {asked}`), or \
-         leave `--review` / `review` out (or set it to none) to build on {name:?}"
+         leave `--review` / `review` out (or set it to none) to run a quick build"
     )
 }
 

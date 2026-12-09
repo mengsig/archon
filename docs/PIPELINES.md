@@ -434,16 +434,11 @@ adaptive verification and the legacy gate:
   `review.role`, else from the assignment's `Review role:` line, never from
   prose. An assigned role must be a known role and agree with the one the result
   names; a verdict that names none (or only the generic `reviewer`) counts as
-  the `code_reviewer`. A result whose `structured` holds only Archon's
-  assignment is read from the verdict JSON closing its summary, or just before
-  its closing `VERDICT:` line: the object alone, after a label naming it the
-  verdict (`Review result:`, `Outcome JSON:` and the like), or after a sentence
-  ending right before `Review result:`. That JSON must name its `head` and
-  match the assigned role, head and base. The closing verdict line, else the
-  last `VERDICT:` before the object, must agree with it; with neither, only the
-  `Review result:` label marks it the verdict. An object labelled or introduced
-  as anything else, such as an example, and fenced or glued JSON are never
-  read. A resolution is a finding ID, `<ID>: <evidence>` or an object with
+  the `code_reviewer`. Put the role result in the top-level `structured` argument of
+  `complete_task`. Archon reads the verdict line from the summary and the
+  findings from the structured result. A summary containing an example or a
+  copy of the findings leaves the result unreadable until the reviewer supplies
+  its structured findings. A resolution is a finding ID, `<ID>: <evidence>` or an object with
   `id`; an object under `resolved_findings` with no `resolved` or `status`
   counts as resolved, and a non-boolean `resolved` or non-string `status` is
   refused. An unreadable, cancelled, or crashed reviewer
@@ -465,7 +460,7 @@ adaptive verification and the legacy gate:
   head and base that resolve in the run's repository, the base a strict
   ancestor) for the same role, whose base is the recorded head or the head of
   an earlier accepted warm result, replaces a reviewer's readable verdict; a
-  valid result repairs an unreadable one. The newest such result wins and
+  reply consisting of exactly those two lines repairs an unreadable one. The newest such result wins and
   invalid ones are skipped. Chat, restatements, a bare new verdict or a
   malformed result line leave the earlier verdict for its head in place. Review
   accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists

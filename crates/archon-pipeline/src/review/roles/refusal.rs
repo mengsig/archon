@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use super::{ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, VerificationRole};
 
 /// How a lead repairs a reviewer result Archon could not read or anchor.
-const REPAIR: &str = " To repair an unreadable result, `send_message` its reviewer asking it to \
-reply with one line `Review result: <JSON>` immediately before a final line `VERDICT: \
-ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED`. The JSON holds `role`, `outcome`, the `head` and \
-`base` commits, a `findings` array (empty for none) and, for a re-check, `resolved_findings` \
-listing each open blocking ID above that it verified fixed. Then submit the record again. Or \
-delegate a new reviewer for that role on the whole change. A delta review counts once a readable \
-review of its role at the delta's base exists.";
+const REPAIR: &str = " Ask each named unreadable reviewer to restate the range it actually read. \
+Use `send_message` and have it reply with exactly two lines: `Review result: <JSON>` then \
+`VERDICT: <outcome>`. Use its verification `role`, `outcome` (ACCEPTED, \
+ACCEPTED_WITH_RECOMMENDATIONS or BLOCKED), full `head` and `base` commits, and a `findings` \
+array (empty for none). For a re-check include `resolved_findings` listing each blocking ID it \
+verified fixed. Repair an unanchored delta's earlier review at its base. If a reviewer cannot \
+reply, delegate a whole-change read for the missing role with those fields in complete_task's \
+top-level `structured` argument. Then submit the ship record again.";
 
 /// The longest reason quoted for one unreadable reviewer.
 const MAX_REASON_CHARS: usize = 240;
@@ -140,8 +141,12 @@ mod tests {
     }
 
     fn evaluate(ledger: &ReviewBudgetLedger) -> RoleEvaluation {
+        evaluate_level(ledger, ReviewLevel::Standard)
+    }
+
+    fn evaluate_level(ledger: &ReviewBudgetLedger, level: ReviewLevel) -> RoleEvaluation {
         let check = SelectionCheck {
-            level: ReviewLevel::Standard,
+            level,
             touches_code: true,
             multiple_vendors_available: false,
         };
@@ -154,14 +159,16 @@ mod tests {
     #[test]
     fn an_unreviewed_or_unreadable_change_is_refused_and_each_unread_reviewer_named() {
         let none = ReviewBudgetLedger::default();
-        let eval = evaluate(&none);
-        assert!(!eval.passed);
-        let why = refusal_reason(&eval, &none);
-        assert!(
-            why.contains("requires at least 1 verification role"),
-            "{why}"
-        );
-        assert!(!why.contains("Review result:"), "nothing to repair: {why}");
+        for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+            let eval = evaluate_level(&none, level);
+            assert!(!eval.passed);
+            let why = refusal_reason(&eval, &none);
+            assert!(
+                why.contains("verification role") && why.contains("got 0"),
+                "{why}"
+            );
+            assert!(!why.contains("Review result:"), "nothing to repair: {why}");
+        }
         let mut unread = ReviewBudgetLedger::default();
         let reason = "missing readable outcome".to_owned();
         unread.record_outcome(record("agt_r1", None, RoleRecordKind::Infra { reason }));
@@ -226,6 +233,34 @@ mod tests {
                 assert!(why.contains("ID in `resolved_findings`"), "{why}");
             }
         }
+    }
+
+    #[test]
+    fn an_unreadable_delta_refusal_names_the_ids_needed_for_a_single_repair() {
+        let mut ledger = ReviewBudgetLedger::default();
+        let blocked = verdict(RoleOutcome::Blocked, &["R1"], &[]);
+        ledger.record_outcome(read_at("agt_whole", MID, FORK, blocked));
+        let reason = "missing readable outcome".into();
+        ledger.record_outcome(record("agt_delta", None, RoleRecordKind::Infra { reason }));
+        let before = evaluate(&ledger);
+        let why = refusal_reason(&before, &ledger);
+        for required in [
+            "agt_delta",
+            "open blocking findings: R1",
+            "`resolved_findings`",
+            "`role`",
+            "`outcome`",
+            "`head`",
+            "`base`",
+            "`findings`",
+            "exactly two lines",
+        ] {
+            assert!(why.contains(required), "missing {required}: {why}");
+        }
+        let fixed = verdict(RoleOutcome::Accepted, &[], &["R1"]);
+        ledger.record_outcome(read_at("agt_delta", HEAD, MID, fixed));
+        let after = evaluate(&ledger);
+        assert!(after.passed && after.open_blockers.is_empty());
     }
 
     #[test]

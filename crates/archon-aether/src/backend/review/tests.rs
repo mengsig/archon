@@ -438,6 +438,33 @@ async fn a_head_in_another_case_is_the_same_head() {
 }
 
 #[tokio::test]
+async fn a_reviewer_can_repair_a_summary_only_result_in_one_reply() {
+    let result = result_text("ACCEPTED", "1234567", json!({"base": "0000000"}));
+    let unread = StageOutcome::Completed {
+        summary: format!("Inspected the empty object {{}}. {result}"),
+        structured: Some(
+            json!({"assigned_role":"code_reviewer", "base":"0000000", "head":"1234567"}),
+        ),
+    };
+    assert!(
+        role_review(&unread, &Linear)
+            .await
+            .unwrap()
+            .anchors
+            .is_empty()
+    );
+    for intro in ["Here is an example:", "VERDICT: BLOCKED."] {
+        let example = later(&format!("{intro}\n{result}"));
+        assert_eq!(walk(&unread, &[example]).await, unread);
+    }
+    let repaired = walk(&unread, &[later(&result)]).await;
+    assert_eq!(
+        head_and_verdict(repaired),
+        ("1234567".into(), "VERDICT: ACCEPTED".into())
+    );
+}
+
+#[tokio::test]
 async fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
     let missing_findings = edited(recorded("BLOCKED", json!([])), |data| {
         data.as_object_mut().unwrap().remove("findings");

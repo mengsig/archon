@@ -17,7 +17,7 @@ use crate::context::DaemonContext;
 use crate::executor::restatement::Submitted;
 
 const ASK: &str = "Restate your decision for the same review. The final non-empty line must be exactly VERDICT: PASS or VERDICT: FAIL. List blockers in structured findings with blocking: true and write FAIL if any exist.";
-const ROLE_ASK: &str = "Restate your role verdict for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS, or VERDICT: BLOCKED, with top-level structured role, outcome, head and findings.";
+const ROLE_ASK: &str = "Restate your role verdict for the same review. The final non-empty line must be exactly VERDICT: ACCEPTED, VERDICT: ACCEPTED_WITH_RECOMMENDATIONS, or VERDICT: BLOCKED, with role, outcome, full head and base, and a findings array in the top-level structured argument. For a re-check, list each verified fixed ID in resolved_findings. If replying by message, send exactly two lines: Review result: <that JSON> then VERDICT: <outcome>.";
 
 async fn is_roles_stage(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
     let store = ctx.store.lock().await;

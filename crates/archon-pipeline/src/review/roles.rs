@@ -4,8 +4,9 @@
 mod evaluate;
 mod ledger;
 mod refusal;
+#[cfg(test)]
+mod result_tests;
 mod selection;
-mod summary;
 #[cfg(test)]
 mod tests;
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
@@ -235,15 +236,12 @@ pub struct RoleVerdict {
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
-    /// An accepted outcome that lists blockers counts as BLOCKED. A `structured`
-    /// holding only Archon's assignment gives way to the verdict JSON closing `summary`.
+    /// An accepted outcome that lists structured blockers counts as BLOCKED.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
             return Err(format!("reviewer reported unable: {reason}"));
         }
-        let from_summary = summary::summary_verdict(summary, structured)?;
-        let structured = from_summary.as_ref().or(structured);
         let role = parse_role(structured)?;
         let stated = parse_outcome(summary, structured)?;
         let (head, base, coverage_error) = parse_coordinates(structured);
@@ -540,22 +538,30 @@ fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, boo
     else {
         return Err("resolution must name a finding ID".into());
     };
-    let is_resolved = match (entry.get("resolved"), entry.get("status")) {
-        (Some(Value::Bool(flag)), _) => *flag,
-        (Some(_), _) => {
+    let resolved = match entry.get("resolved") {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
             return Err(format!(
                 "resolution for {id} must give `resolved` as true or false"
             ));
         }
-        (None, Some(Value::String(status))) => matches!(
-            status.trim().to_ascii_lowercase().as_str(),
+        None => None,
+    };
+    let status = match entry.get("status") {
+        Some(Value::String(word)) => Some(matches!(
+            word.trim().to_ascii_lowercase().as_str(),
             "resolved" | "fixed" | "withdrawn"
-        ),
-        (None, Some(_)) => {
+        )),
+        Some(_) => {
             return Err(format!(
                 "resolution for {id} must give `status` as a string"
             ));
         }
+        None => None,
+    };
+    let is_resolved = match (resolved, status) {
+        (Some(false), _) | (_, Some(false)) => false,
+        (Some(true), _) | (_, Some(true)) => true,
         (None, None) if listed_resolved => true,
         (None, None) => return Err(format!("resolution for {id} must state resolved or not")),
     };

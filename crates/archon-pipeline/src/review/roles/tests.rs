@@ -800,3 +800,59 @@ fn a_chain_that_never_resolves_its_blocker_is_refused_in_every_ledger_order() {
         assert!(!eval.passed, "{order:?}");
     }
 }
+
+/// A delta A→C by `agent` that explicitly leaves R1 unresolved and raises nothing.
+fn unresolved_at_c(agent: &str) -> RoleReviewRecord {
+    let mut record = code_review_at(agent, (H2, H4), RoleOutcome::Blocked, None, vec![]);
+    let RoleRecordKind::Verdict {
+        unresolved_findings,
+        ..
+    } = &mut record.kind
+    else {
+        unreachable!("code_review_at builds a verdict");
+    };
+    unresolved_findings.push("R1".into());
+    record
+}
+
+#[test]
+fn a_blocker_a_newer_review_leaves_unresolved_stays_open_in_every_ledger_order() {
+    let [a, b, _] = chain_a_b_c(true);
+    let silent = code_review_at("agt_c2", (H2, H4), RoleOutcome::Accepted, None, vec![]);
+    let c = unresolved_at_c("agt_c");
+    let ledgers = [
+        vec![a.clone(), b.clone(), c.clone()],
+        vec![c.clone(), b.clone(), a.clone()],
+        vec![a.clone(), b.clone(), c.clone(), silent.clone()],
+        vec![c, silent, b, a],
+    ];
+    for records in ledgers {
+        let mut ledger = ReviewBudgetLedger::default();
+        for record in records {
+            assert!(ledger.record_outcome(record));
+        }
+        assert!(ledger.validate().is_ok());
+        let eval = evaluate_change(&ledger, H4);
+        let open: Vec<&str> = eval
+            .open_blockers
+            .keys()
+            .map(|(_, id)| id.as_str())
+            .collect();
+        assert_eq!(open, ["R1"], "{:?}", ledger.records);
+        assert!(!eval.passed);
+    }
+}
+
+#[test]
+fn a_delta_landing_after_a_newer_review_read_past_it_resolves_nothing() {
+    let records = chain_a_b_c(true);
+    for order in [[0, 2, 1], [2, 0, 1]] {
+        let eval = evaluate_in_order(&records, order);
+        assert!(
+            eval.open_blockers
+                .contains_key(&(VerificationRole::CodeReviewer, "R1".into())),
+            "{order:?}"
+        );
+        assert!(!eval.passed, "{order:?}");
+    }
+}

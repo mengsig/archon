@@ -27,7 +27,7 @@
   resolution with no `head` resolves at the reviewed head, so a final pass
   carries its non-blocking findings as follow-ups. Deltas waiting for that
   review apply oldest head first, so ledger order cannot drop a delta's
-  resolution.
+  resolution, and a later review that lists a blocker as unresolved reopens it.
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether

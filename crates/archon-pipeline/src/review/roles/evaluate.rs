@@ -127,6 +127,8 @@ struct FoldedRecords {
     role_vendors: BTreeMap<VerificationRole, String>,
     rounds: BTreeMap<String, BTreeSet<VerificationRole>>,
     open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
+    /// Every blocker ever raised, so a later review can reopen a resolved one.
+    raised: BTreeMap<(VerificationRole, String), RoleFinding>,
     origins: BTreeMap<(VerificationRole, String), Vec<String>>,
     recommendations: Vec<RoleFinding>,
     has_infra: bool,
@@ -164,13 +166,7 @@ where
         let (Some(commit), Some(role)) = (record.head.as_deref(), record.role) else {
             return Err("verdict missing its role or reviewed head".into());
         };
-        fold_role_findings(
-            findings,
-            commit,
-            &mut out.open_blockers,
-            &mut out.origins,
-            &mut out.recommendations,
-        );
+        fold_role_findings(findings, commit, &mut out);
         match fold_review(record, head, forks, &mut out, is_ancestor)? {
             Folded::Read => fold_waiting(&mut waiting, role, head, forks, &mut out, is_ancestor)?,
             Folded::Unanchored if is_ancestor(commit, head)? => waiting.push(record),
@@ -232,6 +228,7 @@ where
         &out.origins,
         is_ancestor,
     )?;
+    reopen_unresolved(record, out);
     let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
     out.role_states
         .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
@@ -418,27 +415,49 @@ where
     Ok(recheck)
 }
 
-fn fold_role_findings(
-    findings: &[RoleFinding],
-    commit: &str,
-    open_blockers: &mut BTreeMap<(VerificationRole, String), RoleFinding>,
-    blocker_origins: &mut BTreeMap<(VerificationRole, String), Vec<String>>,
-    recommendations: &mut Vec<RoleFinding>,
-) {
+fn fold_role_findings(findings: &[RoleFinding], commit: &str, out: &mut FoldedRecords) {
     for finding in findings {
         if finding.blocking {
             let key = (finding.role, finding.id.clone());
-            open_blockers.insert(key.clone(), finding.clone());
-            blocker_origins
-                .entry(key)
-                .or_default()
-                .push(commit.to_owned());
-        } else if !recommendations
+            out.open_blockers.insert(key.clone(), finding.clone());
+            out.raised.insert(key.clone(), finding.clone());
+            out.origins.entry(key).or_default().push(commit.to_owned());
+        } else if !out
+            .recommendations
             .iter()
             .any(|existing| existing.id == finding.id && existing.summary == finding.summary)
         {
-            recommendations.push(finding.clone());
+            out.recommendations.push(finding.clone());
         }
+    }
+}
+
+/// Reopens each resolved blocker of its role that `record`, a review just read,
+/// explicitly leaves unresolved, as reported again at the head it read.
+fn reopen_unresolved(record: &RoleReviewRecord, out: &mut FoldedRecords) {
+    let RoleRecordKind::Verdict {
+        unresolved_findings,
+        ..
+    } = &record.kind
+    else {
+        unreachable!("only a verdict leaves findings unresolved");
+    };
+    let role = record.role.expect("a folded verdict has a role");
+    let commit = record.head.as_deref().expect("a folded verdict has a head");
+    for id in unresolved_findings {
+        let key = (role, id.clone());
+        let Some(finding) = out.raised.get(&key) else {
+            continue;
+        };
+        if out.open_blockers.contains_key(&key) {
+            continue;
+        }
+        out.open_blockers.insert(key.clone(), finding.clone());
+        let origins = out
+            .origins
+            .get_mut(&key)
+            .expect("a raised blocker has origins");
+        origins.push(commit.to_owned());
     }
 }
 

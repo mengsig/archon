@@ -623,6 +623,24 @@ fn an_assignment_binds_only_the_commit_before_trailing_commentary() {
 }
 
 #[test]
+fn a_revision_expression_or_overlong_id_is_not_cut_down_to_a_commit() {
+    let sha = "98d92db2bedd48abd0efa02a42028bdebb863f42";
+    for written in [
+        format!("{sha}^ (the parent)"),
+        format!("{sha}~2"),
+        format!("^{sha}"),
+        format!("{sha}.. (a range)"),
+        format!("{sha}0 (41 digits)"),
+    ] {
+        let range = assignment(&format!("Review head: {written}"));
+        assert_eq!(range["head"], written.as_str(), "{written} binds no commit");
+    }
+    let bare_sha256 = "ab".repeat(32);
+    let range = assignment(&format!("Review head: {bare_sha256}"));
+    assert_eq!(range["head"], bare_sha256.as_str());
+}
+
+#[test]
 fn a_head_line_naming_no_commit_is_still_refused() {
     let objective = "Review role: qa\nReview head: the latest commit (see git log)";
     assert_eq!(

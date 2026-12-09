@@ -30,7 +30,10 @@ pub fn refusal_reason(eval: &RoleEvaluation, ledger: &ReviewBudgetLedger) -> Str
     }
     let unread = unreadable(ledger);
     if !unread.is_empty() {
-        parts.push(format!("unreadable reviewer results: {}", unread.join("; ")));
+        parts.push(format!(
+            "unreadable reviewer results: {}",
+            unread.join("; ")
+        ));
     }
     if !eval.unanchored.is_empty() {
         parts.push(format!(
@@ -58,7 +61,11 @@ fn open_work(eval: &RoleEvaluation) -> Vec<String> {
         parts.push(format!("open blocking findings: {}", ids.join(", ")));
     }
     if !eval.roles_needing_recheck.is_empty() {
-        let roles: Vec<_> = eval.roles_needing_recheck.iter().map(|r| r.as_str()).collect();
+        let roles: Vec<_> = eval
+            .roles_needing_recheck
+            .iter()
+            .map(|r| r.as_str())
+            .collect();
         parts.push(format!("roles requiring re-check: {}", roles.join(", ")));
     }
     parts.extend(eval.selection_error.clone());
@@ -84,7 +91,10 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
         .map(|(agent, (role, reason))| {
             let role = role.map_or(String::new(), |role| format!(" ({role})"));
             let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
-            format!("{agent}{role}: {}", reason.split_whitespace().collect::<Vec<_>>().join(" "))
+            format!(
+                "{agent}{role}: {}",
+                reason.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
         })
         .collect()
 }
@@ -138,7 +148,10 @@ mod tests {
         let eval = evaluate(&none);
         assert!(!eval.passed);
         let why = refusal_reason(&eval, &none);
-        assert!(why.contains("requires at least 1 verification role"), "{why}");
+        assert!(
+            why.contains("requires at least 1 verification role"),
+            "{why}"
+        );
         assert!(!why.contains("Review result:"), "nothing to repair: {why}");
         let mut unread = ReviewBudgetLedger::default();
         let reason = "missing readable outcome".to_owned();
@@ -146,7 +159,10 @@ mod tests {
         let eval = evaluate(&unread);
         assert!(!eval.passed && eval.infra_only);
         let why = refusal_reason(&eval, &unread);
-        assert!(why.contains("agt_r1 (code_reviewer): missing readable outcome"), "{why}");
+        assert!(
+            why.contains("agt_r1 (code_reviewer): missing readable outcome"),
+            "{why}"
+        );
         assert!(why.contains("`Review result: <JSON>`"), "{why}");
     }
 
@@ -160,8 +176,14 @@ mod tests {
         assert!(!eval.passed);
         assert_eq!(eval.unanchored, ["agt_delta"]);
         let why = refusal_reason(&eval, &ledger);
-        assert!(why.contains("agt_whole (code_reviewer): include a findings array"), "{why}");
+        assert!(
+            why.contains("agt_whole (code_reviewer): include a findings array"),
+            "{why}"
+        );
         assert!(why.contains("to read from: agt_delta"), "{why}");
-        assert!(!why.contains("agt_delta (code_reviewer)"), "a readable delta is not unread");
+        assert!(
+            !why.contains("agt_delta (code_reviewer)"),
+            "a readable delta is not unread"
+        );
     }
 }

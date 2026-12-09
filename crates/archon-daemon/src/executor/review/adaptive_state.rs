@@ -178,9 +178,7 @@ mod tests {
         let first = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["commit", "-qm", "fix", "--allow-empty"]);
         let head = git(repo, &["rev-parse", "HEAD"]);
-        let follow_up = |id: &str| {
-            json!({"id":id,"blocking":false,"category":"correctness","classification":"regression","summary":"order the refresh checks"})
-        };
+        let follow_up = |id: &str| json!({"id":id,"blocking":false,"category":"correctness","classification":"regression","summary":"order the refresh checks"});
         let reads = vec![
             read(
                 "agt_a",

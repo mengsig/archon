@@ -26,7 +26,10 @@ pub(super) fn summary_verdict(
             None => return Ok(None),
         },
     };
-    assert!(states_outcome(&given), "only a stated outcome replaces structured");
+    assert!(
+        states_outcome(&given),
+        "only a stated outcome replaces structured"
+    );
     let bound = with_assignment(given, structured);
     assert!(
         bound.get("assigned_range").is_none_or(Value::is_object),
@@ -90,7 +93,9 @@ fn after_verdict_line(summary: &str) -> Result<Option<Value>, String> {
 /// `given` with the role and range Archon assigned, taken from `structured`. A
 /// range `given` states otherwise stays beside it, so the parse refuses a mismatch.
 fn with_assignment(mut given: Value, structured: Option<&Value>) -> Value {
-    let fields = given.as_object_mut().expect("a stated verdict is an object");
+    let fields = given
+        .as_object_mut()
+        .expect("a stated verdict is an object");
     fields.remove("assigned_role");
     fields.remove("assigned_range");
     let Some(known) = structured.and_then(Value::as_object) else {
@@ -164,7 +169,10 @@ mod tests {
             let parsed = parse(&summary, "code_reviewer").unwrap();
             assert_eq!(parsed.outcome.as_str(), outcome);
             assert_eq!(parsed.role, VerificationRole::CodeReviewer);
-            assert_eq!((parsed.head.as_str(), parsed.base.as_deref()), (HEAD, Some(BASE)));
+            assert_eq!(
+                (parsed.head.as_str(), parsed.base.as_deref()),
+                (HEAD, Some(BASE))
+            );
             assert_eq!(parsed.findings.len(), 1);
             assert!(parsed.coverage_error.is_none());
         }
@@ -178,7 +186,10 @@ mod tests {
             stated("qa", "blocked", blocker())
         );
         let parsed = parse(&labelled, "qa").unwrap();
-        assert_eq!((parsed.role, parsed.outcome), (VerificationRole::Qa, RoleOutcome::Blocked));
+        assert_eq!(
+            (parsed.role, parsed.outcome),
+            (VerificationRole::Qa, RoleOutcome::Blocked)
+        );
         assert!(parsed.findings[0].blocking);
         let leading = format!(
             "{}\n\nVERDICT: ACCEPTED",
@@ -207,7 +218,11 @@ mod tests {
         assert!(read.coverage_error.is_some(), "another head than assigned");
         let advised = stated("code_reviewer", "ACCEPTED", blocker());
         let read = parse(&format!("VERDICT: ACCEPTED\n{advised}"), "code_reviewer").unwrap();
-        assert_eq!(read.outcome, RoleOutcome::Blocked, "a listed blocker blocks");
+        assert_eq!(
+            read.outcome,
+            RoleOutcome::Blocked,
+            "a listed blocker blocks"
+        );
     }
 
     #[test]
@@ -221,7 +236,11 @@ mod tests {
         let accepted = stated("code_reviewer", "ACCEPTED", json!([]));
         let summary = format!("Review result: {accepted}");
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&structured)).unwrap();
-        assert_eq!(read.outcome, RoleOutcome::Blocked, "structured states the verdict");
+        assert_eq!(
+            read.outcome,
+            RoleOutcome::Blocked,
+            "structured states the verdict"
+        );
     }
 
     #[test]

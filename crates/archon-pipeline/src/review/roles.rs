@@ -496,48 +496,62 @@ fn parse_resolutions(structured: Option<&Value>) -> Result<(Vec<String>, Vec<Str
     let Some(data) = structured else {
         return Ok((resolved, unresolved));
     };
-    let Some(entries) = data
-        .get("resolved_findings")
-        .or_else(|| data.get("resolutions"))
-    else {
-        return Ok((resolved, unresolved));
+    let (entries, listed_resolved) = match (data.get("resolved_findings"), data.get("resolutions"))
+    {
+        (Some(entries), _) => (entries, true),
+        (None, Some(entries)) => (entries, false),
+        (None, None) => return Ok((resolved, unresolved)),
     };
     for entry in entries.as_array().ok_or("resolutions must be an array")? {
-        if let Some(text) = entry.as_str() {
-            let id = stated_id(text).ok_or_else(|| {
-                format!(
-                    "resolution {:?} must be a finding ID, `<ID>: <evidence>`, or an object with `id`",
-                    one_line(text)
-                )
-            })?;
-            resolved.push(id.to_owned());
-            continue;
-        }
-        let Some(id) = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| valid_role_finding_id(s))
-        else {
-            return Err("resolution must name a finding ID".into());
-        };
-        let is_resolved = match entry.get("resolved").and_then(Value::as_bool) {
-            Some(flag) => flag,
-            None => match entry.get("status").and_then(Value::as_str) {
-                Some(status) => matches!(
-                    status.trim().to_ascii_lowercase().as_str(),
-                    "resolved" | "fixed" | "withdrawn"
-                ),
-                None => return Err(format!("resolution for {id} must state resolved or not")),
-            },
-        };
+        let (id, is_resolved) = parse_resolution(entry, listed_resolved)?;
         if is_resolved {
-            resolved.push(id.to_owned());
+            resolved.push(id);
         } else {
-            unresolved.push(id.to_owned());
+            unresolved.push(id);
         }
     }
+    assert!(
+        resolved
+            .iter()
+            .chain(&unresolved)
+            .all(|id| valid_role_finding_id(id)),
+        "every resolution names a valid finding ID"
+    );
     Ok((resolved, unresolved))
+}
+
+/// One resolution's finding ID and whether it is resolved. An entry listed under
+/// `resolved_findings` is resolved unless it says otherwise.
+fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, bool), String> {
+    if let Some(text) = entry.as_str() {
+        let id = stated_id(text).ok_or_else(|| {
+            format!(
+                "resolution {:?} must be a finding ID, `<ID>: <evidence>`, or an object with `id`",
+                one_line(text)
+            )
+        })?;
+        return Ok((id.to_owned(), true));
+    }
+    let Some(id) = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_role_finding_id(s))
+    else {
+        return Err("resolution must name a finding ID".into());
+    };
+    let is_resolved = match entry.get("resolved").and_then(Value::as_bool) {
+        Some(flag) => flag,
+        None => match entry.get("status").and_then(Value::as_str) {
+            Some(status) => matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "resolved" | "fixed" | "withdrawn"
+            ),
+            None if listed_resolved => true,
+            None => return Err(format!("resolution for {id} must state resolved or not")),
+        },
+    };
+    Ok((id.to_owned(), is_resolved))
 }
 
 /// The finding ID a string resolution names: the whole string, or the ID

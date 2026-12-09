@@ -7,6 +7,9 @@ use super::RoleOutcome;
 
 const VERDICT_LABEL: &str = "VERDICT:";
 
+/// Opens a role result restated on one line, as a warm re-check gives it.
+const RESULT_LABEL: &str = "Review result:";
+
 /// What Archon writes into a reviewer's `structured` from its assignment.
 const ASSIGNMENT_KEYS: [&str; 3] = ["assigned_role", "head", "base"];
 
@@ -91,8 +94,8 @@ fn closing_verdict(summary: &str) -> Result<Option<Value>, String> {
     }
 }
 
-/// The JSON object ending `text`, opening its line alone or after a `label:`, with
-/// the offset of that line.
+/// The JSON object ending `text`, opening its line alone, after a short `label:` or
+/// after prose ending in `Review result:`, with the offset of that line.
 fn trailing_object(text: &str) -> Option<(usize, Value)> {
     let starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(at, _)| at + 1))
@@ -102,6 +105,7 @@ fn trailing_object(text: &str) -> Option<(usize, Value)> {
         let brace = rest.find('{')?;
         let label = rest[..brace].trim();
         let labelled = label.is_empty()
+            || (label.ends_with(RESULT_LABEL) && !label.contains('\n'))
             || (label.ends_with(':') && !label.contains(['\n', '"', '`', '{', '}', '.']));
         if !labelled {
             return None;
@@ -253,8 +257,8 @@ mod tests {
 
     #[test]
     fn an_object_closing_the_summary_alone_or_after_a_label_is_read() {
-        // haiku bundle-17 (`Review result:`), bundle-22 (bare) and bundle-5 (`Outcome
-        // JSON:`), after prose naming the verdict inline or not at all.
+        // haiku bundle-17 (`Review result:` on its own line or ending a prose line),
+        // bundle-22 (bare) and bundle-5 (`Outcome JSON:`), after prose naming the verdict.
         let json = stated("code_reviewer", "ACCEPTED_WITH_RECOMMENDATIONS", advice());
         let pretty = serde_json::to_string_pretty(&json).expect("a verdict serialises");
         for summary in [
@@ -262,6 +266,7 @@ mod tests {
             format!("Review done. VERDICT: ACCEPTED_WITH_RECOMMENDATIONS. No blockers.\n\n{json}"),
             format!("Review done. VERDICT: ACCEPTED_WITH_RECOMMENDATIONS.\n\nOutcome JSON: {json}"),
             format!("Review done.\n{pretty}"),
+            format!("Review done; no blockers. Review result: {json}"),
         ] {
             let parsed = read(&summary, "code_reviewer");
             assert_eq!(parsed.outcome, RoleOutcome::AcceptedWithRecommendations);
@@ -342,6 +347,25 @@ mod tests {
             RoleOutcome::Blocked,
             "structured states the verdict"
         );
+    }
+
+    #[test]
+    fn an_entry_listed_as_resolved_is_resolved_unless_it_says_otherwise() {
+        // haiku bundle-22: objects under `resolved_findings` with evidence and no flag.
+        let mut data = stated("code_reviewer", "ACCEPTED", json!([]));
+        data["resolved_findings"] = json!([
+            {"id": "R1", "evidence": "next_id is assigned after the check"},
+            {"id": "R2", "status": "open"},
+            {"id": "R3", "resolved": false},
+        ]);
+        let read = RoleVerdict::parse("agt_reviewer", "VERDICT: ACCEPTED", Some(&data)).unwrap();
+        assert_eq!(read.resolved_findings, ["R1"]);
+        assert_eq!(read.unresolved_findings, ["R2", "R3"]);
+        let mut data = stated("code_reviewer", "ACCEPTED", json!([]));
+        data.as_object_mut().unwrap().remove("resolved_findings");
+        data["resolutions"] = json!([{"id": "R1", "evidence": "a neutral list says neither"}]);
+        let read = RoleVerdict::parse("agt_reviewer", "VERDICT: ACCEPTED", Some(&data));
+        assert!(read.is_err(), "a neutral resolution must state its status");
     }
 
     #[test]

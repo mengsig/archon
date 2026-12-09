@@ -653,8 +653,8 @@ fn the_team_pr_example_builds_as_a_team_then_loops_e2e_and_review_back_to_build(
     assert!(listed.pipelines.iter().any(|p| p.name == "team-pr"));
 }
 
-/// `direct` is one agent and nothing else: archond ships what it records,
-/// and the item's review level, not a stage, says whether anyone reviews it.
+/// `direct` is the quick build: one lead that may delegate workers, whose
+/// commits archond ships; it holds no review, whatever an item asks.
 #[test]
 fn direct_is_one_work_stage_that_archond_ships() {
     let catalog = Catalog::builtin();
@@ -670,13 +670,11 @@ fn direct_is_one_work_stage_that_archond_ships() {
     assert_eq!(summary.nudges.tier, Some(Tier::Balanced));
     let record = spec.ship_record_stage().expect("archond ships it");
     assert_eq!(record.id, "implement");
-    assert!(spec.holds_review(record), "its one agent holds the review");
-    let duty = spec.review_duty(record).expect("the holder has a duty");
-    assert_eq!(
-        (duty.reviewers, duty.may_skip),
-        (0, false),
-        "none by default"
-    );
+    assert!(record.allow_delegation, "its lead may delegate workers");
+    assert!(spec.builds_only(), "the quick build");
+    assert!(!spec.holds_review(record), "no stage holds a review");
+    assert_eq!(spec.reviewers_key(), None, "no reviewers plan key");
+    assert!(spec.owed(record).refuses_review);
 }
 
 /// Outcome evidence reads a review-only run's lead as the review: it fails

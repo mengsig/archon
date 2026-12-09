@@ -23,6 +23,10 @@ const FINISHED_OTHERWISE: &str =
 
 const SHIP_REFUSAL: &str = "the ship record archond delivers is not on record";
 const REVIEW_REFUSAL: &str = archon_core::run::REVIEW_NOT_ON_RECORD;
+/// A build-only pipeline's record names a review it does not hold.
+pub const BUILD_ONLY_REVIEW_REFUSAL: &str = "this pipeline only builds and takes no review: \
+     remove the `review` object from `structured` and delegate no reviewer; reviewed \
+     work runs on `adaptive`";
 /// The headline a review-only lead's verdict other than pass fails its run with.
 const REVIEW_VERDICT_REFUSAL: &str = "the review's verdict is";
 /// Most characters of an unreadable verdict quoted in a gate's refusal.
@@ -327,6 +331,14 @@ fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
 ) -> Result<Option<Evidence>, Refusal> {
+    let reviewed = structured.is_some_and(|s| s.get("review").is_some());
+    if owed.refuses_review && reviewed {
+        assert!(owed.review.is_none(), "a build-only stage holds no review");
+        return Err(Refusal::new(
+            BUILD_ONLY_REVIEW_REFUSAL,
+            crate::Remedy::Rewrite,
+        ));
+    }
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
@@ -631,6 +643,25 @@ mod tests {
     use super::*;
     use crate::record::Remedy;
 
+    /// `direct` only builds: its ship record passes alone, and one that also
+    /// carries a `review` object is refused with a rewrite pointing at adaptive.
+    #[test]
+    fn a_build_only_record_with_a_review_is_refused() {
+        let spec = crate::Catalog::builtin().get("direct").unwrap().clone();
+        let owed = spec.owed(&spec.file.stages[0]);
+        assert!(owed.refuses_review && owed.ship_record && owed.review.is_none());
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let mut record = serde_json::json!({"commit": id, "tree": id,
+            "pr": {"title": "t", "summary": "s", "body": "b"}});
+        check_records(owed, Some(&record)).expect("a ship record alone passes");
+        record["review"] = serde_json::json!({"verdict": "pass", "reviewers": ["agt_x"]});
+        let refused = check_records(owed, Some(&record)).expect_err("no review is held");
+        assert_eq!(refused.remedy, Remedy::Rewrite);
+        assert!(refused.why.contains("`adaptive`"), "{}", refused.why);
+        let adaptive = crate::Catalog::builtin().get("adaptive").unwrap().clone();
+        assert!(!adaptive.owed(&adaptive.file.stages[0]).refuses_review);
+    }
+
     #[test]
     fn only_a_record_written_wrong_is_a_rewrite_to_answer() {
         let owed = Owed {
@@ -642,6 +673,7 @@ mod tests {
                 may_skip: false,
                 records_verdict: false,
             }),
+            refuses_review: false,
         };
         let id = "0123456789abcdef0123456789abcdef01234567";
         let record = |review: serde_json::Value| {

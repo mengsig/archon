@@ -3,6 +3,7 @@
 //! that waits has what it runs next changed; a failed one a shape steer
 //! revives on its branch.
 
+use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::catalog::StageKind;
 use archon_core::cost::format_usd;
 use archon_core::error::ArchonError;
@@ -40,6 +41,7 @@ pub(super) async fn steer(
     let Some(knobs) = steer.autonomy.take() else {
         return steer_run_or_waiting(ctx, by, id, steer).await;
     };
+    refuse_review_on_build_only(ctx, id, &steer, &knobs).await?;
     let patch = ItemPatch {
         autonomy: Some(knobs),
         ..ItemPatch::default()
@@ -67,6 +69,37 @@ pub(super) async fn steer(
     let steered = steer_run_or_waiting(ctx, by, id, steer).await?;
     let revised = items::update(ctx, id, patch, by.into()).await?;
     Ok(budgets_off_of(steered, revised))
+}
+
+/// A switch to a build-only pipeline takes no review level above none: the
+/// switch would run first and the level could then never apply.
+async fn refuse_review_on_build_only(
+    ctx: &DaemonContext,
+    id: &QueueItemId,
+    steer: &Steer,
+    knobs: &AutonomyPatch,
+) -> Result<(), ArchonError> {
+    let (Some(target), Some(asked)) = (&steer.switch_pipeline, knobs.review) else {
+        return Ok(());
+    };
+    if asked == ReviewLevel::None {
+        return Ok(());
+    }
+    let item = ctx.store.lock().await.item(id)?;
+    let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
+    let catalog = env.catalog()?;
+    let spec = catalog.get(target)?;
+    assert_eq!(
+        spec.name(),
+        target,
+        "the catalog returns the named pipeline"
+    );
+    if spec.builds_only() {
+        return Err(ArchonError::Invalid(knobs::build_only_refusal(
+            target, asked,
+        )));
+    }
+    Ok(())
 }
 
 /// The reply to a steer and the update after it: the update's item, said

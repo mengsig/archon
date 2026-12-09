@@ -97,6 +97,10 @@ pub fn instructions(
     {
         out.push_str(&review_rules(duty));
     }
+    if owed.refuses_review {
+        assert!(owed.review.is_none(), "a build-only stage holds no review");
+        out.push_str(BUILD_ONLY_RULES);
+    }
     if owed.ship_record {
         out.push_str(&ship_record_rules(stage.kind));
         out.push_str(&risk_rules(relays_reviewer(owed)));
@@ -1053,6 +1057,19 @@ const NO_REVIEW_RULES: &str = "\n## Review on record\n\n\
 - This item's review level is `none`: delegate no reviewer and record no review, \
 whatever the stage prompt says about one. Your own verification is all this change \
 gets, so run it in full.\n";
+
+/// A stage of the quick build (`direct`): it builds, alone or with workers, and
+/// holds no review; Archon refuses its reviewers and any review on its record.
+pub const BUILD_ONLY_RULES: &str = "\n## Build only\n\n\
+- This pipeline is the quick build and holds no review. Build alone, or split \
+independent parts to workers where your Delegation section allows them; integrate \
+and check their work yourself. Your own verification is all this change gets, so \
+run it in full.\n\
+- Delegate no reviewer: Archon cancels any child with role `reviewer` below this \
+stage. Your record carries no `review` object: Archon refuses one.\n\
+- Work that needs review, or that turns out risky (concurrency, locking, security, a \
+migration, a public API or CI), belongs on `adaptive`: commit nothing and escalate \
+it, recommending adaptive.\n";
 
 const REVIEW_SKIP_RULE: &str = "\
 or, only where the stage prompt lets a change go without review:\n\n\
@@ -2091,6 +2108,7 @@ mod tests {
             let owed = Owed {
                 review: None,
                 ship_record,
+                ..Owed::default()
             };
             let text = instructions(&spec, WorkspaceMode::Worktree, "/w", part, owed, None);
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2350,6 +2368,7 @@ mod tests {
                 records_verdict: false,
             }),
             ship_record: false,
+            refuses_review: false,
         }
     }
 
@@ -2826,6 +2845,39 @@ mod tests {
 
     /// The item's review level sets how many reviewers the holder delegates
     /// to: none, one, or several working alone. Only a ship agent judges a skip.
+    /// `direct`'s lead builds and owes no review: no Review on record section,
+    /// a Build only one that names the refusals; adaptive's lead has none of it.
+    #[test]
+    fn a_build_only_lead_is_told_it_delegates_no_reviewer() {
+        let builtin = |name: &str| crate::Catalog::builtin().get(name).unwrap().clone();
+        let contract_of = |spec: &crate::PipelineSpec| {
+            let stage = &spec.file.stages[0];
+            let owed = spec.owed(stage);
+            instructions(
+                stage,
+                WorkspaceMode::Worktree,
+                "/w",
+                TeamPart::Solo,
+                owed,
+                None,
+            )
+        };
+        let direct = contract_of(&builtin("direct"));
+        for said in [
+            "## Build only",
+            "Delegate no reviewer: Archon cancels any child with role `reviewer`",
+            "Your record carries no `review` object: Archon refuses one.",
+            "belongs on `adaptive`",
+            "## Ship record",
+        ] {
+            assert!(direct.contains(said), "missing {said:?} in {direct}");
+        }
+        assert!(!direct.contains("## Review on record"), "{direct}");
+        let adaptive = contract_of(&builtin("adaptive"));
+        assert!(!adaptive.contains("## Build only"), "{adaptive}");
+        assert!(adaptive.contains("## Review on record"), "{adaptive}");
+    }
+
     #[test]
     fn the_review_rules_follow_the_run_s_review_level() {
         let leaf = work_contract(owing(0, false));
@@ -2896,6 +2948,7 @@ mod tests {
         let owed = Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         };
         let recording = work_contract(owed);
         assert!(
@@ -2933,6 +2986,7 @@ mod tests {
         let alone = work_contract(Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         });
         for said in [
             "## Risk level",

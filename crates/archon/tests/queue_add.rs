@@ -86,6 +86,52 @@ fn enqueue_advice_uses_stderr_and_stdout_keeps_the_item_json() {
     stop_daemon(&env, daemon);
 }
 
+/// `direct`, the quick build, holds no review: a scripted enqueue asking it
+/// for one is refused and pointed at `adaptive`, and nothing is queued.
+#[test]
+fn a_review_level_on_direct_is_refused() {
+    let env = Env::with_config(
+        "[aether]\nmode = 'shared'\n[orchestrator]\nmodel = 'codex/test'\n[models]\nallow = ['codex/test']\n",
+    );
+    let daemon = start_daemon(&env);
+    env.run(&["pause"]);
+    let repo = env.path("demo");
+    git_repo(&repo);
+    env.run(&["repo", "add", repo.to_str().unwrap(), "--ship", "local"]);
+    std::fs::write(env.path("brief.md"), "Add a flag.").unwrap();
+    let brief = env.path("brief.md");
+    let args = [
+        "--json",
+        "queue",
+        "add",
+        "--title",
+        "reviewed",
+        "--pipeline",
+        "direct",
+        "--repo",
+        "demo",
+        "--review",
+        "standard",
+        "--brief-file",
+        brief.to_str().unwrap(),
+    ];
+    let out = env.command(&args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = &parsed(&out)["error"];
+    assert_eq!(error["code"], "invalid_argument", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("is the quick build"), "{error}");
+    assert!(message.contains("use `adaptive`"), "{error}");
+    let listed = env.command(&["--json", "queue", "list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    assert_eq!(
+        parsed(&listed).as_array().map(Vec::len),
+        Some(0),
+        "nothing queued"
+    );
+    stop_daemon(&env, daemon);
+}
+
 #[test]
 fn enqueue_files_policy_idempotency_and_dependencies() {
     let env = Env::with_config(

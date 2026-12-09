@@ -756,8 +756,8 @@ fn adaptive_declares_the_review_its_lead_holds_and_round_trips() {
         .collect();
     assert_eq!(
         holders,
-        ["adaptive", "direct", "review", "swarm"],
-        "the rest gate their review"
+        ["adaptive", "review", "swarm"],
+        "direct holds none; the rest gate their review"
     );
 }
 
@@ -792,7 +792,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
         .review_duty(unreviewed.stage("review").unwrap())
         .unwrap();
     assert!(!duty.records_verdict, "at level none nothing is reviewed");
-    for building in ["adaptive", "direct", "swarm"] {
+    for building in ["adaptive", "swarm"] {
         let spec = catalog.get(building).unwrap();
         let holder = spec
             .file
@@ -969,7 +969,7 @@ fn direct_implement_contract_carries_every_rubric_level_and_the_reason() {
 }
 
 /// `direct` escalates on what a change risks and reaches into, not on its
-/// size, and its reviewers return the verdict Archon checks.
+/// size; swarm's fix re-check reads only the fix.
 #[test]
 fn direct_escalates_on_risk_not_size() {
     let catalog = Catalog::builtin();
@@ -979,18 +979,6 @@ fn direct_escalates_on_risk_not_size() {
     assert!(prompt.contains("Size alone is no risk"), "{prompt}");
     assert!(
         prompt.contains("Run the pull-request checks, not the release tier"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("checks for reviewers to read, not rerun"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("the verdict your contract shows"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("glance over the whole change for newly evidenced major defects"),
         "{prompt}"
     );
     let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
@@ -1299,15 +1287,38 @@ fn direct_routes_risky_work_to_adaptive() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("direct").expect("direct loads");
     let notes = spec.file.nudges.notes.as_deref().expect("direct has notes");
-    assert!(notes.contains("use adaptive"), "{notes}");
-    assert!(notes.contains("concurrency, locking, security or a migration"));
+    assert!(notes.contains("goes to adaptive"), "{notes}");
+    assert!(notes.contains("No review: review levels apply to adaptive"));
+    for risk in [
+        "concurrency",
+        "locking",
+        "security",
+        "migrations",
+        "public APIs",
+        "CI",
+    ] {
+        assert!(notes.contains(risk), "notes lack {risk}");
+    }
     let nudge = spec.stage("implement").unwrap().nudge.as_deref().unwrap();
     assert!(nudge.contains("re-queue that on adaptive"), "{nudge}");
-    let prompt = &spec.prompts["implement.md"];
-    for risk in ["concurrency", "locking", "security", "a migration"] {
+    let prompt = spec.prompts["implement.md"]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for risk in [
+        "concurrency",
+        "locking",
+        "security",
+        "migration",
+        "public API",
+        "CI",
+    ] {
         assert!(nudge.contains(risk), "nudge lacks {risk}");
         assert!(prompt.contains(risk), "prompt lacks {risk}");
     }
-    let prompt = &spec.prompts["implement.md"];
     assert!(prompt.contains("re-queue on adaptive"), "{prompt}");
+    assert!(
+        !prompt.contains("reviewer"),
+        "the quick build names no reviewer"
+    );
 }

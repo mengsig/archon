@@ -297,6 +297,9 @@ async fn violation(
         let Some(held) = held_by_aether(ctx, agent).await? else {
             return Ok(None);
         };
+        if let Some(refusal) = contract_reviewers::build_only_violation(ctx, parent, &held).await? {
+            return Ok(Some(refusal));
+        }
         if let Some(refusal) =
             contract_reviewers::violation(ctx, parent, (model, aliases), &held).await?
         {

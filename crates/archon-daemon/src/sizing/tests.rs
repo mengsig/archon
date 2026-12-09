@@ -11,16 +11,21 @@ fn spec(name: &str) -> PipelineSpec {
 /// stage's default; only the reviewers and a review or test stage check work.
 #[test]
 fn each_plan_key_is_sized_from_its_own_stage() {
-    let direct = spec("direct");
-    let implement = direct.stage("implement").expect("the one stage");
-    let lead = stage_facts(&direct, "implement").expect("a stage key");
-    assert_eq!((lead.base, lead.checks), (implement.effort, false));
-    let reviewers = direct.reviewers_key().expect("direct holds a review");
-    let checking = stage_facts(&direct, &reviewers).expect("the reviewers key");
-    assert_eq!((checking.base, checking.checks), (implement.effort, true));
-    assert_eq!(stage_facts(&direct, "no-such-stage"), None);
+    let adaptive = spec("adaptive");
+    let build = adaptive.stage("build").expect("the one stage");
+    let lead = stage_facts(&adaptive, "build").expect("a stage key");
+    assert_eq!((lead.base, lead.checks), (build.effort, false));
+    let reviewers = adaptive.reviewers_key().expect("adaptive holds a review");
+    let checking = stage_facts(&adaptive, &reviewers).expect("the reviewers key");
+    assert_eq!((checking.base, checking.checks), (build.effort, true));
+    assert_eq!(stage_facts(&adaptive, "no-such-stage"), None);
+    assert_eq!(
+        stage_facts(&spec("direct"), "implement.review"),
+        None,
+        "direct holds none"
+    );
     assert_eq!(stage_of("build.workers"), "build");
-    assert_eq!(stage_of(&reviewers), "implement");
+    assert_eq!(stage_of(&reviewers), "build");
     assert_eq!(stage_of("implement"), "implement");
     for stage in &spec("adaptive").file.stages {
         let facts = stage_facts(&spec("adaptive"), &stage.id).expect("a stage key");

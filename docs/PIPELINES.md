@@ -378,9 +378,12 @@ build is no finding, and no proof that a mutant was caught.
 An item that leaves `review` out gets the declared `level`, raised to the
 operator's ceiling when the ceiling asks for more. The ceiling still bounds
 what an item may ask for ([Autonomy levels](guide.md#autonomy-levels)).
-`adaptive` declares `standard` and `direct` declares `none`. A pipeline that
-reviews in gated stages of its own keeps the level those stages run, and an
-item that asks it for another is refused with the pipelines that take one.
+`adaptive` declares `standard`. `direct`, the quick build, declares no
+review at all: its level is always `none`, a repository or global default
+never applies to it, and an item that asks it for `standard` or `strict` is
+refused with a pointer to `adaptive`. A pipeline that reviews in gated
+stages of its own keeps the level those stages run, and an item that asks
+it for another is refused with the pipelines that take one.
 
 `stage` must be a `work` stage. When the level asks for reviewers the stage
 agent may delegate, whatever `allow_delegation` says, because its reviewers
@@ -406,7 +409,7 @@ delta:
 {"verdict": "pass", "head": "<commit>", "base": "<commit>", "findings": []}
 ```
 
-In the `adaptive` and `direct` pipelines, `[review] strategy` (default
+In the `adaptive` pipeline, `[review] strategy` (default
 `"roles"`, see [configuration.md](configuration.md)) selects between role-based
 adaptive verification and the legacy gate:
 
@@ -548,7 +551,7 @@ whose outcome was recorded before repair turns existed keeps the decision
 taken then. At `none` the contract tells the agent to delegate no
 reviewer and record no review.
 
-For `adaptive` and `direct` builds that owe review, round one reads the whole
+For `adaptive` builds that owe review, round one reads the whole
 change against the brief. A blocker concerns correctness, safety, security,
 data loss, the brief or an operator rule it cites. Record the reachable failure,
 file and line, a failing test or concrete trace, a suggested patch, and all
@@ -1397,8 +1400,8 @@ findings. Page paths, gate behavior and report metadata do not change.
 
 This tutorial splits a bug fix into reproduce → fix → review stages, with
 two reviewers to demonstrate fan-out. For an ordinary bug, `direct` is
-enough: its one agent reproduces, fixes and checks it. Raise its review
-level for security or concurrency bugs.
+enough: its lead reproduces, fixes and checks it. Send security or
+concurrency bugs to `adaptive` with the review level they need.
 
 [`docs/examples/pipelines/bugfix-tdd/pipeline.toml`](examples/pipelines/bugfix-tdd/pipeline.toml):
 
@@ -1517,7 +1520,7 @@ back to the built-in.
 
 | Name | Stages | Nudges |
 | --- | --- | --- |
-| `direct` | implement | balanced tier; review level `none` unless the item asks. The pipeline an item runs when it names none. One agent implements, runs the affected tests, commits and returns the ship record. The cheapest path for a change one author can make and check, whatever its size; the agent escalates risky work. |
+| `direct` | implement | balanced tier; the quick build, with no review (its level is always `none`). The pipeline an item runs when it names none and asks for no review. One lead builds, alone or with balanced workers, runs the affected tests, commits and returns the ship record; archond opens a ready pull request. The cheapest path for a change one author can make and check; the lead escalates risky work to `adaptive`. |
 | `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead chooses workers at runtime and has the integrated change reviewed by as many independent reviewers as the item's review level asks for. |
 | `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. For a change that splits into 3 or more independent parts with disjoint files. |
 | `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
@@ -1539,36 +1542,48 @@ your own. Each pipeline directory stays self-contained.
 
 ### `direct`
 
-Use `direct` for any change one author can make and check, whatever its
-size: a fix, a feature in familiar code, tests, docs, a dependency upgrade,
-a mechanical sweep. An item that names no pipeline runs it. One agent does
-all of it. It
-implements the change, runs the tests the change affects, commits, and
-returns the ship record; archond ships. There is no other stage, and the
-stage contract and prompt are the shortest of any pipeline that ships.
+Archon has two build modes. `direct` is the quick build; `adaptive` is the
+high-quality build, with review.
 
-Review is the item's choice. `direct` declares
-`[pipeline.review] level = "none"`, so an item that says nothing runs with
-no reviewer and the agent is a leaf that cannot delegate. An item enqueued
-with `review = standard` or `strict` makes the agent delegate at least one or at least two (three for strict legacy review)
-independent reviewers of its committed change, and Archon verifies them
-(see "A declared review"). Under an operator ceiling of `standard` or
-`strict`, every `direct` item is reviewed at least at that level.
+Use `direct` for any change one lead can make and check, whatever its size:
+a fix, a feature in familiar code, tests, docs, a dependency upgrade, a
+mechanical sweep. An item that names no pipeline and asks for no review
+runs it. The lead builds alone, or splits independent parts to workers
+(`[pipeline.workers]`: balanced tier, medium effort, at most 2 at once),
+then integrates and checks their changes itself. It runs the tests the
+change affects, commits and returns the ship record; archond ships a ready
+(non-draft) pull request. There is no other stage.
 
-The agent does not stretch the pipeline. A task that turns out risky
-(security, concurrency, a data migration, a public API break) or reaches
-beyond the task into code it depends on fails with `ESCALATE:` and what it
-needs instead, before anything is committed. Size alone is no risk.
-Explicit constraints in the request override the default process, and the
-agent re-reads the request and what it cites, rule by rule against its diff
-and tests, before it commits.
+`direct` takes no review. It declares no `[pipeline.review]`, its contract
+neither asks for nor accepts a `review` object, and the watchdog refuses a
+`reviewer` delegation from its lead; workers stay allowed. Its review level
+is always `none`: a repository or global default never applies, and
+`enqueue`, `archon queue add`, `update_item` and `steer_item` refuse
+`standard` or `strict` on it and name `adaptive`; a `<stage>.review` plan
+key is refused there and on `retry_item`. An operator ceiling that
+requires review at least `standard` leaves `direct` unusable; use
+`adaptive`. A `direct` item queued at a higher level before this change
+runs at `none` when it next dispatches or is retried, and its brief (and
+the feed, on a retry) records that the level was dropped. A run already in
+progress keeps the manifest it was frozen with.
+
+A `direct` item that is a member of an atomic initiative still opens a
+draft pull request, like every atomic member, until the initiative lands.
+
+The lead does not stretch the pipeline. Work that needs review, or turns
+out risky (concurrency, locking, security, a data migration, a public API
+break, CI) or reaches beyond the task into code it depends on, fails with
+`ESCALATE:` and "re-queue on adaptive" before anything is committed. Size
+alone is no risk. Explicit constraints in the request override the default
+process, and the lead re-reads the request and what it cites, rule by rule
+against its diff and tests, before it commits.
 
 ### `adaptive`
 
 Use `adaptive` for a repository change where one lead that keeps its
 context through fixes, or integrates parts that split, saves restarts. A
-change one author can make and check is cheaper in `direct`, with the
-review level its risk calls for. The lead sizes, implements, integrates,
+change one author can make and check, and that needs no review, is cheaper
+in `direct`. The lead sizes, implements, integrates,
 verifies and fixes the change. Its prompt has it spend where spending pays:
 
 - **Workers.** A leaf child in an isolated workspace gets an independent

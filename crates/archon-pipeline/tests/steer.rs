@@ -207,11 +207,23 @@ fn a_switch_keeps_started_stages_and_takes_the_rest_of_the_new_pipeline() {
     assert_eq!(ids(&whole), ids(&target));
 }
 
+/// A `direct` run frozen before direct became the build-only quick mode: its
+/// implement lead still holds a review.
+fn legacy_reviewed_direct() -> Arc<PipelineSpec> {
+    let mut run = (*support::builtin("direct")).clone();
+    run.file.pipeline.review = Some(archon_pipeline::spec::InStageReview {
+        level: archon_core::autonomy::ReviewLevel::Standard,
+        stage: "implement".into(),
+    });
+    assert!(!run.builds_only(), "a frozen review keeps its run reviewed");
+    Arc::new(run)
+}
+
 /// A stage of the old pipeline's id is not the stage that pipeline declared
 /// its review and ship record on; only a kept stage carries those over.
 #[test]
 fn a_switch_takes_the_new_pipeline_s_review_and_ship_unless_the_holder_is_kept() {
-    let run = support::builtin("direct");
+    let run = legacy_reviewed_direct();
     let adaptive = support::builtin("adaptive");
     let (edit, whole) = switch_edit(&run, 0, &adaptive).unwrap();
     assert_eq!(

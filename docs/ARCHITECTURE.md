@@ -3036,7 +3036,7 @@ literal `{{`.
 
 | Name | Stages | Nudges |
 | --- | --- | --- |
-| `direct` | implement (work, holds the review) | tier = balanced. The pipeline an item that names none runs. One agent implements a change one author can make and check, whatever its size, runs the affected checks, commits and returns the ship record; the cheapest path to a shipped change. Review level `none` unless the item asks (§8.2); the agent escalates what turns out risky. |
+| `direct` | implement (work, builds only) | tier = balanced; workers balanced at medium, at most 2. The quick build, and the pipeline an item that names none and asks for no review runs. One lead builds a change one author can make and check, alone or with workers, runs the affected checks, commits and returns the ship record; archond opens a ready pull request. No review: its level is always `none` and a higher one is refused; the lead escalates what needs review or turns out risky to `adaptive`. |
 | `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (work, strong, holds the review, goto build ×2) | tier = balanced, independent_reviewers. For a change that splits into 3 or more independent parts with disjoint files: a planner writes the plan, cheap workers build the tasks in parallel and a strong lead integrates. Review level `standard` unless the item asks (§8.2). |
 | `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers. For a change where one lead that keeps its context through fixes, or integrates independent parts, saves restarts: it sizes the work, delegates the parts worth splitting, integrates them and has the integrated diff reviewed by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
 | `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
@@ -3064,14 +3064,23 @@ Naming one fails with its replacement unless a user or repository pipeline
 of that name exists, and a run already going keeps its frozen pipeline
 (§6.6). `team-pr` lives on as `docs/examples/pipelines/team-pr/`.
 
-`direct` and `adaptive` have no review stage: the stage agent delegates the
-review, and the item's review level decides how many reviewers that is
-(§8.2). An item that names no pipeline runs `direct` if it asks a review
-level, else its repository's `default_pipeline`, else the configured one,
-else `direct`; `adaptive` runs only by name or as a default. Either takes
-any level the ceiling allows (§18.2). At `none`
-under `tools = guarded`, `direct`'s agent is a leaf: it cannot delegate, and
-its contract carries no delegation section.
+There are two build modes. `direct` is the quick build: it declares no
+`[pipeline.review]`, its contract carries a "Build only" section, its gate
+refuses a ship record with a `review` object, and the watchdog refuses a
+`reviewer` delegation from its lead; its `[pipeline.workers]` stay allowed.
+Its review level is always `none`: a repository or global default never
+applies, an item that asks `standard` or `strict` on it is refused on
+enqueue, update and steer, and a `<stage>.review` plan key is refused on
+any of them or a retry. A `direct` item queued at a higher level before
+this change is lowered to `none` at its next dispatch or retry, with a note
+in its brief (and the feed, on a retry); a run already going keeps its
+frozen manifest.
+`adaptive` is the high-quality build. It has no review stage: the lead
+delegates the review, and the item's review level decides how many
+reviewers that is (§8.2), any level the ceiling allows (§18.2). An item
+that names no pipeline runs `adaptive` if it asks `standard` or `strict`,
+`direct` if it asks `none`, else its repository's `default_pipeline`, else
+the configured one, else `direct`.
 
 ### 8.6 Stage contract (appended as instructions)
 
@@ -5867,7 +5876,7 @@ can raise. The types are in `archon_core::autonomy`.
 
 | Knob | Values, least to most autonomous | Effect |
 | --- | --- | --- |
-| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `direct` at that level. A pipeline that holds its own review (`adaptive`, `direct`; §8.2) runs at the level asked: at least two, at least one or no verification roles (strict legacy runs use three reviewers). One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
+| `review` | `strict`, `standard`, `none` | With no pipeline named, the item runs `adaptive` at `standard` or `strict` and `direct` at `none`. `direct` takes only `none`; a default never applies to it. A pipeline that holds its own review (`adaptive`; §8.2) runs at the level asked: at least two, at least one or no verification roles (strict legacy runs use three reviewers). One with gated review and test stages fixes the level from them, and a `review` that contradicts it is refused. |
 | `proposal` | `lavish`, `off` | `lavish`: a `propose` stage first writes `.archon/reports/proposal/index.html`, and the run waits for the operator (§18.3). The approved proposal, with the operator's note, goes into every later stage's prompt. |
 | `report` | `before-pr`, `with-pr`, `off` | `with-pr`: a report stage before shipping writes `.archon/reports/change/index.html`. The page is published, the report goes into the PR body, and nothing waits. `before-pr` also waits for the operator before shipping (§18.3). |
 | `merge` | `manual`, `auto` | `auto` sets `{{ship.auto_merge}}`: archond asks GitHub to merge the PR once its checks allow (§8.7), and a ship stage of a pipeline that has one merges its own. Under `manual`, the operator can still have one merged on request (§18.6). |

@@ -132,6 +132,9 @@ pub struct Owed {
     pub review: Option<ReviewDuty>,
     /// Whether archond ships what its result's ship record describes.
     pub ship_record: bool,
+    /// Its pipeline only builds ([`PipelineSpec::builds_only`]): a `review`
+    /// object on its record is refused, as no review is held there.
+    pub refuses_review: bool,
 }
 
 impl Owed {
@@ -336,10 +339,15 @@ pub struct PipelineSpec {
     pub prompts: BTreeMap<String, String>,
 }
 
-/// Built-in pipelines whose reviews use the evidence and distinct-head round rules.
+/// Built-in pipelines whose reviews use the evidence and distinct-head round rules;
+/// `direct` holds one only in a run frozen before it became build-only.
 pub fn uses_explicit_reviews(pipeline: &str) -> bool {
     matches!(pipeline, "adaptive" | "direct")
 }
+
+/// The built-in quick build: its lead builds, alone or with workers, and
+/// Archon ships its commits. It holds no review; reviewed work runs on `adaptive`.
+pub const BUILD_ONLY_PIPELINE: &str = "direct";
 
 impl PipelineSpec {
     pub fn name(&self) -> &str {
@@ -401,6 +409,13 @@ impl PipelineSpec {
                 .stages
                 .iter()
                 .any(|s| matches!(s.kind, StageKind::Ship | StageKind::Team))
+    }
+
+    /// Whether this pipeline only builds ([`BUILD_ONLY_PIPELINE`]): no stage
+    /// holds a review, so a lead delegates no reviewer and records none. A run
+    /// frozen while `direct` still declared a review keeps that review.
+    pub fn builds_only(&self) -> bool {
+        self.name() == BUILD_ONLY_PIPELINE && self.file.pipeline.review.is_none()
     }
 
     /// Whether a run only reviews: one of its stages holds the review, and
@@ -516,6 +531,13 @@ impl PipelineSpec {
     pub fn check_plan_keys(&self, plan: &ModelPlan) -> Result<(), ArchonError> {
         let reviewers = self.reviewers_key();
         if let Some(extra) = plan.0.keys().find(|key| !self.is_plan_key(key)) {
+            if self.builds_only() && extra.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX) {
+                return Err(ArchonError::Invalid(format!(
+                    "model_plan names {extra:?}, but pipeline {:?} only builds and takes no \
+                     reviewers; use `adaptive` for reviewed work",
+                    self.name()
+                )));
+            }
             return Err(ArchonError::Invalid(format!(
                 "model_plan names stage {extra:?}, which pipeline {:?} does not have \
                  (stages: {}); a stage's workers take `<stage>.workers`",
@@ -548,6 +570,7 @@ impl PipelineSpec {
         Owed {
             review: self.review_duty(stage),
             ship_record: records.is_some_and(|records| records.id == stage.id),
+            refuses_review: self.builds_only(),
         }
     }
 
@@ -581,6 +604,33 @@ impl PipelineSpec {
             "validated: archond ships a record"
         );
         choice || reason
+    }
+
+    /// Drop the reviewer choices and reasons an item queued before this
+    /// build-only pipeline held no review still names; `true` when any went.
+    pub fn drop_unheld_reviewers(
+        &self,
+        plan: &mut archon_core::plan_origin::PlannedPlan,
+        mut reasons: Option<&mut ModelReasons>,
+    ) -> bool {
+        if !self.builds_only() {
+            return false;
+        }
+        assert!(
+            self.reviewers_key().is_none(),
+            "a build-only pipeline holds no review"
+        );
+        let unheld = |key: &String| {
+            key.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX) && !self.is_plan_key(key)
+        };
+        let keys: Vec<String> = plan.0.keys().filter(|key| unheld(key)).cloned().collect();
+        let mut dropped = false;
+        for key in &keys {
+            dropped |= plan.remove_key(key);
+            dropped |= reasons.as_mut().is_some_and(|r| r.remove(key).is_some());
+        }
+        assert!(!plan.0.keys().any(unheld), "every unheld reviewer key went");
+        dropped
     }
 
     /// A declared review is held by one work stage, at any level: the item's
@@ -1150,19 +1200,19 @@ mod tests {
     #[test]
     fn the_roles_strategy_sets_role_minimums_and_legacy_keeps_the_old_gate() {
         for (level, least) in [(ReviewLevel::Standard, 1), (ReviewLevel::Strict, 2)] {
-            let (spec, roles) = frozen("direct", level, ReviewStrategy::Roles);
+            let (spec, roles) = frozen("adaptive", level, ReviewStrategy::Roles);
             assert!(roles.role_based && roles.explicit_verdict && spec.verifies_with_roles());
             assert_eq!(roles.reviewers, least, "{level:?}");
-            let (spec, legacy) = frozen("direct", level, ReviewStrategy::Legacy);
+            let (spec, legacy) = frozen("adaptive", level, ReviewStrategy::Legacy);
             assert!(
                 !legacy.role_based && !spec.verifies_with_roles(),
                 "the first freeze holds"
             );
             assert_eq!(legacy.reviewers, reviewers(level));
         }
-        let (_, none) = frozen("direct", ReviewLevel::None, ReviewStrategy::Roles);
+        let (_, none) = frozen("adaptive", ReviewLevel::None, ReviewStrategy::Roles);
         assert!(!none.role_based && none.reviewers == 0);
-        let mut unfrozen = crate::Catalog::builtin().get("direct").unwrap().clone();
+        let mut unfrozen = crate::Catalog::builtin().get("adaptive").unwrap().clone();
         unfrozen.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
         let stage = unfrozen.file.stages[0].clone();
         assert!(

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use archon_core::autonomy::MergeMode;
+use archon_core::autonomy::{MergeMode, ReviewLevel};
 use archon_core::catalog::{StageKind, WorkspaceMode, is_snapshot_of};
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
@@ -251,6 +251,8 @@ async fn prepare(
     }
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
+    let normalised = without_unheld_review(ctx, &base, item).await?;
+    let item = normalised.as_ref().unwrap_or(item);
     // A steer may have given the item a stage list of its own (§6.6).
     let mut current = super::steer::shaped(ctx, item, current).await?;
     // A run keeps the review strategy it started with, whatever a reload says later.
@@ -458,6 +460,34 @@ async fn sized_within_policy(
     }
     clipped.model_plan = stored.model_plan;
     Ok(clipped)
+}
+
+/// A `direct` item queued with a review level before direct became the
+/// build-only quick mode runs with none; the store keeps the drop and its
+/// note in the brief. `None` when the item needed no change.
+async fn without_unheld_review(
+    ctx: &DaemonContext,
+    base: &PipelineSpec,
+    item: &QueueItem,
+) -> Result<Option<QueueItem>, ArchonError> {
+    if !base.builds_only() || item.autonomy.review == ReviewLevel::None {
+        return Ok(None);
+    }
+    let mut store = ctx.store.lock().await;
+    let mut stored = store.item(&item.id)?;
+    assert_eq!(
+        stored.state,
+        QueueState::Dispatching,
+        "dropped while claimed"
+    );
+    let now = archon_core::now();
+    let Some(dropped) = knobs::drop_unheld_review(base, &mut stored, now)? else {
+        return Ok(None);
+    };
+    stored.updated_at = now.max(stored.updated_at);
+    store.update_item(&stored)?;
+    tracing::info!(item = %item.id, pipeline = %item.pipeline, %dropped, "dropped a legacy review level from a build-only item at dispatch");
+    Ok(Some(stored))
 }
 
 /// `item` as its run reads it: a 1.0 item queued for a built-in keeps no

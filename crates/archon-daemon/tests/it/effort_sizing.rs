@@ -448,9 +448,9 @@ async fn an_update_or_a_steer_note_sizes_a_waiting_item_again() {
         [("implement", High), ("review", High), ("ship", High)]
     );
 
-    // `direct` takes a review level per item; the daemon fills its whole plan.
+    // `adaptive` takes a review level per item; the daemon fills its whole plan.
     let mut asked = request("Add a button", &[], ModelPlanDraft::default());
-    asked.pipeline = Some("direct".into());
+    asked.pipeline = Some("adaptive".into());
     let strict = item(h.cli(Request::Enqueue(asked)).await).await;
     assert_eq!(class(&strict), Some(RiskClass::Ordinary));
     let knobs = AutonomyPatch {
@@ -464,7 +464,7 @@ async fn an_update_or_a_steer_note_sizes_a_waiting_item_again() {
     let strict = update(&h, &strict.id, patch).await;
     assert_eq!(strict.autonomy.review, ReviewLevel::Strict);
     assert_eq!(class(&strict), Some(RiskClass::Elevated));
-    assert_eq!(efforts(&strict)[0], ("implement", High));
+    assert_eq!(efforts(&strict)[0], ("build", High));
 }
 
 /// A11 check 1: the run starting a dispatching item has read its plan, so

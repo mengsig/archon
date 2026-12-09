@@ -108,6 +108,7 @@ mod pr_evidence;
 mod provider_routing;
 mod prune;
 mod push;
+mod quick_build;
 mod quiet_outcomes;
 mod quota_pace;
 mod quota_wait;

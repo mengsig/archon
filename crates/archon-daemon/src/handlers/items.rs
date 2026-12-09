@@ -1208,6 +1208,8 @@ pub(super) async fn retry(
     let current = ctx.store.lock().await.item(id)?;
     let replaces_plan = retry.model_plan.is_some();
     let (env, base, spec) = item_pipeline(ctx, &current).await?;
+    let mut normalised = current.clone();
+    let dropped = knobs::drop_unheld_review(&base, &mut normalised, archon_core::now())?;
     let provider = routed_provider(ctx, &env, ItemRoute::new(&current)).await?;
     let route = ItemRoute {
         id,
@@ -1224,7 +1226,7 @@ pub(super) async fn retry(
             let catalog = kept_catalog
                 .as_ref()
                 .expect("read before loading the kept plan");
-            kept_plan_writer(ctx, &current, catalog, (&env, &spec)).await?
+            kept_plan_writer(ctx, &normalised, catalog, (&env, &spec)).await?
         }
     };
     let plan = filled_plan(ctx, route, &env, &base, &spec, plan, None).await?;
@@ -1232,7 +1234,7 @@ pub(super) async fn retry(
     if replaces_plan {
         let budgeted = Budgeted {
             budget_usd: current.budget_usd,
-            review: current.autonomy.review,
+            review: normalised.autonomy.review,
             repo: env.repo.as_ref(),
         };
         check_budget_models(ctx, &env, id, &spec, (&plan, &budgeted))?;
@@ -1258,6 +1260,9 @@ pub(super) async fn retry(
         }
         drop(store);
         let mut item = loaded.clone();
+        if dropped.is_some() {
+            knobs::drop_unheld_review(&base, &mut item, archon_core::now())?;
+        }
         item.model_plan = plan;
         item.routed_provider = provider;
         item.stage_timeouts.extend(retry.stage_timeouts);
@@ -1294,6 +1299,14 @@ pub(super) async fn retry(
     }
     if let Some(text) = &retry.brief_append {
         note_amendment(ctx, id, text, "retry_item").await;
+    }
+    if let Some(level) = dropped {
+        let note = format!(
+            "{id} runs on the quick build `{}`, which holds no review: its review level {level} \
+             was dropped to none. Re-queue it on `adaptive` for reviewed work.",
+            item.pipeline
+        );
+        post_note(ctx, id, &note).await;
     }
     ctx.dispatch.notify_one();
     Ok(Reply::Item(item))

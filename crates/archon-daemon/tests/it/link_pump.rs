@@ -2321,8 +2321,12 @@ async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
     use archon_core::{autonomy::ReviewLevel, model::ModelPlan};
     use archon_pipeline::{Catalog, RunDriver, template::RUN_VARIABLES};
     let catalog = Catalog::builtin();
+    // A `direct` run frozen while direct still held its review.
     let mut spec = catalog.get("direct").unwrap().clone();
-    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
+    spec.file.pipeline.review = Some(archon_pipeline::spec::InStageReview {
+        level: ReviewLevel::Standard,
+        stage: stage.stage_id.clone(),
+    });
     let plan = ModelPlan([(stage.stage_id.clone(), vec![stage.choice.clone()])].into());
     let vars = RUN_VARIABLES
         .iter()

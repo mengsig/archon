@@ -2379,13 +2379,14 @@ mod tests {
     fn builtin_prompt_picks_the_cheapest_pipeline_and_effort_that_fit() {
         let prompt = unwrapped(&prompt());
         let choice = [
-            "For a change, the cheapest that fits",
-            "`direct`: one author can make and check it, whatever its size. One agent, then the \
-             daemon ships.",
-            "`adaptive`: one lead that keeps its context through real fixes, or integrates parts \
-             that split.",
-            "Send work that names concurrency, locking, security or a migration here, never to \
-             `direct`.",
+            "Two build modes; for a change, the cheapest that fits",
+            "`direct`: the quick build. One author can make and check it, whatever its size. A \
+             lead, alone or with workers, then the daemon ships. No review: a review level never \
+             applies to it.",
+            "`adaptive`: the reviewed build. One lead that keeps its context through real fixes, \
+             or integrates parts that split.",
+            "Send concurrency, locking, security, migrations, public APIs, CI and anything \
+             needing review here, never to `direct`.",
             "Never bundle unrelated changes into it.",
             "`swarm`: 3 or more independent parts in disjoint files, built at once by cheap \
              workers.",
@@ -2474,7 +2475,8 @@ mod tests {
     fn builtin_prompt_steers_stacks_and_groups_work_instead_of_restarting_it() {
         let prompt = unwrapped(&prompt());
         for said in [
-            "0, 1 or 3 reviewers in the three above (others fix theirs)",
+            "0, 1 or 3 reviewers on `adaptive` and `swarm` (others fix theirs; `direct` takes \
+             only `none`)",
             "`steer_item` blames no model; once a run delivers, only its `note` reaches it.",
             "One failed with `ESCALATE:` does not fit its pipeline: do not retry it; \
              `switch_pipeline` or `insert_stage` revives it on its branch.",
@@ -2795,8 +2797,9 @@ mod tests {
     /// for routing risky work to `adaptive`, 64 B for the rule against
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
-    /// the same files and refreshing one, and 128 B for stale questions.
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128;
+    /// the same files and refreshing one, 128 B for stale questions, and
+    /// 192 B for the two build modes (no review on `direct`).
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 192;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

@@ -238,7 +238,7 @@ async fn a_queued_1_0_item_on_a_removed_built_in_fails_naming_its_replacement() 
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("an item on a removed built-in cannot start");
     };
-    assert!(error.contains("direct with review standard"), "{error}");
+    assert!(error.contains("adaptive with review standard"), "{error}");
     assert!(h.running().await.is_empty());
 }
 

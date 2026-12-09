@@ -18,7 +18,7 @@ use archon_core::queue::QueueItem;
 use archon_core::quota::{QuotaHold, QuotaView};
 use archon_pipeline::PipelineSpec;
 use archon_pipeline::autonomy::{augment, chosen_review, review_is_chosen, review_level, ships};
-use archon_pipeline::builtin::DEFAULT_PIPELINE;
+use archon_pipeline::builtin::{DEFAULT_PIPELINE, REVIEWED_PIPELINE};
 use archon_queue::Store;
 
 use crate::context::DaemonContext;
@@ -44,15 +44,9 @@ pub(crate) fn resolve(
     patch: &AutonomyPatch,
 ) -> Result<Resolved, ArchonError> {
     let policy = env.autonomy(ctx);
-    let (name, patch) = match pipeline_name(ctx, env, pipeline, patch) {
-        Some(name) => (name, *patch),
-        None => (
-            DEFAULT_PIPELINE.to_owned(),
-            defaulted_review(patch, &policy),
-        ),
-    };
+    let name = pipeline_name(ctx, env, pipeline, patch).unwrap_or_else(|| unnamed_pipeline(patch));
     let base = env.catalog()?.get(&name)?.clone();
-    let autonomy = knobs(&base, &patch, &policy)?;
+    let autonomy = knobs(&base, patch, &policy)?;
     check_ceiling(&policy, env, &base, autonomy)?;
     let spec = augment(&base, &autonomy)?;
     check_design_mode(&spec, autonomy.proposal)?;
@@ -108,13 +102,23 @@ fn pipeline_name(
     env.default_pipeline(ctx)
 }
 
-/// `patch` on [`DEFAULT_PIPELINE`]: an enqueue that names neither a pipeline
-/// nor a review level gets the default review, not the pipeline's cheapest.
-fn defaulted_review(patch: &AutonomyPatch, policy: &AutonomyPolicy) -> AutonomyPatch {
-    AutonomyPatch {
-        review: Some(patch.review.unwrap_or(policy.default.review)),
-        ..*patch
-    }
+/// The pipeline an enqueue that names none runs: review above none needs
+/// [`REVIEWED_PIPELINE`]; else the quick [`DEFAULT_PIPELINE`], which no
+/// default review level ever applies to.
+fn unnamed_pipeline(patch: &AutonomyPatch) -> String {
+    let reviewed = patch
+        .review
+        .is_some_and(|review| review != ReviewLevel::None);
+    let name = if reviewed {
+        REVIEWED_PIPELINE
+    } else {
+        DEFAULT_PIPELINE
+    };
+    assert_ne!(
+        DEFAULT_PIPELINE, REVIEWED_PIPELINE,
+        "two distinct build modes"
+    );
+    name.to_owned()
 }
 
 /// An item's review level on `base`: where a stage holds the review, the one
@@ -128,15 +132,64 @@ fn review_of(
         return Ok(chosen_review(base, patch.review, policy.ceiling.review));
     }
     let review = review_level(base);
-    if let Some(asked) = patch.review.filter(|asked| *asked != review) {
-        return Err(ArchonError::Invalid(format!(
-            "pipeline {:?} runs review={review} in its own stages, not review={asked}; name \
-             one that takes a review level (`adaptive`, `direct`, `swarm`) instead, or leave \
-             `--review` / `review` out: this pipeline's review is fixed and cannot be set per item",
-            base.name(),
-        )));
+    let Some(asked) = patch.review.filter(|asked| *asked != review) else {
+        return Ok(review);
+    };
+    if base.builds_only() {
+        assert_eq!(
+            review,
+            ReviewLevel::None,
+            "a build-only pipeline reviews nothing"
+        );
+        return Err(ArchonError::Invalid(build_only_refusal(base.name(), asked)));
     }
-    Ok(review)
+    Err(ArchonError::Invalid(format!(
+        "pipeline {:?} runs review={review} in its own stages, not review={asked}; name \
+         one that takes a review level (`adaptive`, `swarm`) instead, or leave \
+         `--review` / `review` out: this pipeline's review is fixed and cannot be set per item",
+        base.name(),
+    )))
+}
+
+/// Why `review=asked` cannot run on the build-only pipeline `name`.
+pub(crate) fn build_only_refusal(name: &str, asked: ReviewLevel) -> String {
+    format!(
+        "pipeline {name:?} is the quick build and holds no review, so review={asked} cannot \
+         apply; use `adaptive` for reviewed work (`--pipeline adaptive --review {asked}`), or \
+         leave `--review` / `review` out (or set it to none) to build on {name:?}"
+    )
+}
+
+/// A `direct` item queued with a review level before direct became the
+/// build-only quick mode: drop it to none, with its reviewer choices, and say
+/// so in the brief. The level dropped, or `None` when nothing changed.
+pub(crate) fn drop_unheld_review(
+    base: &PipelineSpec,
+    item: &mut QueueItem,
+    at: archon_core::Timestamp,
+) -> Result<Option<ReviewLevel>, ArchonError> {
+    assert_eq!(base.name(), item.pipeline, "the item's own pipeline");
+    let dropped = item.autonomy.review;
+    if !base.builds_only() || dropped == ReviewLevel::None {
+        return Ok(None);
+    }
+    item.autonomy.review = ReviewLevel::None;
+    base.drop_unheld_reviewers(&mut item.model_plan, item.model_reasons.as_mut());
+    item.amend_brief(
+        &format!(
+            "Archon: this item asked for review level {dropped} on `{}`, which is now the quick \
+             build and holds no review; its review level was dropped to none. Re-queue it on \
+             `adaptive` for reviewed work.",
+            base.name()
+        ),
+        at,
+    )?;
+    assert_eq!(
+        review_level(base),
+        item.autonomy.review,
+        "as an enqueue now resolves it"
+    );
+    Ok(Some(dropped))
 }
 
 /// The patch over the defaults, with the review [`review_of`] gives. A
@@ -831,7 +884,7 @@ mod tests {
         let err = knobs(&strict, &conflict, &policy())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("(`adaptive`, `direct`, `swarm`)"), "{err}");
+        assert!(err.contains("(`adaptive`, `swarm`)"), "{err}");
     }
 
     #[test]
@@ -1248,31 +1301,149 @@ mod tests {
     /// The review level is the item's on a pipeline whose stage holds it.
     #[test]
     fn a_pipeline_that_holds_its_review_takes_the_level_an_item_asks_for() {
-        let asked = |level| AutonomyPatch {
-            review: Some(level),
-            ..AutonomyPatch::default()
-        };
-        for name in ["adaptive", "direct"] {
-            let spec = builtin(name);
-            for level in [
-                ReviewLevel::None,
-                ReviewLevel::Standard,
-                ReviewLevel::Strict,
-            ] {
-                let chosen = knobs(&spec, &asked(level), &policy()).unwrap();
-                assert_eq!(chosen.review, level, "{name} at {level}");
-            }
+        let spec = builtin("adaptive");
+        for level in [
+            ReviewLevel::None,
+            ReviewLevel::Standard,
+            ReviewLevel::Strict,
+        ] {
+            let chosen = knobs(&spec, &asked(level), &policy()).unwrap();
+            assert_eq!(chosen.review, level, "adaptive at {level}");
         }
         let own = |name| knobs(&builtin(name), &AutonomyPatch::default(), &policy()).unwrap();
         assert_eq!(own("adaptive").review, ReviewLevel::Standard);
-        assert_eq!(own("direct").review, ReviewLevel::None);
         let mut reviewed = policy();
+        reviewed.ceiling.review = ReviewLevel::Strict;
+        reviewed.default.review = ReviewLevel::Strict;
+        let raised = knobs(&spec, &AutonomyPatch::default(), &reviewed).unwrap();
+        assert_eq!(raised.review, ReviewLevel::Strict, "raised to the ceiling");
+    }
+
+    fn asked(level: ReviewLevel) -> AutonomyPatch {
+        AutonomyPatch {
+            review: Some(level),
+            ..AutonomyPatch::default()
+        }
+    }
+
+    /// `direct`, the quick build, runs at none whatever the default or the
+    /// ceiling says, and refuses a level above none, naming `adaptive`.
+    #[test]
+    fn the_quick_build_takes_no_review_level() {
+        let direct = builtin("direct");
+        assert!(direct.builds_only());
+        let mut reviewed = policy();
+        reviewed.default.review = ReviewLevel::Strict;
         reviewed.ceiling.review = ReviewLevel::Standard;
-        let raised = knobs(&builtin("direct"), &AutonomyPatch::default(), &reviewed).unwrap();
+        for policy in [policy(), reviewed] {
+            let own = knobs(&direct, &AutonomyPatch::default(), &policy).unwrap();
+            assert_eq!(own.review, ReviewLevel::None, "no default applies");
+            let none = knobs(&direct, &asked(ReviewLevel::None), &policy).unwrap();
+            assert_eq!(none.review, ReviewLevel::None);
+        }
+        for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+            let err = knobs(&direct, &asked(level), &policy())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("is the quick build and holds no review"),
+                "{err}"
+            );
+            assert!(
+                err.contains(&format!("--pipeline adaptive --review {level}")),
+                "{err}"
+            );
+            let current = Autonomy::default();
+            let err = revise(&direct, current, &asked(level), &policy()).unwrap_err();
+            assert!(err.to_string().contains("use `adaptive`"), "{err}");
+        }
+    }
+
+    /// An enqueue naming no pipeline builds on `direct` unless it asks for a
+    /// review, which only `adaptive` runs.
+    #[test]
+    fn an_unnamed_pipeline_is_the_quick_build_unless_review_is_asked() {
         assert_eq!(
-            raised.review,
-            ReviewLevel::Standard,
-            "raised to the ceiling"
+            unnamed_pipeline(&AutonomyPatch::default()),
+            DEFAULT_PIPELINE
         );
+        assert_eq!(unnamed_pipeline(&asked(ReviewLevel::None)), "direct");
+        for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+            assert_eq!(unnamed_pipeline(&asked(level)), REVIEWED_PIPELINE);
+        }
+        assert_eq!(REVIEWED_PIPELINE, "adaptive");
+    }
+
+    fn queued_on(pipeline: &str, review: ReviewLevel) -> QueueItem {
+        let at = archon_core::now();
+        QueueItem {
+            intent: None,
+            onto: None,
+            id: QueueItemId::new(),
+            repo: None,
+            pipeline: pipeline.into(),
+            title: "Add a button".into(),
+            brief: "brief".into(),
+            priority: archon_core::queue::Priority::Normal,
+            dependencies: vec![],
+            tags: vec![],
+            model_plan: Default::default(),
+            model_reasons: None,
+            budget_usd: None,
+            autonomy: Autonomy {
+                review,
+                ..Autonomy::default()
+            },
+            origin: None,
+            stage_timeouts: Default::default(),
+            deadline: None,
+            supersedes: None,
+            fresh_retries: 0,
+            routed_provider: None,
+            provider_switch: None,
+            initiative: None,
+            risk: None,
+            state: archon_core::queue::QueueState::Queued,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    /// A `direct` item queued with a review before direct became the quick
+    /// build runs at none, without its reviewer choices, saying so in its
+    /// brief; any other item is left as it is.
+    #[test]
+    fn a_legacy_direct_item_drops_its_review_and_says_so() {
+        let direct = builtin("direct");
+        let mut item = queued_on("direct", ReviewLevel::Strict);
+        let reviewer = ModelChoice::pinned("a/reviewer".parse().unwrap(), Effort::Low);
+        let lead = ModelChoice::pinned("a/lead".parse().unwrap(), Effort::Medium);
+        let plan = &mut item.model_plan.legacy_mut().0;
+        plan.insert("implement".into(), vec![lead]);
+        plan.insert("implement.review".into(), vec![reviewer]);
+        item.model_reasons = Some([("implement.review".into(), "a careful one".into())].into());
+        let dropped = drop_unheld_review(&direct, &mut item, archon_core::now()).unwrap();
+        assert_eq!(dropped, Some(ReviewLevel::Strict));
+        assert_eq!(item.autonomy.review, ReviewLevel::None);
+        assert!(!item.model_plan.0.contains_key("implement.review"));
+        assert!(
+            item.model_plan.0.contains_key("implement"),
+            "the lead's choice stays"
+        );
+        assert!(item.model_reasons.as_ref().unwrap().is_empty());
+        assert!(
+            item.brief.contains("review level strict on `direct`"),
+            "{}",
+            item.brief
+        );
+        assert!(direct.check_plan_keys(&item.model_plan).is_ok());
+        let again = drop_unheld_review(&direct, &mut item, archon_core::now()).unwrap();
+        assert_eq!(again, None, "dropped once");
+
+        let adaptive = builtin("adaptive");
+        let mut reviewed = queued_on("adaptive", ReviewLevel::Standard);
+        let kept = drop_unheld_review(&adaptive, &mut reviewed, archon_core::now()).unwrap();
+        assert_eq!(kept, None);
+        assert_eq!(reviewed.autonomy.review, ReviewLevel::Standard);
     }
 }

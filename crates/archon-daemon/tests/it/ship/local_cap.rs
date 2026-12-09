@@ -14,9 +14,8 @@ enum Delivery {
 async fn local_cap_delivers_the_branch_with_its_findings_and_refuses_merge() {
     for (pipeline, delivery) in [
         ("adaptive", Delivery::Fresh),
-        ("direct", Delivery::Fresh),
         ("adaptive", Delivery::Recorded),
-        ("direct", Delivery::LegacySuccess),
+        ("adaptive", Delivery::LegacySuccess),
     ] {
         check_local_cap(pipeline, delivery).await;
     }

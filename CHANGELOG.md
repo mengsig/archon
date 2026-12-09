@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- **Two build modes: `direct` is the quick build, `adaptive` the
+  high-quality one.** `direct` no longer holds a review. Its lead builds
+  alone or with balanced workers (medium effort, at most 2 at once), never
+  delegates a reviewer, and Archon opens a ready (non-draft) pull request.
+  Its contract neither asks for nor accepts a `review` object, and the
+  watchdog cancels a `reviewer` delegation from its lead. `enqueue`,
+  `queue add`, `update_item` and `steer_item` refuse review `standard` or
+  `strict` on `direct` and name `adaptive`, and a `<stage>.review` plan
+  key on it is refused there and on `retry_item`. A repository or global
+  default review never applies to it. An enqueue that names no pipeline
+  and asks for review runs `adaptive`. A `direct` item queued at a higher
+  level before this release runs at `none` on its next dispatch or retry,
+  and its brief says the level was dropped (a retry also posts it to the
+  feed). Atomic
+  initiative members still open draft pull requests.
+
 ### Fixed
 
 - Immediate and timed clarification fallbacks use a durable, keyed note.

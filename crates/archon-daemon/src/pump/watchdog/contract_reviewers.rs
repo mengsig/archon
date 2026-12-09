@@ -53,6 +53,44 @@ fn refusal(named: &[ModelRef], model: &ModelRef) -> Option<String> {
     ))
 }
 
+/// Why child `held` of stage agent `lead` is a reviewer that a build-only
+/// pipeline (`direct`) never delegates; `None` for any other child or run.
+pub(super) async fn build_only_violation(
+    ctx: &DaemonContext,
+    lead: &AetherAgentId,
+    held: &Value,
+) -> Result<Option<String>, ArchonError> {
+    if !role_of(held).eq_ignore_ascii_case(REVIEWER_ROLE) {
+        return Ok(None);
+    }
+    let Some(id) = stage_run_of(ctx, lead).await? else {
+        return Ok(None);
+    };
+    let stage = ctx.store.lock().await.stage_run(&id)?;
+    assert_eq!(stage.id, id, "the lead's own stage run");
+    let builds_only = ctx
+        .runs
+        .lock()
+        .await
+        .drivers
+        .get(&stage.run)
+        .is_some_and(|driver| driver.spec().builds_only());
+    Ok(build_only_refusal(builds_only, role_of(held)))
+}
+
+/// The refusal of a child with `role` under a lead whose pipeline
+/// `builds_only`: it delegates workers, never a reviewer.
+fn build_only_refusal(builds_only: bool, role: &str) -> Option<String> {
+    if !builds_only || !role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+        return None;
+    }
+    Some(
+        "direct is the quick build and holds no review: it delegates no reviewer, only \
+         workers; reviewed work runs on adaptive"
+            .to_owned(),
+    )
+}
+
 /// Why child `held` of stage agent `parent` breaks a policy that left the
 /// lead no permitted worker; `None` for an exempt role or any other policy.
 pub(super) async fn alone_violation(
@@ -275,6 +313,23 @@ async fn stage_run_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_only_lead_has_its_reviewer_refused_and_its_workers_kept() {
+        let refusal = build_only_refusal(true, "Reviewer").expect("a reviewer is refused");
+        assert!(refusal.contains("delegates no reviewer"), "{refusal}");
+        assert!(refusal.contains("adaptive"), "{refusal}");
+        assert_eq!(
+            build_only_refusal(true, "worker"),
+            None,
+            "workers stay allowed"
+        );
+        assert_eq!(
+            build_only_refusal(false, "reviewer"),
+            None,
+            "reviewed runs keep theirs"
+        );
+    }
 
     #[test]
     fn standard_round_has_one_live_reviewer_then_one_successor() {

@@ -117,18 +117,22 @@ mod tests {
             .clone()
     }
 
+    /// Both build modes give their lead the same workers: direct and adaptive.
     #[test]
-    fn adaptive_leads_default_to_two_balanced_workers_at_medium() {
-        let spec = builtin("adaptive");
-        let build = spec.stage("build").unwrap();
-        let policy = spec.worker_policy(build, &ModelPlan::default()).unwrap();
-        assert_eq!(
-            policy.workers,
-            [WorkerChoice::of_tier(Tier::Balanced, Effort::Medium)]
-        );
-        assert_eq!(policy.default_tier, Some(Tier::Balanced));
-        assert_eq!(policy.max_effort, Some(Effort::Medium));
-        assert_eq!(policy.max_parallel, Some(2));
+    fn build_leads_default_to_two_balanced_workers_at_medium() {
+        for (name, lead) in [("adaptive", "build"), ("direct", "implement")] {
+            let spec = builtin(name);
+            let stage = spec.stage(lead).unwrap();
+            assert!(stage.allow_delegation, "{name} lets its lead delegate");
+            let policy = spec.worker_policy(stage, &ModelPlan::default()).unwrap();
+            assert_eq!(
+                policy.workers,
+                [WorkerChoice::of_tier(Tier::Balanced, Effort::Medium)]
+            );
+            assert_eq!(policy.default_tier, Some(Tier::Balanced));
+            assert_eq!(policy.max_effort, Some(Effort::Medium));
+            assert_eq!(policy.max_parallel, Some(2));
+        }
     }
 
     #[test]
@@ -203,7 +207,7 @@ mod tests {
 
     #[test]
     fn a_pipeline_without_a_worker_default_leaves_its_leads_unbounded() {
-        let spec = builtin("direct");
+        let spec = builtin("refactor");
         let stage = &spec.file.stages[0];
         assert_eq!(spec.worker_policy(stage, &ModelPlan::default()), None);
     }

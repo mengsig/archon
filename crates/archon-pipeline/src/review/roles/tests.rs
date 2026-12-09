@@ -747,23 +747,65 @@ fn chain_a_b_c(fixed: bool) -> [RoleReviewRecord; 3] {
     ]
 }
 
-/// Every delta lands before a newer review of its role reads past it: forward,
-/// reverse, and the mixed orders where waiting deltas meet their anchor together.
-const LEDGER_ORDERS: [[usize; 3]; 4] = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 0, 2]];
+/// Every ordering of `0..len`, so a test can record a ledger in each.
+fn permutations(len: usize) -> Vec<Vec<usize>> {
+    let mut orders = vec![Vec::new()];
+    for next in 0..len {
+        orders = orders
+            .into_iter()
+            .flat_map(|order: Vec<usize>| {
+                (0..=order.len()).map(move |at| {
+                    let mut longer = order.clone();
+                    longer.insert(at, next);
+                    longer
+                })
+            })
+            .collect();
+    }
+    orders
+}
 
-fn evaluate_in_order(records: &[RoleReviewRecord; 3], order: [usize; 3]) -> RoleEvaluation {
+/// `records` recorded in `order` into a valid ledger, evaluated at H4.
+fn evaluate_in_order(records: &[RoleReviewRecord], order: &[usize]) -> RoleEvaluation {
     let mut ledger = ReviewBudgetLedger::default();
-    for index in order {
+    for &index in order {
         assert!(ledger.record_outcome(records[index].clone()));
     }
+    assert!(ledger.validate().is_ok(), "{order:?}");
     evaluate_change(&ledger, H4)
+}
+
+fn open_ids(eval: &RoleEvaluation) -> Vec<&str> {
+    eval.open_blockers
+        .keys()
+        .map(|(_, id)| id.as_str())
+        .collect()
+}
+
+/// A delta by `agent` over `range` that explicitly leaves R1 unresolved and raises nothing.
+fn unresolved_r1(agent: &str, (base, head): (&str, &str)) -> RoleReviewRecord {
+    let structured = json!({"base": base, "head": head, "findings": [],
+        "resolved_findings": [{"id": "R1", "resolved": false}]});
+    let parsed = RoleVerdict::parse(agent, "VERDICT: BLOCKED", Some(&structured)).unwrap();
+    assert_eq!(parsed.unresolved_findings, ["R1"]);
+    let mut record = code_review_at(agent, (base, head), parsed.outcome, None, vec![]);
+    record.kind = RoleRecordKind::Verdict {
+        outcome: parsed.outcome,
+        findings: parsed.findings,
+        resolved_findings: parsed.resolved_findings,
+        unresolved_findings: parsed.unresolved_findings,
+        scope_paths: parsed.scope_paths,
+    };
+    record
 }
 
 #[test]
 fn ledger_order_cannot_drop_a_delta_s_resolution() {
     let records = chain_a_b_c(true);
-    for order in LEDGER_ORDERS {
-        let eval = evaluate_in_order(&records, order);
+    let orders = permutations(records.len());
+    assert_eq!(orders.len(), 6);
+    for order in orders {
+        let eval = evaluate_in_order(&records, &order);
         assert!(
             eval.open_blockers.is_empty(),
             "{order:?}: {:?}",
@@ -781,117 +823,138 @@ fn ledger_order_cannot_drop_a_delta_s_resolution() {
 #[test]
 fn a_chain_that_never_resolves_its_blocker_is_refused_in_every_ledger_order() {
     let records = chain_a_b_c(false);
-    let all_orders = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-    for order in all_orders {
-        let eval = evaluate_in_order(&records, order);
-        let open: Vec<&str> = eval
-            .open_blockers
-            .keys()
-            .map(|(_, id)| id.as_str())
-            .collect();
-        assert_eq!(open, ["R1"], "{order:?}");
+    for order in permutations(records.len()) {
+        let eval = evaluate_in_order(&records, &order);
+        assert_eq!(open_ids(&eval), ["R1"], "{order:?}");
         assert!(!eval.passed, "{order:?}");
     }
 }
 
-/// A delta A→C by `agent` that explicitly leaves R1 unresolved and raises nothing.
-fn unresolved_at_c(agent: &str) -> RoleReviewRecord {
-    let mut record = code_review_at(agent, (H2, H4), RoleOutcome::Blocked, None, vec![]);
-    let RoleRecordKind::Verdict {
-        unresolved_findings,
-        ..
-    } = &mut record.kind
-    else {
-        unreachable!("code_review_at builds a verdict");
+/// Each fixture ledger evaluates to one result in every order it can be recorded in.
+#[test]
+fn blocker_state_is_the_same_in_every_ledger_order() {
+    let [a, b, c] = chain_a_b_c(true);
+    let unresolved = unresolved_r1("agt_c", (H2, H4));
+    let silent_c2 = RoleReviewRecord {
+        agent: "agt_c2".into(),
+        ..c.clone()
     };
-    unresolved_findings.push("R1".into());
-    record
-}
-
-#[test]
-fn a_blocker_a_newer_review_leaves_unresolved_stays_open_in_every_ledger_order() {
-    let [a, b, _] = chain_a_b_c(true);
-    let silent = code_review_at("agt_c2", (H2, H4), RoleOutcome::Accepted, None, vec![]);
-    let c = unresolved_at_c("agt_c");
-    let ledgers = [
-        vec![a.clone(), b.clone(), c.clone()],
-        vec![c.clone(), b.clone(), a.clone()],
-        vec![a.clone(), b.clone(), c.clone(), silent.clone()],
-        vec![c, silent, b, a],
+    let whole = code_review_at("agt_whole", (H1, H4), RoleOutcome::Accepted, None, vec![]);
+    let reopen = unresolved_r1("agt_b2", (H2, H3));
+    let fix = code_review_at("agt_fix", (H3, H4), RoleOutcome::Accepted, None, vec!["R1"]);
+    let late_named_whole = vec![
+        code_review_at("r1", (H1, H2), RoleOutcome::Blocked, Some("X"), vec![]),
+        code_review_at("r2", (H2, H4), RoleOutcome::Accepted, None, vec![]),
+        code_review_at("r3", (H1, H3), RoleOutcome::Accepted, None, vec!["X"]),
     ];
-    for records in ledgers {
-        let mut ledger = ReviewBudgetLedger::default();
-        for record in records {
-            assert!(ledger.record_outcome(record));
+    let fixtures: [(&str, Vec<RoleReviewRecord>, &[&str]); 7] = [
+        ("A,B,C", vec![a.clone(), b.clone(), c], &[]),
+        (
+            "A,B,C(unresolved)",
+            vec![a.clone(), b.clone(), unresolved.clone()],
+            &["R1"],
+        ),
+        (
+            "A,B,C(unresolved),C2(silent)",
+            vec![a.clone(), b.clone(), unresolved.clone(), silent_c2],
+            &["R1"],
+        ),
+        (
+            "A,B,C(unresolved),W(silent whole)",
+            vec![a.clone(), b.clone(), unresolved, whole],
+            &["R1"],
+        ),
+        (
+            "A,B,B2(reopens)",
+            vec![a.clone(), b.clone(), reopen.clone()],
+            &["R1"],
+        ),
+        ("A,B,B2(reopens),C(resolves)", vec![a, b, reopen, fix], &[]),
+        ("late named whole read", late_named_whole, &["X"]),
+    ];
+    for (name, records, open) in fixtures {
+        let orders = permutations(records.len());
+        let first = evaluate_in_order(&records, &orders[0]);
+        assert_eq!(open_ids(&first), open, "{name}");
+        assert_eq!(first.passed, open.is_empty(), "{name}");
+        for order in &orders[1..] {
+            let eval = evaluate_in_order(&records, order);
+            assert_eq!(eval.passed, first.passed, "{name} {order:?}");
+            assert_eq!(eval.open_blockers, first.open_blockers, "{name} {order:?}");
+            assert_eq!(eval.role_states, first.role_states, "{name} {order:?}");
         }
-        assert!(ledger.validate().is_ok());
-        let eval = evaluate_change(&ledger, H4);
-        let open: Vec<&str> = eval
-            .open_blockers
-            .keys()
-            .map(|(_, id)| id.as_str())
-            .collect();
-        assert_eq!(open, ["R1"], "{:?}", ledger.records);
-        assert!(!eval.passed);
     }
 }
 
+/// The first reviewer probe: R1 stays open where C lists it unresolved or raises
+/// it again, also beside a silent acceptance of C and in reverse ledger order.
 #[test]
-fn a_delta_landing_after_a_newer_review_read_past_it_resolves_nothing() {
-    let records = chain_a_b_c(true);
-    for order in [[0, 2, 1], [2, 0, 1]] {
+fn reviewer_probe_an_explicit_unresolved_listing_keeps_its_blocker_open() {
+    let [a, b, c] = chain_a_b_c(true);
+    let unresolved = unresolved_r1("agt_c", (H2, H4));
+    let silent_c2 = RoleReviewRecord {
+        agent: "agt_c2".into(),
+        ..c
+    };
+    let reraised = code_review_at("agt_c", (H2, H4), RoleOutcome::Blocked, Some("R1"), vec![]);
+    let cases: [(Vec<RoleReviewRecord>, &[usize]); 3] = [
+        (vec![a.clone(), b.clone(), unresolved.clone()], &[2, 1, 0]),
+        (
+            vec![a.clone(), b.clone(), unresolved, silent_c2],
+            &[2, 3, 1, 0],
+        ),
+        (vec![a, b, reraised], &[2, 1, 0]),
+    ];
+    for (records, order) in cases {
         let eval = evaluate_in_order(&records, order);
-        assert!(
-            eval.open_blockers
-                .contains_key(&(VerificationRole::CodeReviewer, "R1".into())),
-            "{order:?}"
-        );
+        assert_eq!(open_ids(&eval), ["R1"], "{order:?}");
         assert!(!eval.passed, "{order:?}");
     }
 }
 
+/// The second reviewer probe: a silent whole acceptance of C cannot clear R1
+/// that C itself lists as unresolved, whatever order A, B and C landed in.
 #[test]
 fn a_silent_whole_acceptance_cannot_clear_a_blocker_left_unresolved_at_its_head() {
     let [a, b, _] = chain_a_b_c(true);
-    let c = unresolved_at_c("agt_c");
+    let c = unresolved_r1("agt_c", (H2, H4));
     let whole = code_review_at("agt_whole", (H1, H4), RoleOutcome::Accepted, None, vec![]);
     let records = [a, b, c, whole];
     for order in [[0, 1, 2, 3], [0, 2, 1, 3], [2, 0, 1, 3], [2, 1, 0, 3]] {
-        let mut ledger = ReviewBudgetLedger::default();
-        for index in order {
-            assert!(ledger.record_outcome(records[index].clone()));
-        }
-        assert!(ledger.validate().is_ok());
-        let eval = evaluate_change(&ledger, H4);
-        let open: Vec<&str> = eval
-            .open_blockers
-            .keys()
-            .map(|(_, id)| id.as_str())
-            .collect();
-        assert_eq!(open, ["R1"], "{order:?}");
+        let eval = evaluate_in_order(&records, &order);
+        assert_eq!(open_ids(&eval), ["R1"], "{order:?}");
         assert!(!eval.passed, "{order:?}");
     }
+}
+
+#[test]
+fn a_late_delta_stays_refused_when_a_newer_review_lists_its_blocker_unresolved() {
+    let [a, b, _] = chain_a_b_c(true);
+    let records = [a, b, unresolved_r1("agt_c", (H2, H4))];
+    for order in [[0, 2, 1], [2, 0, 1]] {
+        let eval = evaluate_in_order(&records, &order);
+        assert_eq!(open_ids(&eval), ["R1"], "{order:?}");
+        assert!(!eval.passed, "{order:?}");
+    }
+}
+
+#[test]
+fn a_silent_whole_acceptance_keeps_a_blocker_a_newer_head_lists_unresolved() {
+    let [a, _, _] = chain_a_b_c(true);
+    let whole = code_review_at("agt_whole", (H1, H3), RoleOutcome::Accepted, None, vec![]);
+    let mut ledger = ReviewBudgetLedger::default();
+    assert!(ledger.record_outcome(a) && ledger.record_outcome(whole));
+    assert!(evaluate_change(&ledger, H3).passed, "it clears R1 at H3");
+    assert!(ledger.record_outcome(unresolved_r1("agt_c", (H2, H4))));
+    let eval = evaluate_change(&ledger, H3);
+    assert_eq!(open_ids(&eval), ["R1"]);
+    assert!(!eval.passed);
 }
 
 #[test]
 fn a_reopened_blocker_resolves_by_a_later_delta_that_names_it() {
     let mut ledger = ReviewBudgetLedger::default();
-    let mut reopen = code_review_at("agt_b2", (H2, H3), RoleOutcome::Blocked, None, vec![]);
-    let RoleRecordKind::Verdict {
-        unresolved_findings,
-        ..
-    } = &mut reopen.kind
-    else {
-        unreachable!("code_review_at builds a verdict");
-    };
-    unresolved_findings.push("R1".into());
+    let reopen = unresolved_r1("agt_b2", (H2, H3));
     let [a, b, _] = chain_a_b_c(true);
     let fix = code_review_at("agt_c", (H3, H4), RoleOutcome::Accepted, None, vec!["R1"]);
     for record in [a, b, reopen] {

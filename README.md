@@ -13,13 +13,13 @@ ceiling. Agents run on [Aether](https://github.com/mengsig/aether).
   the CLI, or mention `@archon` on a watched GitHub repository. The
   orchestrator answers code questions from its own copy of your
   repositories and queues every change as an item.
-- **Pipelines with real gates.** Fourteen built-in pipelines, from a single
-  agent with no reviewer to a lead with three independent ones, or your own
-  in TOML. A failed gate sends the findings back to the implementer, which
-  keeps its context through the fix.
-- **`archond` ships, not an agent.** It delivers only the tree the reviewers
-  read, made under your git identity, pushes without ever forcing, and
-  opens or reuses the pull request; a restart never opens a second one.
+- **Pipelines with real gates.** Fourteen built-in pipelines include a quick
+  `direct` build with optional workers and a reviewed `adaptive` build.
+  You can also define pipelines in TOML.
+- **Daemon delivery.** `archond` checks the recorded tree and git identity,
+  pushes the commit, and opens or reuses its pull request. A direct build
+  opens a ready pull request. Atomic initiative members stay in draft until
+  every member passes.
 - **Steer without restarting.** Amend the brief, change a model, budget or
   deadline, or insert, remove or switch the stages still to run.
 - **Stacks and initiatives.** An item that depends on another is stacked on

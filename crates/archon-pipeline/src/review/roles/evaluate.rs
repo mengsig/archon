@@ -47,6 +47,8 @@ pub struct RoleEvaluation {
     pub has_infra: bool,
     /// True when review history holds only infra outcomes (at least one infra, zero open blockers).
     pub infra_only: bool,
+    /// Agents whose delta review on `head`'s history had no readable review of its role to follow.
+    pub unanchored: Vec<String>,
     pub passed: bool,
 }
 
@@ -114,6 +116,7 @@ where
         selection_error,
         has_infra: folded.has_infra,
         infra_only,
+        unanchored: folded.unanchored,
         passed,
     })
 }
@@ -126,6 +129,7 @@ struct FoldedRecords {
     open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
     recommendations: Vec<RoleFinding>,
     has_infra: bool,
+    unanchored: Vec<String>,
 }
 
 fn fold_records<A>(
@@ -163,6 +167,9 @@ where
         );
         let prior = out.role_states.get(&role);
         let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
+            if is_ancestor(commit, head)? {
+                out.unanchored.push(record.agent.clone());
+            }
             continue;
         };
         let stale = !reads_past(prior, commit, is_ancestor)?;

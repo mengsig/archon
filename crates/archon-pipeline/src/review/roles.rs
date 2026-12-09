@@ -3,11 +3,14 @@
 
 mod evaluate;
 mod ledger;
+mod refusal;
 mod selection;
+mod summary;
 #[cfg(test)]
 mod tests;
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
+pub use refusal::refusal_reason;
 pub use selection::{
     RoleAssignment, SelectionCheck, fix_touches_role_scope, is_doc_path, is_docs_only, min_roles,
     validate_selection,
@@ -232,12 +235,15 @@ pub struct RoleVerdict {
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
-    /// An accepted outcome that lists blockers counts as BLOCKED.
+    /// An accepted outcome that lists blockers counts as BLOCKED. A `structured`
+    /// stating no outcome or findings gives way to the verdict JSON in `summary`.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
             return Err(format!("reviewer reported unable: {reason}"));
         }
+        let from_summary = summary::summary_verdict(summary, structured)?;
+        let structured = from_summary.as_ref().or(structured);
         let role = parse_role(structured)?;
         let stated = parse_outcome(summary, structured)?;
         let (head, base, coverage_error) = parse_coordinates(structured);
@@ -497,7 +503,13 @@ fn parse_resolutions(structured: Option<&Value>) -> Result<(Vec<String>, Vec<Str
         return Ok((resolved, unresolved));
     };
     for entry in entries.as_array().ok_or("resolutions must be an array")? {
-        if let Some(id) = entry.as_str().filter(|s| valid_role_finding_id(s)) {
+        if let Some(text) = entry.as_str() {
+            let id = stated_id(text).ok_or_else(|| {
+                format!(
+                    "resolution {:?} must be a finding ID, `<ID>: <evidence>`, or an object with `id`",
+                    one_line(text)
+                )
+            })?;
             resolved.push(id.to_owned());
             continue;
         }
@@ -526,6 +538,18 @@ fn parse_resolutions(structured: Option<&Value>) -> Result<(Vec<String>, Vec<Str
         }
     }
     Ok((resolved, unresolved))
+}
+
+/// The finding ID a string resolution names: the whole string, or the ID
+/// opening `<ID>: <evidence>`, as reviewers write a resolution with its reason.
+fn stated_id(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if valid_role_finding_id(text) {
+        return Some(text);
+    }
+    let (id, evidence) = text.split_once(": ")?;
+    let id = id.trim();
+    (valid_role_finding_id(id) && !evidence.trim().is_empty()).then_some(id)
 }
 
 fn extract_scope_paths(structured: Option<&Value>) -> Vec<String> {

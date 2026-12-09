@@ -843,10 +843,13 @@ async fn an_unknown_id_cannot_use_a_worker_as_a_reviewer() {
     let told = refusal(precheck(&h, &lead, proposed.clone()).await);
     assert!(told.contains("only 0 completed reviewer(s)"), "{told}");
     settle(&h, SUMMARY, proposed).await;
-    assert!(matches!(
-        h.run(&item.id).await.state,
-        RunState::Failed { .. }
-    ));
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("committed work is delivered after the reviewer stops");
+    };
+    assert!(summary.contains("delivered unreviewed"), "{summary}");
+    assert!(summary.contains(stopped.as_str()), "{summary}");
+    let store = h.ctx.store.lock().await;
+    assert!(store.run_review(&lead.run).unwrap().is_none());
 }
 
 #[tokio::test]

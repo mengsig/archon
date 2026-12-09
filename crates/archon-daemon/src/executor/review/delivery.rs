@@ -46,25 +46,33 @@ pub(in crate::executor) fn reported(outcome: &StageOutcome) -> Option<&str> {
     if lines.any(|line| StageOutcome::ends_run(line) || line.trim_start().starts_with("FAILED:")) {
         return None;
     }
-    let line = first.to_ascii_lowercase();
+    let line = normalized_reason(first);
+    let names_review = line.contains("review record")
+        || line.contains("structured verdict")
+        || line.contains(archon_core::run::REVIEW_NOT_ON_RECORD);
+    (reports_outage(&line) || names_review && super::recovery::reported(outcome).is_some())
+        .then_some(first)
+}
+
+fn normalized_reason(reason: &str) -> String {
+    let line = reason.to_ascii_lowercase();
     let line = line
         .strip_prefix("blocked: ")
         .or_else(|| line.strip_prefix("escalate: "))
         .unwrap_or(&line);
-    let names_review = line.contains("review record")
-        || line.contains("structured verdict")
-        || line.contains(archon_core::run::REVIEW_NOT_ON_RECORD);
-    (line.starts_with("reviewer infrastructure:")
+    line.to_owned()
+}
+
+fn reports_outage(line: &str) -> bool {
+    line.starts_with("reviewer infrastructure:")
         || line.starts_with("reviewer infrastructure failure")
         || line.starts_with("archon could not count the review of stage")
         || line.starts_with("required review could not be counted")
         || line.starts_with("required final review could not run")
-        || names_review && super::recovery::reported(outcome).is_some()
         || line.starts_with("required review record")
             && ["could not", "cannot", "unreadable"]
                 .iter()
-                .any(|word| line.contains(word)))
-    .then_some(first)
+                .any(|word| line.contains(word))
 }
 
 /// Decide recovery from Archon's own review records (with `reported_reason`
@@ -92,6 +100,10 @@ pub(in crate::executor) async fn recover(
     if strategy == ReviewStrategy::Roles {
         return recover_roles(ctx, run, stage, outcome, committed, reported_reason).await;
     }
+    // A refused handoff needs its own review evidence before it can ship.
+    let reported_reason = reported_reason.filter(|reason| {
+        super::recovery::reported(outcome).is_none() || reports_outage(&normalized_reason(reason))
+    });
     let Some(reason) = outage(ctx, run, stage, reported_reason).await? else {
         return Ok(None);
     };
@@ -311,15 +323,34 @@ async fn outage(
         }
         Err(error) => return Err(error),
     };
-    let (reads, broken) = read_reviewers(ctx, stage, &beneath, &tally, explicit).await?;
+    let (reads, broken) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
+        // An unavailable rescan cannot reopen a bounded stop with recorded blockers.
+        Err(ArchonError::Unavailable(_)) if tally.stopped_with_blocking_failures() => {
+            return Ok(None);
+        }
+        result => result?,
+    };
     reason = reason.or(broken);
-    if reason.is_none() {
+    if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
         return Ok(None);
     }
+    Ok(reason)
+}
+
+async fn blocks_outage_delivery(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    stage: &StageRun,
+    reads: &[Read],
+    explicit: bool,
+) -> Result<bool, ArchonError> {
+    let lead = super::lead_of(stage)?;
+    assert_eq!(stage.run, run.id);
+    assert!(run.workspace.is_absolute());
     let carried = super::carried_reads(ctx, run, stage, lead).await;
     let carried = match carried {
         Ok(carried) if !carried.lost => carried.reads,
-        Ok(_) => return Ok(None),
+        Ok(_) => return Ok(true),
         Err(error) if !error.is_store() => {
             tracing::warn!(stage = %stage.id, %error, "prior reviewer results unavailable");
             let store = ctx.store.lock().await;
@@ -342,13 +373,10 @@ async fn outage(
                     && verdict.resolved_findings.contains(id)
             })
         }) {
-            return Ok(None);
+            return Ok(true);
         }
     }
-    if has_blockers(ctx, run, &reads, &carried, explicit).await? {
-        return Ok(None);
-    }
-    Ok(reason)
+    has_blockers(ctx, run, reads, &carried, explicit).await
 }
 
 async fn read_reviewers(

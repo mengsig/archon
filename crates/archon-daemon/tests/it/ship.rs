@@ -96,7 +96,9 @@ async fn create_transport_failure_is_retried() {
 /// belongs to no atomic initiative: nothing reviews it and nothing drafts it.
 #[tokio::test]
 async fn a_direct_item_opens_a_ready_pull_request() {
-    let (h, gh) = delivering().await;
+    let h = Harness::with_config(Default::default()).await;
+    add_origin(&h);
+    let gh = FakeGh::install(&h);
     let (item, _) = started(&h, "direct").await;
     assert_eq!(
         item.autonomy.review,

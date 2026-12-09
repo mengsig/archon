@@ -25,7 +25,10 @@
   and a flagless object under `resolved_findings` counts as resolved. A delta
   reviewed before its base counts once that base's review lands. An adaptive
   resolution with no `head` resolves at the reviewed head, so a final pass
-  carries its non-blocking findings as follow-ups.
+  carries its non-blocking findings as follow-ups. Blocker state no longer
+  depends on ledger order: a delta's named resolution counts in every order,
+  and a blocker a review of the same or a newer head lists as unresolved
+  stays open, also against a silent whole-change acceptance.
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether

@@ -448,7 +448,16 @@ adaptive verification and the legacy gate:
   repair them; a re-check resolves a blocker only by naming its ID in
   `resolved_findings`. A delta that lands before its base's review counts
   once a readable review of its role at that base exists, whatever order the
-  reviews were recorded in.
+  reviews were recorded in. Blocker state depends on the set of reviews, never
+  on their order: a blocker is reported at each head whose review raises it
+  or lists it as unresolved, and a readable review of its role fixes it only
+  from a head after every report, by naming it while reading from the newest
+  report, or as a whole-change acceptance of the evaluated head, which fixes
+  the ones it does not name. Where reviews of one head disagree, the blocker
+  stays open, and a whole read that a newer delta read across from an earlier
+  base fixes nothing. The blocker resolves once each line its role's newest
+  reviews take carries a fix, so a merge that keeps a sibling line without
+  it stays blocked.
   The lead fixes all blocking findings in one batch and commits; only roles
   that `BLOCKED` re-check (warm via messaging where possible, else a fresh
   agent given its finding list and the fix diff; the lead may swap in a

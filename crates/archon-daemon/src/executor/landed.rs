@@ -94,7 +94,6 @@ pub(super) async fn for_refresh(
     (repo, item, run): (&Repo, &QueueItem, &PipelineRun),
     base: &str,
     child_head: Option<&str>,
-    complete_at: Option<&str>,
 ) -> Result<bool, ArchonError> {
     assert_eq!(run.item, item.id, "the item's own run");
     assert!(item.onto.is_none(), "an onto item has no stack parents");
@@ -115,9 +114,6 @@ pub(super) async fn for_refresh(
         let Plan::Landed(landing) = plan else {
             continue;
         };
-        if complete_at.is_some_and(|sha| sha != landing.commit()) {
-            continue;
-        }
         if ctx.store.lock().await.has_pending_stack_fix(&item.id)? {
             return Err(ArchonError::InvalidTransition(format!(
                 "{} has a restack fix or refresh still to finish, which works on its branch",

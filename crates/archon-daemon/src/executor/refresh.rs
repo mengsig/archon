@@ -47,33 +47,18 @@ pub(crate) async fn refresh_item(
         Some(onto) => onto.head_ref.clone(),
         None => base_for(ctx, &owner, &run, &env).await?,
     };
-    let child_head = check_pr_open(ctx, &repo, &run).await?;
-    let mut head = base_head(ctx, &repo, &base, &run.branch).await?;
-    let (prepared, pipeline, reviewed) =
-        refresh_target(ctx, &env, &owner, head.as_ref().ok()).await?;
-    let catalog = crate::learned::request_catalog(ctx).await?;
-    let prepared = refresh_owner(ctx, (prepared, &pipeline), &env, &catalog, (asked, by))?;
-
-    let mut restacked = false;
-    if owner.onto.is_none() {
-        // A partial restack would replace the reviewed tip used to choose this refresh's plan.
-        let complete_at = head
-            .as_ref()
-            .ok()
-            .filter(|_| reviewed)
-            .map(|f| f.sha.as_str());
-        let landing = (&repo, &owner, &run);
-        restacked =
-            super::landed::for_refresh(ctx, landing, &base, child_head.as_deref(), complete_at)
-                .await?;
-        if restacked {
-            if complete_at.is_some() || head.is_err() {
-                return refreshed(ctx, &owner, &run, None).await;
-            }
-            head = base_head(ctx, &repo, &base, &run.branch).await?;
+    let child_head = match repo.ship == ShipMode::Pr && run.shipped {
+        true => check_pr_open(ctx, &repo, &run).await?,
+        false => None,
+    };
+    let restacked = match owner.onto {
+        Some(_) => false,
+        None => {
+            let landing = (&repo, &owner, &run);
+            super::landed::for_refresh(ctx, landing, &base, child_head.as_deref()).await?
         }
-    }
-    let fresh = match head {
+    };
+    let fresh = match base_head(ctx, &repo, &base, &run.branch).await? {
         Ok(fresh) => fresh,
         Err(_) if restacked => return refreshed(ctx, &owner, &run, None).await,
         Err(held) if held.ahead && owner.onto.is_some() => {
@@ -81,6 +66,11 @@ pub(crate) async fn refresh_item(
         }
         Err(held) => return Err(ArchonError::Invalid(held.refusal)),
     };
+    // Only a ship record archond checks may stand in for a reviewer: an agent
+    // that ships by itself is never held to the merge.
+    let (prepared, pipeline, reviewed) = refresh_target(ctx, &env, &owner, &fresh).await?;
+    let catalog = crate::learned::request_catalog(ctx).await?;
+    let prepared = refresh_owner(ctx, (prepared, &pipeline), &env, &catalog, (asked, by))?;
     let refresh = Refresh {
         base,
         sha: fresh.sha,
@@ -98,19 +88,14 @@ async fn refresh_target(
     ctx: &DaemonContext,
     env: &RepoEnv,
     owner: &QueueItem,
-    fresh: Option<&Fresh>,
+    fresh: &Fresh,
 ) -> Result<(QueueItem, PipelineSpec, bool), ArchonError> {
     let pipelines = env.catalog()?;
     let own = pipelines.get(&owner.pipeline)?;
-    let reviewed = match fresh.filter(|_| own.ship_record_stage().is_some()) {
-        Some(fresh) if reviewed_tip(ctx, &owner.id, fresh).await? => Some(fresh),
-        _ => None,
-    };
+    let reviewed = own.ship_record_stage().is_some() && reviewed_tip(ctx, &owner.id, fresh).await?;
     let mut prepared = owner.clone();
-    if let Some(fresh) = reviewed {
+    if reviewed {
         prepared.autonomy.review = refresh_review(owner.autonomy.review, &fresh.conflicts);
-    } else if fresh.is_none() && own.forbids_item_review() {
-        prepared.autonomy.review = ReviewLevel::None;
     }
     let pipeline = if own.forbids_item_review() && prepared.autonomy.review != ReviewLevel::None {
         prepared.autonomy.review = owner.autonomy.review;
@@ -126,7 +111,7 @@ async fn refresh_target(
     } else {
         own
     };
-    Ok((prepared, pipeline.clone(), reviewed.is_some()))
+    Ok((prepared, pipeline.clone(), reviewed))
 }
 
 async fn enqueue_refresh(
@@ -385,9 +370,6 @@ async fn check_pr_open(
     repo: &Repo,
     run: &PipelineRun,
 ) -> Result<Option<String>, ArchonError> {
-    if repo.ship != ShipMode::Pr || !run.shipped {
-        return Ok(None);
-    }
     let branch = &run.branch;
     let (own, settled) = {
         let store = ctx.store.lock().await;

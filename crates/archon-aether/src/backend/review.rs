@@ -270,13 +270,12 @@ pub(super) fn assignment(objective: &str) -> Value {
 /// The commit a `head` or `base` line binds: its first hex id of 7 to 40 digits, ignoring
 /// trailing commentary. A line naming none keeps its text, so validation still refuses it.
 fn commit_of(value: &str) -> &str {
-    // Strip only wrapping punctuation: `<sha>^`, `<sha>~2` or `<sha>..` name other objects.
+    // Strip only wrapping punctuation: `<sha>^`, `<sha>~2`, `<sha>:` or `<sha>..` name other objects.
     value
         .split_whitespace()
         .map(|word| {
             let word = word.strip_prefix(['(', '[']).unwrap_or(word);
-            word.strip_suffix([',', ';', ':', '.', ')', ']'])
-                .unwrap_or(word)
+            word.strip_suffix([',', ';', '.', ')', ']']).unwrap_or(word)
         })
         .find(|word| (7..=40).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or(value)

@@ -628,6 +628,7 @@ fn a_revision_expression_or_overlong_id_is_not_cut_down_to_a_commit() {
     for written in [
         format!("{sha}^ (the parent)"),
         format!("{sha}~2"),
+        format!("{sha}: (the root tree)"),
         format!("^{sha}"),
         format!("{sha}.. (a range)"),
         format!("{sha}0 (41 digits)"),

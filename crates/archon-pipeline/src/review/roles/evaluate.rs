@@ -238,8 +238,8 @@ where
     Ok(Folded::Read)
 }
 
-/// Folds each waiting delta of `role` that the role's new state now anchors, in
-/// ledger order, until none more is anchored.
+/// Folds each waiting delta of `role` that the role's new state anchors, the
+/// earliest head by history first, so no delta reads past one that resolves a blocker.
 fn fold_waiting<A>(
     waiting: &mut Vec<&RoleReviewRecord>,
     role: VerificationRole,
@@ -255,23 +255,10 @@ where
         out.role_states.contains_key(&role),
         "a review was just read for the role"
     );
-    let mut index = 0;
-    while index < waiting.len() {
-        let record = waiting[index];
-        if record.role != Some(role) {
-            index += 1;
-            continue;
-        }
-        match fold_review(record, head, forks, out, is_ancestor)? {
-            Folded::Unanchored => index += 1,
-            Folded::Stale => {
-                waiting.remove(index);
-            }
-            Folded::Read => {
-                waiting.remove(index);
-                index = 0;
-            }
-        }
+    while let Some(index) = earliest_anchored(waiting, role, head, forks, out, is_ancestor)? {
+        let record = waiting.remove(index);
+        let folded = fold_review(record, head, forks, out, is_ancestor)?;
+        assert_ne!(folded, Folded::Unanchored, "an anchored delta folds");
     }
     assert!(
         waiting
@@ -280,6 +267,42 @@ where
         "only readable reviews wait for an anchor"
     );
     Ok(())
+}
+
+/// The index of the waiting delta of `role` that the role's state anchors with
+/// the earliest head by history, the first recorded among equal heads.
+fn earliest_anchored<A>(
+    waiting: &[&RoleReviewRecord],
+    role: VerificationRole,
+    head: &str,
+    forks: &[String],
+    out: &FoldedRecords,
+    is_ancestor: &mut A,
+) -> Result<Option<usize>, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let prior = out.role_states.get(&role);
+    assert!(prior.is_some(), "a waiting delta needs its role's state");
+    let mut earliest: Option<(usize, &str)> = None;
+    for (index, record) in waiting.iter().enumerate() {
+        if record.role != Some(role) {
+            continue;
+        }
+        let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
+            continue;
+        };
+        assert!(!whole, "a whole-change read never waits for an anchor");
+        let commit = record.head.as_deref().expect("a waiting delta has a head");
+        let earlier = match earliest {
+            None => true,
+            Some((_, best)) => !same_commit_id(commit, best) && is_ancestor(commit, best)?,
+        };
+        if earlier {
+            earliest = Some((index, commit));
+        }
+    }
+    Ok(earliest.map(|(index, _)| index))
 }
 
 /// Whether `record` read the whole change; `None` when it lies outside

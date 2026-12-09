@@ -734,3 +734,69 @@ fn named_late_whole_review_must_keep_newer_blocker() {
         result.passed, result.open_blockers
     );
 }
+
+/// The chain fork H1 → A=H2 → B=H3 → C=H4: a whole read of A raises R1, a delta
+/// A→B resolves it when `fixed`, and a delta A→C reads past B.
+fn chain_a_b_c(fixed: bool) -> [RoleReviewRecord; 3] {
+    let resolved = if fixed { vec!["R1"] } else { vec![] };
+    let accepted = RoleOutcome::Accepted;
+    [
+        code_review_at("agt_a", (H1, H2), RoleOutcome::Blocked, Some("R1"), vec![]),
+        code_review_at("agt_b", (H2, H3), accepted, None, resolved),
+        code_review_at("agt_c", (H2, H4), accepted, None, vec![]),
+    ]
+}
+
+/// Every delta lands before a newer review of its role reads past it: forward,
+/// reverse, and the mixed orders where waiting deltas meet their anchor together.
+const LEDGER_ORDERS: [[usize; 3]; 4] = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 0, 2]];
+
+fn evaluate_in_order(records: &[RoleReviewRecord; 3], order: [usize; 3]) -> RoleEvaluation {
+    let mut ledger = ReviewBudgetLedger::default();
+    for index in order {
+        assert!(ledger.record_outcome(records[index].clone()));
+    }
+    evaluate_change(&ledger, H4)
+}
+
+#[test]
+fn ledger_order_cannot_drop_a_delta_s_resolution() {
+    let records = chain_a_b_c(true);
+    for order in LEDGER_ORDERS {
+        let eval = evaluate_in_order(&records, order);
+        assert!(
+            eval.open_blockers.is_empty(),
+            "{order:?}: {:?}",
+            eval.open_blockers
+        );
+        assert!(
+            eval.unanchored.is_empty(),
+            "{order:?}: {:?}",
+            eval.unanchored
+        );
+        assert!(eval.passed, "{order:?}");
+    }
+}
+
+#[test]
+fn a_chain_that_never_resolves_its_blocker_is_refused_in_every_ledger_order() {
+    let records = chain_a_b_c(false);
+    let all_orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in all_orders {
+        let eval = evaluate_in_order(&records, order);
+        let open: Vec<&str> = eval
+            .open_blockers
+            .keys()
+            .map(|(_, id)| id.as_str())
+            .collect();
+        assert_eq!(open, ["R1"], "{order:?}");
+        assert!(!eval.passed, "{order:?}");
+    }
+}

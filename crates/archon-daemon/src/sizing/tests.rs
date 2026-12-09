@@ -176,6 +176,7 @@ fn spawn_of(model: &str, effort: Effort) -> SpawnPlan {
         resume: None,
         reviewers: None,
         role_reviews: false,
+        refuses_review: false,
         workers: None,
         reports_requirements: false,
         record_repair: archon_core::run::RecordRepair::Open,

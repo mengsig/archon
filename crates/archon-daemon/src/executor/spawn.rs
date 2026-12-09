@@ -931,7 +931,7 @@ impl Target<'_> {
             Err(error) => format!("none: the repository's model policy cannot be read ({error})"),
         };
         let depth = self.config.limits.max_delegation_depth;
-        if contract::is_build_only(&plan.instructions) {
+        if plan.refuses_review {
             assert!(
                 plan.reviewers.is_none(),
                 "a build-only stage owes no reviewer"

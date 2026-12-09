@@ -165,7 +165,6 @@ pub(super) async fn check_switch(
     patch: &AutonomyPatch,
     target: &str,
 ) -> Result<(), ArchonError> {
-    assert!(!target.is_empty(), "a switch names its pipeline");
     resolve(ctx, item, patch, (Ceiling::Enforced, Some(target))).await?;
     Ok(())
 }
@@ -186,7 +185,6 @@ async fn switched_base(
         return Ok(None);
     };
     let spec = env.catalog()?.get(&name)?.clone();
-    assert_eq!(spec.name(), name, "the catalog returns the named pipeline");
     Ok(Some(spec))
 }
 

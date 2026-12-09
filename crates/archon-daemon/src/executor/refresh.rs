@@ -47,8 +47,6 @@ pub(crate) async fn refresh_item(
         Some(onto) => onto.head_ref.clone(),
         None => base_for(ctx, &owner, &run, &env).await?,
     };
-    let catalog = crate::learned::request_catalog(ctx).await?;
-    let (mut prepared, daemon_ships) = refresh_owner(ctx, &owner, &env, &catalog, (asked, by))?;
     let child_head = match repo.ship == ShipMode::Pr && run.shipped {
         true => check_pr_open(ctx, &repo, &run).await?,
         false => None,
@@ -70,32 +68,67 @@ pub(crate) async fn refresh_item(
     };
     // Only a ship record archond checks may stand in for a reviewer: an agent
     // that ships by itself is never held to the merge.
-    let reviewed = daemon_ships && reviewed_tip(ctx, &owner.id, &fresh).await?;
-    if reviewed {
-        prepared.autonomy.review = refresh_review(prepared.autonomy.review, &fresh.conflicts);
-    }
+    let (prepared, reviewed) = refresh_target(ctx, &env, &owner, &fresh).await?;
+    let catalog = crate::learned::request_catalog(ctx).await?;
+    let prepared = refresh_owner(ctx, prepared, &env, &catalog, (asked, by))?;
     let refresh = Refresh {
         base,
         sha: fresh.sha,
         from: reviewed.then_some(fresh.from),
     };
-    let queued = {
-        let _table = ctx.runs.lock().await;
-        let mut store = ctx.store.lock().await;
-        let now = store.item(id)?;
-        let last = store.runs_for_item(id)?.pop();
-        if now.state != owner.state || last.as_ref().map(|r| &r.id) != Some(&run.id) {
-            return Err(ArchonError::InvalidTransition(format!(
-                "{id} changed while its refresh was prepared; ask again"
-            )));
-        }
-        store.enqueue_refresh(&prepared, &run, &refresh)?
-    };
+    let queued = enqueue_refresh(ctx, &owner, &run, &prepared, &refresh).await?;
     assert!(!queued.state.is_terminal(), "a refresh still to run");
     let review = queued.autonomy.review;
     tracing::info!(item = %id, refresh = %queued.id, base = %refresh.base, sha = %refresh.sha, %review, "refresh queued");
     ctx.dispatch.notify_one();
     Ok(queued)
+}
+
+async fn refresh_target(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    owner: &QueueItem,
+    fresh: &Fresh,
+) -> Result<(QueueItem, bool), ArchonError> {
+    let pipelines = env.catalog()?;
+    let own = pipelines.get(&owner.pipeline)?;
+    let reviewed = own.ship_record_stage().is_some() && reviewed_tip(ctx, &owner.id, fresh).await?;
+    let mut prepared = owner.clone();
+    if reviewed {
+        prepared.autonomy.review = refresh_review(owner.autonomy.review, &fresh.conflicts);
+    }
+    if own.forbids_item_review() && prepared.autonomy.review != ReviewLevel::None {
+        prepared.autonomy.review = owner.autonomy.review;
+        prepared.pipeline = archon_pipeline::builtin::REVIEWED_PIPELINE.to_owned();
+        let target = pipelines.get(&prepared.pipeline)?;
+        if target.source != archon_core::catalog::PipelineSource::Builtin {
+            return Err(ArchonError::Invalid(format!(
+                "refresh of {} needs the built-in adaptive pipeline for {} review, but an override is active",
+                owner.id, prepared.autonomy.review
+            )));
+        }
+    }
+    Ok((prepared, reviewed))
+}
+
+async fn enqueue_refresh(
+    ctx: &DaemonContext,
+    owner: &QueueItem,
+    run: &PipelineRun,
+    prepared: &QueueItem,
+    refresh: &Refresh,
+) -> Result<QueueItem, ArchonError> {
+    let _table = ctx.runs.lock().await;
+    let mut store = ctx.store.lock().await;
+    let now = store.item(&owner.id)?;
+    let last = store.runs_for_item(&owner.id)?.pop();
+    if now.state != owner.state || last.as_ref().map(|r| &r.id) != Some(&run.id) {
+        return Err(ArchonError::InvalidTransition(format!(
+            "{} changed while its refresh was prepared; ask again",
+            owner.id
+        )));
+    }
+    store.enqueue_refresh(prepared, run, refresh)
 }
 
 /// `owner` as it stands once refreshed in place, with an `onto` item frozen
@@ -226,22 +259,13 @@ fn refresh_timeouts(
 /// timeout: never the owner's own, which were chosen for other work.
 fn refresh_owner(
     ctx: &DaemonContext,
-    owner: &QueueItem,
+    mut item: QueueItem,
     env: &RepoEnv,
     catalog: &archon_core::model_tier::ModelCatalog,
     (asked, by): (Asked, Authority),
-) -> Result<(QueueItem, bool), ArchonError> {
-    let mut item = owner.clone();
+) -> Result<QueueItem, ArchonError> {
     item.autonomy.proposal = ProposalMode::Off;
     item.autonomy.report = ReportMode::Off;
-    let catalog_specs = env.catalog()?;
-    let own = catalog_specs.get(&owner.pipeline)?;
-    assert_eq!(
-        own.name(),
-        owner.pipeline,
-        "the catalog returns the named pipeline"
-    );
-    item.pipeline = refresh_pipeline(own, owner.autonomy.review).to_owned();
     let (base, spec) = knobs::item_specs(env, &item)?;
     knobs::check_ceiling(&env.autonomy(ctx), env, &base, item.autonomy)?;
     crate::handlers::check_reasons(&spec, asked.model_reasons.as_ref())?;
@@ -249,7 +273,7 @@ fn refresh_owner(
     let policy = env.resolved_policy(ctx);
     let weights = env.provider_weights(&ctx.config);
     let quota = crate::quota::view(ctx);
-    let route = knobs::ItemRoute::new(owner).by(weights.as_ref(), quota.as_ref());
+    let route = knobs::ItemRoute::new(&item).by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, catalog).routed(route);
     let max_tier = env.max_default_tier(&ctx.config);
     let fallback = knobs::default_choice(&ctx.config, tiers, max_tier, &spec);
@@ -258,7 +282,7 @@ fn refresh_owner(
         knobs::EffortFill::of(&ctx.config, &policy),
     );
     // Built fresh from the request and the refresh's own fill, never from the owner's origins.
-    let mut writer = PlanWriter::new(&owner.id, archon_core::now());
+    let mut writer = PlanWriter::new(&item.id, archon_core::now());
     if let Some(draft) = asked.model_plan.filter(|draft| !draft.0.is_empty()) {
         let reasons = asked.model_reasons.as_ref();
         let given = knobs::resolve_plan(&spec, draft.clone(), reasons, tiers)?;
@@ -287,18 +311,7 @@ fn refresh_owner(
         }
     }
     crate::handlers::check_plan(ctx, env, &spec, &item.model_plan)?;
-    Ok((item, spec.ship_record_stage().is_some()))
-}
-
-/// The pipeline a refresh of an owner on `own` at `review` runs: its own,
-/// unless that now only builds while the owner was reviewed; then `adaptive`.
-/// An override named `adaptive` keeps its own manifest and gates.
-fn refresh_pipeline(own: &archon_pipeline::PipelineSpec, review: ReviewLevel) -> &str {
-    let reviewed = archon_pipeline::builtin::REVIEWED_PIPELINE;
-    if !own.builds_only() || review == ReviewLevel::None || own.name() == reviewed {
-        return own.name();
-    }
-    reviewed
+    Ok(item)
 }
 
 /// The branch a refresh brings `owner` up to: the repository's base for a
@@ -824,42 +837,6 @@ fn authored_paths(dir: &Path, from: &str, sha: &str) -> Result<Vec<String>, Arch
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A refresh of a `direct` owner reviewed before direct only built owes
-    /// that review, so it runs on `adaptive`; any other refresh keeps its own.
-    #[test]
-    fn a_reviewed_owner_on_a_build_only_pipeline_refreshes_on_adaptive() {
-        let catalog = archon_pipeline::Catalog::builtin();
-        let direct = catalog.get("direct").unwrap();
-        let adaptive = catalog.get("adaptive").unwrap();
-        for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
-            assert_eq!(refresh_pipeline(direct, level), "adaptive", "{level}");
-            assert_eq!(refresh_pipeline(adaptive, level), "adaptive", "{level}");
-        }
-        assert_eq!(refresh_pipeline(direct, ReviewLevel::None), "direct");
-        assert_eq!(refresh_pipeline(adaptive, ReviewLevel::None), "adaptive");
-    }
-
-    #[test]
-    fn a_build_only_override_named_adaptive_refreshes_on_itself() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("adaptive");
-        std::fs::create_dir(&dir).unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pipelines/direct");
-        let manifest = std::fs::read_to_string(root.join("pipeline.toml")).unwrap();
-        let renamed = manifest.replacen("name = \"direct\"", "name = \"adaptive\"", 1);
-        assert_ne!(renamed, manifest, "the manifest names its pipeline");
-        std::fs::write(dir.as_path().join("pipeline.toml"), renamed).unwrap();
-        std::fs::copy(
-            root.join("implement.md"),
-            dir.as_path().join("implement.md"),
-        )
-        .unwrap();
-        let source = archon_core::catalog::PipelineSource::Repo;
-        let own = archon_pipeline::catalog::load_dir(&dir, source).unwrap();
-        assert!(own.builds_only(), "the override keeps direct's stages");
-        assert_eq!(refresh_pipeline(&own, ReviewLevel::Strict), "adaptive");
-    }
 
     #[test]
     fn changelogs_top_level_markdown_and_docs_are_prose() {

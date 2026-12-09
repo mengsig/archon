@@ -54,7 +54,7 @@ fn refusal(named: &[ModelRef], model: &ModelRef) -> Option<String> {
 }
 
 /// Why child `held` of `parent`, a stage agent or a worker below one, is a
-/// reviewer a build-only run (`direct`) never delegates; `None` otherwise.
+/// reviewer its stage forbids; `None` otherwise.
 pub(super) async fn build_only_violation(
     ctx: &DaemonContext,
     parent: &AetherAgentId,
@@ -74,18 +74,19 @@ pub(super) async fn build_only_violation(
         .await
         .drivers
         .get(&stage.run)
-        .is_some_and(|driver| driver.spec().builds_only());
+        .and_then(|driver| driver.spec().stage(&stage.stage_id))
+        .is_some_and(archon_pipeline::spec::StageSpec::refuses_review);
     Ok(build_only_refusal(builds_only, role_of(held)))
 }
 
-/// The refusal of a child with `role` under a lead whose pipeline
-/// `builds_only`: it delegates workers, never a reviewer.
+/// The refusal of a child with `role` under a lead whose stage
+/// forbids reviewers: it delegates workers, never a reviewer.
 fn build_only_refusal(builds_only: bool, role: &str) -> Option<String> {
     if !builds_only || !role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         return None;
     }
     Some(
-        "this run only builds (`direct`) and holds no review: it delegates no reviewer, \
+        "this stage only builds (`direct`) and holds no review: it delegates no reviewer, \
          only workers; reviewed work runs on adaptive"
             .to_owned(),
     )

@@ -516,6 +516,7 @@ mod tests {
             resume: None,
             reviewers: Some(vec![old.clone()]),
             role_reviews: false,
+            refuses_review: false,
             workers: Some(
                 WorkerPolicy::new(vec![WorkerChoice::from_plan(&old)], None, None)
                     .unwrap()
@@ -554,6 +555,7 @@ mod tests {
             resume: None,
             reviewers: None,
             role_reviews: false,
+            refuses_review: false,
             workers: None,
             reports_requirements: false,
             record_repair: archon_core::run::RecordRepair::Open,

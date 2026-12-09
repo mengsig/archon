@@ -306,6 +306,24 @@ async fn a_refresh_restacks_a_child_of_a_squash_merged_parent_in_place() {
     );
     let main = merge_on_github(&h, &h.run(&parent.id).await.branch, Merged::Squash);
 
+    let branch = h.run(&child.id).await.branch;
+    let remote = h.dir.path().join("remote.git");
+    let pushed = rev(&remote, &branch);
+    let invalid = Request::RefreshItem {
+        item: child.id.clone(),
+        model_plan: None,
+        model_reasons: None,
+        stage_timeouts: [("unknown-stage".into(), 5)].into(),
+    };
+    let error = h.orchestrator(invalid).await.expect_err("invalid refresh");
+    assert!(error.to_string().contains("unknown-stage"), "{error}");
+    assert_eq!(
+        rev(&remote, &branch),
+        pushed,
+        "a refused refresh cannot push"
+    );
+    assert_eq!(child_head(&h, &child).await, before);
+
     let refresh = Request::RefreshItem {
         item: child.id.clone(),
         model_plan: None,

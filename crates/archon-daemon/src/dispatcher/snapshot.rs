@@ -374,6 +374,13 @@ fn normalize_queued_review(
     {
         return Ok(false);
     }
+    let Some(base) = envs.base_spec(item) else {
+        return Ok(false);
+    };
+    let shape_key = archon_queue::store::keys::item_shape(&item.id);
+    if !base.forbids_item_review() && store.kv_get(&shape_key)?.is_none() {
+        return Ok(false);
+    }
     let Some(spec) = envs.shaped_spec(store, item)? else {
         return Ok(false);
     };
@@ -537,18 +544,21 @@ impl Envs {
         Ok(())
     }
 
+    fn base_spec(&self, item: &QueueItem) -> Option<&PipelineSpec> {
+        self.catalogs
+            .get(&item.repo)?
+            .as_ref()?
+            .get(&item.pipeline)
+            .ok()
+    }
+
     /// The pipeline the item would run, including its steered stages.
     fn shaped_spec(
         &self,
         store: &archon_queue::Store,
         item: &QueueItem,
     ) -> Result<Option<PipelineSpec>, ArchonError> {
-        let base = self
-            .catalogs
-            .get(&item.repo)
-            .and_then(Option::as_ref)
-            .and_then(|catalog| catalog.get(&item.pipeline).ok());
-        let Some(base) = base else {
+        let Some(base) = self.base_spec(item) else {
             return Ok(None);
         };
         let Ok(spec) = crate::knobs::augment_item(base, item) else {

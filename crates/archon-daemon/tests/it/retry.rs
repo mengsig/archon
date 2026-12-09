@@ -76,6 +76,43 @@ async fn direct_retry_refuses_review_before_requeue_and_accepts_none() {
 }
 
 #[tokio::test]
+async fn a_retry_refuses_autonomy_changed_while_preparing_to_queue() {
+    let h = Harness::new().await;
+    let item = h
+        .enqueue_in(
+            "adaptive",
+            "retry during a settings change",
+            ModelPlan::default(),
+        )
+        .await
+        .expect("enqueue adaptive");
+    cancel(&h, &item).await;
+    let table = h.ctx.runs.lock().await;
+    let mut pending = Box::pin(h.cli(wire_review_retry(&item, item.autonomy.review)));
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("retry finished before queue lock was released: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let mut changed = h.item(&item.id).await;
+    assert_eq!(changed.autonomy.review, ReviewLevel::Standard);
+    changed.autonomy.review = ReviewLevel::Strict;
+    h.ctx.store.lock().await.update_item(&changed).unwrap();
+    drop(table);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+        .await
+        .expect("retry completed")
+        .expect_err("stale retry");
+    assert!(
+        error
+            .to_string()
+            .contains("changed while its retry was prepared"),
+        "{error}"
+    );
+    assert_eq!(h.item(&item.id).await, changed);
+}
+
+#[tokio::test]
 async fn adaptive_retry_confirms_but_cannot_change_review() {
     let h = Harness::new().await;
     let item = h

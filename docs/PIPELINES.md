@@ -129,6 +129,11 @@ prompt = "workers.md"
 roles_from = "plan"          # an earlier one-agent work stage that commits a swarm plan
 ```
 
+A delegating work stage can set `reviewers = "never"` to forbid reviewer children and review
+records. For build workers, `workers = { tier = "balanced", effort = "medium", max_parallel = 2 }`
+overrides the pipeline worker default for that stage. Omit `workers` to inherit
+`[pipeline.workers]`, or set `workers = "unbounded"` to clear the inherited limits.
+
 Unknown keys are errors, so a misspelt field cannot be silently ignored.
 
 ### Workspace modes

@@ -255,10 +255,28 @@ pub(super) fn assignment(objective: &str) -> Value {
         };
         if let Some(value) = objective.lines().find_map(labelled) {
             assert!(!value.contains('\n'), "one objective line holds one value");
+            // Roles keep their text: `VerificationRole::parse` reads multi-word names.
+            let value = if key == "role" {
+                &value
+            } else {
+                commit_of(&value)
+            };
             range[key] = value.into();
         }
     }
     range
+}
+
+/// The commit a `head` or `base` line binds: its first hex id (SHA-1 or SHA-256, abbreviated
+/// to 7+ digits), ignoring trailing commentary. A line naming no commit keeps its text.
+fn commit_of(value: &str) -> &str {
+    let is_commit =
+        |word: &&str| (7..=64).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit());
+    value
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .find(is_commit)
+        .unwrap_or(value)
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {

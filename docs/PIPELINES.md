@@ -482,7 +482,8 @@ adaptive verification and the legacy gate:
   last non-empty line must match exactly after trimming surrounding whitespace.
   Report the actual head, base and findings array. Put `Review head: <hash>` and
   `Review base: <hash>` on separate task objective lines to bind the assigned
-  range. Repair conflicting coordinates, missing records and format slips on
+  range; Archon reads the first commit id on each line and ignores commentary
+  after it. Repair conflicting coordinates, missing records and format slips on
   the same head. An unreachable reviewer gets one replacement. An unreadable
   replacement is an infrastructure problem and spends no review round. In-flight
   runs started before `strategy` existed keep settling under `"legacy"`.

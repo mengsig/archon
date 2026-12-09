@@ -71,6 +71,7 @@ fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
 
 /// The IDs a review of `head` resolved with evidence. An entry with no `head`
 /// resolves at the head this review read; one naming another, or no string, does not.
+/// It counts only when `resolved` is absent or true and `status` is absent, `resolved` or `withdrawn`.
 fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
     data.and_then(|s| s["resolved_findings"].as_array())
         .into_iter()
@@ -81,9 +82,15 @@ fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
                 Some(Value::String(named)) => named.eq_ignore_ascii_case(head),
                 Some(_) => false,
             };
-            at_head
-                && text(entry, "evidence").is_some()
-                && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
+            let unrefuted = match entry.get("resolved") {
+                None | Some(Value::Null) => true,
+                Some(flag) => flag.as_bool() == Some(true),
+            };
+            let status = match entry.get("status") {
+                None | Some(Value::Null) => true,
+                Some(word) => matches!(word.as_str(), Some("resolved" | "withdrawn")),
+            };
+            at_head && unrefuted && status && text(entry, "evidence").is_some()
         })
         .filter_map(|entry| text(entry, "id").map(str::to_owned))
         .collect()
@@ -323,6 +330,10 @@ VERDICT: PASS"#;
             {"id": "agt_a:5", "evidence": "still open", "status": "open"},
             {"id": "agt_a:6", "head": [HEAD], "evidence": "a list is no head"},
             {"id": "agt_a:7", "head": "", "evidence": "an empty head"},
+            {"id": "agt_a:8", "resolved": false, "evidence": "still panics"},
+            {"id": "agt_a:9", "status": false, "evidence": "a flag is no status"},
+            {"id": "agt_a:10", "resolved": "yes", "evidence": "a string is no flag"},
+            {"id": "agt_a:11", "head": HEAD, "resolved": false, "evidence": "still broken"},
         ]);
         let record = follow_up_pass(resolved);
         for later in [false, true] {

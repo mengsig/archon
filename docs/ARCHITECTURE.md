@@ -3039,7 +3039,7 @@ literal `{{`.
 | `direct` | implement (work, builds only) | tier = balanced; workers balanced at medium, at most 2. The quick build, and the pipeline an item that names none runs when it asks for `none`, or for no level with no other default pipeline set. One lead builds a change one author can make and check, alone or with workers, runs the affected checks, commits and returns the ship record; archond opens a ready pull request. No review: its level is always `none` and a higher one is refused; the lead escalates what needs review or turns out risky to `adaptive`. |
 | `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (work, strong, holds the review, goto build ×2) | tier = balanced, independent_reviewers. For a change that splits into 3 or more independent parts with disjoint files: a planner writes the plan, cheap workers build the tasks in parallel and a strong lead integrates. Review level `standard` unless the item asks (§8.2). |
 | `adaptive` | build (work, `allow_delegation`, holds the review) | tier = balanced, independent_reviewers. For a change where one lead that keeps its context through fixes, or integrates independent parts, saves restarts: it sizes the work, delegates the parts worth splitting, integrates them and has the integrated diff reviewed by as many reviewers as the item's review level asks. Review level `standard` unless the item asks (§8.2). |
-| `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for behaviour changes. |
+| `refactor` | baseline/characterize → refactor → verify (test, all_pass, goto refactor ×3) → review (1, all_pass, goto refactor ×2) | tier = balanced, independent_reviewers. Structure-only changes; use `direct` for low-risk behaviour changes and `adaptive` for risky or reviewed changes. |
 | `performance` | measure → optimize → verify (test, all_pass, goto optimize ×3) → review (1, all_pass, goto optimize ×2) | tier = strong, independent_reviewers. For a specific slow path with a measurable goal; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (fan_out 2, report) → report | Agents drive the product as a user would and report defects. workspace = worktree |
 | `code-audit` | scope (work) → audit (fan_out 3, report) → report | Security, reliability and maintainability lenses produce HTML with high/critical issue drafts. No code changes or ship. workspace = worktree, tier = strong, independent_reviewers. Use `ask` for one question. |
@@ -3064,17 +3064,13 @@ Naming one fails with its replacement unless a user or repository pipeline
 of that name exists, and a run already going keeps its frozen pipeline
 (§6.6). `team-pr` lives on as `docs/examples/pipelines/team-pr/`.
 
-There are two build modes. `direct` is the quick build: it declares no
-`[pipeline.review]`, its contract carries a "Build only" section, its gate
-refuses a ship record with a `review` object, and the watchdog refuses a
-`reviewer` delegation from its lead; its `[pipeline.workers]` stay allowed.
-Its review level is always `none`: a repository or global default never
-applies, an item that asks `standard` or `strict` on it is refused on
-enqueue, update and steer, and a `<stage>.review` plan key is refused on
-any of them or a retry. A `direct` item queued at a higher level before
-this change is lowered to `none` at its next dispatch or retry, with a note
-in its brief (and the feed, on a retry); a run already going keeps its
-frozen manifest.
+There are two build modes. `direct` is the quick build. Its implement stage
+declares `reviewers = "never"` and can delegate build workers. Switches,
+insertions and replay carry these stage policies. The watchdog cancels
+reviewer-role children and the gate independently refuses a review record.
+The review level is always `none`. Explicit requests for `standard` or
+`strict` point to `adaptive`. Before admission or recovery, legacy direct
+items drop obsolete reviewer choices and record any decrease in review level.
 `adaptive` is the high-quality build. It has no review stage: the lead
 delegates the review, and the item's review level decides how many
 reviewers that is (§8.2), any level the ceiling allows (§18.2). An item

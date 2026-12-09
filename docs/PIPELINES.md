@@ -1523,7 +1523,7 @@ back to the built-in.
 | `direct` | implement | balanced tier; the quick build, with no review (its level is always `none`). The pipeline an item runs when it names none and asks for `none`, or for no level with no other default pipeline set. One lead builds, alone or with balanced workers, runs the affected tests, commits and returns the ship record; archond opens a ready pull request. The cheapest path for a change one author can make and check; the lead escalates risky work to `adaptive`. |
 | `adaptive` | build (work, delegation enabled, holds the review) | balanced tier; review level `standard` unless the item asks. One lead chooses workers at runtime and has the integrated change reviewed by as many independent reviewers as the item's review level asks for. |
 | `swarm` | plan (strong) → build (team, one fast worker per planned task) → integrate (strong, holds the review, back to build ×2) | review level `standard` unless the item asks. For a change that splits into 3 or more independent parts with disjoint files. |
-| `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for behaviour changes. |
+| `refactor` | baseline/characterize → refactor → verify (`all_pass`, back to refactor ×3) → review (1, `all_pass`, back to refactor ×2) | balanced tier, independent reviewer. Structure-only changes; use `direct` for low-risk behaviour changes and `adaptive` for risky or reviewed changes. |
 | `performance` | measure → optimize → verify (`all_pass`, back to optimize ×3) → review (1, `all_pass`, back to optimize ×2) | strong tier, independent reviewer. For a specific slow path with a measurable goal, not speculative micro-optimization; use `direct` for ordinary changes. |
 | `agent-testing` | plan → exercise (2 exploratory testers) → report (HTML) | balanced tier, independent testers |
 | `code-audit` | scope → audit (3 lenses, report) → report (HTML with issue drafts) | strong tier, independent auditors. Read-and-report only; findings become follow-up items. Use `ask` for a single question or `agent-testing` to exercise the product. |
@@ -1554,30 +1554,26 @@ then integrates and checks their changes itself. It runs the tests the
 change affects, commits and returns the ship record; archond ships a ready
 (non-draft) pull request. There is no other stage.
 
-`direct` takes no review. It declares no `[pipeline.review]`, its contract
-neither asks for nor accepts a `review` object, and the watchdog refuses a
-`reviewer` delegation from its lead; workers stay allowed. Its review level
-is always `none`: a repository or global default never applies, and
-`enqueue`, `archon queue add`, `update_item` and `steer_item` refuse
-`standard` or `strict` on it and name `adaptive`; a `<stage>.review` plan
-key is refused there and on `retry_item`. An operator ceiling that
-requires review at least `standard` leaves `direct` unusable; use
-`adaptive`. A `direct` item queued at a higher level before this change
-runs at `none` when it next dispatches or is retried, and its brief (and
-the feed, on a retry) records that the level was dropped; reviewer choices
-nothing holds go too, and never hold the item for a model. A run already in
-progress keeps the manifest it was frozen with. A refresh of such an item
-that owes a review runs on `adaptive`.
+`direct` declares `reviewers = "never"` on its implement stage. That
+policy and its worker limits follow the stage through insertion, pipeline
+switches and replay. The watchdog cancels a reviewer-role child when it
+observes one. As defense in depth, the stage gate also refuses a
+`review` object even if the child finished before cancellation.
 
-Archon reads "builds only" from the run's stages: archond ships the record,
-and no stage holds a review or gates on one. So an item a steer switches
-onto `direct` builds only too, and an update or steer then asking it for
-review is refused the same way; only the record stage refuses a `review`
-object. A custom shipping pipeline with neither a review nor a gated review
-stage is treated the same.
+Direct always runs at review level `none`. Repository and global default
+levels apply to reviewed pipelines. A request for `standard` or `strict`
+on direct is refused with directions to use `adaptive`, including on a
+retry. An operator ceiling requiring at least `standard` requires a
+reviewed pipeline.
 
-A `direct` item that is a member of an atomic initiative still opens a
-draft pull request, like every atomic member, until the initiative lands.
+Before admitting a queued legacy direct item or recovering a running one,
+Archon removes obsolete reviewer choices, their origins and their reasons.
+When it lowers a stored review level to `none`, it records the change in
+the item's brief. A refresh of a reviewed direct owner stays on direct
+when the merge owes no further review. When review is due, the refresh
+requires the built-in `adaptive` pipeline at the owner's level.
+
+Atomic initiative members open draft pull requests until all members pass.
 
 The lead does not stretch the pipeline. Work that needs review, or turns
 out risky (concurrency, locking, security, a data migration, a public API

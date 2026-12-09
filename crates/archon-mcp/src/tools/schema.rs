@@ -493,7 +493,7 @@ fn autonomy() -> Value {
         "description": "A knob left out takes autonomy_policy's default. `propose` and `report` stages \
             take the first stage's model unless model_plan names them.",
         "properties": {
-            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "`adaptive` and `swarm` delegate 3, 1 or 0 reviewers; another pipeline's gates fix it. `direct`, the quick build, takes only `none`: a higher level on it is refused, and a default never applies to it."},
+            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "On `adaptive`, strict requires at least two verification roles, standard at least one, and none skips review. Legacy strict review uses three reviewers. Other pipelines follow their gates. `direct`, the quick build, takes only `none`: a higher level on it is refused, and a default never applies to it."},
             "proposal": {"type": "string", "enum": ["off", "lavish"], "description": "lavish: a proposal page first, and the run waits for the operator's verdict on it. For an ambiguous direction or a requested plan."},
             "report": {"type": "string", "enum": ["off", "with-pr", "before-pr"], "description": "with-pr: a change report linked from the PR. before-pr: the operator approves it before the PR opens. For a diff that is hard to review alone."},
             "merge": {"type": "string", "enum": ["manual", "auto"], "description": "auto: GitHub merges the PR once its checks allow."},

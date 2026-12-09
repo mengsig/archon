@@ -8,21 +8,14 @@
   high-quality one.** `direct` no longer holds a review. Its lead builds
   alone or with balanced workers (medium effort, at most 2 at once), never
   delegates a reviewer, and Archon opens a ready (non-draft) pull request.
-  Its contract neither asks for nor accepts a `review` object, and the
-  watchdog cancels a `reviewer` delegation from its lead. `enqueue`,
-  `queue add`, `update_item` and `steer_item` refuse review `standard` or
-  `strict` on `direct` and name `adaptive`, and a `<stage>.review` plan
-  key on it is refused there and on `retry_item`. A repository or global
-  default review never applies to it. An enqueue that names no pipeline
-  and asks for review runs `adaptive`. A `direct` item queued at a higher
-  level before this release runs at `none` on its next dispatch or retry,
-  and its brief says the level was dropped (a retry also posts it to the
-  feed), and reviewer choices nothing holds never hold it for a model. A
-  refresh of such an item that owes review runs on `adaptive`. "Builds
-  only" is read from the run's stages, so an item switched onto `direct`
-  builds only too; a custom shipping pipeline with no review and no gated
-  review stage is treated the same. Atomic initiative members still open
-  draft pull requests.
+  The implement stage declares `reviewers = "never"`. Its gate refuses a
+  review record and the watchdog cancels reviewer-role children. This
+  policy follows the stage through switches, insertions and recovery.
+  Explicit requests for standard or strict review on direct point to adaptive.
+  Direct ignores default review levels. Queued and running legacy direct
+  items drop retired reviewer choices and record any level decrease.
+  A refresh of a reviewed direct owner uses built-in adaptive when review
+  is still due. Atomic initiative members still open draft pull requests.
 
 ### Fixed
 

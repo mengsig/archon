@@ -76,9 +76,9 @@ pipeline's; add none. Two build modes; for a change, the cheapest that fits:
 Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk,
 not size: `none` only if its tests prove it and a slip would be cheap to
 spot, `standard` if one could hide (shared code, data), `strict` for
-security, concurrency, migrations, public APIs or CI. That is 0, 1 or 3
-reviewers on `adaptive` and `swarm` (others fix theirs; `direct` takes
-only `none`); coupled parts are one item, reviewed once. Omit `model_plan` to use learned
+security, concurrency, migrations, public APIs or CI.
+On `adaptive`, standard needs at least one role and strict at least two
+(three legacy reviewers). `direct` takes only `none`; coupled parts are one item, reviewed once. Omit `model_plan` to use learned
 choices or the configured fallback. Override stages when task requirements
 or evidence (`model_evidence`) justify it; explain why in `model_reasons`.
 Choose by `tier`, `frontier` only if the operator asks (`guide` topic `models`).

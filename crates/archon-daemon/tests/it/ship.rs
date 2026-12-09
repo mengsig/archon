@@ -121,7 +121,7 @@ async fn a_direct_record_with_a_review_is_refused() {
     let outcome = shipped_by(&h, &stage, "Changed it; cargo test passes", review).await;
     h.settle_running(|_| outcome.clone()).await;
     h.dispatch().await;
-    in_repair_turn(&h, &item, "only builds and takes no review").await;
+    in_repair_turn(&h, &item, "this stage takes no review").await;
     assert_eq!(gh.count("pr create"), 0, "nothing ships before the rewrite");
 }
 
@@ -1991,6 +1991,7 @@ async fn a_shipped_item_retried_delivers_into_its_pull_request_again() {
     let shipped = git(&h.repo, &["rev-parse", &first.branch]);
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

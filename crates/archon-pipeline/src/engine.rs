@@ -231,6 +231,13 @@ struct Recorded {
 }
 
 impl Position {
+    fn record_repair(&self) -> RecordRepair {
+        match self.repaired.contains(&self.stage) {
+            true => RecordRepair::Spent,
+            false => RecordRepair::Open,
+        }
+    }
+
     /// The first stage's first attempt, recorded in `entries`; with
     /// `approved`, the stage after the propose stage, as if it passed so.
     fn first(entries: &mut [u32], approved: Option<&ApprovedProposal>) -> Self {
@@ -1561,10 +1568,7 @@ impl RunDriver {
             .then(|| self.plan.reviewer_choices().unwrap_or_default().to_vec());
         let workers = self.spec.worker_policy(stage, &self.plan);
         let reports_requirements = crate::acceptance::reports_requirements(&self.spec, &stage.id);
-        let record_repair = match at.repaired.contains(&at.stage) {
-            true => RecordRepair::Spent,
-            false => RecordRepair::Open,
-        };
+        let record_repair = at.record_repair();
         fans.iter()
             .map(|&fan| {
                 assert!(fan < stage.fan_out, "slot {fan} outside fan_out");

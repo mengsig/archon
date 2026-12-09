@@ -1352,6 +1352,7 @@ async fn a_refresh_after_a_retry_survives_template_expiry_and_legacy_missing_met
         .await
         .unwrap();
         h.cli(Request::RetryItem {
+            autonomy: None,
             item: owner.id.clone(),
             model_plan: None,
             model_reasons: None,
@@ -1704,6 +1705,63 @@ async fn a_refresh_of_a_branch_moved_since_its_review_keeps_the_owner_s_review()
         "{}",
         fix.brief
     );
+}
+
+/// A legacy direct owner keeps its verified review on a clean merge. A
+/// changed branch requires a fresh review at the owner's recorded level.
+#[tokio::test]
+async fn legacy_direct_refresh_selects_the_pipeline_after_checking_the_merge() {
+    let (h, _gh) = delivering().await;
+    let (mut owner, run) = shipped(&h, "reviewed before upgrade").await;
+    owner.pipeline = "direct".into();
+    owner.autonomy.review = ReviewLevel::Strict;
+    h.ctx.store.lock().await.update_item(&owner).unwrap();
+    advance_origin(&h, "upstream.txt", "elsewhere\n");
+    let clean = refresh(&h, &owner)
+        .await
+        .expect("the shipped head was reviewed");
+    assert_eq!(clean.pipeline, "direct");
+    assert_eq!(clean.autonomy.review, ReviewLevel::None);
+    h.cli(Request::CancelItem {
+        item: clean.id,
+        reason: None,
+    })
+    .await
+    .unwrap();
+
+    on_branch(&h, &run.branch, |tree| {
+        git(tree, &["commit", "--allow-empty", "-m", "Unreviewed"]);
+    });
+    let dir = h.repo.join(".archon/pipelines/adaptive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pipelines/direct");
+    let manifest = std::fs::read_to_string(source.join("pipeline.toml")).unwrap();
+    std::fs::write(
+        dir.join("pipeline.toml"),
+        manifest.replacen("name = \"direct\"", "name = \"adaptive\"", 1),
+    )
+    .unwrap();
+    std::fs::copy(source.join("implement.md"), dir.join("implement.md")).unwrap();
+    let error = refresh(&h, &owner)
+        .await
+        .expect_err("the override cannot preserve review");
+    assert!(error.to_string().contains("built-in adaptive"), "{error}");
+    assert!(
+        !h.ctx
+            .store
+            .lock()
+            .await
+            .has_pending_stack_fix(&owner.id)
+            .unwrap()
+    );
+
+    std::fs::rename(&dir, h.dir.path().join("saved-override")).unwrap();
+    let reviewed = refresh(&h, &owner)
+        .await
+        .expect("built-in adaptive is available");
+    assert_eq!(reviewed.pipeline, "adaptive");
+    assert_eq!(reviewed.autonomy.review, ReviewLevel::Strict);
+    assert!(reviewed.model_plan.choices_for("build").is_some());
 }
 
 /// Git shows no resolution of an octopus merge, so a refresh owing no

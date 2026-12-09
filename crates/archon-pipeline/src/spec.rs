@@ -366,7 +366,7 @@ pub struct PipelineSpec {
 }
 
 /// Built-in pipelines whose reviews use the evidence and distinct-head round rules;
-/// `direct` holds one only in a run frozen before it became build-only.
+/// a run keeps its original name when steered onto a reviewed build stage.
 pub fn uses_explicit_reviews(pipeline: &str) -> bool {
     matches!(pipeline, "adaptive" | "direct")
 }
@@ -498,7 +498,8 @@ impl PipelineSpec {
     /// Whether this run's review runs verification roles under the item's
     /// review budget: a delivered draft then ends the stage, never re-enters it.
     pub fn verifies_with_roles(&self) -> bool {
-        uses_explicit_reviews(self.name())
+        self.file.pipeline.review.is_some()
+            && uses_explicit_reviews(self.name())
             && self.file.pipeline.review_strategy == Some(ReviewStrategy::Roles)
     }
 

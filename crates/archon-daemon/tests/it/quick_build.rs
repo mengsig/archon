@@ -174,6 +174,49 @@ async fn a_switch_from_direct_to_adaptive_takes_a_review_level() {
         stored.pipeline, "direct",
         "an item keeps its own pipeline's name"
     );
+    h.cli(Request::Resume(global())).await.expect("resume");
+    h.dispatch().await;
+    let request = h
+        .backend
+        .requests()
+        .pop()
+        .expect("the adaptive lead started");
+    assert!(request.instructions.contains("## Review on record"));
+    assert!(!request.instructions.contains("review level is `none`"));
+}
+
+#[tokio::test]
+async fn inserted_direct_stage_keeps_its_build_contract_and_worker_limit() {
+    let h = Harness::new().await;
+    h.cli(Request::Pause(global())).await.unwrap();
+    let item = enqueue(&h, "direct", None).await;
+    let insert = archon_core::steer::InsertStage {
+        from: Some("direct".into()),
+        stage: "implement".into(),
+        after: None,
+    };
+    h.orchestrator(Request::SteerItem {
+        item: item.id.clone(),
+        steer: Steer {
+            insert_stage: Some(insert),
+            ..Default::default()
+        },
+    })
+    .await
+    .unwrap();
+    h.cli(Request::Resume(global())).await.unwrap();
+    h.dispatch().await;
+    let request = h
+        .backend
+        .requests()
+        .pop()
+        .expect("the inserted lead started");
+    assert_builds_only(&request.instructions);
+    let workers = request
+        .delegation_policy
+        .expect("build workers are allowed");
+    assert_eq!(workers.max_parallel, Some(2));
+    assert!(workers.exempt_roles.is_empty());
 }
 
 /// A legacy `direct` item still queued with a review level dispatches as
@@ -227,6 +270,7 @@ async fn a_retried_legacy_direct_item_runs_with_its_review_dropped() {
     assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
     make_legacy(&h, &item.id).await;
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

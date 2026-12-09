@@ -20,6 +20,14 @@
 
 ### Fixed
 
+- Role review reads a verdict a reviewer wrote into its summary when its
+  structured result states none: a `Review result:` line, a summary that is
+  or opens with the JSON, or JSON closing the summary after its `VERDICT:`
+  line, held to that line and the assignment. A resolution may be
+  `<ID>: <evidence>`. A refused record names each unreadable reviewer and
+  unanchored delta and says how to repair them. An adaptive resolution with no
+  `head` resolves at the reviewed head, so a final pass whose remaining
+  findings are all non-blocking ships them as follow-ups.
 - Immediate and timed clarification fallbacks use a durable, keyed note.
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether

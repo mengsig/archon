@@ -434,8 +434,16 @@ adaptive verification and the legacy gate:
   `review.role`, else from the assignment's `Review role:` line, never from
   prose. An assigned role must be a known role and agree with the one the result
   names; a verdict that names none (or only the generic `reviewer`) counts as
-  the `code_reviewer`. An unreadable, cancelled, or crashed reviewer
+  the `code_reviewer`. A result whose `structured` states no outcome or
+  findings is read from its summary: a `Review result: <JSON>` line, a summary
+  that is or opens with the JSON, or a JSON object closing the summary after
+  its `VERDICT:` line. That JSON must agree with the verdict line and the
+  assigned role, head and base. A resolution is a finding ID, `<ID>: <evidence>`
+  or an object with `id`. An unreadable, cancelled, or crashed reviewer
   is recorded as an infrastructure outcome — never a pass and never a defect.
+  A refused role record names each unreadable reviewer with its reason and
+  each delta with no readable earlier review of its role, and says how to
+  repair them.
   The lead fixes all blocking findings in one batch and commits; only roles
   that `BLOCKED` re-check (warm via messaging where possible, else a fresh
   agent given its finding list and the fix diff; the lead may swap in a
@@ -577,9 +585,9 @@ file and line for another occurrence of the same failure.
 ```
 
 Later rounds verify the delta since the last reviewed head. The reviewer gets
-each open ID with its original evidence. A resolution names the ID and reviewed
-commit and gives code or test evidence. Missing evidence keeps the finding
-open. The reviewer then glances over the whole change. A new major defect can
+each open ID with its original evidence. A resolution names the ID and gives
+code or test evidence. It resolves at the commit it names, or at the reviewed
+head when it names none. Missing evidence keeps the finding open. The reviewer then glances over the whole change. A new major defect can
 block, including on unchanged code, when evidence shows a concrete failure and
 material impact. Other new observations go to a follow-up issue linked in the pull request.
 

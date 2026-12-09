@@ -3,11 +3,15 @@
 
 mod evaluate;
 mod ledger;
+mod refusal;
+#[cfg(test)]
+mod result_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
+pub use refusal::refusal_reason;
 pub use selection::{
     RoleAssignment, SelectionCheck, fix_touches_role_scope, is_doc_path, is_docs_only, min_roles,
     validate_selection,
@@ -232,7 +236,7 @@ pub struct RoleVerdict {
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
-    /// An accepted outcome that lists blockers counts as BLOCKED.
+    /// An accepted outcome that lists structured blockers counts as BLOCKED.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
@@ -490,42 +494,90 @@ fn parse_resolutions(structured: Option<&Value>) -> Result<(Vec<String>, Vec<Str
     let Some(data) = structured else {
         return Ok((resolved, unresolved));
     };
-    let Some(entries) = data
-        .get("resolved_findings")
-        .or_else(|| data.get("resolutions"))
-    else {
-        return Ok((resolved, unresolved));
+    let (entries, listed_resolved) = match (data.get("resolved_findings"), data.get("resolutions"))
+    {
+        (Some(entries), _) => (entries, true),
+        (None, Some(entries)) => (entries, false),
+        (None, None) => return Ok((resolved, unresolved)),
     };
     for entry in entries.as_array().ok_or("resolutions must be an array")? {
-        if let Some(id) = entry.as_str().filter(|s| valid_role_finding_id(s)) {
-            resolved.push(id.to_owned());
-            continue;
-        }
-        let Some(id) = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| valid_role_finding_id(s))
-        else {
-            return Err("resolution must name a finding ID".into());
-        };
-        let is_resolved = match entry.get("resolved").and_then(Value::as_bool) {
-            Some(flag) => flag,
-            None => match entry.get("status").and_then(Value::as_str) {
-                Some(status) => matches!(
-                    status.trim().to_ascii_lowercase().as_str(),
-                    "resolved" | "fixed" | "withdrawn"
-                ),
-                None => return Err(format!("resolution for {id} must state resolved or not")),
-            },
-        };
+        let (id, is_resolved) = parse_resolution(entry, listed_resolved)?;
         if is_resolved {
-            resolved.push(id.to_owned());
+            resolved.push(id);
         } else {
-            unresolved.push(id.to_owned());
+            unresolved.push(id);
         }
     }
+    assert!(
+        resolved
+            .iter()
+            .chain(&unresolved)
+            .all(|id| valid_role_finding_id(id)),
+        "every resolution names a valid finding ID"
+    );
     Ok((resolved, unresolved))
+}
+
+/// One resolution's finding ID and whether it is resolved. An entry listed under
+/// `resolved_findings` is resolved unless it says otherwise.
+fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, bool), String> {
+    if let Some(text) = entry.as_str() {
+        let id = stated_id(text).ok_or_else(|| {
+            format!(
+                "resolution {:?} must be a finding ID, `<ID>: <evidence>`, or an object with `id`",
+                one_line(text)
+            )
+        })?;
+        return Ok((id.to_owned(), true));
+    }
+    let Some(id) = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_role_finding_id(s))
+    else {
+        return Err("resolution must name a finding ID".into());
+    };
+    let resolved = match entry.get("resolved") {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => {
+            return Err(format!(
+                "resolution for {id} must give `resolved` as true or false"
+            ));
+        }
+        None => None,
+    };
+    let status = match entry.get("status") {
+        Some(Value::String(word)) => Some(matches!(
+            word.trim().to_ascii_lowercase().as_str(),
+            "resolved" | "fixed" | "withdrawn"
+        )),
+        Some(_) => {
+            return Err(format!(
+                "resolution for {id} must give `status` as a string"
+            ));
+        }
+        None => None,
+    };
+    let is_resolved = match (resolved, status) {
+        (Some(false), _) | (_, Some(false)) => false,
+        (Some(true), _) | (_, Some(true)) => true,
+        (None, None) if listed_resolved => true,
+        (None, None) => return Err(format!("resolution for {id} must state resolved or not")),
+    };
+    Ok((id.to_owned(), is_resolved))
+}
+
+/// The finding ID a string resolution names: the whole string, or the ID
+/// opening `<ID>: <evidence>`, as reviewers write a resolution with its reason.
+fn stated_id(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if valid_role_finding_id(text) {
+        return Some(text);
+    }
+    let (id, evidence) = text.split_once(": ")?;
+    let id = id.trim();
+    (valid_role_finding_id(id) && !evidence.trim().is_empty()).then_some(id)
 }
 
 fn extract_scope_paths(structured: Option<&Value>) -> Vec<String> {

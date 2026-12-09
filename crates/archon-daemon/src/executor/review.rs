@@ -323,7 +323,7 @@ async fn verify_role_review(
         adaptive_gate::record_role_draft(record, ledger.reviewed_heads.len(), cap);
         return Ok(None);
     }
-    let why = role_refusal_reason(&eval);
+    let why = archon_pipeline::review::roles::refusal_reason(&eval, &ledger);
     review::record_check(record, Some(Err(Refusal::work(why))));
     Ok(None)
 }
@@ -370,38 +370,6 @@ async fn record_role_pass(
         inferred: BTreeMap::new(),
     };
     record_verified(run, record, Ok(found), publication).await
-}
-
-fn role_refusal_reason(eval: &archon_pipeline::review::roles::RoleEvaluation) -> String {
-    if eval.infra_only {
-        return "Review could not be completed: all reviewer attempts ended in infrastructure outcomes."
-            .into();
-    }
-    let mut parts = Vec::new();
-    if !eval.open_blockers.is_empty() {
-        let ids: Vec<_> = eval
-            .open_blockers
-            .values()
-            .map(|finding| finding.id.as_str())
-            .collect();
-        parts.push(format!("open blocking findings: {}", ids.join(", ")));
-    }
-    if !eval.roles_needing_recheck.is_empty() {
-        let roles: Vec<_> = eval
-            .roles_needing_recheck
-            .iter()
-            .map(|r| r.as_str())
-            .collect();
-        parts.push(format!("roles requiring re-check: {}", roles.join(", ")));
-    }
-    if let Some(err) = &eval.selection_error {
-        parts.push(err.clone());
-    }
-    if parts.is_empty() {
-        "required role verification is incomplete".into()
-    } else {
-        parts.join("; ")
-    }
 }
 
 async fn assess_review(

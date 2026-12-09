@@ -168,4 +168,63 @@ mod tests {
         assert!(!corrected.open.contains_key("agt_a:1"));
         assert!(corrected.open.contains_key("agt_a:2"));
     }
+
+    #[test]
+    fn a_final_pass_with_only_follow_ups_ships_and_carries_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, head) = two_commits(tmp.path());
+        let resolved =
+            json!({"id":"agt_a:1","evidence":"empty input test passed","status":"resolved"});
+        let decision = decide(tmp.path(), &head, &final_pass(&first, &head, resolved), 3).unwrap();
+        assert!(decision.passed, "a pass with only follow-ups ships");
+        assert!(!decision.open.contains_key("agt_a:1"));
+        assert_eq!(decision.open.len(), 2, "its follow-ups are carried");
+        assert!(decision.open.values().all(|f| !f.blocking));
+    }
+
+    #[test]
+    fn a_resolution_that_says_not_resolved_keeps_the_blocker_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, head) = two_commits(tmp.path());
+        for resolved in [
+            json!({"id":"agt_a:1","resolved":false,"evidence":"empty input still panics"}),
+            json!({"id":"agt_a:1","status":false,"evidence":"a flag is no status"}),
+            json!({"id":"agt_a:1","resolved":"yes","evidence":"a string is no flag"}),
+            json!({"id":"agt_a:1","status":"open","evidence":"not fixed"}),
+        ] {
+            let reads = final_pass(&first, &head, resolved.clone());
+            let decision = decide(tmp.path(), &head, &reads, 3).unwrap();
+            assert!(!decision.passed, "{resolved} must not ship the blocker");
+            assert!(decision.open["agt_a:1"].blocking, "{resolved}");
+        }
+    }
+
+    fn two_commits(repo: &Path) -> (String, String) {
+        git(repo, &["init", "-q"]);
+        git(repo, &["commit", "-qm", "first", "--allow-empty"]);
+        let first = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["commit", "-qm", "fix", "--allow-empty"]);
+        (first, git(repo, &["rev-parse", "HEAD"]))
+    }
+
+    /// A blocker found on `first`, then a passing re-check of `head` with two follow-ups.
+    fn final_pass(first: &str, head: &str, resolved: Value) -> Vec<Read> {
+        let follow_up = |id: &str| json!({"id":id,"blocking":false,"category":"correctness","classification":"regression","summary":"order the refresh checks"});
+        vec![
+            read(
+                "agt_a",
+                first,
+                false,
+                json!([{"blocking":true,"title":"bug","category":"correctness","path":"a","line":1,"failure_scenario":"empty input panics","trace":"empty -> index 0 -> panic","suggested_patch":"check length","siblings":[]}]),
+                json!([]),
+            ),
+            read(
+                "agt_b",
+                head,
+                true,
+                json!([follow_up("N1"), follow_up("N2")]),
+                json!([resolved]),
+            ),
+        ]
+    }
 }

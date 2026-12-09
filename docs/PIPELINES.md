@@ -434,8 +434,21 @@ adaptive verification and the legacy gate:
   `review.role`, else from the assignment's `Review role:` line, never from
   prose. An assigned role must be a known role and agree with the one the result
   names; a verdict that names none (or only the generic `reviewer`) counts as
-  the `code_reviewer`. An unreadable, cancelled, or crashed reviewer
+  the `code_reviewer`. Put the role result in the top-level `structured` argument of
+  `complete_task`. Archon reads the verdict line from the summary and the
+  findings from the structured result. A summary containing an example or a
+  copy of the findings leaves the result unreadable until the reviewer supplies
+  its structured findings. A resolution is a finding ID, `<ID>: <evidence>` or an object with
+  `id`; an object under `resolved_findings` with no `resolved` or `status`
+  counts as resolved, and a non-boolean `resolved` or non-string `status` is
+  refused. An unreadable, cancelled, or crashed reviewer
   is recorded as an infrastructure outcome — never a pass and never a defect.
+  A refused role record names each unreadable reviewer with its reason and
+  each delta with no readable earlier review of its role, and says how to
+  repair them; a re-check resolves a blocker only by naming its ID in
+  `resolved_findings`. A delta that lands before its base's review counts
+  once a readable review of its role at that base exists, whatever order the
+  reviews were recorded in.
   The lead fixes all blocking findings in one batch and commits; only roles
   that `BLOCKED` re-check (warm via messaging where possible, else a fresh
   agent given its finding list and the fix diff; the lead may swap in a
@@ -447,7 +460,7 @@ adaptive verification and the legacy gate:
   head and base that resolve in the run's repository, the base a strict
   ancestor) for the same role, whose base is the recorded head or the head of
   an earlier accepted warm result, replaces a reviewer's readable verdict; a
-  valid result repairs an unreadable one. The newest such result wins and
+  reply consisting of exactly those two lines repairs an unreadable one. The newest such result wins and
   invalid ones are skipped. Chat, restatements, a bare new verdict or a
   malformed result line leave the earlier verdict for its head in place. Review
   accounting (reviewed heads, fix batches, reviewer spawns, outcomes) persists
@@ -577,11 +590,12 @@ file and line for another occurrence of the same failure.
 ```
 
 Later rounds verify the delta since the last reviewed head. The reviewer gets
-each open ID with its original evidence. A resolution names the ID and reviewed
-commit and gives code or test evidence. Missing evidence keeps the finding
-open. The reviewer then glances over the whole change. A new major defect can
-block, including on unchanged code, when evidence shows a concrete failure and
-material impact. Other new observations go to a follow-up issue linked in the pull request.
+each open ID with its original evidence. A resolution names the ID and gives
+code or test evidence. It counts at the reviewed head only: its `head` must be
+that commit, absent or null. Missing evidence keeps the finding open. The reviewer
+then glances over the whole change. A new major defect can block, including on
+unchanged code, when evidence shows a concrete failure and material impact.
+Other new observations go to a follow-up issue linked in the pull request.
 
 Reviewers may commit behaviour-neutral typo, documentation or formatting fixes
 in isolation. They list their commits in `trivial_commits` and report the head

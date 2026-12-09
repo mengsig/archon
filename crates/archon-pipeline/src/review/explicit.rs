@@ -69,14 +69,28 @@ fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
     Some(finding)
 }
 
+/// The IDs a review of `head` resolved with evidence. An entry with no `head`
+/// resolves at the head this review read; one naming another, or no string, does not.
+/// It counts only when `resolved` is absent or true and `status` is absent, `resolved` or `withdrawn`.
 fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
     data.and_then(|s| s["resolved_findings"].as_array())
         .into_iter()
         .flatten()
         .filter(|entry| {
-            text(entry, "head").is_some_and(|h| h.eq_ignore_ascii_case(head))
-                && text(entry, "evidence").is_some()
-                && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
+            let at_head = match entry.get("head") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(named)) => named.eq_ignore_ascii_case(head),
+                Some(_) => false,
+            };
+            let unrefuted = match entry.get("resolved") {
+                None | Some(Value::Null) => true,
+                Some(flag) => flag.as_bool() == Some(true),
+            };
+            let status = match entry.get("status") {
+                None | Some(Value::Null) => true,
+                Some(word) => matches!(word.as_str(), Some("resolved" | "withdrawn")),
+            };
+            at_head && unrefuted && status && text(entry, "evidence").is_some()
         })
         .filter_map(|entry| text(entry, "id").map(str::to_owned))
         .collect()
@@ -290,6 +304,46 @@ VERDICT: PASS"#;
         let verified = classify(major(), true);
         assert!(!verified.pass);
         assert!(verified.blocking_findings[0].contains("src/recovery.rs:18"));
+    }
+
+    /// The live round-three pass: every finding `blocking: false` though classified a
+    /// regression, and resolutions that name no `head` of their own.
+    fn follow_up_pass(resolved: Value) -> Value {
+        let follow_up = |id: &str, category: &str| {
+            json!({"id": id, "blocking": false, "category": category,
+                "classification": "regression", "summary": format!("{id} follow-up"),
+                "remedy": "a later change", "failure_scenario": "a refused refresh pushes"})
+        };
+        json!({"verdict": "pass", "head": HEAD, "base": "abcdef0",
+            "findings": [follow_up("N1", "correctness"), follow_up("N2", "docs"),
+                follow_up("N3", "efficiency"), follow_up("N4", "test-gap")],
+            "resolved_findings": resolved})
+    }
+
+    #[test]
+    fn a_later_pass_with_only_follow_ups_passes_and_resolves_at_its_own_head() {
+        let resolved = json!([
+            {"id": "agt_a:1", "evidence": "spec.rs keeps the policy", "status": "resolved"},
+            {"id": "agt_a:2", "head": HEAD, "evidence": "steer.rs validates"},
+            {"id": "agt_a:3", "head": "fedcba9876543210", "evidence": "another head"},
+            {"id": "agt_a:4", "status": "resolved"},
+            {"id": "agt_a:5", "evidence": "still open", "status": "open"},
+            {"id": "agt_a:6", "head": [HEAD], "evidence": "a list is no head"},
+            {"id": "agt_a:7", "head": "", "evidence": "an empty head"},
+            {"id": "agt_a:8", "resolved": false, "evidence": "still panics"},
+            {"id": "agt_a:9", "status": false, "evidence": "a flag is no status"},
+            {"id": "agt_a:10", "resolved": "yes", "evidence": "a string is no flag"},
+            {"id": "agt_a:11", "head": HEAD, "resolved": false, "evidence": "still broken"},
+        ]);
+        let record = follow_up_pass(resolved);
+        for later in [false, true] {
+            let verdict = Verdict::explicit_round("Verified.\nVERDICT: PASS", Some(&record), later);
+            let verdict = verdict.unwrap();
+            assert!(verdict.pass && verdict.coverage_error.is_none());
+            assert_eq!((verdict.findings, verdict.blocking), (Some(4), Some(0)));
+            assert!(verdict.listed_findings.iter().all(|f| !f.blocking));
+            assert_eq!(verdict.resolved_findings, ["agt_a:1", "agt_a:2"]);
+        }
     }
 
     #[test]

@@ -170,6 +170,12 @@ async fn recheck(
         let why = "the recorded verdict's role labels name no verification role";
         return Ok(Recheck::Rejected(why.into()));
     };
+    if reviewed.anchors.is_empty() && summary.trim().lines().count() != 2 {
+        return Ok(Recheck::Rejected(
+            "to repair an unreadable review, reply with only the Review result and VERDICT lines"
+                .into(),
+        ));
+    }
     let data = match warm_role_result(&summary, role) {
         Ok(data) => data,
         Err(error) => return Ok(Recheck::Rejected(error.to_string())),

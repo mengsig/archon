@@ -879,6 +879,7 @@ fn role_review_rules(duty: ReviewDuty) -> String {
          Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and the `structured` shape below, and instruct it to read only, with no edits, commits or stashes.\n\
          - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
          and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
+         Pass the object in complete_task's `structured` argument. JSON examples in the summary do not record a role review. \
          Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
          An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
          - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \

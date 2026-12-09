@@ -86,6 +86,7 @@ fn carried(
     let text = source.prompts.get(&stage.prompt).cloned();
     let text = text.expect("a loaded pipeline holds every stage's prompt");
     let id = free_name(&stage.id, "", |id| staying.iter().all(|s| s.id != id));
+    debug_assert!(staying.iter().all(|s| s.id != id));
     let same_text = |name: &str| spec.prompts.get(name).is_none_or(|have| *have == text);
     let prompt = if same_text(&stage.prompt) {
         stage.prompt.clone()
@@ -99,6 +100,7 @@ fn carried(
         stage: StageSpec {
             id,
             prompt,
+            workers: Some(source.workers_default(stage).into()),
             ..stage.clone()
         },
         prompt: text,

@@ -23,6 +23,10 @@ const FINISHED_OTHERWISE: &str =
 
 const SHIP_REFUSAL: &str = "the ship record archond delivers is not on record";
 const REVIEW_REFUSAL: &str = archon_core::run::REVIEW_NOT_ON_RECORD;
+/// A stage that forbids reviewers submitted a review record.
+pub const BUILD_ONLY_REVIEW_REFUSAL: &str = "this stage takes no review: \
+     remove the `review` object from `structured` and delegate no reviewer; use `adaptive` \
+     for reviewed build work";
 /// The headline a review-only lead's verdict other than pass fails its run with.
 const REVIEW_VERDICT_REFUSAL: &str = "the review's verdict is";
 /// Most characters of an unreadable verdict quoted in a gate's refusal.
@@ -81,9 +85,9 @@ pub(crate) fn evaluate(
         "only finished groups are evaluated"
     );
     if let [member] = members
+        && owed.review.is_some_and(|duty| duty.reviewers > 0)
         && member.stopped_review_handoff().is_some()
     {
-        assert!(owed.review.is_some_and(|duty| duty.reviewers > 0));
         let StageState::Failed { error } = &member.state else {
             unreachable!("a handoff repair follows a reported stop")
         };
@@ -92,7 +96,13 @@ pub(crate) fn evaluate(
             report: clip(error, MAX_FEEDBACK_CHARS),
         };
     }
-    if owed != Owed::default()
+    if !owed.has_record_gate()
+        && owed.refuses_review
+        && let Some(refusal) = forbidden_review(stage, members)
+    {
+        return refusal;
+    }
+    if owed.has_record_gate()
         && members.iter().all(|m| decided_since_repairs(m))
         && repairable(stage, members, owed)
         && let unrecorded @ GroupResult::Unrecorded { .. } = recorded(stage, attempt, members, owed)
@@ -112,7 +122,7 @@ pub(crate) fn evaluate(
     {
         return defect;
     }
-    if ok && owed != Owed::default() {
+    if ok && owed.has_record_gate() {
         return recorded(stage, attempt, members, owed);
     }
     if ok {
@@ -121,6 +131,19 @@ pub(crate) fn evaluate(
         };
     }
     failed_group(stage, attempt, members, passes)
+}
+
+fn forbidden_review(stage: &StageSpec, members: &[&StageRun]) -> Option<GroupResult> {
+    assert!(stage.refuses_review());
+    assert_eq!(members.len(), stage.fan_out as usize);
+    // Check every slot even when the stage's ordinary gate needs only one pass.
+    members
+        .iter()
+        .any(|m| reports_review(m.structured.as_ref()))
+        .then(|| GroupResult::Fail {
+            headline: BUILD_ONLY_REVIEW_REFUSAL.to_owned(),
+            report: clip(&joined_summary(stage, members), MAX_FEEDBACK_CHARS),
+        })
 }
 
 fn failed_group(
@@ -327,6 +350,12 @@ fn read_records(
     owed: Owed,
     structured: Option<&serde_json::Value>,
 ) -> Result<Option<Evidence>, Refusal> {
+    if owed.refuses_review && reports_review(structured) {
+        return Err(Refusal::new(
+            BUILD_ONLY_REVIEW_REFUSAL,
+            crate::Remedy::Rewrite,
+        ));
+    }
     if owed.ship_record {
         if crate::ship::no_change_reason(structured).is_some() {
             return Ok(None);
@@ -336,6 +365,10 @@ fn read_records(
     owed.review
         .map(|duty| Evidence::read(structured, duty).map_err(|why| why.under(REVIEW_REFUSAL)))
         .transpose()
+}
+
+fn reports_review(structured: Option<&serde_json::Value>) -> bool {
+    structured.is_some_and(|s| s.get("review").is_some())
 }
 
 /// Why a review-only lead's recorded verdict is not a pass, worded from its
@@ -387,7 +420,7 @@ pub(crate) fn decided_as_sent(
     summary: &str,
     structured: Option<&serde_json::Value>,
 ) -> bool {
-    if owed == Owed::default() {
+    if !owed.has_record_gate() {
         return false;
     }
     structured.is_none() || StageOutcome::states_failure(summary, structured)
@@ -404,7 +437,7 @@ fn states_failure(member: &StageRun) -> bool {
 /// Whether a completed stage's record is broken rather than refused on its
 /// merits: it has no `structured` object, or its owed review names no reviewer.
 fn broken_record(structured: Option<&serde_json::Value>, owed: Owed) -> bool {
-    assert!(owed != Owed::default(), "only an owing stage has a record");
+    assert!(owed.has_record_gate(), "only an owing stage has a record");
     let Some(structured) = structured else {
         return true;
     };
@@ -631,6 +664,25 @@ mod tests {
     use super::*;
     use crate::record::Remedy;
 
+    /// `direct` only builds: its ship record passes alone, and one that also
+    /// carries a `review` object is refused with a rewrite pointing at adaptive.
+    #[test]
+    fn a_build_only_record_with_a_review_is_refused() {
+        let spec = crate::Catalog::builtin().get("direct").unwrap().clone();
+        let owed = spec.owed(&spec.file.stages[0]);
+        assert!(owed.refuses_review && owed.ship_record && owed.review.is_none());
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let mut record = serde_json::json!({"commit": id, "tree": id,
+            "pr": {"title": "t", "summary": "s", "body": "b"}});
+        check_records(owed, Some(&record)).expect("a ship record alone passes");
+        record["review"] = serde_json::json!({"verdict": "pass", "reviewers": ["agt_x"]});
+        let refused = check_records(owed, Some(&record)).expect_err("no review is held");
+        assert_eq!(refused.remedy, Remedy::Rewrite);
+        assert!(refused.why.contains("`adaptive`"), "{}", refused.why);
+        let adaptive = crate::Catalog::builtin().get("adaptive").unwrap().clone();
+        assert!(!adaptive.owed(&adaptive.file.stages[0]).refuses_review);
+    }
+
     #[test]
     fn only_a_record_written_wrong_is_a_rewrite_to_answer() {
         let owed = Owed {
@@ -642,6 +694,7 @@ mod tests {
                 may_skip: false,
                 records_verdict: false,
             }),
+            refuses_review: false,
         };
         let id = "0123456789abcdef0123456789abcdef01234567";
         let record = |review: serde_json::Value| {

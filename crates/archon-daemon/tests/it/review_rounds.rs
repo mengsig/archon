@@ -1212,6 +1212,7 @@ async fn retry_on_branch(first: &Loop) {
 
 pub(crate) async fn retry_on_branch_of(h: &Harness, item: &QueueItem) {
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

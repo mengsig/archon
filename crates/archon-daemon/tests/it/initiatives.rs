@@ -674,6 +674,7 @@ async fn a_done_initiative_with_a_rerun_member_ships_and_reconciles_without_pani
     assert_eq!(state().await, InitiativeState::Done);
     let again = &detail.members[0].id;
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: again.clone(),
         model_plan: None,
         model_reasons: None,
@@ -755,6 +756,7 @@ async fn finish_rerun(h: &Harness, item: &archon_core::id::QueueItemId) {
 
 async fn retry(h: &Harness, item: &archon_core::id::QueueItemId) {
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.clone(),
         model_plan: None,
         model_reasons: None,
@@ -861,6 +863,7 @@ async fn a_member_of_a_cancelled_initiative_is_retried_through_the_initiative() 
     .unwrap();
     let refused = h
         .cli(Request::RetryItem {
+            autonomy: None,
             item: detail.members[0].id.clone(),
             model_plan: None,
             model_reasons: None,

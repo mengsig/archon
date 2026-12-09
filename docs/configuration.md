@@ -209,7 +209,7 @@ for its slot when it is reserved, so a quota move that lowered the plan
 holds in a running daemon as it does after a restart.
 
 `strategy` (default `"roles"`) selects the in-stage verification gate used by
-the `adaptive` and `direct` pipelines: `"roles"` enables role-based adaptive
+the `adaptive` pipeline (`direct`, the quick build, has no review): `"roles"` enables role-based adaptive
 verification (three read-only roles — `code_reviewer`, `tester`, `qa` — with a
 persistent per-item review budget and record-based infrastructure outage
 recovery), while `"legacy"` selects the previous `VERDICT: PASS` / `FAIL`
@@ -336,6 +336,7 @@ hung_check_minutes = 60        # the same for a known long check (`make ci`, `ca
 
 [autonomy]                     # the knobs, their defaults and the ceiling
 # default = { review = "standard", proposal = "off", report = "off", merge = "manual", tools = "guarded" }
+#   the default review never applies to `direct`, the quick build: it always runs at "none"
 # max = { merge = "manual", tools = "guarded" }   # the ceiling only the operator raises; values in ARCHITECTURE §18.1
 
 [dispatcher]

@@ -1196,6 +1196,7 @@ async fn an_item_timeout_set_before_a_retry_is_the_retried_agents_deadline() {
     .await
     .expect("update");
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

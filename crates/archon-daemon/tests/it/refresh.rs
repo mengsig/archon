@@ -31,9 +31,9 @@ async fn delivering() -> (Harness, FakeGh) {
     (h, gh)
 }
 
-/// Enqueue a `direct` change whose review owes one reviewer.
+/// Enqueue an `adaptive` change whose review owes one reviewer.
 async fn enqueue(h: &Harness, title: &str) -> QueueItem {
-    enqueue_in(h, "direct", title, Some(ReviewLevel::Standard)).await
+    enqueue_in(h, "adaptive", title, Some(ReviewLevel::Standard)).await
 }
 
 /// Enqueue a change into `pipeline` at `review`, or the pipeline's own level.
@@ -621,8 +621,8 @@ async fn evidence_attributes_refresh_usage_to_the_refresh_stage() {
     assert!(store.unlinked_spend().unwrap().is_empty());
 }
 
-/// A refresh's prompts hand reviewers the base commit it merges, never the
-/// old fork, whose diff would hold every upstream commit the merge brings in.
+/// A refresh's prompt names the base commit it merges, never the old fork,
+/// whose diff would hold every upstream commit the merge brings in.
 #[tokio::test]
 async fn a_refresh_reviews_from_the_base_it_merges_not_the_old_fork() {
     let (h, _gh) = delivering().await;
@@ -636,7 +636,7 @@ async fn a_refresh_reviews_from_the_base_it_merges_not_the_old_fork() {
     requests.retain(|request| request.labels["archon.item"] == fix.id.as_str());
     let prompt = &requests[0].objective;
     assert!(
-        prompt.contains(&format!("the base (`{upstream}`) and head commits")),
+        prompt.contains(&format!("git merge {upstream}")),
         "{prompt}"
     );
     assert!(!prompt.contains(&old_fork), "{prompt}");
@@ -689,7 +689,7 @@ async fn a_refresh_relabels_the_pull_request_by_its_own_call() {
     ] {
         assert_eq!(body.matches(marker).count(), 1, "{marker} replaced: {body}");
     }
-    let none = "No before/after evidence: `implement` gave no `evidence`.";
+    let none = "No before/after evidence: `build` gave no `evidence`.";
     assert_eq!(body.matches(none).count(), 1, "{body}");
     let stored = h.ctx.store.lock().await.item(&fix.id).unwrap().risk;
     assert_eq!(stored, Some(archon_core::risk::RiskLevel::Medium));
@@ -1207,18 +1207,18 @@ async fn a_refresh_runs_the_stage_defaults_not_its_owner_s_overrides() {
         REVIEW_MODEL,
         archon_core::model::Effort::Max,
     )];
-    assert_ne!(defaults.choices_for("implement"), Some(pricey.as_slice()));
+    assert_ne!(defaults.choices_for("build"), Some(pricey.as_slice()));
     stored
         .model_plan
         .legacy_mut()
         .0
-        .insert("implement".into(), pricey);
-    stored.model_reasons = Some([("implement".into(), "a hard change".into())].into());
-    stored.stage_timeouts = [("implement".to_owned(), 45)].into();
+        .insert("build".into(), pricey);
+    stored.model_reasons = Some([("build".into(), "a hard change".into())].into());
+    stored.stage_timeouts = [("build".to_owned(), 45)].into();
     h.ctx.store.lock().await.update_item(&stored).unwrap();
     advance_origin(&h, "upstream.txt", "elsewhere\n");
     let fix = refresh(&h, &owner).await.unwrap();
-    assert_eq!(fix.pipeline, "direct");
+    assert_eq!(fix.pipeline, "adaptive");
     assert_eq!(*fix.model_plan, *defaults, "the stage defaults");
     let note = format!("for the refresh of {}", owner.id);
     for (key, entries) in crate::plan_origins::shown(&h, &fix).await {
@@ -1234,11 +1234,11 @@ async fn a_refresh_runs_the_stage_defaults_not_its_owner_s_overrides() {
     assert_eq!(fix.model_reasons, None);
     assert_eq!(
         fix.stage_timeouts,
-        [("implement".to_owned(), 30)].into(),
+        [("build".to_owned(), 30)].into(),
         "the refresh timeout, not the owner's 45"
     );
     h.dispatch().await;
-    assert_eq!(h.running().await[0].stage_id, "implement");
+    assert_eq!(h.running().await[0].stage_id, "build");
 }
 
 /// A refresh asked for a plan, reasons and stage timeouts runs on them,
@@ -1251,12 +1251,10 @@ async fn a_refresh_takes_the_plan_and_stage_timeouts_it_is_given() {
     let asked = |stage: &str, minutes: u32| Request::RefreshItem {
         item: owner.id.clone(),
         model_plan: Some(
-            serde_json::from_value(
-                json!({"implement": [{"model": REVIEW_MODEL, "effort": "high"}]}),
-            )
-            .unwrap(),
+            serde_json::from_value(json!({"build": [{"model": REVIEW_MODEL, "effort": "high"}]}))
+                .unwrap(),
         ),
-        model_reasons: Some([("implement".into(), "conflicts to resolve".into())].into()),
+        model_reasons: Some([("build".into(), "conflicts to resolve".into())].into()),
         stage_timeouts: [(stage.to_owned(), minutes)].into(),
     };
     let refused = h
@@ -1272,7 +1270,7 @@ async fn a_refresh_takes_the_plan_and_stage_timeouts_it_is_given() {
         item: owner.id.clone(),
         model_plan: Some(
             serde_json::from_value(json!({
-                "implement": [{"model": "codex/gpt-6.1-astra"}]
+                "build": [{"model": "codex/gpt-6.1-astra"}]
             }))
             .unwrap(),
         ),
@@ -1286,7 +1284,7 @@ async fn a_refresh_takes_the_plan_and_stage_timeouts_it_is_given() {
         .map(|(effort, model)| json!({"model": model, "effort": effort}));
     let too_many = Request::RefreshItem {
         item: owner.id.clone(),
-        model_plan: Some(serde_json::from_value(json!({"implement": two})).unwrap()),
+        model_plan: Some(serde_json::from_value(json!({"build": two})).unwrap()),
         model_reasons: None,
         stage_timeouts: Default::default(),
     };
@@ -1295,19 +1293,16 @@ async fn a_refresh_takes_the_plan_and_stage_timeouts_it_is_given() {
         refused.contains("1 to 1 model choice(s), not 2"),
         "{refused}"
     );
-    let Reply::Item(fix) = h.orchestrator(asked("implement", 30)).await.unwrap() else {
+    let Reply::Item(fix) = h.orchestrator(asked("build", 30)).await.unwrap() else {
         panic!("a refresh item");
     };
     let high = common::choice(REVIEW_MODEL, archon_core::model::Effort::High);
+    assert_eq!(fix.model_plan.choices_for("build"), Some([high].as_slice()));
     assert_eq!(
-        fix.model_plan.choices_for("implement"),
-        Some([high].as_slice())
-    );
-    assert_eq!(
-        fix.model_reasons.as_ref().unwrap()["implement"],
+        fix.model_reasons.as_ref().unwrap()["build"],
         "conflicts to resolve"
     );
-    let implement = &crate::plan_origins::shown(&h, &fix).await["implement"][0];
+    let implement = &crate::plan_origins::shown(&h, &fix).await["build"][0];
     for field in [&implement.model, &implement.effort] {
         assert_eq!(
             (field.source, field.by),
@@ -1317,7 +1312,7 @@ async fn a_refresh_takes_the_plan_and_stage_timeouts_it_is_given() {
         let said = field.note.as_deref().unwrap_or_default();
         assert!(said.starts_with(&named), "{said}");
     }
-    assert_eq!(fix.stage_timeouts, [("implement".to_owned(), 30)].into());
+    assert_eq!(fix.stage_timeouts, [("build".to_owned(), 30)].into());
 }
 
 #[tokio::test]
@@ -1341,7 +1336,7 @@ async fn a_refresh_turns_off_proposal_and_report_but_keeps_other_knobs() {
     assert_eq!(fix.autonomy.merge, stored.autonomy.merge);
     assert_eq!(fix.autonomy.tools, stored.autonomy.tools);
     h.dispatch().await;
-    assert_eq!(h.running().await[0].stage_id, "implement");
+    assert_eq!(h.running().await[0].stage_id, "build");
 }
 
 #[tokio::test]
@@ -1357,6 +1352,7 @@ async fn a_refresh_after_a_retry_survives_template_expiry_and_legacy_missing_met
         .await
         .unwrap();
         h.cli(Request::RetryItem {
+            autonomy: None,
             item: owner.id.clone(),
             model_plan: None,
             model_reasons: None,
@@ -1440,7 +1436,7 @@ async fn a_refresh_defaults_missing_or_disallowed_models_and_refuses_an_empty_po
         advance_origin(&h, "upstream.txt", "elsewhere\n");
         let fix = refresh(&h, &owner).await.unwrap();
         assert_ne!(
-            fix.model_plan.choices_for("implement").unwrap()[0]
+            fix.model_plan.choices_for("build").unwrap()[0]
                 .model
                 .to_string(),
             "blocked/model"
@@ -1711,6 +1707,100 @@ async fn a_refresh_of_a_branch_moved_since_its_review_keeps_the_owner_s_review()
     );
 }
 
+async fn shipped_legacy_direct(h: &Harness) -> (QueueItem, PipelineRun) {
+    h.add_pipeline("direct", crate::legacy_direct::LEGACY_DIRECT);
+    let owner = enqueue_in(
+        h,
+        "direct",
+        "reviewed before upgrade",
+        Some(ReviewLevel::Strict),
+    )
+    .await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.as_ref().unwrap();
+    let reviewers: Vec<_> = (0..3)
+        .map(|_| h.backend.delegate(agent, REVIEW_MODEL))
+        .collect();
+    let result = common::delivery::reviewed_by(h, &lead, "Built and reviewed", &reviewers).await;
+    h.settle_running(|_| result.clone()).await;
+    h.dispatch().await;
+    let run = h.run(&owner.id).await;
+    assert!(matches!(
+        h.state(&owner.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&run.id)
+            .unwrap()
+            .is_some()
+    );
+    std::fs::rename(
+        h.repo.join(".archon/pipelines/direct"),
+        h.dir.path().join("old-direct"),
+    )
+    .unwrap();
+    (owner, run)
+}
+
+/// A legacy direct owner keeps its verified review on a clean merge. A
+/// changed branch requires a fresh review at the owner's recorded level.
+#[tokio::test]
+async fn legacy_direct_refresh_selects_the_pipeline_after_checking_the_merge() {
+    let (h, _gh) = delivering().await;
+    let (owner, run) = shipped_legacy_direct(&h).await;
+    advance_origin(&h, "upstream.txt", "elsewhere\n");
+    let clean = refresh(&h, &owner)
+        .await
+        .expect("the shipped head was reviewed");
+    assert_eq!(clean.pipeline, "direct");
+    assert_eq!(clean.autonomy.review, ReviewLevel::None);
+    h.cli(Request::CancelItem {
+        item: clean.id,
+        reason: None,
+    })
+    .await
+    .unwrap();
+
+    on_branch(&h, &run.branch, |tree| {
+        git(tree, &["commit", "--allow-empty", "-m", "Unreviewed"]);
+    });
+    let dir = h.repo.join(".archon/pipelines/adaptive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pipelines/direct");
+    let manifest = std::fs::read_to_string(source.join("pipeline.toml")).unwrap();
+    std::fs::write(
+        dir.join("pipeline.toml"),
+        manifest.replacen("name = \"direct\"", "name = \"adaptive\"", 1),
+    )
+    .unwrap();
+    std::fs::copy(source.join("implement.md"), dir.join("implement.md")).unwrap();
+    let error = refresh(&h, &owner)
+        .await
+        .expect_err("the override cannot preserve review");
+    assert!(error.to_string().contains("built-in adaptive"), "{error}");
+    assert!(
+        !h.ctx
+            .store
+            .lock()
+            .await
+            .has_pending_stack_fix(&owner.id)
+            .unwrap()
+    );
+
+    std::fs::rename(&dir, h.dir.path().join("saved-override")).unwrap();
+    let reviewed = refresh(&h, &owner)
+        .await
+        .expect("built-in adaptive is available");
+    assert_eq!(reviewed.pipeline, "adaptive");
+    assert_eq!(reviewed.autonomy.review, ReviewLevel::Strict);
+    assert!(reviewed.model_plan.choices_for("build").is_some());
+}
+
 /// Git shows no resolution of an octopus merge, so a refresh owing no
 /// reviewer may not hand one in.
 #[tokio::test]
@@ -1945,11 +2035,11 @@ async fn a_waived_refresh_is_sized_for_the_review_it_gets() {
         sizing.risk_signals
     );
     let spec = archon_pipeline::Catalog::builtin()
-        .get("direct")
+        .get("adaptive")
         .unwrap()
         .clone();
     for (key, choices) in &fix.model_plan.0 {
-        let own = spec.default_effort(key).expect("a key of direct");
+        let own = spec.default_effort(key).expect("a key of adaptive");
         assert_eq!(choices[0].effort, own, "{key}: its own stage default");
         let origin = fix.model_plan.origin(&fix.id, key, 0).effort;
         assert_eq!(
@@ -2006,7 +2096,7 @@ async fn a_refresh_with_sizing_off_is_not_sized_and_borrows_nothing_of_its_owner
     assert!(stored.get("effort_sizing").is_none(), "{stored}");
 }
 
-/// Record `count` finished `direct` runs whose `implement` ran `model`, so the
+/// Record `count` finished `adaptive` runs whose `build` ran `model`, so the
 /// model is a learned route for the repository.
 async fn learn_implement_route(h: &Harness, model: &str, cost: f64, count: usize) {
     let low = archon_core::model::Effort::Low;
@@ -2031,14 +2121,14 @@ async fn learn_implement_route_at(
         let mut run = PipelineRun {
             id: archon_core::id::PipelineRunId::new(),
             item: item.id.clone(),
-            pipeline: "direct".into(),
+            pipeline: "adaptive".into(),
             shipped: false,
             aether_run: None,
             workspace: h.repo.clone(),
             team_root: None,
             branch: "archon/seeded".into(),
             state: RunState::Running {
-                stage_id: "implement".into(),
+                stage_id: "build".into(),
                 attempt: 1,
             },
             cost_usd: cost,
@@ -2063,7 +2153,7 @@ async fn learn_implement_route_at(
         };
         store.finish_run(&run, done, now).unwrap();
         let stage = OutcomeStage {
-            stage: "implement".into(),
+            stage: "build".into(),
             choice: common::choice(model, effort),
             cost_usd: cost,
             wall_secs: 30,
@@ -2074,7 +2164,7 @@ async fn learn_implement_route_at(
             run: run.id.clone(),
             item: item.id.clone(),
             repo: item.repo.clone(),
-            pipeline: "direct".into(),
+            pipeline: "adaptive".into(),
             diff: None,
             stages: vec![stage],
             review_rounds: 0,
@@ -2111,7 +2201,7 @@ async fn a_learned_model_is_taken_under_a_cap_below_its_advised_effort_only_with
         h.restart_with(capped);
         learn_implement_route_at(&h, ("codex/cheap", XHigh), 0.2, 5).await;
         let fresh = enqueue(&h, "learned").await;
-        let chosen = &fresh.model_plan.0["implement"][0];
+        let chosen = &fresh.model_plan.0["build"][0];
         let learned = chosen.model.to_string() == "codex/cheap";
         assert_eq!(learned, sizing, "sizing {sizing}: {chosen:?}");
         assert!(chosen.effort <= High, "within the cap: {chosen:?}");
@@ -2133,12 +2223,12 @@ async fn a_refresh_with_sizing_off_makes_one_routing_decision_and_applies_no_lea
     rolled_back.learning.explore_rate = 0.0;
     h.restart_with(rolled_back);
     executor::recover(&h.ctx).await.unwrap();
-    let own = owner.model_plan.0["implement"][0].clone();
+    let own = owner.model_plan.0["build"][0].clone();
     learn_implement_route(&h, &own.model.to_string(), 2.0, 5).await;
     learn_implement_route(&h, "codex/cheap", 0.2, 5).await;
     let fresh = enqueue(&h, "learned").await;
     assert_eq!(
-        fresh.model_plan.0["implement"][0].model.to_string(),
+        fresh.model_plan.0["build"][0].model.to_string(),
         "codex/cheap",
         "the learned route is eligible, so a second pass would take it"
     );
@@ -2155,7 +2245,7 @@ async fn a_refresh_with_sizing_off_makes_one_routing_decision_and_applies_no_lea
         "not routed"
     );
     assert_eq!(routing_kept(&h, &fix.id).await, [None, None], "not routed");
-    assert_eq!(fix.model_plan.0["implement"][0].model, own.model);
+    assert_eq!(fix.model_plan.0["build"][0].model, own.model);
     assert!(fix.model_plan.sizing().is_none(), "not sized");
     for key in fix.model_plan.0.keys() {
         let origin = fix.model_plan.origin(&fix.id, key, 0);
@@ -2179,8 +2269,8 @@ async fn a_retry_applies_no_route_learned_since_its_plan_was_frozen() {
     steady.learning.explore_rate = 0.0;
     h.restart_with(steady);
     let owner = enqueue(&h, "the change").await;
-    let own = owner.model_plan.0["implement"][0].clone();
-    let origin = owner.model_plan.origin(&owner.id, "implement", 0);
+    let own = owner.model_plan.0["build"][0].clone();
+    let origin = owner.model_plan.origin(&owner.id, "build", 0);
     assert_ne!(
         origin.model.source,
         PlanSource::Explicit,
@@ -2191,7 +2281,7 @@ async fn a_retry_applies_no_route_learned_since_its_plan_was_frozen() {
     learn_implement_route(&h, &own.model.to_string(), 2.0, 5).await;
     learn_implement_route(&h, "codex/cheap", 0.2, 5).await;
     let fresh = enqueue(&h, "learned").await;
-    let learned = fresh.model_plan.0["implement"][0].model.to_string();
+    let learned = fresh.model_plan.0["build"][0].model.to_string();
     assert_eq!(learned, "codex/cheap", "eligible: a fresh plan takes it");
     // As if planned with learning off, so routing chooses for it afresh.
     forget_routing(&h, &owner.id).await;
@@ -2206,10 +2296,7 @@ async fn a_retry_applies_no_route_learned_since_its_plan_was_frozen() {
         retried.model_plan, owner.model_plan,
         "models, origins and sizing"
     );
-    assert_eq!(
-        retried.model_plan.0["implement"][0], own,
-        "the frozen choice"
-    );
+    assert_eq!(retried.model_plan.0["build"][0], own, "the frozen choice");
 }
 
 async fn forget_routing(h: &Harness, id: &archon_core::id::QueueItemId) {

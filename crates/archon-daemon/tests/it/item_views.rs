@@ -629,6 +629,7 @@ async fn retry_run_never_absorbs_an_earlier_runs_late_usage() {
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -944,6 +945,7 @@ async fn delegated_descendant_cost_stays_with_its_run_after_retry_and_restart() 
         1.875
     );
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

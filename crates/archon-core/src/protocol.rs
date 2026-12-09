@@ -81,7 +81,9 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
 /// older archond would drop, silently lifting the caller's wall limit; and
 /// `withdraw_question`, which an older archond does not know.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: `retry_item` may confirm the item's autonomy; an older archond
+/// would drop the field and retry even if the requested settings differed.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -92,6 +94,7 @@ pub const FIRST_FEATURE_PROTOCOL_VERSION: u32 = 24;
 
 const DESIGN_PROTOCOL_VERSION: u32 = 25;
 const DESIGN_ITERATIONS_PROTOCOL_VERSION: u32 = 26;
+const DAEMON_CONTROL_PROTOCOL_VERSION: u32 = 27;
 
 pub mod changes;
 pub mod compat;
@@ -222,7 +225,7 @@ pub fn negotiate(
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
                 feature::UPDATE_HANDOVER | feature::RESTART_CONTROL | feature::ITEM_STATUS => {
-                    PROTOCOL_VERSION
+                    DAEMON_CONTROL_PROTOCOL_VERSION
                 }
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
@@ -437,6 +440,9 @@ pub enum Request {
     },
     RetryItem {
         item: QueueItemId,
+        /// Confirm the item's effective autonomy for the retry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autonomy: Option<AutonomyPatch>,
         model_plan: Option<ModelPlanDraft>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_reasons: Option<ModelReasons>,
@@ -3124,6 +3130,37 @@ mod tests {
         assert_eq!(value["cmd"], "cancel_item");
         let back: ClientFrame = serde_json::from_value(value).unwrap();
         assert_eq!(back, frame);
+    }
+
+    #[test]
+    fn retry_autonomy_round_trips_and_remains_optional() {
+        let mut wire = serde_json::json!({
+            "req": 1, "cmd": "retry_item", "item": QueueItemId::new()
+        });
+        let legacy: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            legacy.request,
+            Request::RetryItem { autonomy: None, .. }
+        ));
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("autonomy")
+                .is_none()
+        );
+
+        for level in ["none", "standard", "strict"] {
+            let autonomy = serde_json::json!({ "review": level });
+            wire["autonomy"] = autonomy.clone();
+            let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(frame).unwrap()["autonomy"], autonomy);
+        }
+        wire["autonomy"] = serde_json::json!({ "reveiw": "standard" });
+        let error = serde_json::from_value::<ClientFrame>(wire).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `reveiw`"),
+            "{error}"
+        );
     }
 
     #[test]

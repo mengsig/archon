@@ -22,8 +22,8 @@ use sim::{Agent, Sim, cancelled, finish_state, ship_plans, slots, spawn_plans, s
 /// The pull request every simulated delivery opens.
 const PR: &str = "https://github.com/o/r/pull/7";
 
-/// What `direct` adds to a summary at review level none.
-const NO_REVIEW: &str = "\n\nREVIEW: none, as this item's review level asks";
+/// What `direct` adds to a summary: nothing, as the quick build holds no review.
+const NO_REVIEW: &str = "";
 
 fn sim(name: &str) -> Sim {
     let spec = support::builtin(name);
@@ -2026,43 +2026,42 @@ fn a_strict_review_with_too_few_reviewers_fails_the_run() {
     assert!(error.contains("the record names 2"), "{error}");
 }
 
-/// `direct` is one agent from start to shipped: no delegation, no review
-/// section and no later stage, unless the item's review level asks for one.
+/// `direct` is the quick build: one lead that may delegate workers but no
+/// reviewer, no review section and no later stage; a record naming a review
+/// gets the repair turn, and the rewritten record ships.
 #[test]
 fn direct_runs_one_agent_and_archond_ships_what_it_recorded() {
-    let mut sim = sim_reviewed("direct", ReviewLevel::None);
+    let mut sim = sim("direct");
     let first = sim.start();
     assert_eq!(spawned(&first), slots(&[("implement", 1, 0)]));
     let agent = spawn_plans(&first)[0];
-    assert!(!agent.allow_delegation, "a leaf at review level none");
+    assert!(agent.allow_delegation, "its lead may delegate workers");
+    assert!(agent.refuses_review);
+    assert_eq!(agent.reviewers, None, "it owes no reviewer");
+    let policy = agent
+        .workers
+        .as_ref()
+        .expect("[pipeline.workers] bounds them");
+    assert_eq!(policy.max_parallel, Some(2));
+    assert!(policy.exempt_roles.is_empty(), "no reviewer role is exempt");
     assert!(!agent.instructions.contains("## Review on record"));
+    assert!(agent.instructions.contains("## Build only"));
     assert!(agent.instructions.contains("## Ship record"));
     assert!(!agent.prompt.contains("{{"));
+    assert!(!agent.prompt.contains("delegate it with `wait: false`"));
+    let review = serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_r"]}});
+    let refused = sim.settle("implement", 0, Agent::DoneStructured("Fixed.", review));
+    assert_eq!(spawned(&refused), slots(&[("implement", 2, 0)]));
+    let repair = &spawn_plans(&refused)[0].prompt;
+    assert!(repair.contains("this stage takes no review"), "{repair}");
     let done = sim.settle("implement", 0, Agent::Done("Fixed the typo; tests pass."));
     let plan = shipping(&done);
     assert_eq!(plan.record_stage, "implement");
-    assert!(
-        plan.summary
-            .ends_with("REVIEW: none, as this item's review level asks")
+    assert_eq!(
+        plan.summary, "Fixed the typo; tests pass.",
+        "no REVIEW line"
     );
     assert!(succeeded(&sim.ship_pr(PR)).contains("Fixed the typo; tests pass."));
-    assert_eq!(sim.stages.len(), 1, "one agent ran, end to end");
-
-    let mut reviewed = sim_reviewed("direct", ReviewLevel::Standard);
-    let first = reviewed.start();
-    let agent = spawn_plans(&first)[0];
-    assert!(agent.allow_delegation, "it delegates its one reviewer");
-    assert!(agent.instructions.contains("## Review on record"));
-    let unreviewed = reviewed.settle("implement", 0, Agent::Done("Fixed."));
-    assert_eq!(spawned(&unreviewed), slots(&[("implement", 2, 0)]));
-    let repair = &spawn_plans(&unreviewed)[0].prompt;
-    assert!(repair.contains("no `review` object"), "{repair}");
-    assert!(
-        repair.contains("checks every agent id against Aether"),
-        "{repair}"
-    );
-    let unreviewed = reviewed.settle("implement", 0, Agent::Done("Fixed."));
-    assert!(failed(&unreviewed).1.contains("no `review` object"));
 }
 
 /// The record names what ships, so a record stage that leaves none has
@@ -2922,15 +2921,15 @@ fn a_recorded_review_fail_completes_the_lead_and_fails_the_run() {
 
 #[test]
 fn delivery_work_failure_names_its_review_duty() {
-    let mut sim = sim_reviewed("direct", ReviewLevel::Standard);
+    let mut sim = sim_reviewed("adaptive", ReviewLevel::Standard);
     sim.start();
     let actions = sim.settle(
-        "implement",
+        "build",
         0,
         Agent::Recorded("VERDICT: FAIL", serde_json::json!({"verdict": "fail"})),
     );
     let (stage, error) = failed(&actions);
-    assert_eq!(stage, "implement");
+    assert_eq!(stage, "build");
     assert!(
         error.contains("its agent stated a failure (review was owed)"),
         "{error}"

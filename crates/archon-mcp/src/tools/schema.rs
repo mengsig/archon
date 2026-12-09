@@ -493,7 +493,7 @@ fn autonomy() -> Value {
         "description": "A knob left out takes autonomy_policy's default. `propose` and `report` stages \
             take the first stage's model unless model_plan names them.",
         "properties": {
-            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "Without `pipeline`, `direct` runs. `adaptive`, `direct` and `swarm` delegate 3, 1 or 0 reviewers; another pipeline's gates fix it."},
+            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "On `adaptive`, strict requires at least two verification roles, standard at least one, and none skips review. Legacy strict review uses three reviewers. Other pipelines follow their gates. `direct`, the quick build, takes only `none`: a higher level on it is refused, and a default never applies to it."},
             "proposal": {"type": "string", "enum": ["off", "lavish"], "description": "lavish: a proposal page first, and the run waits for the operator's verdict on it. For an ambiguous direction or a requested plan."},
             "report": {"type": "string", "enum": ["off", "with-pr", "before-pr"], "description": "with-pr: a change report linked from the PR. before-pr: the operator approves it before the PR opens. For a diff that is hard to review alone."},
             "merge": {"type": "string", "enum": ["manual", "auto"], "description": "auto: GitHub merges the PR once its checks allow."},
@@ -735,7 +735,7 @@ fn enqueue() -> ToolDefinition {
         object(
             json!({
                 "repo": repo_ref("Left out only for a pipeline with requires_repo = false (`ask`)."),
-                "pipeline": {"type": "string", "description": "Default: `direct` if `autonomy.review` is set, else the repository's, else `direct`."},
+                "pipeline": {"type": "string", "description": "Default: `adaptive` if `autonomy.review` is `standard` or `strict`, `direct` if it is `none`, else the repository's, else `direct`."},
                 "title": {"type": "string", "description": "One line; names the branch too."},
                 "brief": {"type": "string", "description": "All the stage agents get besides the repository: the request's own words, then goal, context, constraints, acceptance criteria."},
                 "direction_open": {"type": "boolean", "description": "The central direction is open and taste-dependent: force proposal=lavish so the operator chooses before building."},
@@ -811,6 +811,10 @@ fn cancel_item() -> ToolDefinition {
 }
 
 fn retry_item() -> ToolDefinition {
+    let mut retry_autonomy = autonomy_change();
+    retry_autonomy["description"] = json!(
+        "Confirms the item's effective settings for the retry. Omit any knobs you do not need to confirm."
+    );
     define(
         "retry_item",
         "Retry queue item",
@@ -820,6 +824,7 @@ fn retry_item() -> ToolDefinition {
         object(
             json!({
                 "item": item_id(""),
+                "autonomy": retry_autonomy,
                 "model_reasons": model_reasons(),
                 "model_plan": new_model_plan("Replaces the plan for the new run."),
                 "fresh": {"type": "boolean", "description": "New branch from the base head, when the earlier work is a dead end or the base moved on. The old branch stays and its worktree, uncommitted work included, is set aside until worktree gc. A new pull request is opened and the old one stays open: close it with a note."},

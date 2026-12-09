@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed
+
+- **Two build modes: `direct` is the quick build, `adaptive` the
+  high-quality one.** `direct` no longer holds a review. Its lead builds
+  alone or with balanced workers (medium effort, at most 2 at once), never
+  delegates a reviewer, and Archon opens a ready (non-draft) pull request.
+  The implement stage declares `reviewers = "never"`. Its gate refuses a
+  review record and the watchdog cancels reviewer-role children. This
+  policy follows the stage through switches, insertions and recovery.
+  Explicit requests for standard or strict review on direct point to adaptive.
+  Protocol 28 carries an optional autonomy confirmation on retries, so a
+  retry with incompatible settings is refused. Direct ignores default review levels. Queued and running legacy direct
+  items drop retired reviewer choices and record any level decrease.
+  A refresh of a reviewed direct owner uses built-in adaptive when review
+  is still due. Atomic initiative members still open draft pull requests.
+
 ### Fixed
 
 - Immediate and timed clarification fallbacks use a durable, keyed note.

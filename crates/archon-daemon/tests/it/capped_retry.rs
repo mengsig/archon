@@ -114,6 +114,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 /// Retry `item`, `fresh` or not, and return the new run's lead.
 pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -223,11 +224,35 @@ async fn a_fresh_retry_owes_the_whole_review_again() {
     let item = strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, true).await;
-    one_delta_pass(&h, &lead, &first.head, None).await;
-    let error = refused(&h, &item).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    git(
+        &workspace,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Start a fresh history",
+        ],
+    );
     assert!(
-        error.contains("only 0 completed reviewer(s) returned a readable verdict"),
-        "{error}"
+        !git(&workspace, &["rev-list", "HEAD"])
+            .lines()
+            .any(|id| Some(id) == first.head.as_str())
+    );
+    one_delta_pass(&h, &lead, &first.head, None).await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("adaptive delivers a review it could not verify as unreviewed");
+    };
+    assert!(summary.contains("delivered unreviewed"), "{summary}");
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&lead.run)
+            .unwrap()
+            .is_none()
     );
 }
 

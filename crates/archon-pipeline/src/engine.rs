@@ -94,6 +94,8 @@ pub struct SpawnPlan {
     pub reviewers: Option<Vec<ModelChoice>>,
     /// The agent's review runs verification roles (`[review] strategy = "roles"`).
     pub role_reviews: bool,
+    /// Whether the stage forbids reviewer children.
+    pub refuses_review: bool,
     /// What the agent's workers may run on, should it delegate; `None` leaves
     /// them to Aether's rule for a lead without a policy.
     pub workers: Option<archon_core::delegation::WorkerPolicy>,
@@ -229,6 +231,13 @@ struct Recorded {
 }
 
 impl Position {
+    fn record_repair(&self) -> RecordRepair {
+        match self.repaired.contains(&self.stage) {
+            true => RecordRepair::Spent,
+            false => RecordRepair::Open,
+        }
+    }
+
     /// The first stage's first attempt, recorded in `entries`; with
     /// `approved`, the stage after the propose stage, as if it passed so.
     fn first(entries: &mut [u32], approved: Option<&ApprovedProposal>) -> Self {
@@ -1545,11 +1554,7 @@ impl RunDriver {
 
     fn spawns(&self, at: &Position, fans: &[u32]) -> Vec<EngineAction> {
         let stage = &self.spec.file.stages[at.stage];
-        let choices = self
-            .plan
-            .choices_for(&stage.id)
-            .filter(|c| !c.is_empty())
-            .expect("RunDriver::new checked the plan names every stage");
+        let choices = self.stage_choices(stage);
         let mode = self.spec.file.pipeline.workspace;
         let context =
             sections::context(&self.spec, stage, &at.feedback, &at.previous, &at.approved);
@@ -1557,17 +1562,13 @@ impl RunDriver {
         let owed = self.spec.owed(stage);
         let resume = (keep && at.attempt > 1 && !at.feedback.trim().is_empty())
             .then(|| sections::resume_message(stage, at.attempt, &at.feedback, owed));
-        // The daemon advises within the policy current when it spawns.
         let reviewers = owed
             .review
             .is_some_and(|duty| duty.reviewers > 0)
             .then(|| self.plan.reviewer_choices().unwrap_or_default().to_vec());
         let workers = self.spec.worker_policy(stage, &self.plan);
         let reports_requirements = crate::acceptance::reports_requirements(&self.spec, &stage.id);
-        let record_repair = match at.repaired.contains(&at.stage) {
-            true => RecordRepair::Spent,
-            false => RecordRepair::Open,
-        };
+        let record_repair = at.record_repair();
         fans.iter()
             .map(|&fan| {
                 assert!(fan < stage.fan_out, "slot {fan} outside fan_out");
@@ -1593,7 +1594,6 @@ impl RunDriver {
                         self.experiments.as_deref(),
                     ),
                     timeout_minutes: stage.timeout_minutes,
-                    // The run's reviewers are agents the stage delegates to.
                     allow_delegation: stage.allow_delegation || reviewers.is_some(),
                     workspace: mode,
                     team,
@@ -1601,12 +1601,20 @@ impl RunDriver {
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
                     role_reviews: owed.review.is_some_and(|duty| duty.role_based),
+                    refuses_review: owed.refuses_review,
                     workers: workers.clone(),
                     reports_requirements,
                     record_repair,
                 })
             })
             .collect()
+    }
+
+    fn stage_choices(&self, stage: &StageSpec) -> &[ModelChoice] {
+        self.plan
+            .choices_for(&stage.id)
+            .filter(|choices| !choices.is_empty())
+            .expect("RunDriver::new checked the plan names every stage")
     }
 
     fn spawn_prompt(

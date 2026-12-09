@@ -30,6 +30,7 @@ pub(crate) use items::autonomy_in_force;
 pub(crate) use learning::{check_correction, check_retry, restore_target, undo_in_force};
 pub(crate) use repos::{check_registration, repo_update_in_force};
 pub(crate) use settings::{overlay, settings_change};
+mod retry_autonomy;
 mod revise;
 mod settings;
 mod stages;
@@ -699,6 +700,7 @@ async fn handle_queue(
         Request::CancelItem { item, reason } => items::cancel(ctx, &item, reason).await,
         Request::RetryItem {
             item,
+            autonomy,
             model_plan,
             model_reasons,
             fresh,
@@ -706,6 +708,7 @@ async fn handle_queue(
             stage_timeouts,
         } => {
             let retry = items::Retry {
+                autonomy,
                 model_plan,
                 model_reasons,
                 fresh,
@@ -727,6 +730,12 @@ async fn handle_queue(
             };
             items::refresh(ctx, &item, asked, by.into()).await
         }
+        request => handle_configuration(ctx, request).await,
+    }
+}
+
+async fn handle_configuration(ctx: &DaemonContext, request: Request) -> Result<Reply, ArchonError> {
+    match request {
         Request::Status(query) => control::status(ctx, query).await,
         Request::SetCaps { caps } => control::set_caps(ctx, caps).await,
         Request::Settings { repo } => settings::view(ctx, repo.as_ref()).await,
@@ -744,6 +753,15 @@ async fn handle_queue(
         Request::TimingReport(query) => timing_report::report(ctx, &query).await,
         Request::CostReport(query) => cost::report(ctx, &query).await,
         Request::ModelEvidence(query) => model_evidence::report(ctx, &query).await,
+        request => handle_daemon_control(ctx, request).await,
+    }
+}
+
+async fn handle_daemon_control(
+    ctx: &DaemonContext,
+    request: Request,
+) -> Result<Reply, ArchonError> {
+    match request {
         Request::OrchestratorStatus => control::orchestrator_status(ctx).await,
         Request::OrchestratorAttach => Ok(Reply::Orchestrator(
             supervisor::attach_orchestrator(ctx).await?,

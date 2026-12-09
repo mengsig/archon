@@ -544,6 +544,7 @@ mod tests {
                 records_verdict: false,
                 role_based: false,
             }),
+            refuses_review: false,
         }
     }
 

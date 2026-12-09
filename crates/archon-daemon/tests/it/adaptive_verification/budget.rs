@@ -53,6 +53,7 @@ async fn restart_and_retry(h: &mut Harness, item: &QueueItem, run: &archon_core:
     h.dispatch().await;
     assert!(matches!(h.state(&item.id).await, QueueState::Failed { .. }));
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         fresh: false,
         model_plan: None,

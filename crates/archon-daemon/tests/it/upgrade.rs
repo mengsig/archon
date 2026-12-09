@@ -156,6 +156,7 @@ async fn a_retried_1_0_item_keeps_its_plan_without_the_ship_stage() {
     h.cli(cancel).await.expect("cancel");
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -238,7 +239,7 @@ async fn a_queued_1_0_item_on_a_removed_built_in_fails_naming_its_replacement() 
     let QueueState::Failed { error, .. } = h.state(&item.id).await else {
         panic!("an item on a removed built-in cannot start");
     };
-    assert!(error.contains("direct with review standard"), "{error}");
+    assert!(error.contains("adaptive with review standard"), "{error}");
     assert!(h.running().await.is_empty());
 }
 

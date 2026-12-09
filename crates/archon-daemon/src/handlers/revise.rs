@@ -141,7 +141,7 @@ pub(super) async fn prepare(
     patch: &AutonomyPatch,
     ceiling: Ceiling,
 ) -> Result<Revision, ArchonError> {
-    let (env, base, mut revision) = resolve(ctx, item, patch, ceiling).await?;
+    let (env, base, mut revision) = resolve(ctx, item, patch, (ceiling, None)).await?;
     if restages(revision.before, revision.after) {
         revision.restaged = Some(restage(ctx, &env, &base, item, revision.after).await?);
     }
@@ -153,16 +153,48 @@ pub(super) async fn unchanged(
     item: &QueueItem,
     patch: &AutonomyPatch,
 ) -> Result<bool, ArchonError> {
-    let (_, _, revision) = resolve(ctx, item, patch, Ceiling::Waived).await?;
+    let (_, _, revision) = resolve(ctx, item, patch, (Ceiling::Waived, None)).await?;
     Ok(!revision.changes())
 }
 
-/// Resolve the knobs without planning or persisting routing evidence.
+/// Validate `patch` as `item` will take it once a steer switches it to the
+/// catalog pipeline `target`, before that switch runs.
+pub(super) async fn check_switch(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    patch: &AutonomyPatch,
+    target: &str,
+) -> Result<(), ArchonError> {
+    resolve(ctx, item, patch, (Ceiling::Enforced, Some(target))).await?;
+    Ok(())
+}
+
+/// The catalog pipeline `item`'s knobs are read against when it is not the
+/// item's own: `switch`, else the one a steer already switched it to.
+async fn switched_base(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    item: &QueueItem,
+    switch: Option<&str>,
+) -> Result<Option<PipelineSpec>, ArchonError> {
+    let name = match switch {
+        Some(name) => Some(name.to_owned()),
+        None => executor::steer::switched_to(&*ctx.store.lock().await, item)?,
+    };
+    let Some(name) = name.filter(|name| *name != item.pipeline) else {
+        return Ok(None);
+    };
+    let spec = env.catalog()?.get(&name)?.clone();
+    Ok(Some(spec))
+}
+
+/// Resolve the knobs without planning or persisting routing evidence, on
+/// the pipeline `item` runs once switched (`switch`, or a steer's earlier one).
 async fn resolve(
     ctx: &DaemonContext,
     item: &QueueItem,
     patch: &AutonomyPatch,
-    ceiling: Ceiling,
+    (ceiling, switch): (Ceiling, Option<&str>),
 ) -> Result<(RepoEnv, PipelineSpec, Revision), ArchonError> {
     if patch.is_empty() {
         return Err(ArchonError::Invalid("autonomy names no knob".into()));
@@ -170,9 +202,11 @@ async fn resolve(
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let policy = env.autonomy(ctx);
     let (base, _) = knobs::item_specs(&env, item)?;
+    let switched = switched_base(ctx, &env, item, switch).await?;
+    let runs_on = switched.as_ref().unwrap_or(&base);
     let (before, after) = (
         item.autonomy,
-        knobs::revise(&base, item.autonomy, patch, &policy)?,
+        knobs::revise(runs_on, item.autonomy, patch, &policy)?,
     );
     if after.merge == MergeMode::Auto
         && let Some(id) = &item.initiative
@@ -183,7 +217,7 @@ async fn resolve(
         ));
     }
     if ceiling == Ceiling::Enforced {
-        knobs::check_raised(&policy, &env, &base, before, after)?;
+        knobs::check_raised(&policy, &env, runs_on, before, after)?;
     }
     let ran = !ctx.store.lock().await.runs_for_item(&item.id)?.is_empty();
     check_state(&item.state, &item.id, before, after, ran)?;

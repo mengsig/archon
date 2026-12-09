@@ -44,6 +44,9 @@ const RUN_TREE_BUDGET: usize = 550;
 const RISK_BUDGET: usize = 1_350;
 /// What the record stage's summary and evidence rules add.
 const EVIDENCE_BUDGET: usize = 2_100;
+/// What a build-only stage (`direct`) adds: no reviewer, no review on record,
+/// and reviewed or risky work routed to adaptive.
+const BUILD_ONLY_BUDGET: usize = 650;
 /// What a strict scenario stage adds: the list it records, where its own
 /// `fail` leads, and the private stack.
 const STRICT_SCENARIO_BUDGET: usize = 850;
@@ -57,8 +60,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// beside the delta-reviewer rule, 162,500 before the record correction cap, 162,700
 /// before later rounds' blockers named a failure and the last pass read the final head,
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
-/// 164,500 before the request's own constraints outranked a stage's default process.
-const TOTAL_BUDGET: usize = 167_500;
+/// 164,500 before the request's own constraints outranked a stage's default process,
+/// 167,500 before `direct` became the build-only lead that may delegate workers.
+const TOTAL_BUDGET: usize = 172_000;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -167,6 +171,9 @@ fn built_in_contracts_stay_within_their_byte_budgets() {
         if holds_review {
             budget += REVIEW_HOLDER_BUDGET;
         }
+        if owed.refuses_review {
+            budget += BUILD_ONLY_BUDGET;
+        }
         let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
         if team && cost.kind == StageKind::Work {
             budget += RUN_TREE_BUDGET;
@@ -195,20 +202,27 @@ fn built_in_contracts_stay_within_their_byte_budgets() {
     assert!(total <= TOTAL_BUDGET, "built-in contracts total {total} B");
 }
 
-/// `direct` is the cheapest path to a shipped change: one leaf agent with
-/// no delegation rules, a short prompt, and no later stage.
+/// `direct` is the cheapest path to a shipped change: one lead with the
+/// same delegation rules as adaptive's, for workers only, a short prompt, no
+/// review and no later stage.
 #[test]
 fn direct_is_the_cheapest_shipping_pipeline() {
     let costs = costs();
     let direct = cost_of(&costs, "direct", "implement");
-    assert_eq!(direct.delegation, 0, "no reviewer at its own review level");
+    let adaptive = cost_of(&costs, "adaptive", "build");
+    assert_eq!(
+        direct.delegation, adaptive.delegation,
+        "workers, as adaptive"
+    );
+    assert!(direct.contract < adaptive.contract, "no review section");
     // 1,600 B before the prompt carried the PR-body attribution rule, 1,700
     // before it said to run the full check in the foreground, 1,800 before it
     // asked for before and after evidence, 2,000 before it named the
     // re-queue hint for risky work, 2,100 before it deferred to fast checks,
     // 2,150 before the confirming review read the whole change when none had,
-    // 2,250 before it self-checked the request and put the request's constraints first.
-    assert!(direct.prompt <= 2_800, "prompt is {} B", direct.prompt);
+    // 2,250 before it self-checked the request and put the request's constraints first,
+    // 2,800 before its lead could split work to workers instead of delegating reviewers.
+    assert!(direct.prompt <= 3_000, "prompt is {} B", direct.prompt);
     let fixed = |pipeline: &str| -> usize {
         let stages = costs.iter().filter(|c| c.pipeline == pipeline);
         stages.map(|c| c.contract + c.delegation + c.prompt).sum()

@@ -282,6 +282,18 @@ async fn violation(
         return Ok(refusal);
     };
     let policy = item_policy(ctx, item, aliases).await?;
+    if let Some(refusal) = model_refusal(&policy, model) {
+        return Ok(Some(refusal.to_string()));
+    }
+    let Some(held) = held_by_aether(ctx, agent).await? else {
+        return Ok(None);
+    };
+    if let Some(refusal) = policy_refusal(&policy, model, &held) {
+        return Ok(Some(refusal.to_string()));
+    }
+    if let Some(refusal) = contract_reviewers::build_only_violation(ctx, parent, &held).await? {
+        return Ok(Some(refusal));
+    }
     let lead = contract_reviewers::lead_spawn(ctx, parent).await?;
     let role_strategy = lead.as_ref().is_some_and(|s| {
         s.effective_review_strategy() == archon_core::config::ReviewStrategy::Roles
@@ -290,40 +302,15 @@ async fn violation(
     let named = (!role_strategy)
         .then(|| lead.as_ref().and_then(StoredSpawn::named_reviewers))
         .flatten();
-    let Some(named) = named.map(|named| canonical_reviewers(named, aliases)) else {
-        if let Some(refusal) = policy_violation(ctx, agent, model, &policy).await? {
-            return Ok(Some(refusal));
-        }
-        let Some(held) = held_by_aether(ctx, agent).await? else {
-            return Ok(None);
-        };
-        if let Some(refusal) =
-            contract_reviewers::violation(ctx, parent, (model, aliases), &held).await?
-        {
-            return Ok(Some(refusal));
-        }
-        if let Some(refusal) =
-            contract_reviewers::round_violation(ctx, parent, agent, &held).await?
-        {
-            return Ok(Some(refusal));
-        }
-        return contract_reviewers::alone_violation(ctx, parent, &held).await;
+    let refusal = if let Some(named) = named {
+        let named = canonical_reviewers(named, aliases);
+        let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
+        reviewer_refusal(&named, model, &held, issued)
+    } else {
+        contract_reviewers::violation(ctx, parent, (model, aliases), &held).await?
     };
-    let held = held_by_aether(ctx, agent).await?;
-    let refusal = match &held {
-        Some(held) => policy_refusal(&policy, model, held),
-        None => model_refusal(&policy, model),
-    };
-    if let Some(refusal) = refusal {
-        return Ok(Some(refusal.to_string()));
-    }
-    let Some(held) = held else {
-        return Ok(None);
-    };
-    // The rule the lead was issued, never the one in force now (A10).
-    let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
-    if let Some(refusal) = reviewer_refusal(&named, model, &held, issued) {
-        return Ok(Some(refusal));
+    if refusal.is_some() {
+        return Ok(refusal);
     }
     if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
         return Ok(Some(refusal));
@@ -346,23 +333,6 @@ fn canonical_reviewers(mut named: Vec<ModelChoice>, aliases: &Aliases) -> Vec<Mo
     }
     assert_eq!(named.len(), count, "each reviewer keeps its place");
     named
-}
-
-/// Why a child of an item with no reviewer plan breaks the model policy.
-async fn policy_violation(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    model: &ModelRef,
-    policy: &ModelPolicy,
-) -> Result<Option<String>, ArchonError> {
-    let of_model = || model_refusal(policy, model).map(|refusal| refusal.to_string());
-    if policy.max_effort.is_none() {
-        return Ok(of_model());
-    }
-    let Some(held) = held_by_aether(ctx, agent).await? else {
-        return Ok(of_model());
-    };
-    Ok(policy_refusal(policy, model, &held).map(|refusal| refusal.to_string()))
 }
 
 /// Why a reviewer child breaks the plan's reviewers under the effort rule

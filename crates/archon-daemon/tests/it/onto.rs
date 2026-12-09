@@ -1082,6 +1082,7 @@ async fn an_onto_refresh_that_did_not_merge_the_moved_head_pushes_nothing() {
 
 async fn retry(h: &Harness, item: &QueueItem) {
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

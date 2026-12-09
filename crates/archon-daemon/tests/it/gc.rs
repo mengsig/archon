@@ -174,6 +174,7 @@ async fn a_runs_compose_stack_stops_at_its_end_and_gc_keeps_its_volumes() {
 
 async fn retry(h: &Harness, item: &QueueItem) {
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -487,6 +488,7 @@ async fn a_kept_shipped_worktree_only_loses_its_caches() {
 
 fn fresh_retry(item: &QueueItem) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -833,6 +835,7 @@ async fn a_retried_replaced_refresh_keeps_the_worktree_it_just_used() {
         age_finished_runs(&h, item).await;
     }
     let retry = Request::RetryItem {
+        autonomy: None,
         item: first.id.clone(),
         model_plan: None,
         model_reasons: None,

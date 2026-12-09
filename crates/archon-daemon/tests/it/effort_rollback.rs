@@ -9,7 +9,8 @@
 //! questions, and for `unable` reviewers, later blockers' `failure_scenario`
 //! and finished work kept over a refused record, including the handoff instructions
 //! for a passed review, and for the request's own constraints outranking a
-//! stage's default process. These changes apply with and without effort sizing.
+//! stage's default process, and for `direct` becoming the quick build with no
+//! review. These changes apply with and without effort sizing.
 //! One input differs since: dispatch holds an item while the catalog lists no
 //! model, so the harness lists some, and the contracts' worker line reads as
 //! 1.6.3 worded it for such a catalog ("places none of", not "is empty").

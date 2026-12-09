@@ -555,6 +555,7 @@ async fn a_local_branch_merged_by_hand_closes_its_confirmation() {
 
 fn retry(item: &QueueItemId) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.clone(),
         model_plan: None,
         model_reasons: None,

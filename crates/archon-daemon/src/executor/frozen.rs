@@ -7,20 +7,24 @@
 //! A steer changes a run's stages through recorded edits (§6.6), which are
 //! applied to the snapshot every time it is read; the files never change.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use archon_core::catalog::PipelineSource;
+use archon_core::catalog::{PipelineSource, StageKind, WorkspaceMode};
 use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::steer::RunEdit;
-use archon_pipeline::PipelineSpec;
+use archon_pipeline::builtin::DEFAULT_PIPELINE;
 use archon_pipeline::catalog::load_dir;
 use archon_pipeline::reshape;
+use archon_pipeline::{Catalog, PipelineSpec};
+use sha2::{Digest, Sha256};
 
 use crate::context::DaemonContext;
 
 const MANIFEST: &str = "pipeline.toml";
+const DIRECT_STAGE: &str = "implement";
+const SNAPSHOT_STAMP: &str = "# Archon snapshot with explicit stage policies";
 
 fn runs_root(data_dir: &Path) -> PathBuf {
     data_dir.join("pipeline-runs")
@@ -40,7 +44,7 @@ pub(super) async fn freeze(
 ) -> Result<PipelineSpec, ArchonError> {
     let root = runs_root(data_dir);
     let dir = run_dir(data_dir, run).join(spec.name());
-    let manifest = spec.manifest()?;
+    let manifest = format!("{SNAPSHOT_STAMP}\n{}", spec.manifest()?);
     let prompts = spec.prompts.clone();
     let source = spec.source;
     let frozen = tokio::task::spawn_blocking(move || {
@@ -74,17 +78,116 @@ pub(crate) async fn thaw_edited(
     edits: &[RunEdit],
 ) -> Result<PipelineSpec, ArchonError> {
     let dir = run_dir(data_dir, run).join(pipeline);
-    let spec = tokio::task::spawn_blocking(move || load_frozen(&dir, PipelineSource::User))
-        .await
-        .map_err(|e| ArchonError::io("pipeline snapshot task", std::io::Error::other(e)))??;
-    assert_eq!(spec.name(), pipeline, "a snapshot is filed under its name");
-    let edited = reshape::apply_all(spec, edits)
-        .map_err(|e| ArchonError::Pipeline(format!("recorded edits of run {run}: {e}")))?;
-    assert!(
-        !edited.file.stages.is_empty(),
-        "an edited run keeps a stage"
-    );
-    Ok(edited)
+    let spec = tokio::task::spawn_blocking(move || {
+        let mut spec = load_frozen(&dir, PipelineSource::User)?;
+        if is_legacy_direct(&spec) && predates_stage_policies(&dir)? {
+            migrate_legacy_direct(&mut spec)?;
+        }
+        Ok::<_, ArchonError>(spec)
+    })
+    .await
+    .map_err(|e| ArchonError::io("pipeline snapshot task", std::io::Error::other(e)))??;
+    if spec.name() != pipeline {
+        return Err(ArchonError::Pipeline(format!(
+            "snapshot for run {run} names pipeline {:?}, expected {pipeline:?}",
+            spec.name()
+        )));
+    }
+    reshape::apply_all(spec, edits)
+        .map_err(|e| ArchonError::Pipeline(format!("recorded edits of run {run}: {e}")))
+}
+
+/// Recognize the built-in manifests that predate the explicit stage policy.
+/// Old snapshots have no source tag, so require the original metadata too.
+fn is_legacy_direct(spec: &PipelineSpec) -> bool {
+    let header = &spec.file.pipeline;
+    spec.name() == DEFAULT_PIPELINE
+        && header.version == 1
+        && header.requires_repo
+        && header.workspace == WorkspaceMode::Worktree
+        && header
+            .ship
+            .as_ref()
+            .is_some_and(|s| s.stage == DIRECT_STAGE)
+        && spec.stage(DIRECT_STAGE).is_some_and(|stage| {
+            stage.kind == StageKind::Work
+                && stage.prompt == "implement.md"
+                && stage.fan_out == 1
+                && !stage.refuses_review()
+        })
+        && has_legacy_direct_template(spec)
+        && spec.file.stages.iter().all(|stage| {
+            matches!(
+                (stage.id.as_str(), stage.kind),
+                (DIRECT_STAGE, StageKind::Work)
+                    | ("propose", StageKind::Propose)
+                    | ("design", StageKind::Design)
+                    | (archon_pipeline::acceptance::STAGE, StageKind::Test)
+                    | ("report", StageKind::Report)
+            )
+        })
+}
+
+fn predates_stage_policies(dir: &Path) -> Result<bool, ArchonError> {
+    let manifest = dir.join(MANIFEST);
+    let first = std::fs::File::open(&manifest)
+        .and_then(|file| BufReader::new(file).lines().next().transpose())
+        .map_err(|error| {
+            ArchonError::io(format!("reading snapshot {}", manifest.display()), error)
+        })?;
+    Ok(first.as_deref() != Some(SNAPSHOT_STAMP))
+}
+
+fn has_legacy_direct_template(spec: &PipelineSpec) -> bool {
+    let Some(prompt) = spec.prompts.get("implement.md") else {
+        return false;
+    };
+    let header = &spec.file.pipeline;
+    let Some(stage) = spec.stage(DIRECT_STAGE) else {
+        return false;
+    };
+    let template = [
+        header.description.as_str(),
+        spec.file.nudges.notes.as_deref().unwrap_or_default(),
+        stage.nudge.as_deref().unwrap_or_default(),
+        prompt,
+    ]
+    .join("\0");
+    let digest: String = Sha256::digest(template.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    include_str!("legacy_direct_templates.txt")
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(digest.as_str()))
+}
+
+fn migrate_legacy_direct(spec: &mut PipelineSpec) -> Result<(), ArchonError> {
+    let catalog = Catalog::builtin();
+    let direct = catalog.get(DEFAULT_PIPELINE)?;
+    let built_in = direct.stage(DIRECT_STAGE).ok_or_else(|| {
+        ArchonError::Pipeline("the built-in direct pipeline has no implement stage".into())
+    })?;
+    let legacy = spec
+        .file
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == DIRECT_STAGE)
+        .ok_or_else(|| {
+            ArchonError::Pipeline("the legacy direct snapshot has no implement stage".into())
+        })?;
+    let prompt = direct.prompts.get(&built_in.prompt).ok_or_else(|| {
+        ArchonError::Pipeline("the built-in direct pipeline has no implement prompt".into())
+    })?;
+    legacy.reviewers.clone_from(&built_in.reviewers);
+    legacy.workers = Some(direct.file.pipeline.workers.as_ref().into());
+    legacy.allow_delegation = built_in.allow_delegation;
+    legacy.nudge.clone_from(&built_in.nudge);
+    spec.prompts.insert(legacy.prompt.clone(), prompt.clone());
+    spec.file.pipeline.review = None;
+    spec.file.pipeline.review_strategy = None;
+    spec.file.pipeline.workers = None;
+    spec.validate(DEFAULT_PIPELINE)
 }
 
 /// Drop a finished run's snapshot. Failing leaves only a stale copy.

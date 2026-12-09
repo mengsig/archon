@@ -97,6 +97,10 @@ pub fn instructions(
     {
         out.push_str(&review_rules(duty));
     }
+    if owed.refuses_review {
+        assert!(owed.review.is_none(), "a build-only stage holds no review");
+        out.push_str(BUILD_ONLY_RULES);
+    }
     if owed.ship_record {
         out.push_str(&ship_record_rules(stage.kind));
         out.push_str(&risk_rules(relays_reviewer(owed)));
@@ -201,8 +205,74 @@ pub fn delegation_rules(
         WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_WRITABLE,
         WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
     };
+    let rules = ChildRules {
+        no_workers: NO_WORKERS_RULE,
+        workspaces,
+        hand_off: DELEGATE_HAND_OFF.to_owned(),
+        child: DELEGATE_CHILD_RULES.to_owned(),
+        bounds: review_bounds(experiments),
+    };
+    delegation_section(models, depth, effort_sizing, rules)
+}
+
+/// [`delegation_rules`] for a stage that only builds ([`BUILD_ONLY_RULES`]):
+/// the same rules for workers, and none that would send it a reviewer.
+pub fn build_only_delegation_rules(
+    mode: WorkspaceMode,
+    models: &str,
+    depth: u32,
+    effort_sizing: bool,
+) -> String {
+    assert!(!models.trim().is_empty(), "the policy is always stated");
+    let workspaces = match mode {
+        WorkspaceMode::Worktree | WorkspaceMode::Scratch => BUILD_ONLY_WRITABLE,
+        WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
+    };
+    let hand_off = DELEGATE_HAND_OFF.strip_suffix(REVIEWER_HAND_OFF);
+    let child = DELEGATE_CHILD_RULES.strip_suffix(REVIEWER_READ_ONLY);
+    let rules = ChildRules {
+        no_workers: BUILD_ONLY_NO_WORKERS,
+        workspaces,
+        hand_off: hand_off
+            .expect("the reviewer hand-off ends the hand-off rules")
+            .to_owned(),
+        child: format!(
+            "{}{BUILD_ONLY_READ_ONLY}",
+            child.expect("the reviewer bullet ends the child rules")
+        ),
+        bounds: String::new(),
+    };
+    let fixed = [
+        rules.no_workers,
+        rules.workspaces,
+        &rules.hand_off,
+        &rules.child,
+    ];
+    assert!(
+        fixed.iter().all(|part| !part.contains("reviewer")),
+        "a build-only stage is taught no reviewer"
+    );
+    delegation_section(models, depth, effort_sizing, rules)
+}
+
+/// The parts of a Delegation section that differ with whether the stage holds a review.
+struct ChildRules {
+    no_workers: &'static str,
+    workspaces: &'static str,
+    hand_off: String,
+    child: String,
+    bounds: String,
+}
+
+fn delegation_section(models: &str, depth: u32, effort_sizing: bool, rules: ChildRules) -> String {
+    let ChildRules {
+        no_workers,
+        workspaces,
+        hand_off,
+        child,
+        bounds,
+    } = rules;
     let depth = depth_rule(depth);
-    let bounds = review_bounds(experiments);
     let sizing = match effort_sizing {
         true => format!("- {SIZED_CHILDREN}, whatever yours is: {EFFORT_RUBRIC}\n"),
         false => String::new(),
@@ -211,7 +281,7 @@ pub fn delegation_rules(
         "\n## Delegation\n\n\
          - Aether's `delegate` hands a scoped part of this stage to a child agent. \
          {depth}\n\
-         {NO_WORKERS_RULE}\
+         {no_workers}\
          {workspaces}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
@@ -221,8 +291,8 @@ pub fn delegation_rules(
          finish: Archon cancels whatever still runs when your stage ends, and that work \
          is lost. A child that finished cannot be asked again: for a second look, \
          delegate a new one.\n\
-         {DELEGATE_HAND_OFF}\
-         {DELEGATE_CHILD_RULES}\
+         {hand_off}\
+         {child}\
          {bounds}"
     )
 }
@@ -255,6 +325,28 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
          what is allowed.{why}\n",
         policy.describe()
     )
+}
+
+/// [`worker_rule`] for a lead that only builds: every child is a worker, and
+/// it delegates no reviewer.
+pub fn build_only_worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
+    let policy = &narrowed.policy;
+    let why = narrowed
+        .note
+        .as_ref()
+        .map(|note| format!(" Archon narrowed them: {note}."))
+        .unwrap_or_default();
+    if policy.workers.is_empty() {
+        return format!("- Workers: none. Do the work yourself and delegate no child.{why}\n");
+    }
+    let rule = format!(
+        "- Workers (every child; delegate no reviewer): {}. Not your own model unless it is \
+         listed: Aether's `delegate` refuses a worker outside this, and the error names \
+         what is allowed.{why}\n",
+        policy.describe()
+    );
+    assert!(rule.ends_with('\n'), "one rule line");
+    rule
 }
 
 /// How deep below this agent its children may delegate.
@@ -312,7 +404,8 @@ pub fn dependency_rules(base: &str, fork: &str, dependencies: &[Dependency]) -> 
         "\n## Dependencies\n\nArchon prepared this branch from `{base}`, with any other \
          parent in this repository merged in, and the change's pull request is for `{base}`. \
          Diff and review against the fork point `{fork}` (`git diff {fork}...HEAD`), \
-         whatever base an older prompt names, and pass this base to reviewers.\n\n{facts}"
+         whatever base an older prompt names, and pass this base to every child that \
+         diffs the change.\n\n{facts}"
     )
 }
 
@@ -344,6 +437,22 @@ objective.\n\
 - A reviewer's hand-off is the exact base and head commits, the changed paths, the \
 checks you ran with their results and the commit they ran on, the risks you know of, \
 and the repository guidance it must apply.\n";
+
+/// The last of [`DELEGATE_HAND_OFF`]: a build-only stage has no reviewer to hand off to.
+const REVIEWER_HAND_OFF: &str = "\
+- A reviewer's hand-off is the exact base and head commits, the changed paths, the \
+checks you ran with their results and the commit they ran on, the risks you know of, \
+and the repository guidance it must apply.\n";
+
+const BUILD_ONLY_NO_WORKERS: &str = "\
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+child and do the work yourself.\n";
+
+const BUILD_ONLY_WRITABLE: &str = "\
+- A child that edits files gets its own copy: pass `workspace_mode: \"isolated\"`, \
+then bring only the changes you accept into your workspace with \
+`integrate_workspace`; nothing integrates by itself. A child that only reads (a \
+researcher) shares your workspace and sees the change as it stands.\n";
 
 const DELEGATE_READ_ONLY: &str = "\
 - Your workspace is READ-ONLY, and so is every child's: each one shares it and only \
@@ -626,6 +735,15 @@ context;\n  \
 project, and never kill by name or pattern;\n  \
 - read only, with no edits, commits, stashes or branch switches: for a reviewer \
 unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.\n";
+
+/// The last of [`DELEGATE_CHILD_RULES`], swapped for [`BUILD_ONLY_READ_ONLY`] where no reviewer runs.
+const REVIEWER_READ_ONLY: &str = "  \
+- read only, with no edits, commits, stashes or branch switches: for a reviewer \
+unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.\n";
+
+const BUILD_ONLY_READ_ONLY: &str = "  \
+- read only, with no edits, commits, stashes or branch switches, for every child when \
+your own workspace is READ-ONLY.\n";
 
 /// Who delegates the `many` reviewers a review asks for. A frozen review carries no
 /// earlier run's reads; a branch's earlier whole-change reads count toward `many`.
@@ -1053,6 +1171,13 @@ const NO_REVIEW_RULES: &str = "\n## Review on record\n\n\
 - This item's review level is `none`: delegate no reviewer and record no review, \
 whatever the stage prompt says about one. Your own verification is all this change \
 gets, so run it in full.\n";
+
+/// A stage that explicitly forbids reviewer children and review records.
+pub const BUILD_ONLY_RULES: &str = "\n## Build only\n\n\
+- Build alone, or split independent parts to workers where your Delegation section \
+allows them. Integrate and check their work yourself, and run your own verification \
+in full.\n\
+- Archon refuses a `review` field in your result.\n";
 
 const REVIEW_SKIP_RULE: &str = "\
 or, only where the stage prompt lets a change go without review:\n\n\
@@ -1550,6 +1675,8 @@ mod tests {
             min_tier: None,
             tier: None,
             allow_delegation: false,
+            reviewers: None,
+            workers: None,
             nudge: None,
             on_fail: None,
             roles: Vec::new(),
@@ -2091,6 +2218,7 @@ mod tests {
             let owed = Owed {
                 review: None,
                 ship_record,
+                ..Owed::default()
             };
             let text = instructions(&spec, WorkspaceMode::Worktree, "/w", part, owed, None);
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2306,7 +2434,7 @@ mod tests {
             !rules.contains("against `main`"),
             "a stale local base adds commits"
         );
-        assert!(rules.contains("pass this base to reviewers"));
+        assert!(rules.contains("pass this base to every child that diffs the change"));
     }
 
     /// Aether gives a child only the instructions `delegate` was passed, so
@@ -2350,6 +2478,7 @@ mod tests {
                 records_verdict: false,
             }),
             ship_record: false,
+            refuses_review: false,
         }
     }
 
@@ -2826,6 +2955,38 @@ mod tests {
 
     /// The item's review level sets how many reviewers the holder delegates
     /// to: none, one, or several working alone. Only a ship agent judges a skip.
+    /// `direct`'s lead builds and owes no review: no Review on record section,
+    /// a Build only one that names the refusals; adaptive's lead has none of it.
+    #[test]
+    fn a_build_only_lead_gets_build_and_result_rules() {
+        let builtin = |name: &str| crate::Catalog::builtin().get(name).unwrap().clone();
+        let contract_of = |spec: &crate::PipelineSpec| {
+            let stage = &spec.file.stages[0];
+            let owed = spec.owed(stage);
+            instructions(
+                stage,
+                WorkspaceMode::Worktree,
+                "/w",
+                TeamPart::Solo,
+                owed,
+                None,
+            )
+        };
+        let direct = contract_of(&builtin("direct"));
+        for said in [
+            "## Build only",
+            "Archon refuses a `review` field in your result.",
+            "## Ship record",
+        ] {
+            assert!(direct.contains(said), "missing {said:?} in {direct}");
+        }
+        assert!(!direct.contains("role `reviewer`"), "{direct}");
+        assert!(!direct.contains("## Review on record"), "{direct}");
+        let adaptive = contract_of(&builtin("adaptive"));
+        assert!(!adaptive.contains("## Build only"), "{adaptive}");
+        assert!(adaptive.contains("## Review on record"), "{adaptive}");
+    }
+
     #[test]
     fn the_review_rules_follow_the_run_s_review_level() {
         let leaf = work_contract(owing(0, false));
@@ -2896,6 +3057,7 @@ mod tests {
         let owed = Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         };
         let recording = work_contract(owed);
         assert!(
@@ -2933,6 +3095,7 @@ mod tests {
         let alone = work_contract(Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         });
         for said in [
             "## Risk level",

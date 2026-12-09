@@ -802,6 +802,7 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
     let plain = to_request("retry_item", json!({"item": id})).unwrap();
     let expected = Request::RetryItem {
         item: item.clone(),
+        autonomy: None,
         model_plan: None,
         model_reasons: None,
         fresh: false,
@@ -828,6 +829,38 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
     };
     assert_eq!(patch.brief_append.as_deref(), Some("Do Y."));
     assert_eq!(patch.model_plan, None);
+}
+
+#[test]
+fn retry_autonomy_reaches_the_daemon_for_validation() {
+    for level in [
+        ReviewLevel::None,
+        ReviewLevel::Standard,
+        ReviewLevel::Strict,
+    ] {
+        let request = to_request(
+            "retry_item",
+            json!({ "item": qi(), "autonomy": { "review": level } }),
+        )
+        .expect("the daemon checks review against the item's effective pipeline");
+        let Request::RetryItem { autonomy, .. } = request else {
+            panic!("expected a retry, got {request:?}");
+        };
+        let patch = autonomy.expect("the request retains autonomy");
+        assert_eq!(patch.review, Some(level));
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "review": level })
+        );
+    }
+    let malformed = refusal(
+        "retry_item",
+        json!({ "item": qi(), "autonomy": { "review": "fast" } }),
+    );
+    assert!(
+        malformed.contains("`autonomy`") && malformed.contains("fast"),
+        "{malformed}"
+    );
 }
 
 pub(super) fn item(state: QueueState) -> QueueItem {

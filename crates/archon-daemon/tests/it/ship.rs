@@ -92,6 +92,41 @@ async fn create_transport_failure_is_retried() {
     assert_eq!(gh.count("pr create"), 2);
 }
 
+/// `direct`, the quick build, opens a normal pull request for an item that
+/// belongs to no atomic initiative: nothing reviews it and nothing drafts it.
+#[tokio::test]
+async fn a_direct_item_opens_a_ready_pull_request() {
+    let h = Harness::with_config(Default::default()).await;
+    add_origin(&h);
+    let gh = FakeGh::install(&h);
+    let (item, _) = started(&h, "direct").await;
+    assert_eq!(
+        item.autonomy.review,
+        ReviewLevel::None,
+        "direct holds no review"
+    );
+    assert_eq!(item.initiative, None, "no atomic initiative drafts it");
+    settle_changed(&h, json!({})).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert_eq!(gh.count("pr create"), 1);
+    assert!(!gh.is_draft(1), "{:?}", gh.calls());
+}
+
+/// A `direct` record carrying a `review` object gets its stage's repair turn:
+/// the quick build takes no review.
+#[tokio::test]
+async fn a_direct_record_with_a_review_is_refused() {
+    let (h, gh) = delivering().await;
+    let (item, _) = started(&h, "direct").await;
+    let review = json!({"review": {"verdict": "pass", "reviewers": ["agt_x"]}});
+    let stage = h.running().await.remove(0);
+    let outcome = shipped_by(&h, &stage, "Changed it; cargo test passes", review).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    in_repair_turn(&h, &item, "this stage takes no review").await;
+    assert_eq!(gh.count("pr create"), 0, "nothing ships before the rewrite");
+}
+
 #[tokio::test]
 async fn listed_pr_wins_over_create_validation_failure() {
     let (h, gh) = delivering().await;
@@ -1408,8 +1443,8 @@ async fn a_short_hash_that_names_no_such_object_is_refused() {
     assert!(gh.calls().is_empty());
 }
 
-/// `direct` is the cheapest path: no model plan, one leaf agent, no review,
-/// and a pull request archond opened.
+/// `direct` is the quick build: no model plan, one lead that may delegate
+/// workers but no reviewer, no review, and a pull request archond opened.
 #[tokio::test]
 async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     let (h, gh) = delivering().await;
@@ -1417,13 +1452,10 @@ async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     assert_eq!(item.autonomy.review, ReviewLevel::None);
     let request = h.backend.requests().remove(0);
     assert_eq!(request.labels["archon.stage"], "implement");
-    assert!(
-        request.leaf,
-        "with no review to delegate, it delegates nothing"
-    );
+    assert!(!request.leaf, "its lead may delegate workers");
     assert!(request.instructions.contains("\n## Ship record\n"));
+    assert!(request.instructions.contains("\n## Build only\n"));
     assert!(!request.instructions.contains("## Review on record"));
-    assert!(!request.instructions.contains("## Delegation"));
 
     settle_changed(&h, json!({})).await;
     let summary = succeeded(&h, &item).await;
@@ -1433,8 +1465,8 @@ async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     assert!(pushed(&origin_of(&h), &run.branch).is_some());
     let (_, body) = gh.created();
     assert!(
-        body.contains("REVIEW: none, as this item's review level asks"),
-        "{body}"
+        !body.contains("REVIEW:"),
+        "the quick build names no review: {body}"
     );
 }
 
@@ -1746,51 +1778,41 @@ async fn a_refused_review_is_no_pass_for_the_leads_model() {
     );
 }
 
-/// `direct` holds its review too: asked for one, its agent may delegate, is
-/// told to, and Archon checks the reviewer like any lead's.
+/// `direct` is the quick build and holds no review: an enqueue asking it for
+/// one is refused and pointed at `adaptive`; none or no level is taken.
 #[tokio::test]
-async fn direct_delegates_a_reviewer_when_the_item_asks_for_one() {
+async fn direct_refuses_a_review_level_and_names_adaptive() {
     let (h, gh) = delivering().await;
-    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+    for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+        let refused = enqueue(&h, "direct", asking(level))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("only builds and holds no review"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("use `adaptive` for reviewed work"),
+            "{refused}"
+        );
+    }
+    let none = enqueue(&h, "direct", asking(ReviewLevel::None))
         .await
         .unwrap();
+    assert_eq!(none.autonomy.review, ReviewLevel::None);
     h.dispatch().await;
     let request = h.backend.requests().remove(0);
-    assert!(!request.leaf, "its reviewer is an agent it delegates to");
-    assert!(request.instructions.contains("\n## Review on record\n"));
-
-    let unreviewed = h.running().await.remove(0);
-    let alone = shipped_by(&h, &unreviewed, "Changed it", json!({})).await;
-    h.settle_running(|_| alone.clone()).await;
-    h.dispatch().await;
-    // Its one repair turn names no reviewer either.
-    let repair = h.running().await.remove(0);
-    assert_eq!(repair.attempt, 2, "the repair turn");
-    let alone = shipped_by(&h, &repair, "Changed it", json!({})).await;
-    h.settle_running(|_| alone.clone()).await;
-    h.dispatch().await;
-    let error = failed(&h, &item).await;
-    assert!(
-        error.contains("the review this pipeline declares is not on record"),
-        "{error}"
-    );
+    assert!(!request.leaf, "its lead may delegate workers");
+    assert!(!request.instructions.contains("\n## Review on record\n"));
+    assert!(request.instructions.contains("\n## Build only\n"));
     assert!(gh.calls().is_empty());
-
-    let again = enqueue(&h, "direct", asking(ReviewLevel::Standard))
-        .await
-        .unwrap();
-    h.dispatch().await;
-    let (_, reviewers) = settle_reviewed_by(&h, 1, 1).await;
-    succeeded(&h, &again).await;
-    let (_, body) = gh.created();
-    let line = format!("REVIEW: pass, by {REVIEW_MODEL} (agent {})", reviewers[0]);
-    assert!(body.contains(&line), "{body}");
 }
 
 #[tokio::test]
 async fn reviewers_trivial_commit_is_listed_and_verified_in_the_next_delta() {
     let (h, gh) = delivering().await;
-    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+    let item = enqueue(&h, "adaptive", asking(ReviewLevel::Standard))
         .await
         .unwrap();
     h.dispatch().await;
@@ -1826,9 +1848,9 @@ async fn reviewers_trivial_commit_is_listed_and_verified_in_the_next_delta() {
 }
 
 #[tokio::test]
-async fn direct_delta_delivers_a_new_nit_as_a_follow_up() {
+async fn a_delta_delivers_a_new_nit_as_a_follow_up() {
     let (h, gh) = delivering().await;
-    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+    let item = enqueue(&h, "adaptive", asking(ReviewLevel::Standard))
         .await
         .unwrap();
     h.dispatch().await;
@@ -1971,6 +1993,7 @@ async fn a_shipped_item_retried_delivers_into_its_pull_request_again() {
     let shipped = git(&h.repo, &["rev-parse", &first.branch]);
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

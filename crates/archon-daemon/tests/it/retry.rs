@@ -6,24 +6,136 @@ use crate::common;
 
 use std::path::{Path, PathBuf};
 
+use archon_core::autonomy::ReviewLevel;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
 use archon_core::notify::NotificationKind;
-use archon_core::protocol::{ItemPatch, Request};
+use archon_core::protocol::{ClientFrame, ItemPatch, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::PipelineRun;
+use archon_core::steer::Steer;
 use archon_daemon::worktree::WorktreeManager;
 use common::{Harness, MODEL, REPO_NAME, choice, git};
+use serde_json::json;
 
 fn retry(item: &QueueItem, fresh: bool, brief_append: Option<&str>) -> Request {
     Request::RetryItem {
         item: item.id.clone(),
+        autonomy: None,
         model_plan: None,
         model_reasons: None,
         fresh,
         brief_append: brief_append.map(str::to_owned),
         stage_timeouts: Default::default(),
     }
+}
+
+fn wire_review_retry(item: &QueueItem, review: ReviewLevel) -> Request {
+    let frame: ClientFrame = serde_json::from_value(json!({
+        "req": 1, "cmd": "retry_item", "item": item.id, "autonomy": { "review": review },
+    }))
+    .expect("retry frame");
+    assert_eq!(frame.id, 1);
+    assert!(matches!(&frame.request, Request::RetryItem { item: id, .. } if id == &item.id));
+    frame.request
+}
+
+#[tokio::test]
+async fn direct_retry_refuses_review_before_requeue_and_accepts_none() {
+    let h = Harness::new().await;
+    let item = h
+        .enqueue_in("direct", "quick retry", ModelPlan::default())
+        .await
+        .expect("enqueue direct");
+    cancel(&h, &item).await;
+
+    for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+        let request = wire_review_retry(&item, level);
+        let error = match level {
+            ReviewLevel::Strict => h.orchestrator(request).await,
+            _ => h.cli(request).await,
+        }
+        .expect_err("direct review refused");
+        let ArchonError::Invalid(message) = error else {
+            panic!("expected invalid argument, got {error:?}");
+        };
+        assert!(message.contains("use `adaptive`"), "{message}");
+        assert!(message.contains(&format!("review={level}")), "{message}");
+        assert!(matches!(
+            h.state(&item.id).await,
+            QueueState::Cancelled { .. }
+        ));
+    }
+
+    h.cli(wire_review_retry(&item, ReviewLevel::None))
+        .await
+        .expect("retry confirming no review");
+    let queued = h.item(&item.id).await;
+    assert_eq!(queued.state, QueueState::Queued);
+    assert_eq!(queued.autonomy.review, ReviewLevel::None);
+}
+
+#[tokio::test]
+async fn adaptive_retry_confirms_but_cannot_change_review() {
+    let h = Harness::new().await;
+    let item = h
+        .enqueue_in("adaptive", "reviewed retry", ModelPlan::default())
+        .await
+        .expect("enqueue adaptive");
+    assert_ne!(item.autonomy.review, ReviewLevel::None);
+    cancel(&h, &item).await;
+    let error = h
+        .cli(wire_review_retry(&item, ReviewLevel::None))
+        .await
+        .expect_err("retry cannot turn off adaptive review");
+    assert!(
+        matches!(error, ArchonError::Invalid(ref message) if message.contains("can only confirm autonomy"))
+    );
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Cancelled { .. }
+    ));
+
+    h.cli(wire_review_retry(&item, item.autonomy.review))
+        .await
+        .expect("retry at the existing review level");
+    let queued = h.item(&item.id).await;
+    assert_eq!(queued.state, QueueState::Queued);
+    assert_eq!(queued.autonomy, item.autonomy);
+}
+
+#[tokio::test]
+async fn retry_uses_the_switched_pipeline_to_refuse_review() {
+    let h = Harness::new().await;
+    let item = h
+        .enqueue_in("adaptive", "switched retry", ModelPlan::default())
+        .await
+        .expect("enqueue adaptive");
+    h.orchestrator(Request::SteerItem {
+        item: item.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("direct".into()),
+            ..Steer::default()
+        },
+    })
+    .await
+    .expect("switch to direct");
+    let switched = h.item(&item.id).await;
+    assert_eq!(switched.pipeline, "adaptive");
+    assert_eq!(switched.autonomy.review, ReviewLevel::None);
+    cancel(&h, &item).await;
+
+    let refused = h
+        .cli(wire_review_retry(&item, ReviewLevel::Standard))
+        .await
+        .expect_err("direct review refused after the switch");
+    assert!(
+        matches!(refused, ArchonError::Invalid(ref message) if message.contains("use `adaptive`"))
+    );
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Cancelled { .. }
+    ));
 }
 
 fn amend(item: &QueueItem, text: &str) -> Request {
@@ -332,6 +444,7 @@ async fn a_retry_sets_stage_timeouts_within_the_limit() {
     cancel(&h, &item).await;
     let with = |stage: &str, minutes: u32| Request::RetryItem {
         item: item.id.clone(),
+        autonomy: None,
         model_plan: None,
         model_reasons: None,
         fresh: false,

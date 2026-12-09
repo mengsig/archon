@@ -181,6 +181,8 @@ fn inserted(id: &str, kind: StageKind, prompt: &str) -> StageSpec {
         min_tier: None,
         tier: None,
         allow_delegation: false,
+        reviewers: None,
+        workers: None,
         nudge: None,
         on_fail: None,
         roles: Vec::new(),
@@ -280,11 +282,11 @@ mod tests {
     #[test]
     fn the_default_pipelines_are_the_quick_and_the_reviewed_build() {
         let quick = builtin_spec(crate::builtin::DEFAULT_PIPELINE);
-        assert!(ships(&quick) && quick.builds_only());
+        assert!(ships(&quick) && quick.forbids_item_review());
         assert!(!review_is_chosen(&quick), "direct holds no review");
         assert_eq!(review_level(&quick), ReviewLevel::None);
         let spec = builtin_spec(crate::builtin::REVIEWED_PIPELINE);
-        assert!(ships(&spec) && review_is_chosen(&spec) && !spec.builds_only());
+        assert!(ships(&spec) && review_is_chosen(&spec) && !spec.forbids_item_review());
         for level in [
             ReviewLevel::None,
             ReviewLevel::Standard,

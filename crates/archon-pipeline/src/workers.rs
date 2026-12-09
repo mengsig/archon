@@ -1,5 +1,5 @@
 //! What a delegating stage lead's workers run on: the item's `<stage>.workers`
-//! plan key, else the pipeline's `[pipeline.workers]` default. The daemon
+//! plan key, else the stage's worker default. The daemon
 //! sends it to Aether as the lead's delegation policy.
 
 use archon_core::delegation::{
@@ -24,6 +24,42 @@ pub struct WorkersDefault {
     pub max_parallel: Option<u32>,
 }
 
+/// A carried stage retains its source's limits, including an unbounded default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StageWorkers {
+    Bounded(WorkersDefault),
+    Unbounded(UnboundedWorkers),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnboundedWorkers {
+    Unbounded,
+}
+
+impl From<Option<&WorkersDefault>> for StageWorkers {
+    fn from(default: Option<&WorkersDefault>) -> Self {
+        match default {
+            Some(default) => Self::Bounded(default.clone()),
+            None => Self::Unbounded(UnboundedWorkers::Unbounded),
+        }
+    }
+}
+
+impl WorkersDefault {
+    fn validate(&self, context: &str) -> Result<(), ArchonError> {
+        if let Some(parallel) = self.max_parallel
+            && !(1..=MAX_PARALLEL_WORKERS).contains(&parallel)
+        {
+            return Err(ArchonError::Pipeline(format!(
+                "{context} max_parallel must be 1 to {MAX_PARALLEL_WORKERS}, not {parallel}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn medium() -> Effort {
     Effort::Medium
 }
@@ -36,36 +72,42 @@ impl PipelineSpec {
     }
 
     /// The effort a workers key gets when its choice names none: the
-    /// pipeline's worker default, else medium. `None`: not a workers key.
+    /// stage's worker default, else medium. `None`: not a workers key.
     pub(crate) fn workers_default_effort(&self, key: &str) -> Option<Effort> {
-        self.workers_stage(key)?;
-        let default = self.file.pipeline.workers.as_ref();
+        let default = self.workers_default(self.workers_stage(key)?);
         Some(default.map_or(Effort::Medium, |d| d.effort))
     }
 
+    pub(crate) fn workers_default<'a>(
+        &'a self,
+        stage: &'a StageSpec,
+    ) -> Option<&'a WorkersDefault> {
+        match &stage.workers {
+            Some(StageWorkers::Bounded(default)) => Some(default),
+            Some(StageWorkers::Unbounded(_)) => None,
+            None => self.file.pipeline.workers.as_ref(),
+        }
+    }
+
     pub(crate) fn validate_workers(&self) -> Result<(), ArchonError> {
-        let Some(default) = &self.file.pipeline.workers else {
-            return Ok(());
-        };
-        let parallel = default.max_parallel;
-        if parallel.is_some_and(|n| !(1..=MAX_PARALLEL_WORKERS).contains(&n)) {
-            return Err(ArchonError::Pipeline(format!(
-                "pipeline {:?}: [pipeline.workers] max_parallel must be 1 to \
-                 {MAX_PARALLEL_WORKERS}, not {}",
-                self.name(),
-                parallel.unwrap_or_default()
-            )));
+        if let Some(default) = &self.file.pipeline.workers {
+            default.validate(&format!("pipeline {:?}: [pipeline.workers]", self.name()))?;
+        }
+        for stage in &self.file.stages {
+            if let Some(StageWorkers::Bounded(default)) = &stage.workers {
+                default.validate(&format!("stage {:?}: workers", stage.id))?;
+            }
         }
         Ok(())
     }
 
     /// What `stage`'s lead may delegate workers to under `plan`: the plan's
-    /// `<stage>.workers` choices, else the pipeline default; `None` when
+    /// `<stage>.workers` choices, else the stage's default; `None` when
     /// neither names any, and Aether's own rule for unbounded leads stands.
     /// An empty `<stage>.workers` list forbids workers: the lead works alone.
     pub fn worker_policy(&self, stage: &StageSpec, plan: &ModelPlan) -> Option<WorkerPolicy> {
         assert!(self.stage(&stage.id).is_some(), "a stage of this pipeline");
-        let default = self.file.pipeline.workers.as_ref();
+        let default = self.workers_default(stage);
         let parallel = default.and_then(|d| d.max_parallel);
         let named = plan.choices_for(&archon_core::model::workers_key(&stage.id));
         if named.is_some_and(<[_]>::is_empty) {
@@ -84,6 +126,7 @@ impl PipelineSpec {
         };
         let policy = WorkerPolicy::new(workers, tier, parallel)
             .expect("plan keys and [pipeline.workers] were validated");
+        debug_assert_eq!(policy.max_parallel, parallel);
         Some(policy)
     }
 }

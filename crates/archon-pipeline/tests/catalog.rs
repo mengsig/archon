@@ -671,35 +671,55 @@ fn direct_is_one_work_stage_that_archond_ships() {
     let record = spec.ship_record_stage().expect("archond ships it");
     assert_eq!(record.id, "implement");
     assert!(record.allow_delegation, "its lead may delegate workers");
-    assert!(spec.builds_only(), "the quick build");
+    assert!(spec.forbids_item_review(), "the quick build");
     assert!(!spec.holds_review(record), "no stage holds a review");
     assert_eq!(spec.reviewers_key(), None, "no reviewers plan key");
     assert!(spec.owed(record).refuses_review);
 }
 
-/// Only builds is read from the stages: a shipping pipeline with no review
-/// and no gated review stage, whatever its name; only its record stage
-/// refuses a review object, so a fan-out stage keeps its ordinary gate.
 #[test]
-fn only_the_record_stage_of_a_build_only_run_refuses_a_review() {
+fn reviewer_refusal_comes_from_each_stage_declaration() {
     let catalog = Catalog::builtin();
     let mut spec = catalog.get("direct").expect("direct loads").clone();
     let mut split = spec.file.stages[0].clone();
     split.id = "split".into();
-    split.fan_out = 2;
+    split.reviewers = None;
     spec.file.stages.insert(0, split);
-    assert!(spec.builds_only(), "a stage more still only builds");
+    assert!(spec.forbids_item_review());
     let split = spec.stage("split").expect("split").clone();
-    assert!(
-        !spec.owed(&split).refuses_review,
-        "a fan-out stage keeps its gate"
-    );
+    assert!(!spec.owed(&split).refuses_review);
     let record = spec.ship_record_stage().expect("archond ships it").clone();
     assert!(spec.owed(&record).refuses_review);
     for reviewed in ["adaptive", "swarm", "refactor", "performance"] {
         let spec = catalog.get(reviewed).expect("built-in");
-        assert!(!spec.builds_only(), "{reviewed} reviews");
+        assert!(!spec.forbids_item_review(), "{reviewed} reviews");
     }
+}
+
+#[test]
+fn repository_overrides_follow_their_manifests() {
+    let declared = archon_pipeline::spec::ReviewerPolicy::Never;
+    let mut spec = Catalog::builtin().get("direct").unwrap().clone();
+    spec.source = PipelineSource::Repo;
+    for name in ["direct", "adaptive", "arbitrary"] {
+        spec.file.pipeline.name = name.into();
+        spec.file.stages[0].reviewers = None;
+        spec.validate(name).unwrap();
+        assert!(!spec.forbids_item_review(), "{name} has no reviewer policy");
+        assert!(!spec.owed(&spec.file.stages[0]).refuses_review);
+
+        spec.file.stages[0].reviewers = Some(declared);
+        spec.validate(name).unwrap();
+        assert!(spec.forbids_item_review(), "{name} has an explicit refusal");
+        assert!(spec.owed(&spec.file.stages[0]).refuses_review);
+    }
+    spec.file.pipeline.review = Some(archon_pipeline::spec::InStageReview {
+        stage: "implement".into(),
+        level: archon_core::autonomy::ReviewLevel::Standard,
+    });
+    assert!(!spec.forbids_item_review(), "a declaration conflicts");
+    let error = spec.validate("arbitrary").unwrap_err().to_string();
+    assert!(error.contains("reviewers = \"never\""), "{error}");
 }
 
 /// A build-only lead's Delegation section keeps the worker rules and names

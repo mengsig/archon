@@ -28,5 +28,6 @@ id = "implement"
 kind = "work"
 prompt = "implement.md"
 allow_delegation = true
+reviewers = "never"
 timeout_minutes = 180
 nudge = "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]). The lead escalates a change that turns out risky: concurrency, locking, security, a migration, a public API or CI; re-queue that on adaptive."

@@ -8,11 +8,14 @@ mod support;
 
 use std::sync::Arc;
 
+use archon_core::catalog::Tier;
+use archon_core::model::{Effort, ModelPlan, workers_key};
 use archon_core::run::RunState;
 use archon_core::steer::{RunEdit, Then};
 use archon_pipeline::RunDriver;
 use archon_pipeline::reshape::{apply, apply_all, insert_edit, started_prefix, switch_edit};
-use archon_pipeline::spec::PipelineSpec;
+use archon_pipeline::spec::{PipelineFile, PipelineSpec};
+use archon_pipeline::workers::WorkersDefault;
 use sim::{Agent, Sim, finish_state, ship_plans, slots, spawn_plans, spawned};
 
 const FANS: [&str; 2] = ["claude-code/opus", "codex/astra"];
@@ -46,6 +49,8 @@ fn an_inserted_stage_lands_after_the_started_ones_and_replays_from_the_edit_alon
     assert_eq!(ids(&reshaped), ["implement", "review"]);
     assert_eq!(reshaped.name(), "direct", "the run keeps its snapshot");
     assert_eq!(recorder(&reshaped), Some("implement"), "it still ships");
+    assert!(!reshaped.forbids_item_review(), "a gated review stage runs");
+    assert!(reshaped.stage("implement").unwrap().refuses_review());
     let review = reshaped.stage("review").unwrap();
     assert_eq!(review.on_fail.as_ref().unwrap().goto, "implement");
     assert_eq!(
@@ -211,12 +216,107 @@ fn a_switch_keeps_started_stages_and_takes_the_rest_of_the_new_pipeline() {
 /// implement lead still holds a review.
 fn legacy_reviewed_direct() -> Arc<PipelineSpec> {
     let mut run = (*support::builtin("direct")).clone();
+    run.file.stages[0].reviewers = None;
     run.file.pipeline.review = Some(archon_pipeline::spec::InStageReview {
         level: archon_core::autonomy::ReviewLevel::Standard,
         stage: "implement".into(),
     });
-    assert!(!run.builds_only(), "a frozen review keeps its run reviewed");
+    assert!(
+        !run.forbids_item_review(),
+        "a frozen review keeps its run reviewed"
+    );
     Arc::new(run)
+}
+
+#[test]
+fn switches_use_the_destination_stages_reviewer_and_worker_policies() {
+    let direct = support::builtin("direct");
+    let mut adaptive = (*support::builtin("adaptive")).clone();
+    adaptive.file.pipeline.workers = Some(WorkersDefault {
+        tier: Tier::Fast,
+        effort: Effort::Low,
+        max_parallel: Some(4),
+    });
+    for (from, to) in [(direct.as_ref(), &adaptive), (&adaptive, direct.as_ref())] {
+        let (edit, switched) = switch_edit(from, 0, to).unwrap();
+        let stored = serde_json::to_string(&edit).unwrap();
+        let recorded: RunEdit = serde_json::from_str(&stored).unwrap();
+        let replayed = apply_all(from.clone(), [&recorded]).unwrap();
+        assert_eq!(replayed, switched);
+
+        let mut frozen = replayed;
+        frozen.file = toml::from_str::<PipelineFile>(&frozen.manifest().unwrap()).unwrap();
+        let target = to.ship_record_stage().unwrap();
+        let stage = frozen.ship_record_stage().unwrap();
+        let plan = ModelPlan::default();
+        assert_eq!(stage.id, target.id);
+        assert_eq!(stage.refuses_review(), target.refuses_review());
+        assert_eq!(frozen.forbids_item_review(), to.forbids_item_review());
+        assert_eq!(
+            frozen.worker_policy(stage, &plan),
+            to.worker_policy(target, &plan)
+        );
+        let key = workers_key(&stage.id);
+        assert_eq!(frozen.default_effort(&key), to.default_effort(&key));
+    }
+}
+
+#[test]
+fn a_carried_stage_without_worker_limits_stays_unbounded_after_freeze() {
+    let direct = support::builtin("direct");
+    let reviewed = support::builtin("reviewed");
+    let (edit, inserted) = insert_edit(&direct, 0, &reviewed, "implement", None).unwrap();
+    assert_eq!(apply(&direct, &edit).unwrap(), inserted);
+    let mut frozen = inserted;
+    frozen.file = toml::from_str::<PipelineFile>(&frozen.manifest().unwrap()).unwrap();
+    let carried = frozen.stage("implement-2").unwrap();
+    assert!(!carried.refuses_review());
+    assert_eq!(frozen.worker_policy(carried, &ModelPlan::default()), None);
+    let kept = frozen.stage("implement").unwrap();
+    assert_eq!(
+        frozen
+            .worker_policy(kept, &ModelPlan::default())
+            .unwrap()
+            .max_parallel,
+        Some(2)
+    );
+}
+
+#[test]
+fn an_inserted_direct_stage_refuses_a_review_without_owing_a_ship_record() {
+    let adaptive = support::builtin("adaptive");
+    let direct = support::builtin("direct");
+    let (edit, reshaped) = insert_edit(&adaptive, 0, &direct, "implement", None).unwrap();
+    let spec = Arc::new(apply(&adaptive, &edit).unwrap());
+    assert_eq!(*spec, reshaped);
+    assert!(
+        !spec.forbids_item_review(),
+        "adaptive still owes its own review"
+    );
+    assert_eq!(recorder(&spec), Some("build"));
+    let plan = support::plan_for(&spec, &FANS);
+    let mut sim = Sim::new(spec, plan);
+    let first = sim.start();
+    let spawn = spawn_plans(&first)[0];
+    assert_eq!(spawn.stage_id, "implement");
+    assert!(spawn.refuses_review);
+    assert_eq!(spawn.workers.as_ref().unwrap().max_parallel, Some(2));
+    assert!(spawn.instructions.contains("## Build only"));
+    assert!(!spawn.instructions.contains("## Ship record"));
+
+    let review = serde_json::json!({"review": {"verdict": "pass", "reviewers": ["agt_r"]}});
+    let mut clean = Sim::new(sim.spec.clone(), support::plan_for(&sim.spec, &FANS));
+    clean.start();
+    let continued = clean.settle("implement", 0, Agent::Done("Built."));
+    let next = spawn_plans(&continued)[0];
+    assert_eq!(next.stage_id, "build");
+    assert!(!next.refuses_review);
+    let rejected = sim.settle("implement", 0, Agent::DoneStructured("Built.", review));
+    let Some(RunState::Failed { stage_id, error }) = finish_state(&rejected) else {
+        panic!("the inserted stage should fail: {rejected:?}");
+    };
+    assert_eq!(stage_id, "implement");
+    assert!(error.contains("this stage takes no review"), "{error}");
 }
 
 /// A stage of the old pipeline's id is not the stage that pipeline declared

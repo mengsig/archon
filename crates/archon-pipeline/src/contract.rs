@@ -1172,25 +1172,12 @@ const NO_REVIEW_RULES: &str = "\n## Review on record\n\n\
 whatever the stage prompt says about one. Your own verification is all this change \
 gets, so run it in full.\n";
 
-/// Whether the stage contract `instructions` holds [`BUILD_ONLY_RULES`]: its
-/// agent's Delegation section and worker rule then name no reviewer.
-pub fn is_build_only(instructions: &str) -> bool {
-    assert!(!instructions.is_empty(), "every stage has a contract");
-    instructions.contains(BUILD_ONLY_RULES)
-}
-
-/// A stage of the quick build (`direct`): it builds, alone or with workers, and
-/// holds no review; Archon refuses its reviewers and any review on its record.
+/// A stage that explicitly forbids reviewer children and review records.
 pub const BUILD_ONLY_RULES: &str = "\n## Build only\n\n\
-- This run only builds (the quick build) and holds no review. Build alone, or split \
-independent parts to workers where your Delegation section allows them; integrate \
-and check their work yourself. Your own verification is all this change gets, so \
-run it in full.\n\
-- Delegate no reviewer: Archon cancels any child with role `reviewer` below this \
-stage. Your record carries no `review` object: Archon refuses one.\n\
-- Work that needs review, or that turns out risky (concurrency, locking, security, a \
-migration, a public API or CI), belongs on `adaptive`: commit nothing and escalate \
-it, recommending adaptive.\n";
+- Build alone, or split independent parts to workers where your Delegation section \
+allows them. Integrate and check their work yourself, and run your own verification \
+in full.\n\
+- Archon refuses a `review` field in your result.\n";
 
 const REVIEW_SKIP_RULE: &str = "\
 or, only where the stage prompt lets a change go without review:\n\n\
@@ -1688,6 +1675,8 @@ mod tests {
             min_tier: None,
             tier: None,
             allow_delegation: false,
+            reviewers: None,
+            workers: None,
             nudge: None,
             on_fail: None,
             roles: Vec::new(),
@@ -2969,7 +2958,7 @@ mod tests {
     /// `direct`'s lead builds and owes no review: no Review on record section,
     /// a Build only one that names the refusals; adaptive's lead has none of it.
     #[test]
-    fn a_build_only_lead_is_told_it_delegates_no_reviewer() {
+    fn a_build_only_lead_gets_build_and_result_rules() {
         let builtin = |name: &str| crate::Catalog::builtin().get(name).unwrap().clone();
         let contract_of = |spec: &crate::PipelineSpec| {
             let stage = &spec.file.stages[0];
@@ -2986,13 +2975,12 @@ mod tests {
         let direct = contract_of(&builtin("direct"));
         for said in [
             "## Build only",
-            "Delegate no reviewer: Archon cancels any child with role `reviewer`",
-            "Your record carries no `review` object: Archon refuses one.",
-            "belongs on `adaptive`",
+            "Archon refuses a `review` field in your result.",
             "## Ship record",
         ] {
             assert!(direct.contains(said), "missing {said:?} in {direct}");
         }
+        assert!(!direct.contains("role `reviewer`"), "{direct}");
         assert!(!direct.contains("## Review on record"), "{direct}");
         let adaptive = contract_of(&builtin("adaptive"));
         assert!(!adaptive.contains("## Build only"), "{adaptive}");

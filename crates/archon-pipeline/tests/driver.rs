@@ -2036,6 +2036,7 @@ fn direct_runs_one_agent_and_archond_ships_what_it_recorded() {
     assert_eq!(spawned(&first), slots(&[("implement", 1, 0)]));
     let agent = spawn_plans(&first)[0];
     assert!(agent.allow_delegation, "its lead may delegate workers");
+    assert!(agent.refuses_review);
     assert_eq!(agent.reviewers, None, "it owes no reviewer");
     let policy = agent
         .workers
@@ -2052,10 +2053,7 @@ fn direct_runs_one_agent_and_archond_ships_what_it_recorded() {
     let refused = sim.settle("implement", 0, Agent::DoneStructured("Fixed.", review));
     assert_eq!(spawned(&refused), slots(&[("implement", 2, 0)]));
     let repair = &spawn_plans(&refused)[0].prompt;
-    assert!(
-        repair.contains("only builds and takes no review"),
-        "{repair}"
-    );
+    assert!(repair.contains("this stage takes no review"), "{repair}");
     let done = sim.settle("implement", 0, Agent::Done("Fixed the typo; tests pass."));
     let plan = shipping(&done);
     assert_eq!(plan.record_stage, "implement");

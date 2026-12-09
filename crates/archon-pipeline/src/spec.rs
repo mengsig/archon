@@ -132,12 +132,15 @@ pub struct Owed {
     pub review: Option<ReviewDuty>,
     /// Whether archond ships what its result's ship record describes.
     pub ship_record: bool,
-    /// Its pipeline only builds ([`PipelineSpec::builds_only`]): a `review`
-    /// object on its record is refused, as no review is held there.
+    /// Its stage explicitly forbids reviewer children and a `review` record.
     pub refuses_review: bool,
 }
 
 impl Owed {
+    pub(crate) fn has_record_gate(self) -> bool {
+        self.ship_record || self.review.is_some()
+    }
+
     /// Whether a stage must hand in a ship record or account for reviewers.
     pub fn requires_records(self) -> bool {
         self.ship_record || self.review.is_some_and(|duty| duty.reviewers > 0)
@@ -167,6 +170,12 @@ pub struct StageSpec {
     /// Allows child delegation even with guarded tools; Archon tool exposure
     /// still follows the item’s tools mode.
     pub allow_delegation: bool,
+    /// Whether this stage forbids reviewers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<ReviewerPolicy>,
+    /// The worker default carried from the stage's source, else the header's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<crate::workers::StageWorkers>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nudge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +193,12 @@ pub struct StageSpec {
     /// How a test stage's gate reads the scenarios its result lists.
     #[serde(skip_serializing_if = "Scenarios::is_lenient")]
     pub scenarios: Scenarios,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerPolicy {
+    Never,
 }
 
 /// `scenarios` on a test stage: whether archond fails its gate on the
@@ -227,6 +242,10 @@ struct StageToml {
     #[serde(default)]
     allow_delegation: bool,
     #[serde(default)]
+    reviewers: Option<ReviewerPolicy>,
+    #[serde(default)]
+    workers: Option<crate::workers::StageWorkers>,
+    #[serde(default)]
     nudge: Option<String>,
     #[serde(default)]
     on_fail: Option<OnFail>,
@@ -258,6 +277,8 @@ impl From<StageToml> for StageSpec {
             min_tier: raw.min_tier,
             tier: raw.tier,
             allow_delegation: raw.allow_delegation,
+            reviewers: raw.reviewers,
+            workers: raw.workers,
             nudge: raw.nudge,
             on_fail: raw.on_fail,
             roles: raw.roles,
@@ -269,6 +290,11 @@ impl From<StageToml> for StageSpec {
 }
 
 impl StageSpec {
+    /// Whether the manifest forbids reviewer children and a review record.
+    pub fn refuses_review(&self) -> bool {
+        self.reviewers == Some(ReviewerPolicy::Never)
+    }
+
     /// A team stage whose roles a planner has not assigned yet.
     pub fn awaits_roles(&self) -> bool {
         self.kind == StageKind::Team && self.roles_from.is_some() && self.roles.is_empty()
@@ -411,17 +437,15 @@ impl PipelineSpec {
                 .any(|s| matches!(s.kind, StageKind::Ship | StageKind::Team))
     }
 
-    /// Whether this pipeline only builds, as [`BUILD_ONLY_PIPELINE`] does: archond
-    /// ships its record, no stage holds a review and no gated review stage runs.
-    /// Read from the stages, so a run switched onto `direct` builds only too,
-    /// and one frozen while `direct` still declared a review keeps that review.
-    pub fn builds_only(&self) -> bool {
-        let gated_review = self
-            .file
-            .stages
-            .iter()
-            .any(|s| s.kind == StageKind::Review && s.gate != Gate::None);
-        self.file.pipeline.ship.is_some() && self.file.pipeline.review.is_none() && !gated_review
+    /// Whether a stage forbids reviewers and the run has neither a declared
+    /// review nor a gated review stage of its own.
+    pub fn forbids_item_review(&self) -> bool {
+        let stages = &self.file.stages;
+        self.file.pipeline.review.is_none()
+            && stages.iter().any(StageSpec::refuses_review)
+            && !stages
+                .iter()
+                .any(|s| s.kind == StageKind::Review && s.gate != Gate::None)
     }
 
     /// Whether a run only reviews: one of its stages holds the review, and
@@ -537,7 +561,9 @@ impl PipelineSpec {
     pub fn check_plan_keys(&self, plan: &ModelPlan) -> Result<(), ArchonError> {
         let reviewers = self.reviewers_key();
         if let Some(extra) = plan.0.keys().find(|key| !self.is_plan_key(key)) {
-            if self.builds_only() && extra.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX) {
+            if self.forbids_item_review()
+                && extra.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX)
+            {
                 return Err(ArchonError::Invalid(format!(
                     "model_plan names {extra:?}, but pipeline {:?} only builds and takes no \
                      reviewers; use `adaptive` for reviewed work",
@@ -577,8 +603,7 @@ impl PipelineSpec {
         Owed {
             review: self.review_duty(stage),
             ship_record,
-            // Only the record stage: any other stage keeps its ordinary gate.
-            refuses_review: ship_record && self.builds_only(),
+            refuses_review: stage.refuses_review(),
         }
     }
 
@@ -614,43 +639,26 @@ impl PipelineSpec {
         choice || reason
     }
 
-    /// Drop the reviewer choices and reasons an item queued before this
-    /// build-only pipeline held no review still names; `true` when any went.
+    /// Drop old reviewer choices, origins and reasons when the run forbids
+    /// item review. Returns whether anything was removed.
     pub fn drop_unheld_reviewers(
         &self,
         plan: &mut archon_core::plan_origin::PlannedPlan,
-        mut reasons: Option<&mut ModelReasons>,
+        reasons: Option<&mut ModelReasons>,
     ) -> bool {
-        if !self.builds_only() {
+        if !self.forbids_item_review() {
             return false;
         }
-        assert!(
-            self.reviewers_key().is_none(),
-            "a build-only pipeline holds no review"
-        );
-        let unheld = |key: &String| {
-            key.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX) && !self.is_plan_key(key)
-        };
-        // A reason can outlive its key, so both maps are swept.
-        let reason_keys = reasons.as_deref().into_iter().flat_map(|r| r.keys());
-        let keys: std::collections::BTreeSet<String> = plan
-            .0
-            .keys()
-            .chain(reason_keys)
-            .filter(|key| unheld(key))
-            .cloned()
-            .collect();
-        let mut dropped = false;
-        for key in &keys {
-            dropped |= plan.remove_key(key);
-            dropped |= reasons.as_mut().is_some_and(|r| r.remove(key).is_some());
-        }
-        assert!(!plan.0.keys().any(unheld), "every unheld reviewer key went");
-        assert!(
-            reasons.is_none_or(|r| !r.keys().any(unheld)),
-            "every unheld reviewer reason went"
-        );
-        dropped
+        let suffix = archon_core::model::REVIEWERS_KEY_SUFFIX;
+        let dropped = plan.remove_keys_ending_with(suffix);
+        let dropped_reasons = reasons.is_some_and(|reasons| {
+            let before = reasons.len();
+            reasons.retain(|key, _| !key.ends_with(suffix));
+            debug_assert!(!reasons.keys().any(|key| key.ends_with(suffix)));
+            reasons.len() != before
+        });
+        debug_assert!(!plan.0.keys().any(|key| key.ends_with(suffix)));
+        dropped || dropped_reasons
     }
 
     /// A declared review is held by one work stage, at any level: the item's
@@ -664,6 +672,12 @@ impl PipelineSpec {
             return refuse(&format!("stage {:?} names no stage", review.stage));
         };
         let stage = &self.file.stages[index];
+        if stage.refuses_review() {
+            return refuse(&format!(
+                "stage {:?} declares reviewers = \"never\"",
+                stage.id
+            ));
+        }
         // A work stage is one agent: `validate_stage` refuses its fan-out.
         if stage.kind != StageKind::Work {
             return refuse(&format!("stage {:?} must be a work stage", stage.id));

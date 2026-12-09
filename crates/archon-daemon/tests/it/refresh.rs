@@ -1707,15 +1707,52 @@ async fn a_refresh_of_a_branch_moved_since_its_review_keeps_the_owner_s_review()
     );
 }
 
+async fn shipped_legacy_direct(h: &Harness) -> (QueueItem, PipelineRun) {
+    h.add_pipeline("direct", crate::legacy_direct::LEGACY_DIRECT);
+    let owner = enqueue_in(
+        h,
+        "direct",
+        "reviewed before upgrade",
+        Some(ReviewLevel::Strict),
+    )
+    .await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    let agent = lead.aether_agent.as_ref().unwrap();
+    let reviewers: Vec<_> = (0..3)
+        .map(|_| h.backend.delegate(agent, REVIEW_MODEL))
+        .collect();
+    let result = common::delivery::reviewed_by(h, &lead, "Built and reviewed", &reviewers).await;
+    h.settle_running(|_| result.clone()).await;
+    h.dispatch().await;
+    let run = h.run(&owner.id).await;
+    assert!(matches!(
+        h.state(&owner.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&run.id)
+            .unwrap()
+            .is_some()
+    );
+    std::fs::rename(
+        h.repo.join(".archon/pipelines/direct"),
+        h.dir.path().join("old-direct"),
+    )
+    .unwrap();
+    (owner, run)
+}
+
 /// A legacy direct owner keeps its verified review on a clean merge. A
 /// changed branch requires a fresh review at the owner's recorded level.
 #[tokio::test]
 async fn legacy_direct_refresh_selects_the_pipeline_after_checking_the_merge() {
     let (h, _gh) = delivering().await;
-    let (mut owner, run) = shipped(&h, "reviewed before upgrade").await;
-    owner.pipeline = "direct".into();
-    owner.autonomy.review = ReviewLevel::Strict;
-    h.ctx.store.lock().await.update_item(&owner).unwrap();
+    let (owner, run) = shipped_legacy_direct(&h).await;
     advance_origin(&h, "upstream.txt", "elsewhere\n");
     let clean = refresh(&h, &owner)
         .await

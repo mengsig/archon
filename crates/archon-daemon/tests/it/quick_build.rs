@@ -187,7 +187,14 @@ async fn a_switch_from_direct_to_adaptive_takes_a_review_level() {
 
 #[tokio::test]
 async fn inserted_direct_stage_keeps_its_build_contract_and_worker_limit() {
+    use archon_core::model_tier::{CatalogModel, ModelCatalog, Tier};
     let h = Harness::new().await;
+    let balanced = CatalogModel {
+        model: common::MODEL.parse().unwrap(),
+        tier: Some(Tier::Balanced),
+        is_default: true,
+    };
+    h.set_catalog(ModelCatalog::new(vec![balanced])).await;
     h.cli(Request::Pause(global())).await.unwrap();
     let item = enqueue(&h, "direct", None).await;
     let insert = archon_core::steer::InsertStage {

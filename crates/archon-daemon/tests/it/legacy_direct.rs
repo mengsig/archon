@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::common::{self, Harness, MODEL, REPO_NAME, REVIEW_MODEL};
 
 const REVIEW_KEY: &str = "implement.review";
-const LEGACY_DIRECT: &str = r#"[pipeline]
+pub(super) const LEGACY_DIRECT: &str = r#"[pipeline]
 name = "direct"
 description = "One agent makes, checks and commits a change one author can own; Archon ships it"
 version = 1

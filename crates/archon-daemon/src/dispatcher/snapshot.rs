@@ -9,16 +9,16 @@ use archon_core::error::ArchonError;
 use archon_core::id::{QueueItemId, RepoId};
 use archon_core::model_tier::ModelCatalog;
 use archon_core::plan_origin::TierMove;
-use archon_core::queue::{Caps, QueueItem};
+use archon_core::queue::{Caps, QueueItem, QueueState};
 use archon_core::quota::QuotaView;
 use archon_core::repo::Repo;
-use archon_pipeline::Catalog;
+use archon_pipeline::{Catalog, PipelineSpec};
 use archon_queue::DispatchSnapshot;
 use archon_queue::dispatch::{ModelHold, ModelHoldKind, PendingSpawn, QueuedCandidate};
 
 use crate::context::DaemonContext;
 use crate::executor::RunTable;
-use crate::readers::ReadOn;
+use crate::readers::{ReadOn, ReadStore};
 use crate::resolve::{self, RepoEnv};
 
 /// Called with the run table held, so pending spawns match the drivers.
@@ -54,7 +54,7 @@ pub(super) async fn build(
     for spawn in &snapshot.pending_spawns {
         envs.read_late(ctx, on, spawn.repo.as_ref(), false).await?;
     }
-    let items = holdable(ctx, on, &snapshot).await?;
+    let items = holdable(ctx, on, &snapshot, &envs, now).await?;
     model_holds(ctx, on, table, &mut snapshot, catalog, &items, &envs).await?;
     quota_holds(ctx, table, &mut snapshot, &envs, catalog, &items)?;
     snapshot.repo_caps = envs.repo_caps();
@@ -141,8 +141,10 @@ impl ModelReads<'_> {
         if !item.model_plan.needs_catalog_repair(&item.id, self.catalog) {
             return Ok(None);
         }
-        let (Some(env), Some(spec)) = (self.env(item.repo.as_ref()), self.shaped_spec(item)?)
-        else {
+        let (Some(env), Some(spec)) = (
+            self.env(item.repo.as_ref()),
+            self.envs.shaped_spec(self.store, item)?,
+        ) else {
             return Ok(None);
         };
         hold_error(
@@ -159,48 +161,21 @@ impl ModelReads<'_> {
         )
     }
 
-    /// A plan as its run reads it: without a 1.0 plan's retired ship entry,
-    /// or reviewer choices a build-only run holds none for; `None` when read as stored.
+    /// A plan as its run reads it, minus a 1.0 plan's retired ship entry.
     fn as_run_reads(&self, item: &QueueItem) -> Result<Option<QueueItem>, ArchonError> {
-        let retired = archon_pipeline::spec::RETIRED_SHIP_STAGE;
-        let reviewers = archon_core::model::REVIEWERS_KEY_SUFFIX;
-        let dropped = |key: &String| key == retired || key.ends_with(reviewers);
-        if !item.model_plan.0.keys().any(dropped) {
+        if !item
+            .model_plan
+            .0
+            .contains_key(archon_pipeline::spec::RETIRED_SHIP_STAGE)
+        {
             return Ok(None);
         }
-        let Some(spec) = self.shaped_spec(item)? else {
+        let Some(spec) = self.envs.shaped_spec(self.store, item)? else {
             return Ok(None);
         };
         let mut read = item.clone();
-        let reasons = read.model_reasons.as_mut();
-        let ship = spec.drop_retired_ship(&mut read.model_plan, reasons);
-        let unheld = spec.drop_unheld_reviewers(&mut read.model_plan, read.model_reasons.as_mut());
-        if !ship && !unheld {
-            return Ok(None);
-        }
-        assert!(
-            !ship || !read.model_plan.0.contains_key(retired),
-            "a dropped retired entry is gone"
-        );
-        Ok(Some(read))
-    }
-
-    /// The pipeline `item` would run, as steered; `None` when it cannot be read.
-    fn shaped_spec(
-        &self,
-        item: &QueueItem,
-    ) -> Result<Option<archon_pipeline::PipelineSpec>, ArchonError> {
-        let Some(env) = self.env(item.repo.as_ref()) else {
-            return Ok(None);
-        };
-        let Ok((_, spec)) = crate::knobs::item_specs(env, item) else {
-            return Ok(None);
-        };
-        match crate::executor::steer::shaped_in(self.store, item, spec) {
-            Ok(spec) => Ok(Some(spec)),
-            Err(error) if error.is_store() => Err(error),
-            Err(_) => Ok(None),
-        }
+        let dropped = spec.drop_retired_ship(&mut read.model_plan, read.model_reasons.as_mut());
+        Ok(dropped.then_some(read))
     }
 
     fn pending(
@@ -350,13 +325,16 @@ fn quota_holds(
     Ok(())
 }
 
-/// The model catalog, and every queued item and each of `spawns`' items by id.
+/// Items as admission reads them. Persist legacy review cleanup on the writer
+/// before deriving any holds. A read-only view projects that same cleanup.
 async fn holdable(
     ctx: &DaemonContext,
     on: ReadOn,
     snapshot: &DispatchSnapshot,
+    envs: &Envs,
+    now: archon_core::Timestamp,
 ) -> Result<BTreeMap<QueueItemId, QueueItem>, ArchonError> {
-    let store = ctx.read_on(on).await?;
+    let mut store = ctx.read_on(on).await?;
     let ids = snapshot
         .queued
         .iter()
@@ -365,10 +343,46 @@ async fn holdable(
     let mut items = BTreeMap::new();
     for id in ids {
         if let std::collections::btree_map::Entry::Vacant(entry) = items.entry(id.clone()) {
-            entry.insert(store.item(id)?);
+            let mut item = store.item(id)?;
+            if normalize_queued_review(&store, envs, &mut item, now)?
+                && on == ReadOn::Writer
+                && let ReadStore::Writer(writer) = &mut store
+            {
+                writer.update_item(&item)?;
+            }
+            entry.insert(item);
         }
     }
     Ok(items)
+}
+
+fn normalize_queued_review(
+    store: &archon_queue::Store,
+    envs: &Envs,
+    item: &mut QueueItem,
+    now: archon_core::Timestamp,
+) -> Result<bool, ArchonError> {
+    let reviewer_key = |key: &String| key.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX);
+    if item.state != QueueState::Queued
+        || (item.autonomy.review == archon_core::autonomy::ReviewLevel::None
+            && !item.model_plan.0.keys().any(reviewer_key)
+            && item.model_plan.fault(&item.id).is_none()
+            && !item
+                .model_reasons
+                .as_ref()
+                .is_some_and(|r| r.keys().any(reviewer_key)))
+    {
+        return Ok(false);
+    }
+    let Some(spec) = envs.shaped_spec(store, item)? else {
+        return Ok(false);
+    };
+    let Some(dropped) = crate::knobs::drop_unheld_review(&spec, item, now)? else {
+        return Ok(false);
+    };
+    item.updated_at = now.max(item.updated_at);
+    tracing::debug!(item = %item.id, dropped = ?dropped.level, "normalized legacy review for admission");
+    Ok(true)
 }
 
 /// Spawns drivers emitted that the dispatcher has not admitted yet.
@@ -521,6 +535,30 @@ impl Envs {
         let id = id.cloned();
         self.read(Wanted { id, repo, queued }, RepoEnv::catalog);
         Ok(())
+    }
+
+    /// The pipeline the item would run, including its steered stages.
+    fn shaped_spec(
+        &self,
+        store: &archon_queue::Store,
+        item: &QueueItem,
+    ) -> Result<Option<PipelineSpec>, ArchonError> {
+        let base = self
+            .catalogs
+            .get(&item.repo)
+            .and_then(Option::as_ref)
+            .and_then(|catalog| catalog.get(&item.pipeline).ok());
+        let Some(base) = base else {
+            return Ok(None);
+        };
+        let Ok(spec) = crate::knobs::augment_item(base, item) else {
+            return Ok(None);
+        };
+        match crate::executor::steer::shaped_in(store, item, spec) {
+            Ok(spec) => Ok(Some(spec)),
+            Err(error) if error.is_store() => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The first stage's fan-out and whether it is a team, admitted whole;

@@ -68,6 +68,7 @@ mod learning_feedback;
 mod learning_memory;
 mod learning_memory_feedback;
 mod legacy_config;
+mod legacy_direct;
 mod link_aetherd;
 mod link_authority;
 mod link_briefing;

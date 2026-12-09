@@ -92,7 +92,7 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
         ),
         (
             "retry_item",
-            json!({"item": qi(), "model_plan": plan(), "model_reasons": {"implement": "Retry with more reasoning"}, "fresh": true, "stage_timeouts": {"implement": 90}, "brief_append": "Do Y.", "idempotency_key": "retry-1"}),
+            json!({"item": qi(), "autonomy": {"review": "none"}, "model_plan": plan(), "model_reasons": {"implement": "Retry with more reasoning"}, "fresh": true, "stage_timeouts": {"implement": 90}, "brief_append": "Do Y.", "idempotency_key": "retry-1"}),
         ),
         (
             "refresh_item",

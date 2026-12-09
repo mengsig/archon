@@ -1423,6 +1423,10 @@ impl FixWait {
 }
 
 impl Tally {
+    pub(super) fn stopped_with_blocking_failures(&self) -> bool {
+        self.stopped.is_some() && !self.fails.is_empty()
+    }
+
     pub(super) fn reads_for_delivery(&self) -> Vec<super::Read> {
         let mut reads: Vec<_> = self
             .reports

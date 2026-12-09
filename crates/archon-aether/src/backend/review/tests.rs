@@ -602,6 +602,72 @@ fn an_assignment_written_as_markdown_still_names_its_role_and_range() {
     );
 }
 
+#[test]
+fn an_assignment_binds_only_the_commit_before_trailing_commentary() {
+    let head = "0552047f61fa425107c502ac713025ae4c05ae2d";
+    let objective = format!(
+        "> Review head: 1234567 (an example)\n\
+         Review role: code reviewer (logic, security)\n\
+         Review head: {head} (verify with git rev-parse HEAD before reading)\n\
+         - **Review base:** `ABCDEF1` (commit ABCDEF1, the fork point)\n"
+    );
+    assert_eq!(
+        assignment(&objective),
+        json!({"role": "code reviewer (logic, security)", "head": head, "base": "ABCDEF1"})
+    );
+    let suffixed = "Review head: abcdef1 (commit abcdef1)\nReview base: 7654321 (the merge base)";
+    assert_eq!(
+        assignment(suffixed),
+        json!({"head": "abcdef1", "base": "7654321"})
+    );
+}
+
+#[test]
+fn a_revision_expression_or_overlong_id_is_not_cut_down_to_a_commit() {
+    let sha = "98d92db2bedd48abd0efa02a42028bdebb863f42";
+    for written in [
+        format!("{sha}^ (the parent)"),
+        format!("{sha}~ (the parent)"),
+        format!("{sha}~2"),
+        format!("{sha}: (the root tree)"),
+        format!("^{sha}"),
+        format!("{sha}.. (a range)"),
+        format!("{sha}, the reviewed commit"),
+        format!("commit {sha}"),
+        format!("{sha}0 (41 digits)"),
+    ] {
+        let range = assignment(&format!("Review head: {written}"));
+        assert_eq!(range["head"], written.as_str(), "{written} binds no commit");
+    }
+    let bare_sha256 = "ab".repeat(32);
+    let range = assignment(&format!("Review head: {bare_sha256}"));
+    assert_eq!(range["head"], bare_sha256.as_str());
+}
+
+#[test]
+fn a_head_line_naming_no_commit_is_still_refused() {
+    let objective = "Review role: qa\nReview head: the latest commit (see git log)";
+    assert_eq!(
+        assignment(objective)["head"],
+        "the latest commit (see git log)"
+    );
+    let review = StageOutcome::Completed {
+        summary: "Matches the brief.\nVERDICT: ACCEPTED".into(),
+        structured: Some(json!({"outcome": "ACCEPTED", "findings": []})),
+    };
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = with_assignment(review, objective)
+    else {
+        panic!("completed review")
+    };
+    let read = RoleVerdict::parse("agt_qa", &summary, structured.as_ref()).unwrap();
+    assert_eq!(read.head, "unattributed");
+    let refused = read.coverage_error.expect("an unresolved head is refused");
+    assert!(refused.contains("unresolved head"), "{refused}");
+}
+
 /// A recorded review labelled as the generic `reviewer`, its subtype nested as `qa`.
 fn nested_qa(verdict: &str, findings: Value) -> StageOutcome {
     StageOutcome::Completed {

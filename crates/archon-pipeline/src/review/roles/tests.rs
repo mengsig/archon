@@ -856,3 +856,50 @@ fn a_delta_landing_after_a_newer_review_read_past_it_resolves_nothing() {
         assert!(!eval.passed, "{order:?}");
     }
 }
+
+#[test]
+fn a_silent_whole_acceptance_cannot_clear_a_blocker_left_unresolved_at_its_head() {
+    let [a, b, _] = chain_a_b_c(true);
+    let c = unresolved_at_c("agt_c");
+    let whole = code_review_at("agt_whole", (H1, H4), RoleOutcome::Accepted, None, vec![]);
+    let records = [a, b, c, whole];
+    for order in [[0, 1, 2, 3], [0, 2, 1, 3], [2, 0, 1, 3], [2, 1, 0, 3]] {
+        let mut ledger = ReviewBudgetLedger::default();
+        for index in order {
+            assert!(ledger.record_outcome(records[index].clone()));
+        }
+        assert!(ledger.validate().is_ok());
+        let eval = evaluate_change(&ledger, H4);
+        let open: Vec<&str> = eval
+            .open_blockers
+            .keys()
+            .map(|(_, id)| id.as_str())
+            .collect();
+        assert_eq!(open, ["R1"], "{order:?}");
+        assert!(!eval.passed, "{order:?}");
+    }
+}
+
+#[test]
+fn a_reopened_blocker_resolves_by_a_later_delta_that_names_it() {
+    let mut ledger = ReviewBudgetLedger::default();
+    let mut reopen = code_review_at("agt_b2", (H2, H3), RoleOutcome::Blocked, None, vec![]);
+    let RoleRecordKind::Verdict {
+        unresolved_findings,
+        ..
+    } = &mut reopen.kind
+    else {
+        unreachable!("code_review_at builds a verdict");
+    };
+    unresolved_findings.push("R1".into());
+    let [a, b, _] = chain_a_b_c(true);
+    let fix = code_review_at("agt_c", (H3, H4), RoleOutcome::Accepted, None, vec!["R1"]);
+    for record in [a, b, reopen] {
+        assert!(ledger.record_outcome(record));
+    }
+    assert!(!evaluate_change(&ledger, H3).passed, "R1 is reopened at B");
+    assert!(ledger.record_outcome(fix));
+    let eval = evaluate_change(&ledger, H4);
+    assert!(eval.open_blockers.is_empty(), "{:?}", eval.open_blockers);
+    assert!(eval.passed);
+}

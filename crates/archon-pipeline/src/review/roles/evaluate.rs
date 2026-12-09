@@ -432,8 +432,8 @@ fn fold_role_findings(findings: &[RoleFinding], commit: &str, out: &mut FoldedRe
     }
 }
 
-/// Reopens each resolved blocker of its role that `record`, a review just read,
-/// explicitly leaves unresolved, as reported again at the head it read.
+/// Holds open each known blocker of its role that `record`, a review just read,
+/// lists as unresolved, reopening it if resolved, as reported again at its head.
 fn reopen_unresolved(record: &RoleReviewRecord, out: &mut FoldedRecords) {
     let RoleRecordKind::Verdict {
         unresolved_findings,
@@ -449,15 +449,16 @@ fn reopen_unresolved(record: &RoleReviewRecord, out: &mut FoldedRecords) {
         let Some(finding) = out.raised.get(&key) else {
             continue;
         };
-        if out.open_blockers.contains_key(&key) {
-            continue;
-        }
-        out.open_blockers.insert(key.clone(), finding.clone());
+        out.open_blockers
+            .entry(key.clone())
+            .or_insert_with(|| finding.clone());
         let origins = out
             .origins
             .get_mut(&key)
             .expect("a raised blocker has origins");
-        origins.push(commit.to_owned());
+        if !origins.iter().any(|origin| same_commit_id(origin, commit)) {
+            origins.push(commit.to_owned());
+        }
     }
 }
 

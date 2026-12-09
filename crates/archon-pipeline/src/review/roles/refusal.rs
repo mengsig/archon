@@ -112,6 +112,7 @@ mod tests {
     use serde_json::json;
 
     const FORK: &str = "1111111111111111111111111111111111111111";
+    const EARLY: &str = "5555555555555555555555555555555555555555";
     const MID: &str = "4444444444444444444444444444444444444444";
     const HEAD: &str = "2222222222222222222222222222222222222222";
 
@@ -144,7 +145,7 @@ mod tests {
             touches_code: true,
             multiple_vendors_available: false,
         };
-        let at = |commit: &str| [FORK, MID, HEAD].iter().position(|c| *c == commit);
+        let at = |commit: &str| [FORK, EARLY, MID, HEAD].iter().position(|c| *c == commit);
         let linear = |a: &str, b: &str| Ok(matches!((at(a), at(b)), (Some(a), Some(b)) if a <= b));
         let forks = [FORK.to_owned()];
         evaluate_role_rounds(ledger, HEAD, check, &forks, linear, |_, _| Ok(vec![])).unwrap()
@@ -225,6 +226,43 @@ mod tests {
                 assert!(why.contains("ID in `resolved_findings`"), "{why}");
             }
         }
+    }
+
+    #[test]
+    fn a_blocker_raised_twice_resolves_in_whatever_order_its_reviews_were_recorded() {
+        // The whole review and a first delta raise R1; a second delta resolves it.
+        let blocked = verdict(RoleOutcome::Blocked, &["R1"], &[]);
+        let whole = read_at("agt_whole", EARLY, FORK, blocked.clone());
+        let first = read_at("agt_first", MID, EARLY, blocked);
+        let fixed = verdict(RoleOutcome::Accepted, &[], &["R1"]);
+        let fix = read_at("agt_fix", HEAD, MID, fixed);
+        let reason = "include a findings array".to_owned();
+        let unread = record("agt_whole", None, RoleRecordKind::Infra { reason });
+        let chronological = vec![whole.clone(), first.clone(), fix.clone()];
+        let repaired_last = vec![unread, first, fix, whole];
+        for order in [chronological, repaired_last] {
+            let mut ledger = ReviewBudgetLedger::default();
+            for outcome in order {
+                ledger.record_outcome(outcome);
+            }
+            let eval = evaluate(&ledger);
+            assert!(eval.passed, "{:?}", eval.open_blockers);
+            assert!(eval.unanchored.is_empty(), "{:?}", eval.unanchored);
+        }
+    }
+
+    #[test]
+    fn a_delta_a_newer_review_read_past_is_not_named_for_repair() {
+        let mut ledger = ReviewBudgetLedger::default();
+        let accepted = verdict(RoleOutcome::Accepted, &[], &[]);
+        ledger.record_outcome(read_at("agt_delta", MID, EARLY, accepted));
+        let blocked = verdict(RoleOutcome::Blocked, &["R2"], &[]);
+        ledger.record_outcome(read_at("agt_whole", HEAD, FORK, blocked));
+        let eval = evaluate(&ledger);
+        assert!(!eval.passed, "R2 stays open");
+        assert!(eval.unanchored.is_empty(), "{:?}", eval.unanchored);
+        let why = refusal_reason(&eval, &ledger);
+        assert!(!why.contains("agt_delta"), "{why}");
     }
 
     #[test]

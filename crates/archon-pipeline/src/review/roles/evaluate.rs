@@ -177,7 +177,14 @@ where
             Folded::Unanchored | Folded::Stale => {}
         }
     }
-    out.unanchored = waiting.iter().map(|record| record.agent.clone()).collect();
+    for record in waiting {
+        let prior = record.role.and_then(|role| out.role_states.get(&role));
+        let commit = record.head.as_deref().expect("a waiting delta has a head");
+        // A delta a newer review of its role already read past needs no repair.
+        if reads_past(prior, commit, is_ancestor)? {
+            out.unanchored.push(record.agent.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -482,14 +489,37 @@ where
         let Some(origins) = blocker_origins.get(&key) else {
             continue;
         };
-        if let Some(last_report) = origins.last()
-            && raised_only_before(origins, commit, is_ancestor)?
-            && is_ancestor(base, last_report)?
-        {
+        if !raised_only_before(origins, commit, is_ancestor)? {
+            continue;
+        }
+        let newest = newest_report(origins, is_ancestor)?;
+        if is_ancestor(base, newest)? {
             open_blockers.remove(&key);
         }
     }
     Ok(())
+}
+
+/// The newest head in `origins` by history, whatever order reviews were recorded in,
+/// as a repaired earlier review lands after the deltas that follow it.
+fn newest_report<'a, A>(origins: &'a [String], is_ancestor: &mut A) -> Result<&'a str, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let (first, rest) = origins
+        .split_first()
+        .expect("a raised blocker has an origin");
+    let mut newest = first.as_str();
+    for origin in rest {
+        if is_ancestor(newest, origin)? {
+            newest = origin;
+        }
+    }
+    assert!(
+        origins.iter().any(|origin| origin == newest),
+        "the newest report is one of the origins"
+    );
+    Ok(newest)
 }
 
 /// A whole-change acceptance at `commit` resolves every open blocker of its

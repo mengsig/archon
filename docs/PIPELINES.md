@@ -435,20 +435,25 @@ adaptive verification and the legacy gate:
   prose. An assigned role must be a known role and agree with the one the result
   names; a verdict that names none (or only the generic `reviewer`) counts as
   the `code_reviewer`. A result whose `structured` holds only Archon's
-  assignment is read from the verdict JSON closing its summary: the object
-  alone, after a short `label:` or prose ending in `Review result:`, or just
-  before the closing `VERDICT:` line. That JSON must name its `head`, agree
-  with the closing verdict line (or the last `VERDICT:` before it) and match
-  the assigned role, head and base; an example, fenced or glued object is
-  never read. A resolution is a finding ID, `<ID>: <evidence>` or an object
-  with `id`; an object under `resolved_findings` with no `resolved` or
-  `status` counts as resolved. An unreadable, cancelled, or crashed reviewer
+  assignment is read from the verdict JSON closing its summary, or just before
+  its closing `VERDICT:` line: the object alone, after a label naming it the
+  verdict (`Review result:`, `Outcome JSON:` and the like), or after a sentence
+  ending right before `Review result:`. That JSON must name its `head` and
+  match the assigned role, head and base. The closing verdict line, else the
+  last `VERDICT:` before the object, must agree with it; with neither, only the
+  `Review result:` label marks it the verdict. An object labelled or introduced
+  as anything else, such as an example, and fenced or glued JSON are never
+  read. A resolution is a finding ID, `<ID>: <evidence>` or an object with
+  `id`; an object under `resolved_findings` with no `resolved` or `status`
+  counts as resolved, and a non-boolean `resolved` or non-string `status` is
+  refused. An unreadable, cancelled, or crashed reviewer
   is recorded as an infrastructure outcome — never a pass and never a defect.
   A refused role record names each unreadable reviewer with its reason and
   each delta with no readable earlier review of its role, and says how to
   repair them; a re-check resolves a blocker only by naming its ID in
   `resolved_findings`. A delta that lands before its base's review counts
-  once a readable review of its role at that base exists.
+  once a readable review of its role at that base exists, whatever order the
+  reviews were recorded in.
   The lead fixes all blocking findings in one batch and commits; only roles
   that `BLOCKED` re-check (warm via messaging where possible, else a fresh
   agent given its finding list and the fix diff; the lead may swap in a
@@ -592,7 +597,7 @@ file and line for another occurrence of the same failure.
 Later rounds verify the delta since the last reviewed head. The reviewer gets
 each open ID with its original evidence. A resolution names the ID and gives
 code or test evidence. It counts at the reviewed head only: its `head` must be
-that commit or absent. Missing evidence keeps the finding open. The reviewer
+that commit, absent or null. Missing evidence keeps the finding open. The reviewer
 then glances over the whole change. A new major defect can block, including on
 unchanged code, when evidence shows a concrete failure and material impact.
 Other new observations go to a follow-up issue linked in the pull request.

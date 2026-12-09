@@ -236,7 +236,7 @@ impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
     /// or contradictory outputs (which Archon treats as infrastructure outcomes).
     /// An accepted outcome that lists blockers counts as BLOCKED. A `structured`
-    /// stating no outcome or findings gives way to the verdict JSON in `summary`.
+    /// holding only Archon's assignment gives way to the verdict JSON closing `summary`.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
         if let Some(reason) = super::unable_to_run(summary, structured) {
@@ -540,16 +540,24 @@ fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, boo
     else {
         return Err("resolution must name a finding ID".into());
     };
-    let is_resolved = match entry.get("resolved").and_then(Value::as_bool) {
-        Some(flag) => flag,
-        None => match entry.get("status").and_then(Value::as_str) {
-            Some(status) => matches!(
-                status.trim().to_ascii_lowercase().as_str(),
-                "resolved" | "fixed" | "withdrawn"
-            ),
-            None if listed_resolved => true,
-            None => return Err(format!("resolution for {id} must state resolved or not")),
-        },
+    let is_resolved = match (entry.get("resolved"), entry.get("status")) {
+        (Some(Value::Bool(flag)), _) => *flag,
+        (Some(_), _) => {
+            return Err(format!(
+                "resolution for {id} must give `resolved` as true or false"
+            ));
+        }
+        (None, Some(Value::String(status))) => matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "resolved" | "fixed" | "withdrawn"
+        ),
+        (None, Some(_)) => {
+            return Err(format!(
+                "resolution for {id} must give `status` as a string"
+            ));
+        }
+        (None, None) if listed_resolved => true,
+        (None, None) => return Err(format!("resolution for {id} must state resolved or not")),
     };
     Ok((id.to_owned(), is_resolved))
 }

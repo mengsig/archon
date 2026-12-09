@@ -22,10 +22,10 @@
 
 - Role review reads the verdict JSON closing a reviewer's summary when its
   structured result holds only Archon's assignment. The JSON must name its
-  head and agree with the closing verdict and the assignment. A resolution may
-  be `<ID>: <evidence>`, and a flagless object under `resolved_findings` counts
-  as resolved. A delta reviewed before its base counts once that base's review
-  lands. A refused record names each unreadable reviewer and unanchored delta
+  head, follow a label naming it the verdict, and agree with the closing
+  verdict and the assignment. A resolution may be `<ID>: <evidence>`, and a
+  flagless object under `resolved_findings` counts as resolved. A delta
+  reviewed before its base counts once that base's review lands. A refused record names each unreadable reviewer and unanchored delta
   and says how to repair them. An adaptive resolution with no `head` resolves
   at the reviewed head, so a final pass whose remaining findings are all
   non-blocking ships them as follow-ups.

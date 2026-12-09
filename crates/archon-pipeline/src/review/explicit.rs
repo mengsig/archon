@@ -69,14 +69,19 @@ fn finding(value: &Value, later: bool) -> Option<ReviewFinding> {
     Some(finding)
 }
 
-/// The IDs a review of `head` resolved with evidence. An entry naming no
-/// `head` resolves at the head this review read; one naming another does not.
+/// The IDs a review of `head` resolved with evidence. An entry with no `head`
+/// resolves at the head this review read; one naming another, or no string, does not.
 fn resolutions(data: Option<&Value>, head: &str) -> Vec<String> {
     data.and_then(|s| s["resolved_findings"].as_array())
         .into_iter()
         .flatten()
         .filter(|entry| {
-            text(entry, "head").is_none_or(|h| h.eq_ignore_ascii_case(head))
+            let at_head = match entry.get("head") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(named)) => named.eq_ignore_ascii_case(head),
+                Some(_) => false,
+            };
+            at_head
                 && text(entry, "evidence").is_some()
                 && matches!(text(entry, "status"), None | Some("resolved" | "withdrawn"))
         })
@@ -316,6 +321,8 @@ VERDICT: PASS"#;
             {"id": "agt_a:3", "head": "fedcba9876543210", "evidence": "another head"},
             {"id": "agt_a:4", "status": "resolved"},
             {"id": "agt_a:5", "evidence": "still open", "status": "open"},
+            {"id": "agt_a:6", "head": [HEAD], "evidence": "a list is no head"},
+            {"id": "agt_a:7", "head": "", "evidence": "an empty head"},
         ]);
         let record = follow_up_pass(resolved);
         for later in [false, true] {

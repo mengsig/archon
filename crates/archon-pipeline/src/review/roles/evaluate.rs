@@ -127,9 +127,21 @@ struct FoldedRecords {
     role_vendors: BTreeMap<VerificationRole, String>,
     rounds: BTreeMap<String, BTreeSet<VerificationRole>>,
     open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
+    origins: BTreeMap<(VerificationRole, String), Vec<String>>,
     recommendations: Vec<RoleFinding>,
     has_infra: bool,
     unanchored: Vec<String>,
+}
+
+/// How a readable review folded into its role's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Folded {
+    /// It set the role's state.
+    Read,
+    /// A late review of an older head: it resolves nothing and keeps the newer state.
+    Stale,
+    /// Outside `head`'s history, or a delta no readable review of its role anchors yet.
+    Unanchored,
 }
 
 fn fold_records<A>(
@@ -142,16 +154,10 @@ where
     A: FnMut(&str, &str) -> Result<bool, String>,
 {
     let mut out = FoldedRecords::default();
-
-    let mut origins: BTreeMap<(VerificationRole, String), Vec<String>> = BTreeMap::new();
+    // Deltas recorded before the review they follow, as when that review was repaired later.
+    let mut waiting: Vec<&RoleReviewRecord> = Vec::new();
     for record in records {
-        let RoleRecordKind::Verdict {
-            outcome,
-            findings,
-            scope_paths,
-            ..
-        } = &record.kind
-        else {
+        let RoleRecordKind::Verdict { findings, .. } = &record.kind else {
             out.has_infra = true;
             continue;
         };
@@ -162,41 +168,111 @@ where
             findings,
             commit,
             &mut out.open_blockers,
-            &mut origins,
+            &mut out.origins,
             &mut out.recommendations,
         );
-        let prior = out.role_states.get(&role);
-        let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
-            if is_ancestor(commit, head)? {
-                out.unanchored.push(record.agent.clone());
-            }
-            continue;
-        };
-        let stale = !reads_past(prior, commit, is_ancestor)?;
-        if whole {
-            out.rounds
-                .entry(commit.to_owned())
-                .or_default()
-                .insert(role);
+        match fold_review(record, head, forks, &mut out, is_ancestor)? {
+            Folded::Read => fold_waiting(&mut waiting, role, head, forks, &mut out, is_ancestor)?,
+            Folded::Unanchored if is_ancestor(commit, head)? => waiting.push(record),
+            Folded::Unanchored | Folded::Stale => {}
         }
-        // A late verdict on an older head resolves nothing and keeps the newer state.
-        if stale {
-            continue;
-        }
-        out.role_vendors.insert(role, record.vendor.clone());
-        let whole_at_head = whole && same_commit_id(commit, head);
-        resolve_findings(
-            record,
-            whole_at_head,
-            &mut out.open_blockers,
-            &origins,
-            is_ancestor,
-        )?;
-        let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
-        out.role_states
-            .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
     }
+    out.unanchored = waiting.iter().map(|record| record.agent.clone()).collect();
     Ok(out)
+}
+
+/// Folds `record`, a readable review whose findings are already folded, into its role's state.
+fn fold_review<A>(
+    record: &RoleReviewRecord,
+    head: &str,
+    forks: &[String],
+    out: &mut FoldedRecords,
+    is_ancestor: &mut A,
+) -> Result<Folded, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    let RoleRecordKind::Verdict {
+        outcome,
+        scope_paths,
+        ..
+    } = &record.kind
+    else {
+        unreachable!("only a verdict folds into a role's state");
+    };
+    let commit = record.head.as_deref().expect("a folded verdict has a head");
+    let role = record.role.expect("a folded verdict has a role");
+    let prior = out.role_states.get(&role);
+    let Some(whole) = read_scope(record, head, forks, prior, is_ancestor)? else {
+        return Ok(Folded::Unanchored);
+    };
+    let stale = !reads_past(prior, commit, is_ancestor)?;
+    if whole {
+        out.rounds
+            .entry(commit.to_owned())
+            .or_default()
+            .insert(role);
+    }
+    if stale {
+        return Ok(Folded::Stale);
+    }
+    out.role_vendors.insert(role, record.vendor.clone());
+    let whole_at_head = whole && same_commit_id(commit, head);
+    resolve_findings(
+        record,
+        whole_at_head,
+        &mut out.open_blockers,
+        &out.origins,
+        is_ancestor,
+    )?;
+    let accepted = outcome.is_accepted() && !out.open_blockers.values().any(|f| f.role == role);
+    out.role_states
+        .insert(role, RoleStatus::reviewed(accepted, commit, scope_paths));
+    Ok(Folded::Read)
+}
+
+/// Folds each waiting delta of `role` that the role's new state now anchors, in
+/// ledger order, until none more is anchored.
+fn fold_waiting<A>(
+    waiting: &mut Vec<&RoleReviewRecord>,
+    role: VerificationRole,
+    head: &str,
+    forks: &[String],
+    out: &mut FoldedRecords,
+    is_ancestor: &mut A,
+) -> Result<(), String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    assert!(
+        out.role_states.contains_key(&role),
+        "a review was just read for the role"
+    );
+    let mut index = 0;
+    while index < waiting.len() {
+        let record = waiting[index];
+        if record.role != Some(role) {
+            index += 1;
+            continue;
+        }
+        match fold_review(record, head, forks, out, is_ancestor)? {
+            Folded::Unanchored => index += 1,
+            Folded::Stale => {
+                waiting.remove(index);
+            }
+            Folded::Read => {
+                waiting.remove(index);
+                index = 0;
+            }
+        }
+    }
+    assert!(
+        waiting
+            .iter()
+            .all(|r| matches!(r.kind, RoleRecordKind::Verdict { .. })),
+        "only readable reviews wait for an anchor"
+    );
+    Ok(())
 }
 
 /// Whether `record` read the whole change; `None` when it lies outside

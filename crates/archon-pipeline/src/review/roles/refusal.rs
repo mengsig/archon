@@ -7,10 +7,11 @@ use super::{ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, VerificationRole
 /// How a lead repairs a reviewer result Archon could not read or anchor.
 const REPAIR: &str = " To repair an unreadable result, `send_message` its reviewer asking it to \
 reply with one line `Review result: <JSON>` immediately before a final line `VERDICT: \
-ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED`, the JSON holding `role`, `outcome`, `head` and \
-`base` commits and a `findings` array (empty for none), then submit the record again; or \
-delegate a new reviewer for that role on the whole change. A delta review counts only after a \
-readable review of its role at the delta's base.";
+ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED`. The JSON holds `role`, `outcome`, the `head` and \
+`base` commits, a `findings` array (empty for none) and, for a re-check, `resolved_findings` \
+listing each open blocking ID above that it verified fixed. Then submit the record again. Or \
+delegate a new reviewer for that role on the whole change. A delta review counts once a readable \
+review of its role at the delta's base exists.";
 
 /// The longest reason quoted for one unreadable reviewer.
 const MAX_REASON_CHARS: usize = 240;
@@ -58,7 +59,11 @@ fn open_work(eval: &RoleEvaluation) -> Vec<String> {
     let mut parts = Vec::new();
     if !eval.open_blockers.is_empty() {
         let ids: Vec<_> = eval.open_blockers.values().map(|f| f.id.as_str()).collect();
-        parts.push(format!("open blocking findings: {}", ids.join(", ")));
+        parts.push(format!(
+            "open blocking findings: {} (a re-check resolves one only by naming its ID in \
+             `resolved_findings`)",
+            ids.join(", ")
+        ));
     }
     if !eval.roles_needing_recheck.is_empty() {
         let roles: Vec<_> = eval
@@ -104,8 +109,10 @@ mod tests {
     use super::super::{RoleOutcome, RoleReviewRecord, SelectionCheck, evaluate_role_rounds};
     use super::*;
     use archon_core::autonomy::ReviewLevel;
+    use serde_json::json;
 
     const FORK: &str = "1111111111111111111111111111111111111111";
+    const MID: &str = "4444444444444444444444444444444444444444";
     const HEAD: &str = "2222222222222222222222222222222222222222";
 
     fn record(agent: &str, base: Option<&str>, kind: RoleRecordKind) -> RoleReviewRecord {
@@ -137,7 +144,8 @@ mod tests {
             touches_code: true,
             multiple_vendors_available: false,
         };
-        let linear = |a: &str, b: &str| Ok(a == b || (a == FORK && b == HEAD));
+        let at = |commit: &str| [FORK, MID, HEAD].iter().position(|c| *c == commit);
+        let linear = |a: &str, b: &str| Ok(matches!((at(a), at(b)), (Some(a), Some(b)) if a <= b));
         let forks = [FORK.to_owned()];
         evaluate_role_rounds(ledger, HEAD, check, &forks, linear, |_, _| Ok(vec![])).unwrap()
     }
@@ -164,6 +172,59 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("`Review result: <JSON>`"), "{why}");
+        assert!(
+            why.contains("`resolved_findings`"),
+            "a re-check names what it resolved"
+        );
+    }
+
+    /// A review of `head` from `base` with `kind`.
+    fn read_at(agent: &str, head: &str, base: &str, kind: RoleRecordKind) -> RoleReviewRecord {
+        RoleReviewRecord {
+            head: Some(head.into()),
+            ..record(agent, Some(base), kind)
+        }
+    }
+
+    fn verdict(outcome: RoleOutcome, blockers: &[&str], resolved: &[&str]) -> RoleRecordKind {
+        let findings = blockers
+            .iter()
+            .map(|id| json!({"id": id, "role": "code_reviewer", "blocking": true, "summary": "wrong"}))
+            .collect::<Vec<_>>();
+        RoleRecordKind::Verdict {
+            outcome,
+            findings: serde_json::from_value(json!(findings)).expect("role findings"),
+            resolved_findings: resolved.iter().map(|id| id.to_string()).collect(),
+            unresolved_findings: Vec::new(),
+            scope_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_delta_counts_once_its_repaired_whole_review_lands_and_resolves_only_what_it_names() {
+        // A warm repair records the whole review's verdict after the delta that follows it.
+        let unread = RoleRecordKind::Infra {
+            reason: "include a findings array".into(),
+        };
+        for (resolved, passes) in [(&["R1"][..], true), (&[][..], false)] {
+            let mut ledger = ReviewBudgetLedger::default();
+            ledger.record_outcome(record("agt_whole", None, unread.clone()));
+            let fix = verdict(RoleOutcome::Accepted, &[], resolved);
+            ledger.record_outcome(read_at("agt_delta", HEAD, MID, fix));
+            let blocked = verdict(RoleOutcome::Blocked, &["R1"], &[]);
+            ledger.record_outcome(read_at("agt_whole", MID, FORK, blocked));
+            let eval = evaluate(&ledger);
+            assert_eq!(eval.passed, passes, "{:?}", eval.open_blockers);
+            assert!(
+                eval.unanchored.is_empty(),
+                "the repaired review anchors the delta"
+            );
+            if !passes {
+                let why = refusal_reason(&eval, &ledger);
+                assert!(why.contains("open blocking findings: R1"), "{why}");
+                assert!(why.contains("ID in `resolved_findings`"), "{why}");
+            }
+        }
     }
 
     #[test]

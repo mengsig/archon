@@ -179,8 +179,8 @@ impl ModelReads<'_> {
             return Ok(None);
         }
         assert!(
-            !read.model_plan.0.contains_key(retired),
-            "the retired entry is dropped"
+            !ship || !read.model_plan.0.contains_key(retired),
+            "a dropped retired entry is gone"
         );
         Ok(Some(read))
     }

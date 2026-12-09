@@ -292,12 +292,12 @@ fn refresh_owner(
 
 /// The pipeline a refresh of an owner on `own` at `review` runs: its own,
 /// unless that now only builds while the owner was reviewed; then `adaptive`.
+/// An override named `adaptive` keeps its own manifest and gates.
 fn refresh_pipeline(own: &archon_pipeline::PipelineSpec, review: ReviewLevel) -> &str {
-    if !own.builds_only() || review == ReviewLevel::None {
+    let reviewed = archon_pipeline::builtin::REVIEWED_PIPELINE;
+    if !own.builds_only() || review == ReviewLevel::None || own.name() == reviewed {
         return own.name();
     }
-    let reviewed = archon_pipeline::builtin::REVIEWED_PIPELINE;
-    assert_ne!(reviewed, own.name(), "the reviewed build holds a review");
     reviewed
 }
 
@@ -838,6 +838,27 @@ mod tests {
         }
         assert_eq!(refresh_pipeline(direct, ReviewLevel::None), "direct");
         assert_eq!(refresh_pipeline(adaptive, ReviewLevel::None), "adaptive");
+    }
+
+    #[test]
+    fn a_build_only_override_named_adaptive_refreshes_on_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("adaptive");
+        std::fs::create_dir(&dir).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pipelines/direct");
+        let manifest = std::fs::read_to_string(root.join("pipeline.toml")).unwrap();
+        let renamed = manifest.replacen("name = \"direct\"", "name = \"adaptive\"", 1);
+        assert_ne!(renamed, manifest, "the manifest names its pipeline");
+        std::fs::write(dir.as_path().join("pipeline.toml"), renamed).unwrap();
+        std::fs::copy(
+            root.join("implement.md"),
+            dir.as_path().join("implement.md"),
+        )
+        .unwrap();
+        let source = archon_core::catalog::PipelineSource::Repo;
+        let own = archon_pipeline::catalog::load_dir(&dir, source).unwrap();
+        assert!(own.builds_only(), "the override keeps direct's stages");
+        assert_eq!(refresh_pipeline(&own, ReviewLevel::Strict), "adaptive");
     }
 
     #[test]

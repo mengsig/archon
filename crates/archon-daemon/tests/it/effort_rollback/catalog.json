@@ -414,7 +414,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Structure-only change (rename, extract, split module, replace pattern), with behaviour-preservation checks. Not for changes that also alter behaviour: use direct."
+        "notes": "Structure-only change (rename, extract, split module, replace pattern), with behaviour-preservation checks. Not for changes that also alter behaviour: use direct, or adaptive for risky or reviewed work."
       },
       "stages": [
         {

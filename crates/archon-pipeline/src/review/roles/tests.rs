@@ -966,3 +966,184 @@ fn a_reopened_blocker_resolves_by_a_later_delta_that_names_it() {
     assert!(eval.open_blockers.is_empty(), "{:?}", eval.open_blockers);
     assert!(eval.passed);
 }
+
+const MERGE: &str = "5555555555555555555555555555555555555555";
+
+/// H1 → H2 → {H3, H4} → MERGE: H3 and H4 are sibling lines that MERGE joins.
+fn sibling_ancestor(a: &str, b: &str) -> Result<bool, String> {
+    Ok(a == b
+        || a == H1
+        || (a == H2 && matches!(b, H3 | H4 | MERGE))
+        || (matches!(a, H3 | H4) && b == MERGE))
+}
+
+/// Evaluates `records` in `order` at MERGE, which keeps H3's tree and drops H4's fix.
+fn evaluate_merge(
+    records: &[RoleReviewRecord],
+    order: &[usize],
+    level: ReviewLevel,
+) -> RoleEvaluation {
+    let mut ledger = ReviewBudgetLedger::default();
+    for &index in order {
+        assert!(ledger.record_outcome(records[index].clone()));
+    }
+    assert!(ledger.validate().is_ok(), "{order:?}");
+    let check = SelectionCheck {
+        level,
+        touches_code: true,
+        multiple_vendors_available: true,
+    };
+    let paths = |from: &str, to: &str| {
+        assert_eq!(to, MERGE);
+        Ok(match from {
+            H2 => vec!["src/other.rs".to_owned()],
+            H3 => vec![],
+            H4 => vec!["src/bug.rs".to_owned(), "src/other.rs".to_owned()],
+            _ => panic!("unexpected accepted head {from}"),
+        })
+    };
+    let forks = [H1.to_owned()];
+    evaluate_role_rounds(&ledger, MERGE, check, &forks, sibling_ancestor, paths).unwrap()
+}
+
+/// A whole read of H2 raises R1, sibling deltas from H2 to H3 and H4 name R1 when
+/// fixed, and a tester of another vendor accepts H2.
+fn sibling_fixes(h3_fixed: bool, h4_fixed: bool) -> [RoleReviewRecord; 4] {
+    let names = |fixed: bool| if fixed { vec!["R1"] } else { vec![] };
+    let accepted = RoleOutcome::Accepted;
+    let tester = ("agt_tester", VerificationRole::Tester, "other-vendor");
+    [
+        code_review_at("agt_a", (H1, H2), RoleOutcome::Blocked, Some("R1"), vec![]),
+        code_review_at("agt_left", (H2, H3), accepted, None, names(h3_fixed)),
+        code_review_at("agt_right", (H2, H4), accepted, None, names(h4_fixed)),
+        verdict_record(tester, H2, accepted, vec![], vec![], vec![]),
+    ]
+}
+
+#[test]
+fn a_merge_keeping_a_sibling_line_without_the_fix_keeps_its_blocker_open() {
+    let records = sibling_fixes(false, true);
+    for (level, len) in [(ReviewLevel::Standard, 3), (ReviewLevel::Strict, 4)] {
+        let orders = permutations(len);
+        assert_eq!(orders.len(), if len == 3 { 6 } else { 24 });
+        for order in orders {
+            let eval = evaluate_merge(&records, &order, level);
+            assert!(!eval.passed, "{level:?} {order:?} passed");
+            assert_eq!(open_ids(&eval), ["R1"], "{level:?} {order:?}");
+        }
+    }
+}
+
+#[test]
+fn a_merge_of_sibling_lines_that_each_fix_a_blocker_resolves_it() {
+    let records = sibling_fixes(true, true);
+    for order in permutations(4) {
+        let eval = evaluate_merge(&records, &order, ReviewLevel::Strict);
+        assert!(eval.open_blockers.is_empty(), "{order:?}");
+        assert!(eval.passed, "{order:?}: {:?}", eval.selection_error);
+    }
+}
+
+#[test]
+fn a_whole_acceptance_from_a_refresh_fork_clears_an_earlier_blocker() {
+    let standard = SelectionCheck {
+        level: ReviewLevel::Standard,
+        touches_code: true,
+        multiple_vendors_available: false,
+    };
+    // H3 is the branch head a refresh merged into, so H3→H4 reads H4 whole.
+    let forks = [H1.to_owned(), H3.to_owned()];
+    let accepted = RoleOutcome::Accepted;
+    let records = [
+        code_review_at("agt_a", (H1, H2), RoleOutcome::Blocked, Some("R1"), vec![]),
+        code_review_at("agt_refresh", (H3, H4), accepted, None, vec![]),
+    ];
+    for order in permutations(records.len()) {
+        let mut ledger = ReviewBudgetLedger::default();
+        for &index in &order {
+            assert!(ledger.record_outcome(records[index].clone()));
+        }
+        assert!(ledger.validate().is_ok(), "{order:?}");
+        let eval = evaluate_role_rounds(&ledger, H4, standard, &forks, linear_ancestor, |_, _| {
+            Ok(vec![])
+        })
+        .unwrap();
+        assert!(eval.open_blockers.is_empty(), "{order:?}");
+        assert!(eval.passed, "{order:?}");
+    }
+}
+
+/// The vendor of the record a pass credits for `role`: its last record at the role's head.
+fn credited_vendor<'l>(
+    ledger: &'l ReviewBudgetLedger,
+    eval: &RoleEvaluation,
+    role: VerificationRole,
+) -> &'l str {
+    let RoleStatus::Accepted { head, .. } = &eval.role_states[&role] else {
+        panic!("{role} is not accepted");
+    };
+    let record = ledger
+        .records
+        .iter()
+        .rev()
+        .find(|r| r.role == Some(role) && r.head.as_ref() == Some(head))
+        .expect("an accepted role has a record at its head");
+    &record.vendor
+}
+
+#[test]
+fn strict_vendor_diversity_counts_the_reviewers_a_pass_credits() {
+    let strict = SelectionCheck {
+        level: ReviewLevel::Strict,
+        touches_code: true,
+        multiple_vendors_available: true,
+    };
+    let code = VerificationRole::CodeReviewer;
+    let tester = VerificationRole::Tester;
+    let accepted = RoleOutcome::Accepted;
+    let records = [
+        verdict_record(
+            ("agt_code_a", code, "a"),
+            H2,
+            accepted,
+            vec![],
+            vec![],
+            vec![],
+        ),
+        verdict_record(
+            ("agt_code_z", code, "z"),
+            H2,
+            accepted,
+            vec![],
+            vec![],
+            vec![],
+        ),
+        verdict_record(
+            ("agt_tester", tester, "z"),
+            H2,
+            accepted,
+            vec![],
+            vec![],
+            vec![],
+        ),
+    ];
+    let forks = [H1.to_owned()];
+    for order in permutations(records.len()) {
+        let mut ledger = ReviewBudgetLedger::default();
+        for &index in &order {
+            assert!(ledger.record_outcome(records[index].clone()));
+        }
+        assert!(ledger.validate().is_ok(), "{order:?}");
+        let eval = evaluate_role_rounds(&ledger, H2, strict, &forks, linear_ancestor, |_, _| {
+            Ok(vec![])
+        })
+        .unwrap();
+        let diverse =
+            credited_vendor(&ledger, &eval, code) != credited_vendor(&ledger, &eval, tester);
+        assert_eq!(
+            eval.passed, diverse,
+            "{order:?}: {:?}",
+            eval.selection_error
+        );
+    }
+}

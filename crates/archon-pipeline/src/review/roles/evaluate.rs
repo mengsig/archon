@@ -182,6 +182,10 @@ impl<'a> Review<'a> {
         let in_history = is_ancestor(commit, head)?;
         let in_line = in_history || is_ancestor(head, commit)?;
         let whole = in_history && whole_change(record.base.as_deref(), forks, is_ancestor)?;
+        assert!(
+            record.base.is_some() || whole == in_history,
+            "a verdict with no base reads the whole change"
+        );
         Ok(Self {
             record,
             role,
@@ -315,6 +319,7 @@ where
 {
     let delta = &reviews[index];
     assert!(!delta.whole, "a whole read needs no anchor");
+    assert!(delta.in_history, "only a delta in history is anchored");
     let base = delta.base().expect("a delta has a base");
     for (other, anchor) in reviews.iter().enumerate() {
         if other == index || !anchor.readable || anchor.role != delta.role {
@@ -360,11 +365,16 @@ where
             open.insert(key, finding);
         }
     }
+    assert!(
+        open.iter()
+            .all(|((role, id), f)| f.blocking && f.role == *role && f.id == *id),
+        "an open blocker shows one of its own raises"
+    );
     Ok(open)
 }
 
-/// Whether a readable review of its role, after every report and read from the newest,
-/// names the blocker resolved or is a whole-change acceptance of `head`.
+/// Whether each line its role's newest reviews take carries a fix: a readable review of
+/// the role after every report that names the blocker or accepts `head` whole.
 fn resolved<A>(
     (role, id): &BlockerKey,
     reports: &[&str],
@@ -377,23 +387,55 @@ where
 {
     assert!(!reports.is_empty(), "only a reported blocker is resolved");
     let newest = newest_heads(reports, is_ancestor)?;
+    let mut fixes = Vec::new();
+    let mut reads = Vec::new();
     for review in reviews.iter().filter(|r| r.readable && r.role == *role) {
+        reads.push(review.head);
         // A verdict with no base may be a delta, so only one that names its range resolves.
         let Some(base) = review.base() else {
             continue;
         };
         let named = review.resolved.contains(id);
-        let clears_unnamed = review.whole && review.accepted && same_commit_id(review.head, head);
-        if !named && !clears_unnamed {
+        let whole_at_head = review.whole && review.accepted && same_commit_id(review.head, head);
+        if !named && !whole_at_head {
             continue;
         }
+        // A whole read of `head` read every report, so only a named fix must read the newest.
         if !follows_every(reports, review.head, is_ancestor)?
-            || !reads_from_each(base, &newest, is_ancestor)?
+            || (!whole_at_head && !precedes_each(base, &newest, is_ancestor)?)
             || (review.whole && read_across(review, reviews, is_ancestor)?)
         {
             continue;
         }
-        return Ok(true);
+        fixes.push(review.head);
+    }
+    if fixes.is_empty() {
+        return Ok(false);
+    }
+    assert!(
+        fixes.len() <= reads.len(),
+        "a fix is one of its role's readable reviews"
+    );
+    // A merge can keep a sibling line that never carried the fix.
+    for line in newest_heads(&reads, is_ancestor)? {
+        if !carries_any(line, &fixes, is_ancestor)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `line` is one of `fixes` or descends from one.
+fn carries_any<A>(line: &str, fixes: &[&str], is_ancestor: &mut A) -> Result<bool, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    assert!(!line.is_empty(), "a line ends at a reviewed head");
+    assert!(!fixes.is_empty(), "a line carries one of some fixes");
+    for fix in fixes {
+        if is_ancestor(fix, line)? {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -414,15 +456,15 @@ where
     Ok(true)
 }
 
-/// Whether a review from `base` read the fix after each newest report.
-fn reads_from_each<A>(base: &str, newest: &[&str], is_ancestor: &mut A) -> Result<bool, String>
+/// Whether `commit` is each of `heads` or one of its ancestors.
+fn precedes_each<A>(commit: &str, heads: &[&str], is_ancestor: &mut A) -> Result<bool, String>
 where
     A: FnMut(&str, &str) -> Result<bool, String>,
 {
-    assert!(!newest.is_empty(), "a reported blocker has a newest report");
-    assert!(!base.is_empty(), "a review names its base");
-    for report in newest {
-        if !is_ancestor(base, report)? {
+    assert!(!heads.is_empty(), "a commit precedes some head");
+    assert!(!commit.is_empty(), "a review names its commits");
+    for head in heads {
+        if !is_ancestor(commit, head)? {
             return Ok(false);
         }
     }
@@ -474,6 +516,7 @@ where
             (&a.summary, &a.location, &a.evidence).cmp(&(&b.summary, &b.location, &b.evidence))
         })
         .expect("a raised blocker has a newest raise");
+    assert!(finding.blocking, "only a blocking finding is raised");
     Ok(finding)
 }
 
@@ -549,10 +592,14 @@ where
         .collect();
     scope_paths.sort();
     scope_paths.dedup();
+    assert!(
+        at_head.iter().all(|r| r.role == role && r.readable),
+        "a role's state rests on its own readable reviews"
+    );
+    // The vendor of the newest recorded review at the head, the one a pass credits.
     let vendor = at_head
-        .iter()
+        .last()
         .map(|r| r.record.vendor.as_str())
-        .min()
         .expect("the newest head has a review");
     let status = RoleStatus::reviewed(!blocked, head, &scope_paths);
     Ok(Some((status, vendor.to_owned())))

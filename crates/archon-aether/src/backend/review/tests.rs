@@ -615,7 +615,7 @@ fn an_assignment_binds_only_the_commit_before_trailing_commentary() {
         assignment(&objective),
         json!({"role": "code reviewer (logic, security)", "head": head, "base": "ABCDEF1"})
     );
-    let suffixed = "Review head: abcdef1 (commit abcdef1)\nReview base: 7654321, the merge base";
+    let suffixed = "Review head: abcdef1 (commit abcdef1)\nReview base: 7654321 (the merge base)";
     assert_eq!(
         assignment(suffixed),
         json!({"head": "abcdef1", "base": "7654321"})
@@ -627,10 +627,13 @@ fn a_revision_expression_or_overlong_id_is_not_cut_down_to_a_commit() {
     let sha = "98d92db2bedd48abd0efa02a42028bdebb863f42";
     for written in [
         format!("{sha}^ (the parent)"),
+        format!("{sha}~ (the parent)"),
         format!("{sha}~2"),
         format!("{sha}: (the root tree)"),
         format!("^{sha}"),
         format!("{sha}.. (a range)"),
+        format!("{sha}, the reviewed commit"),
+        format!("commit {sha}"),
         format!("{sha}0 (41 digits)"),
     ] {
         let range = assignment(&format!("Review head: {written}"));

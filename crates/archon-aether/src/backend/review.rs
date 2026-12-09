@@ -267,18 +267,13 @@ pub(super) fn assignment(objective: &str) -> Value {
     range
 }
 
-/// The commit a `head` or `base` line binds: its first hex id of 7 to 40 digits, ignoring
-/// trailing commentary. A line naming none keeps its text, so validation still refuses it.
+/// The commit a `head` or `base` line binds: its first word when that is a whole hex id of 7
+/// to 40 digits, ignoring commentary after it. Otherwise the line keeps its text and is refused.
 fn commit_of(value: &str) -> &str {
-    // Strip only wrapping punctuation: `<sha>^`, `<sha>~2`, `<sha>:` or `<sha>..` name other objects.
-    value
-        .split_whitespace()
-        .map(|word| {
-            let word = word.strip_prefix(['(', '[']).unwrap_or(word);
-            word.strip_suffix([',', ';', '.', ')', ']']).unwrap_or(word)
-        })
-        .find(|word| (7..=40).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or(value)
+    // No punctuation is trimmed: `<sha>^`, `<sha>:` or `<sha>..` name other objects.
+    let first = value.split_whitespace().next().unwrap_or(value);
+    let is_commit = (7..=40).contains(&first.len()) && first.chars().all(|c| c.is_ascii_hexdigit());
+    if is_commit { first } else { value }
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {

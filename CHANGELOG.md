@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.7.1
+
+Released YYYY-MM-DD.
+
+Archon 1.7.1 makes `direct` a build-only pipeline and `adaptive` the reviewed
+mode, and makes review rounds converge. It is released with **Aether 1.5.2**;
+the code requires Aether 1.5.1 or later. Archon protocol is 28. There is no
+store migration.
+
+### Benchmark
+
+Results on hard set v3 for Haiku and Luna, Archon against native and Aether,
+are in [bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).
 
 ### Changed
 
@@ -33,6 +45,23 @@
   The daemon retries delivery after a lost receipt, disconnect or restart,
   and keeps the asking stage exempt from the stall watchdog until Aether
   acknowledges the note.
+- Review rounds converge. A reviewer outage no longer fails finished work:
+  committed work is delivered after a re-check, and a readable verdict is kept.
+  Whole-change acceptance resolves stale blockers, and the review cap delivers
+  with a note. A fix counts on every merged line, a blocker's state does not
+  depend on the order of reviews, and review head and base lines are read for
+  their commit only. Repaired review records are accepted, and a refusal names
+  the missing evidence.
+- A reviewed direct owner that is refreshed reads its earlier reviews again
+  instead of starting over.
+- Daemon tests that failed on a deep worktree path or a busy host now pass,
+  and review outages settle without bypassing a refusal.
+
+### Documentation
+
+- The pipeline, install and guide pages describe `direct` as build-only and
+  `adaptive` as the reviewed mode, and the two check tiers: a fast pull
+  request tier and the full release tier.
 
 ## 1.7.0
 

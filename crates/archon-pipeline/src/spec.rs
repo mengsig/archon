@@ -371,10 +371,6 @@ pub fn uses_explicit_reviews(pipeline: &str) -> bool {
     matches!(pipeline, "adaptive" | "direct")
 }
 
-/// The built-in quick build: its lead builds, alone or with workers, and
-/// Archon ships its commits. It holds no review; reviewed work runs on `adaptive`.
-pub const BUILD_ONLY_PIPELINE: &str = "direct";
-
 impl PipelineSpec {
     pub fn name(&self) -> &str {
         &self.file.pipeline.name

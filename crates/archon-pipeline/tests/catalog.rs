@@ -677,6 +677,51 @@ fn direct_is_one_work_stage_that_archond_ships() {
     assert!(spec.owed(record).refuses_review);
 }
 
+/// Only builds is read from the stages: a shipping pipeline with no review
+/// and no gated review stage, whatever its name; only its record stage
+/// refuses a review object, so a fan-out stage keeps its ordinary gate.
+#[test]
+fn only_the_record_stage_of_a_build_only_run_refuses_a_review() {
+    let catalog = Catalog::builtin();
+    let mut spec = catalog.get("direct").expect("direct loads").clone();
+    let mut split = spec.file.stages[0].clone();
+    split.id = "split".into();
+    split.fan_out = 2;
+    spec.file.stages.insert(0, split);
+    assert!(spec.builds_only(), "a stage more still only builds");
+    let split = spec.stage("split").expect("split").clone();
+    assert!(
+        !spec.owed(&split).refuses_review,
+        "a fan-out stage keeps its gate"
+    );
+    let record = spec.ship_record_stage().expect("archond ships it").clone();
+    assert!(spec.owed(&record).refuses_review);
+    for reviewed in ["adaptive", "swarm", "refactor", "performance"] {
+        let spec = catalog.get(reviewed).expect("built-in");
+        assert!(!spec.builds_only(), "{reviewed} reviews");
+    }
+}
+
+/// A build-only lead's Delegation section keeps the worker rules and names
+/// no reviewer; a reviewed lead's is unchanged.
+#[test]
+fn a_build_only_delegation_section_names_no_reviewer() {
+    use archon_pipeline::contract;
+    let reviewed = contract::delegation_rules(WorkspaceMode::Worktree, "any model", 2, None, true);
+    let built =
+        contract::build_only_delegation_rules(WorkspaceMode::Worktree, "any model", 2, true);
+    assert!(reviewed.contains("A reviewer's hand-off is"), "{reviewed}");
+    assert!(reviewed.contains("delegate the reviewers this contract asks for"));
+    assert!(!built.contains("reviewer"), "{built}");
+    for kept in [
+        "`integrate_workspace`",
+        "delegate no child and do the work yourself",
+        "never override the git identity",
+    ] {
+        assert!(built.contains(kept), "{kept:?} in {built}");
+    }
+}
+
 /// Outcome evidence reads a review-only run's lead as the review: it fails
 /// through `fail_task`, with no review on record to say so.
 #[test]

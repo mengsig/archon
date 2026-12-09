@@ -135,12 +135,8 @@ fn review_of(
     let Some(asked) = patch.review.filter(|asked| *asked != review) else {
         return Ok(review);
     };
-    if base.builds_only() {
-        assert_eq!(
-            review,
-            ReviewLevel::None,
-            "a build-only pipeline reviews nothing"
-        );
+    // A shipping pipeline whose gated test stage fixes its level is not refused as the quick build.
+    if base.builds_only() && review == ReviewLevel::None {
         return Err(ArchonError::Invalid(build_only_refusal(base.name(), asked)));
     }
     Err(ArchonError::Invalid(format!(
@@ -154,42 +150,54 @@ fn review_of(
 /// Why `review=asked` cannot run on the build-only pipeline `name`.
 pub(crate) fn build_only_refusal(name: &str, asked: ReviewLevel) -> String {
     format!(
-        "pipeline {name:?} is the quick build and holds no review, so review={asked} cannot \
+        "pipeline {name:?} only builds and holds no review, so review={asked} cannot \
          apply; use `adaptive` for reviewed work (`--pipeline adaptive --review {asked}`), or \
          leave `--review` / `review` out (or set it to none) to build on {name:?}"
     )
 }
 
-/// A `direct` item queued with a review level before direct became the
-/// build-only quick mode: drop it to none, with its reviewer choices, and say
-/// so in the brief. The level dropped, or `None` when nothing changed.
+/// What [`drop_unheld_review`] took from an item whose run only builds:
+/// reviewer choices, and the review level it asked for when that went too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unheld {
+    pub level: Option<ReviewLevel>,
+}
+
+/// An item queued before its run's shape (`run`, of the item's `base`) only
+/// built: drop the reviewer choices nothing holds and a review level above
+/// none, noting a level drop in the brief. `None` when nothing changed.
 pub(crate) fn drop_unheld_review(
-    base: &PipelineSpec,
+    (base, run): (&PipelineSpec, &PipelineSpec),
     item: &mut QueueItem,
     at: archon_core::Timestamp,
-) -> Result<Option<ReviewLevel>, ArchonError> {
+) -> Result<Option<Unheld>, ArchonError> {
     assert_eq!(base.name(), item.pipeline, "the item's own pipeline");
-    let dropped = item.autonomy.review;
-    if !base.builds_only() || dropped == ReviewLevel::None {
+    assert_eq!(run.name(), base.name(), "a run keeps its snapshot's name");
+    if !run.builds_only() {
         return Ok(None);
     }
+    let keys = run.drop_unheld_reviewers(&mut item.model_plan, item.model_reasons.as_mut());
+    // A build-only base whose gated stages fix a level keeps it.
+    let fixed = base.builds_only() && review_level(base) != ReviewLevel::None;
+    let asked = item.autonomy.review;
+    if asked == ReviewLevel::None || fixed {
+        return Ok(keys.then_some(Unheld { level: None }));
+    }
     item.autonomy.review = ReviewLevel::None;
-    base.drop_unheld_reviewers(&mut item.model_plan, item.model_reasons.as_mut());
     item.amend_brief(
         &format!(
-            "Archon: this item asked for review level {dropped} on `{}`, which is now the quick \
-             build and holds no review; its review level was dropped to none. Re-queue it on \
+            "Archon: this item asked for review level {asked} on `{}`, which now only builds \
+             and holds no review; its review level was dropped to none. Re-queue it on \
              `adaptive` for reviewed work.",
             base.name()
         ),
         at,
     )?;
-    assert_eq!(
-        review_level(base),
-        item.autonomy.review,
-        "as an enqueue now resolves it"
+    assert!(
+        run.reviewers_key().is_none(),
+        "a build-only run holds no reviewer choice"
     );
-    Ok(Some(dropped))
+    Ok(Some(Unheld { level: Some(asked) }))
 }
 
 /// The patch over the defaults, with the review [`review_of`] gives. A
@@ -1345,10 +1353,7 @@ mod tests {
             let err = knobs(&direct, &asked(level), &policy())
                 .unwrap_err()
                 .to_string();
-            assert!(
-                err.contains("is the quick build and holds no review"),
-                "{err}"
-            );
+            assert!(err.contains("only builds and holds no review"), "{err}");
             assert!(
                 err.contains(&format!("--pipeline adaptive --review {level}")),
                 "{err}"
@@ -1422,8 +1427,10 @@ mod tests {
         plan.insert("implement".into(), vec![lead]);
         plan.insert("implement.review".into(), vec![reviewer]);
         item.model_reasons = Some([("implement.review".into(), "a careful one".into())].into());
-        let dropped = drop_unheld_review(&direct, &mut item, archon_core::now()).unwrap();
-        assert_eq!(dropped, Some(ReviewLevel::Strict));
+        let pair = (&direct, &direct);
+        let dropped = drop_unheld_review(pair, &mut item, archon_core::now()).unwrap();
+        let strict = Some(ReviewLevel::Strict);
+        assert_eq!(dropped, Some(Unheld { level: strict }));
         assert_eq!(item.autonomy.review, ReviewLevel::None);
         assert!(!item.model_plan.0.contains_key("implement.review"));
         assert!(
@@ -1437,13 +1444,41 @@ mod tests {
             item.brief
         );
         assert!(direct.check_plan_keys(&item.model_plan).is_ok());
-        let again = drop_unheld_review(&direct, &mut item, archon_core::now()).unwrap();
+        let again = drop_unheld_review(pair, &mut item, archon_core::now()).unwrap();
         assert_eq!(again, None, "dropped once");
 
         let adaptive = builtin("adaptive");
         let mut reviewed = queued_on("adaptive", ReviewLevel::Standard);
-        let kept = drop_unheld_review(&adaptive, &mut reviewed, archon_core::now()).unwrap();
+        let pair = (&adaptive, &adaptive);
+        let kept = drop_unheld_review(pair, &mut reviewed, archon_core::now()).unwrap();
         assert_eq!(kept, None);
         assert_eq!(reviewed.autonomy.review, ReviewLevel::Standard);
+    }
+
+    /// An item already at none still loses the reviewer choices and reasons
+    /// nothing holds, and its brief says nothing about a level.
+    #[test]
+    fn a_direct_item_at_none_still_drops_unheld_reviewer_choices() {
+        let direct = builtin("direct");
+        let mut item = queued_on("direct", ReviewLevel::None);
+        let reviewer = ModelChoice::pinned("a/reviewer".parse().unwrap(), Effort::Low);
+        let plan = &mut item.model_plan.legacy_mut().0;
+        plan.insert("implement.review".into(), vec![reviewer]);
+        let reasons = [
+            ("implement.review".into(), "kept".into()),
+            ("x.review".into(), "orphan".into()),
+        ];
+        item.model_reasons = Some(reasons.into());
+        let brief = item.brief.clone();
+        let pair = (&direct, &direct);
+        let dropped = drop_unheld_review(pair, &mut item, archon_core::now()).unwrap();
+        assert_eq!(dropped, Some(Unheld { level: None }));
+        assert_eq!(item.autonomy.review, ReviewLevel::None);
+        assert!(item.model_plan.0.is_empty(), "{:?}", item.model_plan.0);
+        assert!(
+            item.model_reasons.as_ref().unwrap().is_empty(),
+            "an orphan reason goes too"
+        );
+        assert_eq!(item.brief, brief, "no level was dropped");
     }
 }

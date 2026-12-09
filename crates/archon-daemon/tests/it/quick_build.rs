@@ -60,11 +60,16 @@ fn global() -> PauseTarget {
 /// reviewer choice: what an item from before direct became the quick
 /// build holds.
 async fn make_legacy(h: &Harness, id: &archon_core::id::QueueItemId) {
+    make_legacy_on(h, id, common::MODEL).await;
+}
+
+/// [`make_legacy`] with its reviewer pinned to `model`.
+async fn make_legacy_on(h: &Harness, id: &archon_core::id::QueueItemId, model: &str) {
     let mut store = h.ctx.store.lock().await;
     let mut item = store.item(id).unwrap();
     assert_eq!(item.pipeline, "direct");
     item.autonomy.review = ReviewLevel::Standard;
-    let reviewer = ModelChoice::pinned(common::MODEL.parse().unwrap(), Effort::Low);
+    let reviewer = ModelChoice::pinned(model.parse().unwrap(), Effort::Low);
     let plan = &mut item.model_plan.legacy_mut().0;
     plan.insert(LEGACY_REVIEWERS.into(), vec![reviewer]);
     store.update_item(&item).unwrap();
@@ -83,8 +88,92 @@ async fn assert_dropped(h: &Harness, item: &QueueItem) {
         stored.brief
     );
     let request = h.backend.requests().pop().expect("the lead started");
-    assert!(request.instructions.contains("\n## Build only\n"));
-    assert!(!request.instructions.contains("## Review on record"));
+    assert_builds_only(&request.instructions);
+}
+
+/// A lead's whole contract builds only: no review, and no Delegation or
+/// worker rule that would send it a reviewer.
+fn assert_builds_only(instructions: &str) {
+    assert!(instructions.contains("\n## Build only\n"), "{instructions}");
+    assert!(
+        instructions.contains("\n## Delegation\n"),
+        "the lead may delegate workers"
+    );
+    for taught in [
+        "## Review on record",
+        "delegate the reviewers",
+        "reviewer's hand-off",
+        "every child but a reviewer",
+        "pass this base to reviewers",
+    ] {
+        assert!(
+            !instructions.contains(taught),
+            "{taught:?} in {instructions}"
+        );
+    }
+}
+
+fn switch_to(item: &QueueItem, pipeline: &str, review: Option<ReviewLevel>) -> Request {
+    let steer = Steer {
+        switch_pipeline: Some(pipeline.into()),
+        autonomy: review.map(|level| AutonomyPatch {
+            review: Some(level),
+            ..AutonomyPatch::default()
+        }),
+        ..Steer::default()
+    };
+    Request::SteerItem {
+        item: item.id.clone(),
+        steer,
+    }
+}
+
+/// An item switched onto `direct` runs it as the quick build, and a later
+/// update asking it for a review level is refused as on `direct` itself.
+#[tokio::test]
+async fn an_item_switched_to_direct_builds_only_and_refuses_a_review_update() {
+    let h = Harness::new().await;
+    h.cli(Request::Pause(global())).await.expect("pause");
+    let item = enqueue(&h, "adaptive", Some(ReviewLevel::None)).await;
+    h.orchestrator(switch_to(&item, "direct", None))
+        .await
+        .expect("the switch is taken");
+    let update = Request::UpdateItem {
+        item: item.id.clone(),
+        patch: ItemPatch {
+            autonomy: Some(AutonomyPatch {
+                review: Some(ReviewLevel::Standard),
+                ..AutonomyPatch::default()
+            }),
+            ..ItemPatch::default()
+        },
+    };
+    let refused = h.orchestrator(update).await.expect_err("update refused");
+    assert_names_adaptive(&refused);
+    h.cli(Request::Resume(global())).await.expect("resume");
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Running { .. }
+    ));
+    let request = h.backend.requests().pop().expect("the lead started");
+    assert_builds_only(&request.instructions);
+}
+
+/// A switch from `direct` to `adaptive` may ask for the review it now holds.
+#[tokio::test]
+async fn a_switch_from_direct_to_adaptive_takes_a_review_level() {
+    let h = Harness::new().await;
+    h.cli(Request::Pause(global())).await.expect("pause");
+    let item = enqueue(&h, "direct", None).await;
+    let switch = switch_to(&item, "adaptive", Some(ReviewLevel::Standard));
+    h.orchestrator(switch).await.expect("the switch is taken");
+    let stored = h.item(&item.id).await;
+    assert_eq!(stored.autonomy.review, ReviewLevel::Standard);
+    assert_eq!(
+        stored.pipeline, "direct",
+        "an item keeps its own pipeline's name"
+    );
 }
 
 /// A legacy `direct` item still queued with a review level dispatches as
@@ -101,6 +190,24 @@ async fn a_queued_legacy_direct_item_runs_with_its_review_dropped() {
         h.state(&item.id).await,
         QueueState::Running { .. }
     ));
+    assert_dropped(&h, &item).await;
+}
+
+/// A legacy reviewer pinned to a model no longer offered holds nothing: the
+/// run never delegates it, so the item dispatches all the same.
+#[tokio::test]
+async fn an_unavailable_legacy_reviewer_does_not_hold_a_direct_item() {
+    let h = Harness::new().await;
+    h.cli(Request::Pause(global())).await.expect("pause");
+    let item = enqueue(&h, "direct", None).await;
+    make_legacy_on(&h, &item.id, "claude-code/retired-reviewer").await;
+    h.cli(Request::Resume(global())).await.expect("resume");
+    h.dispatch().await;
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Running { .. }),
+        "{:?}",
+        h.state(&item.id).await
+    );
     assert_dropped(&h, &item).await;
 }
 
@@ -144,18 +251,7 @@ async fn a_switch_to_direct_with_a_review_level_is_refused() {
     h.cli(Request::Pause(global())).await.expect("pause");
     let item = enqueue(&h, "adaptive", Some(ReviewLevel::Standard)).await;
     for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
-        let steer = Steer {
-            switch_pipeline: Some("direct".into()),
-            autonomy: Some(AutonomyPatch {
-                review: Some(level),
-                ..AutonomyPatch::default()
-            }),
-            ..Steer::default()
-        };
-        let request = Request::SteerItem {
-            item: item.id.clone(),
-            steer,
-        };
+        let request = switch_to(&item, "direct", Some(level));
         let refused = h.orchestrator(request).await.expect_err("refused");
         assert_names_adaptive(&refused);
     }
@@ -167,7 +263,10 @@ async fn a_switch_to_direct_with_a_review_level_is_refused() {
 fn assert_names_adaptive(refused: &ArchonError) {
     assert!(matches!(refused, ArchonError::Invalid(_)), "{refused:?}");
     let message = refused.to_string();
-    assert!(message.contains("is the quick build"), "{message}");
+    assert!(
+        message.contains("only builds and holds no review"),
+        "{message}"
+    );
     assert!(message.contains("use `adaptive`"), "{message}");
 }
 

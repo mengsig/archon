@@ -159,18 +159,23 @@ impl ModelReads<'_> {
         )
     }
 
-    /// A 1.0 plan as its run reads it, without the retired ship entry no
-    /// stage uses; `None` for every other plan, read as stored.
+    /// A plan as its run reads it: without a 1.0 plan's retired ship entry,
+    /// or reviewer choices a build-only run holds none for; `None` when read as stored.
     fn as_run_reads(&self, item: &QueueItem) -> Result<Option<QueueItem>, ArchonError> {
         let retired = archon_pipeline::spec::RETIRED_SHIP_STAGE;
-        if !item.model_plan.0.contains_key(retired) {
+        let reviewers = archon_core::model::REVIEWERS_KEY_SUFFIX;
+        let dropped = |key: &String| key == retired || key.ends_with(reviewers);
+        if !item.model_plan.0.keys().any(dropped) {
             return Ok(None);
         }
         let Some(spec) = self.shaped_spec(item)? else {
             return Ok(None);
         };
         let mut read = item.clone();
-        if !spec.drop_retired_ship(&mut read.model_plan, read.model_reasons.as_mut()) {
+        let reasons = read.model_reasons.as_mut();
+        let ship = spec.drop_retired_ship(&mut read.model_plan, reasons);
+        let unheld = spec.drop_unheld_reviewers(&mut read.model_plan, read.model_reasons.as_mut());
+        if !ship && !unheld {
             return Ok(None);
         }
         assert!(

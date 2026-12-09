@@ -120,7 +120,10 @@ fn a_review_level_on_direct_is_refused() {
     let error = &parsed(&out)["error"];
     assert_eq!(error["code"], "invalid_argument", "{error}");
     let message = error["message"].as_str().unwrap_or_default();
-    assert!(message.contains("is the quick build"), "{error}");
+    assert!(
+        message.contains("only builds and holds no review"),
+        "{error}"
+    );
     assert!(message.contains("use `adaptive`"), "{error}");
     let listed = env.command(&["--json", "queue", "list"]).output().unwrap();
     assert!(listed.status.success(), "{listed:?}");

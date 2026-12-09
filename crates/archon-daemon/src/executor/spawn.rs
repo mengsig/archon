@@ -931,6 +931,22 @@ impl Target<'_> {
             Err(error) => format!("none: the repository's model policy cannot be read ({error})"),
         };
         let depth = self.config.limits.max_delegation_depth;
+        if contract::is_build_only(&plan.instructions) {
+            assert!(
+                plan.reviewers.is_none(),
+                "a build-only stage owes no reviewer"
+            );
+            let rules = contract::build_only_delegation_rules(
+                plan.workspace,
+                &models,
+                depth,
+                effort.sized(),
+            );
+            let workers = workers
+                .map(contract::build_only_worker_rule)
+                .unwrap_or_default();
+            return format!("{contract}{rules}{workers}");
+        }
         let rules = contract::delegation_rules(
             plan.workspace,
             &models,

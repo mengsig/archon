@@ -29,7 +29,7 @@ use crate::readers::ReadOn;
 use crate::resolve::{self, RepoEnv};
 use crate::worktree::WorktreeManager;
 use crate::{executor, knobs, learned, sizing};
-use archon_core::autonomy::MergeMode;
+use archon_core::autonomy::{MergeMode, ReviewLevel};
 
 mod advice;
 
@@ -1209,7 +1209,7 @@ pub(super) async fn retry(
     let replaces_plan = retry.model_plan.is_some();
     let (env, base, spec) = item_pipeline(ctx, &current).await?;
     let mut normalised = current.clone();
-    let dropped = knobs::drop_unheld_review(&base, &mut normalised, archon_core::now())?;
+    let dropped = knobs::drop_unheld_review((&base, &spec), &mut normalised, archon_core::now())?;
     let provider = routed_provider(ctx, &env, ItemRoute::new(&current)).await?;
     let route = ItemRoute {
         id,
@@ -1261,7 +1261,7 @@ pub(super) async fn retry(
         drop(store);
         let mut item = loaded.clone();
         if dropped.is_some() {
-            knobs::drop_unheld_review(&base, &mut item, archon_core::now())?;
+            knobs::drop_unheld_review((&base, &spec), &mut item, archon_core::now())?;
         }
         item.model_plan = plan;
         item.routed_provider = provider;
@@ -1300,16 +1300,27 @@ pub(super) async fn retry(
     if let Some(text) = &retry.brief_append {
         note_amendment(ctx, id, text, "retry_item").await;
     }
-    if let Some(level) = dropped {
-        let note = format!(
-            "{id} runs on the quick build `{}`, which holds no review: its review level {level} \
-             was dropped to none. Re-queue it on `adaptive` for reviewed work.",
-            item.pipeline
-        );
-        post_note(ctx, id, &note).await;
+    if let Some(level) = dropped.and_then(|unheld| unheld.level) {
+        note_dropped_review(ctx, &item, level).await;
     }
     ctx.dispatch.notify_one();
     Ok(Reply::Item(item))
+}
+
+/// Tell the feed a retried `item`'s run only builds, so its review `level` went.
+async fn note_dropped_review(ctx: &DaemonContext, item: &QueueItem, level: ReviewLevel) {
+    assert_eq!(
+        item.autonomy.review,
+        ReviewLevel::None,
+        "the level was dropped"
+    );
+    assert_ne!(level, ReviewLevel::None, "a level above none was dropped");
+    let note = format!(
+        "{} runs on `{}`, which now only builds and holds no review: its review level {level} \
+         was dropped to none. Re-queue it on `adaptive` for reviewed work.",
+        item.id, item.pipeline
+    );
+    post_note(ctx, &item.id, &note).await;
 }
 
 /// The plan a retry of `current` keeps, repaired in `catalog` when it is

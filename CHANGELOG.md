@@ -17,8 +17,12 @@
   and asks for review runs `adaptive`. A `direct` item queued at a higher
   level before this release runs at `none` on its next dispatch or retry,
   and its brief says the level was dropped (a retry also posts it to the
-  feed). Atomic
-  initiative members still open draft pull requests.
+  feed), and reviewer choices nothing holds never hold it for a model. A
+  refresh of such an item that owes review runs on `adaptive`. "Builds
+  only" is read from the run's stages, so an item switched onto `direct`
+  builds only too; a custom shipping pipeline with no review and no gated
+  review stage is treated the same. Atomic initiative members still open
+  draft pull requests.
 
 ### Fixed
 

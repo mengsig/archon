@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use archon_core::autonomy::{MergeMode, ReviewLevel};
+use archon_core::autonomy::MergeMode;
 use archon_core::catalog::{StageKind, WorkspaceMode, is_snapshot_of};
 use archon_core::error::ArchonError;
 use archon_core::id::{PipelineRunId, QueueItemId};
@@ -143,11 +143,11 @@ async fn repair_claimed(
     id: &QueueItemId,
     catalog: &archon_core::model_tier::ModelCatalog,
     env: &RepoEnv,
-    spec: &PipelineSpec,
+    (base, spec): (&PipelineSpec, &PipelineSpec),
 ) -> Result<Option<Claimed>, ArchonError> {
     let _table = ctx.runs.lock().await;
     let mut store = ctx.store.lock().await;
-    let item = store.item(id)?;
+    let mut item = store.item(id)?;
     if item.state != QueueState::Dispatching {
         return Ok(None);
     }
@@ -155,6 +155,7 @@ async fn repair_claimed(
         store.release_dispatching(id, archon_core::now())?;
         return Ok(None);
     }
+    store_unheld_drop(&mut store, (base, spec), &mut item)?;
     let item = without_retired_ship(&item, spec);
     match super::model_catalog::repair_item(ctx, &store, &item, catalog, env, spec) {
         Ok(mut repaired) => {
@@ -251,10 +252,12 @@ async fn prepare(
     }
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
-    let normalised = without_unheld_review(ctx, &base, item).await?;
-    let item = normalised.as_ref().unwrap_or(item);
     // A steer may have given the item a stage list of its own (§6.6).
     let mut current = super::steer::shaped(ctx, item, current).await?;
+    // Read as `repair_claimed` stores it, so a dropped legacy review clears the ceiling.
+    let mut read = item.clone();
+    knobs::drop_unheld_review((&base, &current), &mut read, archon_core::now())?;
+    let item = &read;
     // A run keeps the review strategy it started with, whatever a reload says later.
     current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;
@@ -266,7 +269,8 @@ async fn prepare(
         policy.ceiling,
     )?;
     knobs::check_ceiling(&policy, &env, &base, checked)?;
-    let Some(claimed) = repair_claimed(ctx, &item.id, catalog, &env, &current).await? else {
+    let specs = (&base, &current);
+    let Some(claimed) = repair_claimed(ctx, &item.id, catalog, &env, specs).await? else {
         return Ok(None);
     };
     let item = &tiers_at_dispatch(ctx, &env, &claimed, &current, catalog).await?;
@@ -462,32 +466,27 @@ async fn sized_within_policy(
     Ok(clipped)
 }
 
-/// A `direct` item queued with a review level before direct became the
-/// build-only quick mode runs with none; the store keeps the drop and its
-/// note in the brief. `None` when the item needed no change.
-async fn without_unheld_review(
-    ctx: &DaemonContext,
-    base: &PipelineSpec,
-    item: &QueueItem,
-) -> Result<Option<QueueItem>, ArchonError> {
-    if !base.builds_only() || item.autonomy.review == ReviewLevel::None {
-        return Ok(None);
-    }
-    let mut store = ctx.store.lock().await;
-    let mut stored = store.item(&item.id)?;
-    assert_eq!(
-        stored.state,
-        QueueState::Dispatching,
-        "dropped while claimed"
-    );
+/// An item queued before its run only built runs without the review nothing
+/// holds; the claimed item's store record keeps the drop and its brief note.
+fn store_unheld_drop(
+    store: &mut archon_queue::Store,
+    specs: (&PipelineSpec, &PipelineSpec),
+    item: &mut QueueItem,
+) -> Result<(), ArchonError> {
+    assert_eq!(item.state, QueueState::Dispatching, "dropped while claimed");
     let now = archon_core::now();
-    let Some(dropped) = knobs::drop_unheld_review(base, &mut stored, now)? else {
-        return Ok(None);
+    let Some(unheld) = knobs::drop_unheld_review(specs, item, now)? else {
+        return Ok(());
     };
-    stored.updated_at = now.max(stored.updated_at);
-    store.update_item(&stored)?;
-    tracing::info!(item = %item.id, pipeline = %item.pipeline, %dropped, "dropped a legacy review level from a build-only item at dispatch");
-    Ok(Some(stored))
+    item.updated_at = now.max(item.updated_at);
+    store.update_item(item)?;
+    assert_eq!(
+        store.item(&item.id)?.autonomy,
+        item.autonomy,
+        "the drop is stored"
+    );
+    tracing::info!(item = %item.id, pipeline = %item.pipeline, dropped = ?unheld.level, "dropped an unheld review from a build-only item at dispatch");
+    Ok(())
 }
 
 /// `item` as its run reads it: a 1.0 item queued for a built-in keeps no

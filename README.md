@@ -120,8 +120,11 @@ standing directives, Lavish, GitHub, questions and lessons.
   work (concurrency, locking, security, migrations, public APIs, CI) and
   anything that needs review goes to `adaptive`.
 - **Review level:** `none`, `standard` or `strict`. With no pipeline named
-  an item runs `adaptive` if it asks for review, else `direct`. `adaptive`
-  and `swarm` delegate no, one or three reviewers as the item's level asks.
+  an item runs `adaptive` if it asks for `standard` or `strict`, `direct` if
+  it asks for `none`, and with no level the repository's or configured
+  default pipeline, else `direct`. `adaptive` and `swarm` delegate the
+  reviewers the item's level asks for: none, one by default, more at
+  `strict`.
   The level never applies to `direct`: it always runs at `none`, and a
   higher level on it is refused. Any other pipeline's level follows its
   gated stages, not a reviewer count: a gated review or test stage makes it

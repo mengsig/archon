@@ -1787,7 +1787,7 @@ async fn direct_refuses_a_review_level_and_names_adaptive() {
             .unwrap_err()
             .to_string();
         assert!(
-            refused.contains("is the quick build and holds no review"),
+            refused.contains("only builds and holds no review"),
             "{refused}"
         );
         assert!(

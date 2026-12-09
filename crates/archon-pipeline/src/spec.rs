@@ -411,11 +411,17 @@ impl PipelineSpec {
                 .any(|s| matches!(s.kind, StageKind::Ship | StageKind::Team))
     }
 
-    /// Whether this pipeline only builds ([`BUILD_ONLY_PIPELINE`]): no stage
-    /// holds a review, so a lead delegates no reviewer and records none. A run
-    /// frozen while `direct` still declared a review keeps that review.
+    /// Whether this pipeline only builds, as [`BUILD_ONLY_PIPELINE`] does: archond
+    /// ships its record, no stage holds a review and no gated review stage runs.
+    /// Read from the stages, so a run switched onto `direct` builds only too,
+    /// and one frozen while `direct` still declared a review keeps that review.
     pub fn builds_only(&self) -> bool {
-        self.name() == BUILD_ONLY_PIPELINE && self.file.pipeline.review.is_none()
+        let gated_review = self
+            .file
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::Review && s.gate != Gate::None);
+        self.file.pipeline.ship.is_some() && self.file.pipeline.review.is_none() && !gated_review
     }
 
     /// Whether a run only reviews: one of its stages holds the review, and
@@ -567,10 +573,12 @@ impl PipelineSpec {
     /// What `stage` owes on its result besides passing its gate.
     pub fn owed(&self, stage: &StageSpec) -> Owed {
         let records = self.ship_record_stage();
+        let ship_record = records.is_some_and(|records| records.id == stage.id);
         Owed {
             review: self.review_duty(stage),
-            ship_record: records.is_some_and(|records| records.id == stage.id),
-            refuses_review: self.builds_only(),
+            ship_record,
+            // Only the record stage: any other stage keeps its ordinary gate.
+            refuses_review: ship_record && self.builds_only(),
         }
     }
 
@@ -623,13 +631,25 @@ impl PipelineSpec {
         let unheld = |key: &String| {
             key.ends_with(archon_core::model::REVIEWERS_KEY_SUFFIX) && !self.is_plan_key(key)
         };
-        let keys: Vec<String> = plan.0.keys().filter(|key| unheld(key)).cloned().collect();
+        // A reason can outlive its key, so both maps are swept.
+        let reason_keys = reasons.as_deref().into_iter().flat_map(|r| r.keys());
+        let keys: std::collections::BTreeSet<String> = plan
+            .0
+            .keys()
+            .chain(reason_keys)
+            .filter(|key| unheld(key))
+            .cloned()
+            .collect();
         let mut dropped = false;
         for key in &keys {
             dropped |= plan.remove_key(key);
             dropped |= reasons.as_mut().is_some_and(|r| r.remove(key).is_some());
         }
         assert!(!plan.0.keys().any(unheld), "every unheld reviewer key went");
+        assert!(
+            reasons.is_none_or(|r| !r.keys().any(unheld)),
+            "every unheld reviewer reason went"
+        );
         dropped
     }
 

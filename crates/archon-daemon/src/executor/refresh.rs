@@ -234,6 +234,14 @@ fn refresh_owner(
     let mut item = owner.clone();
     item.autonomy.proposal = ProposalMode::Off;
     item.autonomy.report = ReportMode::Off;
+    let catalog_specs = env.catalog()?;
+    let own = catalog_specs.get(&owner.pipeline)?;
+    assert_eq!(
+        own.name(),
+        owner.pipeline,
+        "the catalog returns the named pipeline"
+    );
+    item.pipeline = refresh_pipeline(own, owner.autonomy.review).to_owned();
     let (base, spec) = knobs::item_specs(env, &item)?;
     knobs::check_ceiling(&env.autonomy(ctx), env, &base, item.autonomy)?;
     crate::handlers::check_reasons(&spec, asked.model_reasons.as_ref())?;
@@ -280,6 +288,17 @@ fn refresh_owner(
     }
     crate::handlers::check_plan(ctx, env, &spec, &item.model_plan)?;
     Ok((item, spec.ship_record_stage().is_some()))
+}
+
+/// The pipeline a refresh of an owner on `own` at `review` runs: its own,
+/// unless that now only builds while the owner was reviewed; then `adaptive`.
+fn refresh_pipeline(own: &archon_pipeline::PipelineSpec, review: ReviewLevel) -> &str {
+    if !own.builds_only() || review == ReviewLevel::None {
+        return own.name();
+    }
+    let reviewed = archon_pipeline::builtin::REVIEWED_PIPELINE;
+    assert_ne!(reviewed, own.name(), "the reviewed build holds a review");
+    reviewed
 }
 
 /// The branch a refresh brings `owner` up to: the repository's base for a
@@ -805,6 +824,21 @@ fn authored_paths(dir: &Path, from: &str, sha: &str) -> Result<Vec<String>, Arch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refresh of a `direct` owner reviewed before direct only built owes
+    /// that review, so it runs on `adaptive`; any other refresh keeps its own.
+    #[test]
+    fn a_reviewed_owner_on_a_build_only_pipeline_refreshes_on_adaptive() {
+        let catalog = archon_pipeline::Catalog::builtin();
+        let direct = catalog.get("direct").unwrap();
+        let adaptive = catalog.get("adaptive").unwrap();
+        for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+            assert_eq!(refresh_pipeline(direct, level), "adaptive", "{level}");
+            assert_eq!(refresh_pipeline(adaptive, level), "adaptive", "{level}");
+        }
+        assert_eq!(refresh_pipeline(direct, ReviewLevel::None), "direct");
+        assert_eq!(refresh_pipeline(adaptive, ReviewLevel::None), "adaptive");
+    }
 
     #[test]
     fn changelogs_top_level_markdown_and_docs_are_prose() {

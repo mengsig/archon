@@ -53,17 +53,17 @@ fn refusal(named: &[ModelRef], model: &ModelRef) -> Option<String> {
     ))
 }
 
-/// Why child `held` of stage agent `lead` is a reviewer that a build-only
-/// pipeline (`direct`) never delegates; `None` for any other child or run.
+/// Why child `held` of `parent`, a stage agent or a worker below one, is a
+/// reviewer a build-only run (`direct`) never delegates; `None` otherwise.
 pub(super) async fn build_only_violation(
     ctx: &DaemonContext,
-    lead: &AetherAgentId,
+    parent: &AetherAgentId,
     held: &Value,
 ) -> Result<Option<String>, ArchonError> {
     if !role_of(held).eq_ignore_ascii_case(REVIEWER_ROLE) {
         return Ok(None);
     }
-    let Some(id) = stage_run_of(ctx, lead).await? else {
+    let Some(id) = lead_stage_run(ctx, parent).await? else {
         return Ok(None);
     };
     let stage = ctx.store.lock().await.stage_run(&id)?;
@@ -85,8 +85,8 @@ fn build_only_refusal(builds_only: bool, role: &str) -> Option<String> {
         return None;
     }
     Some(
-        "direct is the quick build and holds no review: it delegates no reviewer, only \
-         workers; reviewed work runs on adaptive"
+        "this run only builds (`direct`) and holds no review: it delegates no reviewer, \
+         only workers; reviewed work runs on adaptive"
             .to_owned(),
     )
 }

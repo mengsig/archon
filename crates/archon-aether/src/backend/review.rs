@@ -175,7 +175,7 @@ async fn recheck(
             "reply with only the Review result and VERDICT lines, nothing before them".into(),
         ));
     }
-    let data = match warm_role_result(&summary, role) {
+    let data = match warm_role_result(&summary, Some(role)) {
         Ok(data) => data,
         Err(error) => return Ok(Recheck::Rejected(error.to_string())),
     };
@@ -275,8 +275,8 @@ fn commit_of(value: &str) -> &str {
     if is_commit { first } else { value }
 }
 
-/// A result with no `structured` record takes the review record its text
-/// holds: an agent that ends its turn in plain text leaves only a summary.
+/// A result with no `findings` array takes the review record its text holds:
+/// an agent that ends its turn in plain text leaves only a summary.
 fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
     let StageOutcome::Completed {
         summary,
@@ -285,24 +285,38 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     else {
         return result;
     };
-    if structured.is_some() {
+    if structured
+        .as_ref()
+        .is_some_and(|data| data["findings"].is_array())
+    {
         return result;
     }
-    if let Some(record) = record_in_text(summary) {
+    if let Some(mut record) = record_in_text(summary) {
+        assert!(record.is_object(), "a review record is a JSON object");
         assert!(
             record["findings"].is_array(),
             "a review record lists findings"
         );
+        if let Some(existing) = structured.as_ref().and_then(Value::as_object) {
+            for key in ["assigned_role", "assigned_range"] {
+                if let Some(value) = existing.get(key) {
+                    record[key] = value.clone();
+                }
+            }
+        }
         tracing::info!(%agent, "reading the review record from the reviewer's final text");
         *structured = Some(record);
     }
     result
 }
 
-/// The review record `text` is: a [whole-message object](message_object) with a
-/// `findings` array. A record quoted among prose is none, so it is asked again.
+/// The review record `text` holds: a [whole-message object](message_object) or a
+/// two-line `Review result: <JSON>` / `VERDICT:` tail, each with a `findings` array.
+/// Loose or ambiguous JSON among prose is none, so it is asked again.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
-    message_object(text).filter(|record| record["findings"].is_array())
+    message_object(text)
+        .or_else(|| warm_role_result(text, None).ok())
+        .filter(|record| record["findings"].is_array())
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
@@ -484,21 +498,20 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
-fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
-    // The ordinary reader's whole-message rule: an indented (quoted) example is no result.
-    if message_object(summary).is_none() {
-        return Err(ArchonError::Protocol(
-            "a warm review result is the whole message, its lines unindented".into(),
-        ));
+fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value, ArchonError> {
+    let mut lines = summary.lines().rev().filter(|line| !line.trim().is_empty());
+    fn unindented(line: &str) -> Option<&str> {
+        (!line.starts_with(char::is_whitespace)).then_some(line.trim())
     }
-    let mut lines = summary.trim_end().lines().rev();
     let verdict = lines
         .next()
-        .map(str::trim)
+        .and_then(unindented)
         .filter(|line| line.starts_with("VERDICT:"));
     let raw = lines
         .next()
-        .and_then(|line| line.trim().strip_prefix("Review result: "));
+        .and_then(unindented)
+        .and_then(|line| line.strip_prefix("Review result: "))
+        .map(str::trim);
     let Some(raw) = raw.filter(|_| verdict.is_some()) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
@@ -514,7 +527,11 @@ fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonE
     }
     let fields = data.as_object_mut().expect("checked to be an object");
     fields.remove("assigned_range");
-    fields.insert("assigned_role".into(), assigned_role.into());
+    fields.remove("assigned_role");
+    if let Some(role) = assigned_role {
+        assert!(!role.is_empty(), "an assigned warm role is non-empty");
+        fields.insert("assigned_role".into(), role.into());
+    }
     Ok(data)
 }
 

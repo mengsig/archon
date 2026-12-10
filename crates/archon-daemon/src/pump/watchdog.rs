@@ -9,8 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use archon_aether::AetherClient;
 use archon_aether::AetherEvent;
-use archon_aether::wire::Command;
+use archon_aether::wire::{AgentPatch, Command};
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::RepoConfig;
@@ -258,7 +259,8 @@ fn depth_refusal(depth: u32, most: u32, helper: bool) -> Option<String> {
 
 /// Why the child may not run: it breaks its model policy or the reviewer
 /// models its lead was given, or it is the orchestrator's helper (no `item`)
-/// placed inside a repository.
+/// placed inside a repository. An over-cap reviewer's effort is clamped down
+/// to the policy maximum instead of cancelling the reviewer.
 async fn violation(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
@@ -285,13 +287,56 @@ async fn violation(
     if let Some(refusal) = model_refusal(&policy, model) {
         return Ok(Some(refusal.to_string()));
     }
-    let Some(held) = held_by_aether(ctx, agent).await? else {
+    let Some(mut held) = held_by_aether(ctx, agent).await? else {
         return Ok(None);
     };
-    if let Some(refusal) = policy_refusal(&policy, model, &held) {
-        return Ok(Some(refusal.to_string()));
+    let clamp = match check_or_clamp_reviewer(&policy, model, &mut held) {
+        Ok(clamp) => clamp,
+        Err(refusal) => return Ok(Some(refusal.to_string())),
+    };
+    if let Some(refusal) =
+        stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await?
+    {
+        return Ok(Some(refusal));
     }
-    if let Some(refusal) = contract_reviewers::build_only_violation(ctx, parent, &held).await? {
+    if let Some((from, cap)) = clamp {
+        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap).await?;
+    }
+    Ok(None)
+}
+
+/// Check `model` and `held` against `policy`: an over-cap reviewer is clamped
+/// in place (`Ok(Some((from, cap)))`), while any other violation returns `Err`.
+fn check_or_clamp_reviewer(
+    policy: &ModelPolicy,
+    model: &ModelRef,
+    held: &mut Value,
+) -> Result<Option<(Effort, Effort)>, ArchonError> {
+    if let Some(refusal) = model_refusal(policy, model) {
+        return Err(refusal);
+    }
+    if let Some((from, cap)) = reviewer_over_cap(policy, held) {
+        assert!(from > cap, "only an over-cap effort is clamped");
+        held["config"]["effort"] = cap.to_string().into();
+        assert_eq!(child_effort(held), ChildEffort::Known(cap));
+        return Ok(Some((from, cap)));
+    }
+    if let Some(refusal) = policy_refusal(policy, model, held) {
+        return Err(refusal);
+    }
+    Ok(None)
+}
+
+/// Checks stage-level reviewer and worker rules on `held` (after any effort clamp).
+async fn stage_child_violation(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    (model, aliases): (&ModelRef, &Aliases),
+    held: &Value,
+) -> Result<Option<String>, ArchonError> {
+    assert_ne!(agent, parent, "an agent is not its own parent");
+    assert!(held.is_object(), "Aether returns an agent object");
+    if let Some(refusal) = contract_reviewers::build_only_violation(ctx, parent, held).await? {
         return Ok(Some(refusal));
     }
     let lead = contract_reviewers::lead_spawn(ctx, parent).await?;
@@ -305,17 +350,76 @@ async fn violation(
     let refusal = if let Some(named) = named {
         let named = canonical_reviewers(named, aliases);
         let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
-        reviewer_refusal(&named, model, &held, issued)
+        reviewer_refusal(&named, model, held, issued)
     } else {
-        contract_reviewers::violation(ctx, parent, (model, aliases), &held).await?
+        contract_reviewers::violation(ctx, parent, (model, aliases), held).await?
     };
     if refusal.is_some() {
         return Ok(refusal);
     }
-    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
+    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, held).await? {
         return Ok(Some(refusal));
     }
-    contract_reviewers::alone_violation(ctx, parent, &held).await
+    contract_reviewers::alone_violation(ctx, parent, held).await
+}
+
+/// When `held` is a reviewer whose configured effort exceeds `policy.max_effort`,
+/// returns `(configured, cap)` so the watchdog clamps it instead of cancelling.
+fn reviewer_over_cap(policy: &ModelPolicy, held: &Value) -> Option<(Effort, Effort)> {
+    let role = held.get("role").and_then(Value::as_str).unwrap_or_default();
+    if !role.eq_ignore_ascii_case("reviewer") {
+        return None;
+    }
+    let cap = policy.max_effort?;
+    match child_effort(held) {
+        ChildEffort::Known(effort) if effort > cap => Some((effort, cap)),
+        _ => None,
+    }
+}
+
+/// Lower an over-cap reviewer's effort in Aether to `cap` and update the recorded effort.
+async fn clamp_reviewer_effort(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    model: &ModelRef,
+    from: Effort,
+    cap: Effort,
+) -> Result<(), ArchonError> {
+    assert!(from > cap, "a clamped effort exceeded the policy cap");
+    assert_ne!(agent, parent, "an agent is not its own parent");
+    let client = ctx.aether.client()?;
+    if apply_effort_clamp(&client, agent, from, cap).await? {
+        ctx.store
+            .lock()
+            .await
+            .record_delegated(agent, parent, model, Some(cap))?;
+    }
+    Ok(())
+}
+
+/// Patch `agent`'s effort down to `cap` in Aether. Returns `false` if the agent already ended.
+async fn apply_effort_clamp(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    from: Effort,
+    cap: Effort,
+) -> Result<bool, ArchonError> {
+    assert!(from > cap, "a clamped effort exceeded the policy cap");
+    let patch = AgentPatch {
+        effort: Some(cap),
+        ..Default::default()
+    };
+    match client.update_agent(agent, patch).await {
+        Ok(_) => {
+            tracing::info!(%agent, %from, to = %cap, "clamped over-cap reviewer effort");
+            Ok(true)
+        }
+        Err(ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)) => {
+            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp applied");
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `named` under the ids the catalog gives them, as the child's model is read:
@@ -847,5 +951,70 @@ mod reviewer_tests {
                 assert!(refusal(&other, &json!({"role":role})).is_none());
             }
         }
+    }
+
+    #[test]
+    fn over_cap_reviewer_is_clamped_while_workers_and_denied_models_stay_refused() {
+        let allowed: ModelRef = "codex/gpt-6-luna".parse().unwrap();
+        let denied: ModelRef = "codex/denied".parse().unwrap();
+        let policy =
+            ModelPolicy::from_lists(&[], std::slice::from_ref(&denied), Some(Effort::High));
+        let mut rev = json!({"role": "reviewer", "config": {"effort": "x_high"}});
+        assert_eq!(
+            check_or_clamp_reviewer(&policy, &allowed, &mut rev).unwrap(),
+            Some((Effort::XHigh, Effort::High))
+        );
+        assert_eq!(rev["config"]["effort"], "high");
+        let mut at_cap = json!({"role": "reviewer", "config": {"effort": "high"}});
+        assert_eq!(
+            check_or_clamp_reviewer(&policy, &allowed, &mut at_cap).unwrap(),
+            None
+        );
+        let mut worker = json!({"role": "worker", "config": {"effort": "max"}});
+        assert!(check_or_clamp_reviewer(&policy, &allowed, &mut worker).is_err());
+        let mut bad_model = json!({"role": "reviewer", "config": {"effort": "max"}});
+        assert!(check_or_clamp_reviewer(&policy, &denied, &mut bad_model).is_err());
+        let mut bad_effort = json!({"role": "reviewer", "config": {"effort": "bogus"}});
+        assert!(check_or_clamp_reviewer(&policy, &allowed, &mut bad_effort).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_effort_clamp_sends_update_agent_and_never_cancels() {
+        use archon_aether::fake::{self, FakeAether, Scripted};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeAether::start(&dir.path().join("a.sock")).await.unwrap();
+        let rev = AetherAgentId::parse("agt_rev").unwrap();
+        let mut held = fake::agent(rev.as_str(), None);
+        held["role"] = json!("reviewer");
+        held["config"] = json!({"effort": "x_high"});
+        let agents = Arc::new(Mutex::new(vec![held]));
+        let upd = Arc::clone(&agents);
+        fake.set_responder(
+            "update_agent",
+            Arc::new(move |c| fake::update_agent(&mut upd.lock().unwrap(), c)),
+        );
+        fake.set_default("cancel", Scripted::ok());
+        let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
+        assert!(
+            apply_effort_clamp(&client, &rev, Effort::XHigh, Effort::Medium)
+                .await
+                .unwrap()
+        );
+        assert!(fake.received_named("cancel").is_empty(), "never cancelled");
+        let updates = fake.received_named("update_agent");
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(
+            (&updates[0]["id"], &updates[0]["patch"]["effort"]),
+            (&json!(rev.as_str()), &json!("medium"))
+        );
+        assert_eq!(agents.lock().unwrap()[0]["config"]["effort"], "medium");
+        let gone = AetherAgentId::parse("agt_gone").unwrap();
+        assert!(
+            !apply_effort_clamp(&client, &gone, Effort::XHigh, Effort::Medium)
+                .await
+                .unwrap()
+        );
     }
 }

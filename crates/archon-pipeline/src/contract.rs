@@ -877,14 +877,13 @@ fn role_review_rules(duty: ReviewDuty) -> String {
          and objective lines `Review role: <code_reviewer|tester|qa>`, `Review head: <full commit>`, `Review base: <full commit>`; \
          every reviewer objective needs its own `Review role:` line, since the prose, agent name and instructions do not name a role. \
          Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and the `structured` shape below, and instruct it to read only, with no edits, commits or stashes.\n\
-         - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
-         and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
-         Pass the object in complete_task's `structured` argument. JSON examples in the summary do not record a role review. \
+         - Outcomes: each role passes top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}` \
+         in complete_task's `structured` argument and ends its summary exactly with `Review result: <JSON>` followed by `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED`. \
          Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
          An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
-         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \
-         (warm: resume via `send_message` where possible; else a fresh agent with its finding list and fix diff). \
-         For a warm message include a single line `Review result: <structured JSON>` immediately before the verdict, with the previous head as base and the fixed head as head. Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
+         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check: \
+         delegate a fresh reviewer for each blocking role with its finding list, the previous head as `Review base:`, and the fixed head as `Review head:` (do not message a completed reviewer). \
+         Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
          You may swap in a stronger permitted model for a role that is not converging.\n\
          - Budget (persistent across retries/restarts): 1 full review + up to 2 fix/re-check cycles (hard cap 3 reviewed heads). \
          On exhaustion with open blockers, submit the ship record for draft PR delivery listing the open finding IDs.\n\
@@ -3186,6 +3185,26 @@ mod tests {
         assert!(
             text.contains("snapshot"),
             "it is not the operator's checkout"
+        );
+    }
+
+    #[test]
+    fn role_review_rules_specify_end_format_and_fresh_reviewer_rechecks() {
+        let rules = role_review_rules(ReviewDuty {
+            reviewers: 2,
+            may_skip: false,
+            records_verdict: false,
+            explicit_verdict: true,
+            role_based: true,
+        });
+        assert!(
+            rules.contains("ends its summary exactly with `Review result: <JSON>` followed by `VERDICT: ACCEPTED`"),
+            "{rules}"
+        );
+        assert!(rules.contains("delegate a fresh reviewer"), "{rules}");
+        assert!(
+            !rules.contains("send_message"),
+            "must never instruct messaging a completed reviewer: {rules}"
         );
     }
 }

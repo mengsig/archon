@@ -185,7 +185,7 @@ fn role_capacity(
     let is_initial = ledger.reviewed_heads.is_empty()
         || (ledger.reviewed_heads.len() == 1
             && rounds::same_commit(&ledger.reviewed_heads[0], head))
-        || (eval.selection_error.is_some() && eval.open_blockers.is_empty());
+        || eval.selection_error.is_some();
     let allowed = if is_initial {
         MAX_VERIFICATION_ROLES
     } else {
@@ -514,4 +514,127 @@ pub(in crate::executor) fn mark_draft_delivered(
     let mut ledger = load(store, item)?;
     ledger.mark_draft_delivered();
     save(store, item, &ledger)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_core::autonomy::ReviewLevel;
+    use archon_pipeline::review::roles::{RoleFinding, RoleOutcome, refusal_reason};
+
+    const FORK: &str = "0000000000000000000000000000000000000000";
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+
+    fn blocked_record(
+        agent: &str,
+        role: VerificationRole,
+        vendor: &str,
+        ids: &[&str],
+    ) -> RoleReviewRecord {
+        let findings = ids
+            .iter()
+            .map(|id| RoleFinding {
+                id: (*id).to_owned(),
+                role,
+                blocking: true,
+                summary: format!("issue {id}"),
+                location: Some("src/lib.rs:1".into()),
+                evidence: None,
+            })
+            .collect();
+        RoleReviewRecord {
+            agent: agent.into(),
+            stage_run: "stg_1".into(),
+            role: Some(role),
+            model: format!("{vendor}/model"),
+            vendor: vendor.into(),
+            head: Some(H1.into()),
+            base: Some(FORK.into()),
+            kind: RoleRecordKind::Verdict {
+                outcome: RoleOutcome::Blocked,
+                findings,
+                resolved_findings: Vec::new(),
+                unresolved_findings: Vec::new(),
+                scope_paths: vec!["src/lib.rs".into()],
+            },
+        }
+    }
+
+    fn eval_on(ledger: &ReviewBudgetLedger, head: &str) -> RoleEvaluation {
+        let check = SelectionCheck {
+            level: ReviewLevel::Strict,
+            touches_code: true,
+            multiple_vendors_available: true,
+        };
+        let order = |c: &str| [FORK, H1, H2].iter().position(|h| *h == c);
+        let ancestor =
+            |a: &str, b: &str| Ok(matches!((order(a), order(b)), (Some(a), Some(b)) if a <= b));
+        evaluate_role_rounds(ledger, head, check, &[FORK.into()], ancestor, |_, _| {
+            Ok(vec!["src/lib.rs".into()])
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn two_blocked_roles_admit_two_rereviews_on_fix_head_and_refuse_third() {
+        let mut ledger = ReviewBudgetLedger::default();
+        ledger.record_outcome(blocked_record(
+            "agt_cr",
+            VerificationRole::CodeReviewer,
+            "claude-code",
+            &["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"],
+        ));
+        ledger.record_outcome(blocked_record(
+            "agt_tester",
+            VerificationRole::Tester,
+            "codex",
+            &["T1"],
+        ));
+        let eval = eval_on(&ledger, H2);
+        assert_eq!(
+            eval.roles_needing_recheck,
+            BTreeSet::from([VerificationRole::CodeReviewer, VerificationRole::Tester])
+        );
+        let why = refusal_reason(&eval, &ledger);
+        assert!(why.contains("code_reviewer, tester"), "{why}");
+        assert_eq!(role_capacity(&ledger, &eval, H2, 0), None);
+        assert_eq!(role_capacity(&ledger, &eval, H2, 1), None);
+        let third = role_capacity(&ledger, &eval, H2, 2).expect("3rd must be refused");
+        assert!(
+            third.contains("already has its 2 role reviewer(s)"),
+            "{third}"
+        );
+    }
+
+    #[test]
+    fn unreadable_role_plus_blocked_role_still_admits_both_on_fix_head() {
+        let mut ledger = ReviewBudgetLedger::default();
+        ledger.record_outcome(RoleReviewRecord {
+            agent: "agt_cr".into(),
+            stage_run: "stg_1".into(),
+            role: Some(VerificationRole::CodeReviewer),
+            model: "claude-code/model".into(),
+            vendor: "claude-code".into(),
+            head: None,
+            base: None,
+            kind: RoleRecordKind::Infra {
+                reason: "include a findings array".into(),
+            },
+        });
+        ledger.record_outcome(blocked_record(
+            "agt_tester",
+            VerificationRole::Tester,
+            "codex",
+            &["T1"],
+        ));
+        let eval = eval_on(&ledger, H2);
+        assert!(eval.selection_error.is_some() && !eval.open_blockers.is_empty());
+        assert_eq!(role_capacity(&ledger, &eval, H2, 0), None);
+        assert_eq!(
+            role_capacity(&ledger, &eval, H2, 1),
+            None,
+            "incomplete selection with open blockers must not cap at 1"
+        );
+    }
 }

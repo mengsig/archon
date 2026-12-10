@@ -57,6 +57,21 @@ impl Agents {
                 },
             ),
         );
+        let table = agents.clone();
+        harness.fake.set_responder(
+            "update_agent",
+            Arc::new(move |cmd| {
+                let mut map = table.0.lock().unwrap();
+                let mut list: Vec<Value> = map.values().cloned().collect();
+                let reply = fake::update_agent(&mut list, cmd);
+                for agent in list {
+                    if let Some(id) = agent["id"].as_str() {
+                        map.insert(id.to_owned(), agent);
+                    }
+                }
+                reply
+            }),
+        );
         agents
     }
 
@@ -2119,6 +2134,14 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
         push(harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
     }
     pump.abort();
+    let updates = harness.fake.received_named("update_agent");
+    assert_eq!(
+        updates.len(),
+        1,
+        "over-cap agt_0105 is clamped: {updates:?}"
+    );
+    assert_eq!(updates[0]["id"], "agt_0105");
+    assert_eq!(updates[0]["patch"]["effort"], "high");
     let cancels = harness.fake.received_named("cancel");
     assert!(cancels.len() <= 5, "at most every reviewer is cancelled");
     cancels
@@ -2138,8 +2161,8 @@ fn agents_of(cancels: Vec<(String, String)>) -> Vec<String> {
 /// though 1.6.3 recorded no rule and the resuming spawn's words tell another.
 #[tokio::test]
 async fn a_resumed_1_6_3_lead_is_held_to_the_contract_it_was_created_with() {
-    let floored = ["agt_0103", "agt_0104", "agt_0105"];
-    let sized = ["agt_0103", "agt_0105"];
+    let floored = ["agt_0103", "agt_0104"];
+    let sized = ["agt_0103"];
     for (created_with, resumed_with, expected) in [
         (FLOORED_1_6_3, SIZED_1_6_3, &floored[..]),
         (SIZED_1_6_3, FLOORED_1_6_3, &sized[..]),
@@ -2160,7 +2183,10 @@ async fn a_resumed_lead_whose_first_spawn_is_gone_is_held_to_no_floor() {
     let resumed = link_common::resumed_stage(&harness.ctx, &first, FLOORED_1_6_3).await;
     link_common::amend_spawn(&harness.ctx, &resumed, "effort_contract", json!("floor")).await;
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
-    assert_eq!(cancelled, ["agt_0105"], "only the policy, never stricter");
+    assert!(
+        cancelled.is_empty(),
+        "over-cap reviewer is clamped, not cancelled: {cancelled:?}"
+    );
 }
 
 /// The reviewers a lead's contract named are those its spawn recorded: a
@@ -2175,7 +2201,7 @@ async fn a_lead_s_reviewers_are_those_its_contract_named_not_the_plan_s_now() {
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
     assert_eq!(
         cancelled,
-        ["agt_0103", "agt_0104", "agt_0105"],
+        ["agt_0103", "agt_0104"],
         "the issued model at its floor"
     );
 }
@@ -2184,8 +2210,8 @@ async fn a_lead_s_reviewers_are_those_its_contract_named_not_the_plan_s_now() {
 /// it, not a plan edited since to name others.
 #[tokio::test]
 async fn a_1_6_3_lead_s_reviewers_are_those_its_rule_names_not_the_plan_s_now() {
-    let floored = ["agt_0103", "agt_0104", "agt_0105"];
-    let sized = ["agt_0103", "agt_0105"];
+    let floored = ["agt_0103", "agt_0104"];
+    let sized = ["agt_0103"];
     for (rule, expected) in [(FLOORED_1_6_3, &floored[..]), (SIZED_1_6_3, &sized[..])] {
         let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
         let instructions = format!("contract\n{rule}\n## Deadline\n\n- noon\n");
@@ -2203,7 +2229,10 @@ async fn a_lead_issued_policy_bounded_reviewers_is_held_to_no_plan_named_later()
     link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
     link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
-    assert_eq!(cancelled, ["agt_0105"], "only the policy's cap holds them");
+    assert!(
+        cancelled.is_empty(),
+        "over-cap reviewer is clamped, not cancelled: {cancelled:?}"
+    );
 }
 
 /// With no reviewer plan on the item, a lead's reviewers are held to the
@@ -2578,7 +2607,7 @@ async fn alone_cancels(reviewer_plan: bool) -> Vec<Value> {
 async fn reviewer_spawn_is_checked_against_the_items_named_model_and_effort() {
     let cancels = reviewer_cancels(true, Some(("contract", Some("floor")))).await;
     let cancelled: Vec<&str> = cancels.iter().map(|(agent, _)| agent.as_str()).collect();
-    assert_eq!(cancelled, ["agt_0103", "agt_0104", "agt_0105"]);
+    assert_eq!(cancelled, ["agt_0103", "agt_0104"]);
     let reason = |n: usize| cancels[n].1.as_str();
     assert!(
         reason(0).contains("breaks the item's reviewer plan"),
@@ -2590,31 +2619,25 @@ async fn reviewer_spawn_is_checked_against_the_items_named_model_and_effort() {
         "{}",
         reason(1)
     );
-    assert!(reason(2).contains("high"), "the policy cap: {}", reason(2));
 }
 
 /// A lead issued the rubric keeps it though the config rolled back since:
 /// the plan's reviewer effort is a default it sizes to the diff, a reviewer
-/// below or above it runs up to the policy's `max_effort`; one on another
-/// model, or above the cap, is cancelled.
+/// below or above it runs (clamped at the policy's `max_effort`); one on
+/// another model is cancelled.
 #[tokio::test]
 async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap() {
     let cancels = reviewer_cancels(false, Some(("contract", Some("rubric")))).await;
     let cancelled: Vec<&str> = cancels.iter().map(|(agent, _)| agent.as_str()).collect();
     assert_eq!(
         cancelled,
-        ["agt_0103", "agt_0105"],
+        ["agt_0103"],
         "a low reviewer of a trivial diff runs"
     );
     assert!(
         cancels[0].1.contains("breaks the item's reviewer plan"),
         "{}",
         cancels[0].1
-    );
-    assert!(
-        cancels[1].1.contains("high"),
-        "the policy cap: {}",
-        cancels[1].1
     );
 }
 
@@ -2623,18 +2646,17 @@ async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap()
 #[tokio::test]
 async fn a_1_6_3_spawn_is_held_to_the_contract_its_words_state() {
     let cancelled = agents_of;
-    let floored = ["agt_0103", "agt_0104", "agt_0105"];
-    let sized = ["agt_0103", "agt_0105"];
+    let floored = ["agt_0103", "agt_0104"];
+    let sized = ["agt_0103"];
     let floor = reviewer_cancels(true, Some((FLOORED_1_6_3, None))).await;
     assert_eq!(cancelled(floor), floored, "1.6.3 issued a floor");
     let rubric = reviewer_cancels(false, Some((SIZED_1_6_3, None))).await;
     assert_eq!(cancelled(rubric), sized, "1.6.3 issued the rubric");
     for (sizing, issued) in [(false, Some(("contract", None))), (false, None)] {
         let unknown = reviewer_cancels(sizing, issued).await;
-        assert_eq!(
-            cancelled(unknown),
-            ["agt_0105"],
-            "nothing tells: {issued:?}"
+        assert!(
+            cancelled(unknown).is_empty(),
+            "over-cap reviewer is clamped: {issued:?}"
         );
     }
     let both = format!("{FLOORED_1_6_3}{SIZED_1_6_3}");

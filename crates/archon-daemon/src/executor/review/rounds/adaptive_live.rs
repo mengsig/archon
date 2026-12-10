@@ -125,16 +125,22 @@ async fn notify_role_round(
 }
 
 fn role_instruction(head: &str, eval: &RoleEvaluation) -> (String, String) {
+    assert!(!head.is_empty(), "a role round targets a committed head");
     let roles: Vec<_> = eval
         .roles_needing_recheck
         .iter()
         .map(|r| r.as_str())
         .collect();
-    if eval.open_blockers.is_empty() {
+    let missing = eval
+        .selection_error
+        .as_deref()
+        .map(|err| format!(" Selection still requires: {err}."))
+        .unwrap_or_default();
+    let (purpose, text) = if eval.open_blockers.is_empty() {
         (
             format!("review-scope:{head}"),
             format!(
-                "Re-check the changed scope on this committed head with the affected role(s): {}. Resume the original session where possible, otherwise give a fresh reviewer the fix diff.",
+                "Re-check the changed scope on this committed head with the affected role(s): {}. Delegate a fresh reviewer for each affected role with the fix diff.{missing}",
                 roles.join(", ")
             ),
         )
@@ -147,11 +153,13 @@ fn role_instruction(head: &str, eval: &RoleEvaluation) -> (String, String) {
         (
             format!("review-findings:{head}"),
             format!(
-                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
+                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Delegate a fresh reviewer for each role with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).{missing}",
                 roles.join(", ")
             ),
         )
-    }
+    };
+    assert!(!text.is_empty(), "a role notification explains the action");
+    (purpose, text)
 }
 
 async fn notify_round(
@@ -330,4 +338,47 @@ fn forget_verdict(tally: &mut Tally, agent: &str) {
     tally.reread.retain(|read| read != agent);
     tally.fails.retain(|fail| fail.agent != agent);
     tally.other_fails.retain(|(failed, _)| failed != agent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_pipeline::review::roles::{RoleFinding, VerificationRole};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn role_instruction_directs_fresh_reviewers_and_names_selection_errors() {
+        let mut open = BTreeMap::new();
+        open.insert(
+            (VerificationRole::Tester, "T1".into()),
+            RoleFinding {
+                id: "T1".into(),
+                role: VerificationRole::Tester,
+                blocking: true,
+                summary: "fails".into(),
+                location: None,
+                evidence: None,
+            },
+        );
+        let eval = RoleEvaluation {
+            reviewed_heads: 1,
+            exhausted: false,
+            role_states: BTreeMap::new(),
+            roles_needing_recheck: BTreeSet::from([VerificationRole::Tester]),
+            open_blockers: open,
+            recommendations: Vec::new(),
+            selection_error: Some(
+                "changes touching code must include the `code_reviewer` verification role".into(),
+            ),
+            has_infra: true,
+            infra_only: false,
+            unanchored: Vec::new(),
+            passed: false,
+        };
+        let (_, text) = role_instruction("abcdef1", &eval);
+        assert!(text.contains("Delegate a fresh reviewer"), "{text}");
+        assert!(!text.contains("via messaging"), "{text}");
+        assert!(text.contains("code_reviewer"), "{text}");
+        assert!(text.contains("tester"), "{text}");
+    }
 }

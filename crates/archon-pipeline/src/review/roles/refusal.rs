@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use super::{ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, VerificationRole};
 
 /// How a lead repairs a reviewer result Archon could not read or anchor.
-const REPAIR: &str = " Ask each named unreadable reviewer to restate the range it actually read. \
-Use `send_message` and have it reply with exactly two lines: `Review result: <JSON>` then \
-`VERDICT: <outcome>`. Use its verification `role`, `outcome` (ACCEPTED, \
+const REPAIR: &str = " Delegate a fresh reviewer for each unreadable or missing role (do not \
+message a completed reviewer). Require its verification `role`, `outcome` (ACCEPTED, \
 ACCEPTED_WITH_RECOMMENDATIONS or BLOCKED), full `head` and `base` commits, and a `findings` \
-array (empty for none). For a re-check include `resolved_findings` listing each blocking ID it \
-verified fixed. Repair an unanchored delta's earlier review at its base. If a reviewer cannot \
-reply, delegate a whole-change read for the missing role with those fields in complete_task's \
-top-level `structured` argument. Then submit the ship record again.";
+array (empty for none) in complete_task's top-level `structured` argument, ending its summary \
+with `Review result: <JSON>` then `VERDICT: <outcome>`. For a re-check include \
+`resolved_findings` listing each blocking ID it verified fixed. For an unanchored delta, \
+delegate a fresh whole-change read for that role from the merge base. Then submit the ship \
+record again.";
 
 /// The longest reason quoted for one unreadable reviewer.
 const MAX_REASON_CHARS: usize = 240;
@@ -180,6 +180,11 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("`Review result: <JSON>`"), "{why}");
+        assert!(why.contains("Delegate a fresh reviewer"), "{why}");
+        assert!(
+            !why.contains("send_message"),
+            "REPAIR must never instruct messaging a completed reviewer: {why}"
+        );
         assert!(
             why.contains("`resolved_findings`"),
             "a re-check names what it resolved"
@@ -253,10 +258,14 @@ mod tests {
             "`head`",
             "`base`",
             "`findings`",
-            "exactly two lines",
+            "Delegate a fresh reviewer",
         ] {
             assert!(why.contains(required), "missing {required}: {why}");
         }
+        assert!(
+            !why.contains("send_message"),
+            "REPAIR must never instruct send_message to a completed reviewer: {why}"
+        );
         let fixed = verdict(RoleOutcome::Accepted, &[], &["R1"]);
         ledger.record_outcome(read_at("agt_delta", HEAD, MID, fixed));
         let after = evaluate(&ledger);

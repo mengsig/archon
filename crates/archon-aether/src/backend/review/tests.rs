@@ -368,7 +368,7 @@ async fn results_the_daemon_would_reject_never_replace_a_readable_blocker() {
         accepted(json!({"role": "tester"})),
         accepted(json!({"base": "0000000"})),
         format!(
-            "Review result: {}\n\nVERDICT: ACCEPTED",
+            "Review result: {}\nExtra commentary.\nVERDICT: ACCEPTED",
             json!({"role": "code_reviewer",
             "outcome": "ACCEPTED", "base": "1234567", "head": "7654321", "findings": []})
         ),
@@ -842,4 +842,68 @@ fn a_re_ask_carries_its_assignment_so_a_contradiction_is_refused() {
     assert!(!refused(answer("qa", "abcdef1")));
     assert!(refused(answer("code_reviewer", "abcdef1")), "another role");
     assert!(refused(answer("qa", "fedcba9")), "another range");
+}
+
+#[tokio::test]
+async fn a_prose_summary_in_two_line_format_with_blank_lines_is_accepted() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let (result_line, verdict_line) = BENCH_TEXT_END.split_once('\n').unwrap();
+    let prose = format!(
+        "Reviewed the diff and ran tests. One minor recommendation.\n\n{result_line}\n\n{verdict_line}\n"
+    );
+    for initial in [
+        text_only(&prose),
+        StageOutcome::Completed {
+            summary: prose.clone(),
+            structured: Some(json!({"outcome": "ACCEPTED_WITH_RECOMMENDATIONS"})),
+        },
+    ] {
+        let lifted = with_text_record(initial, &agent);
+        let verdict = parsed(with_assignment(lifted, BENCH_OBJECTIVE)).expect("accepted");
+        assert_eq!(verdict.head, "c612b7cb3f23fff0ab1e23e331bb45118f5ae803");
+        assert_eq!(verdict.findings.len(), 1);
+        assert!(verdict.coverage_error.is_none());
+    }
+    let blocked = recorded("BLOCKED", blocker());
+    let warm_with_blank = format!(
+        "Review result: {}\n\nVERDICT: ACCEPTED",
+        json!({"role": "code_reviewer", "outcome": "ACCEPTED",
+            "base": "1234567", "head": "7654321", "findings": []})
+    );
+    let read = head_and_verdict(walk(&blocked, &[later(&warm_with_blank)]).await);
+    assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
+}
+
+#[test]
+fn bare_json_without_label_and_loose_json_are_still_refused() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let record = json!({
+        "role": "code_reviewer",
+        "outcome": "ACCEPTED",
+        "head": "c612b7cb3f23fff0ab1e23e331bb45118f5ae803",
+        "base": "c5467de3552413976a04578ab6a5e8a805838bfe",
+        "findings": [],
+        "resolved_findings": []
+    });
+    assert!(
+        warm_role_result(&format!("{record}\nVERDICT: ACCEPTED"), None).is_err(),
+        "bare JSON without the Review result label is refused"
+    );
+    for summary in [
+        format!("Reviewed the change.\n{record}\nVERDICT: ACCEPTED"),
+        format!("Reviewed the change.\nVERDICT: ACCEPTED\n\n{record}"),
+        format!("Here is an example. Review result: {record}\nVERDICT: ACCEPTED"),
+        format!("Reviewed the change.\nReview result: {record} trailing\nVERDICT: ACCEPTED"),
+        format!("Reviewed the change.\nReview result: {record}\nMore prose.\nVERDICT: ACCEPTED"),
+        format!("Example:\n    Review result: {record}\n    VERDICT: ACCEPTED"),
+        format!("Reviewed the change.\nOutcome JSON: {record}\nVERDICT: ACCEPTED"),
+        "Reviewed.\nReview result: {\"role\":\"code_reviewer\",\"outcome\":\"ACCEPTED\",\"head\":\"c612b7cb3f23fff0ab1e23e331bb45118f5ae803\",\"base\":\"c5467de3552413976a04578ab6a5e8a805838bfe\"}\nVERDICT: ACCEPTED".to_owned(),
+    ] {
+        assert_eq!(record_in_text(&summary), None, "must refuse: {summary}");
+        let read = with_text_record(text_only(&summary), &agent);
+        assert!(
+            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
+            "must fail parse: {summary}"
+        );
+    }
 }

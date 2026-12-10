@@ -18,23 +18,32 @@ or later needs no change. Then run `archon update --yes --version v1.7.1`.
 
 ### Benchmark
 
-Hard set v3, paired blocks, pass counts per arm. The runs were stopped at
-109 Haiku and 40 Luna blocks by operator decision.
+Hard set v3. The official v3.1 grader re-graded the same Haiku 5.5 run of
+Archon 1.7.1 over Aether 1.5.3 (110 paired blocks):
 
-| Model | Blocks | Archon | Native | Aether 1.5.3 | Corrected Archon / native |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Haiku 5.5 | 109 | 50 | 47 | 46 | 85 / 76 |
-| Luna | 40 | 14 | 18 | 15 | 17 / 18 |
+| Arm | v3.1 grader | Raw v3 grader (buggy) |
+| --- | ---: | ---: |
+| Archon 1.7.1 over Aether 1.5.3 | 107/110 (97.3%) | 50 |
+| Native Claude Code | 95/110 (86.4%) | 48 |
 
-"Corrected" re-grades the same runs with two v3 grader bugs fixed; it is
-not a new run. Per block on Haiku, Archon cost $0.158 (notional API-equivalent) and 409 s, native
-$0.040 and 155 s. On Luna, Archon took about 1030 s per block, native 132 s.
-Details are in
+Archon 1.7.1 over next (31 blocks) passed 30/31 (96.8%) on the v3.1
+grader. Aether 1.5.3 alone was not in that run; its own v3.1 figure is
+330/378 (87.3%), from a separate, unpaired run.
+
+The raw v3 grader (buggy) counts the release gate recorded: Haiku 5.5, 109
+blocks, Archon 50, native 47, Aether 1.5.3 46; Luna, 40 blocks, Archon 14,
+native 18, Aether 1.5.3 15. The runs were stopped at 109 Haiku and 40 Luna
+blocks by operator decision. Per block on Haiku, Archon cost $0.158
+(notional API-equivalent) and 409 s, native $0.040 and 155 s. On Luna,
+Archon took about 1030 s per block, native 132 s. An earlier audit
+re-grade of the raw runs, before the v3.1 grader, counted Archon 85 against
+native 76 on Haiku and 17 against 18 on Luna. Details are in
 [bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).
 
 ### Known issue
 
-17 of the Haiku and 4 of the Luna failures above are one loop: a reviewer
+In the raw v3 runs, 17 of the Haiku and 4 of the Luna failures are one
+loop: a reviewer
 ends without a structured result, the repair message goes to the reviewer
 that already finished, and Archon delegates the reviewers again. They count
 as failures. 1.7.2 fixes it.

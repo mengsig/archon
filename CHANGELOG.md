@@ -33,7 +33,10 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   is pending, no late event, deadline, stall or timeout settles it; only the
   decision does. An agent state Aether reports that Archon does not know is
   refused, never guessed. A kept agent whose attempt recorded no task gets
-  the message on the task Aether holds it on.
+  the message on the task Aether holds it on, or with no task named when
+  Aether holds it on none; a resumed attempt then settles on the answer to
+  that message. A resume whose stage or run ended meanwhile stops any agent
+  it may have woken before it is dropped.
 
 ### Fixed
 
@@ -43,7 +46,7 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   array, empty for zero findings". When the result carries no structured
   record, the text is read as one only when the record is the whole message:
   one JSON object, bare or fenced, labelled at most `Review result:` and
-  followed at most by a `VERDICT:` line. A record quoted among prose, such as
+  followed at most by a `VERDICT:` line (fences of backticks or tildes). A record quoted among prose, such as
   an example, is never read. A structured record always wins. A reviewer
   with no record is asked once more, with its role, head and base, and its
   lead is told to replace it only if that answer has none either.

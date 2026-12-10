@@ -282,7 +282,8 @@ async fn settle_stalled(
         .cloned()
         .collect();
     for (stage, reason) in escalations {
-        match stop_marked(ctx, &stage, &reason).await {
+        let seen = running.iter().find(|s| s.id == stage);
+        match stop_marked(ctx, &stage, &reason, seen).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
                 tracing::error!(stage = %stage, %error, "stopping an escalated stage failed");
@@ -291,7 +292,9 @@ async fn settle_stalled(
         }
     }
     for (stage, reason) in stall::scan(ctx, &watched, now).await? {
-        match stall(ctx, &stage, &reason).await {
+        let seen = watched.iter().find(|s| s.id == stage);
+        assert!(seen.is_some(), "a stall is of a watched stage");
+        match stall(ctx, &stage, &reason, seen).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
                 tracing::error!(stage = %stage, %error, "settling a stalled stage failed");
@@ -422,7 +425,7 @@ pub(super) async fn time_out(
             StageOutcome::ends_run(&capped.reason),
             "a capped review escalates"
         );
-        return stop_marked_in_turn(ctx, id, &capped.reason).await;
+        return stop_marked_in_turn(ctx, id, &capped.reason, None).await;
     }
     let reason = "stage deadline passed";
     match (&stage.aether_agent, &stage.aether_task) {
@@ -445,15 +448,16 @@ fn waits_on_decision(store: &Store, stage: &StageRun) -> Result<bool, ArchonErro
     Ok(true)
 }
 
-/// Fail a `running` stage whose agents the watchdog found stalled: an
-/// infrastructure failure, which the stage's retry budget may re-spawn.
+/// Fail a `running` stage whose agents the watchdog found stalled, as it
+/// `seen` them: an infrastructure failure, which the stage's retry budget may re-spawn.
 async fn stall(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
+    seen: Option<&StageRun>,
 ) -> Result<FollowUp, ArchonError> {
     tracing::warn!(stage = %id, reason, "stage watchdog fired");
-    stop_marked(ctx, id, reason).await
+    stop_marked(ctx, id, reason, seen).await
 }
 
 /// Fail a `running` stage whose review failed too many rounds with the
@@ -468,7 +472,7 @@ pub(super) async fn stop_review_loop(
         "a stopped review loop escalates"
     );
     tracing::warn!(stage = %id, reason, "review round cap reached; stopping the stage");
-    stop_marked(ctx, id, reason).await
+    stop_marked(ctx, id, reason, None).await
 }
 
 /// [`stop_marked_in_turn`] under `id`'s turn lock.
@@ -476,28 +480,36 @@ async fn stop_marked(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
+    seen: Option<&StageRun>,
 ) -> Result<FollowUp, ArchonError> {
     let _turn = super::turn_lock(ctx, id).await;
-    stop_marked_in_turn(ctx, id, reason).await
+    stop_marked_in_turn(ctx, id, reason, seen).await
 }
 
 /// Cancel a `running` stage's agent and settle it failed with `reason`, or
 /// with the escalation it is already marked with, which outlasts a stall.
 /// Marked first so the cancel's own events cannot settle it as cancelled,
 /// and under the run table, so a settle in flight sees the mark or the
-/// stage is already settled. A stage only a decision settles is left to it.
+/// stage is already settled. A stage only a decision settles is left to it,
+/// and one a resume moved off the task it was `seen` on is judged anew.
 /// The caller holds `id`'s turn lock.
 async fn stop_marked_in_turn(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
+    seen: Option<&StageRun>,
 ) -> Result<FollowUp, ArchonError> {
     assert!(!reason.trim().is_empty(), "a stop names its reason");
+    assert!(seen.is_none_or(|seen| seen.id == *id), "seen is this stage");
     let (stage, reason) = {
         let _table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let stage = store.stage_run(id)?;
         if stage.state != StageState::Running || waits_on_decision(&store, &stage)? {
+            return Ok(FollowUp::default());
+        }
+        if seen.is_some_and(|seen| seen.aether_task != stage.aether_task) {
+            tracing::info!(stage = %id, reason, "the stage moved to a new task since it was seen; not stopped");
             return Ok(FollowUp::default());
         }
         let reason = stall::prevailing(&store, id, reason)?;

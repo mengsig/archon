@@ -4260,6 +4260,8 @@ can reach the socket (§5.5).
 | `update_initiative` | `{initiative, contract_append \| contract}` | `UpdateInitiative` (§8.9) |
 | `cancel_item` | `{item, reason?}` | `CancelItem` |
 | `retry_item` | `{item, model_plan?, model_reasons?, fresh?, brief_append?}` | `RetryItem` (§13: `fresh` starts again from the base branch) |
+| `resume_agent` | `{agent, message}` | `ResumeAgent` (wakes a running stage's agent held on a text-only end on a new task, or sends a kept agent between turns a keyed note; a `running` agent is refused; at most 8000 characters; the wake is described in `executor/wake.rs`) |
+| `fail_stage` | `{agent, reason}` | `FailStage` (fails a stage held on a text-only end, saying `reason`; refused while a resume of it is pending) |
 | `refresh_item` | `{item, model_plan?, model_reasons?, stage_timeouts?}` | `RefreshItem` (§13: a finished item's base, fetched from `origin`, merged into the same branch and pull request) |
 | `queue_status` | `{}` | `Status` |
 | `model_evidence` | `{repo?, pipeline?, stage?, since?}` | `ModelEvidence` (30 local days by default; stage attempt observations, at most 60 groups) |

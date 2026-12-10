@@ -31,10 +31,12 @@ pub fn message_object(text: &str) -> Option<Value> {
     (labelled && alone).then_some(record)
 }
 
-/// A bare code fence, untagged or tagged `json`.
+/// A bare code fence of backticks or tildes, untagged or tagged `json`.
 fn is_fence(line: &str) -> bool {
-    line.strip_prefix("```")
-        .is_some_and(|tag| tag.is_empty() || tag.eq_ignore_ascii_case("json"))
+    let tag = line
+        .strip_prefix("```")
+        .or_else(|| line.strip_prefix("~~~"));
+    tag.is_some_and(|tag| tag.is_empty() || tag.eq_ignore_ascii_case("json"))
 }
 
 /// A `VERDICT:` line naming one verdict word and nothing else.
@@ -55,6 +57,7 @@ mod tests {
         for text in [
             record.to_owned(),
             format!("```json\n{record}\n```"),
+            format!("~~~json\n{record}\n~~~"),
             format!("Review result: {record}"),
             format!("record: {record}\nVERDICT: PASS"),
         ] {
@@ -64,6 +67,7 @@ mod tests {
             format!("Example format:\n```json\n{record}\n```"),
             format!("For example, a reviewer might submit.\n{record}"),
             format!("```text\n{record}\n```"),
+            format!("Example:\n~~~\n{record}\n~~~"),
             format!("{record}\nThat is the shape."),
             format!("{record} VERDICT: PASS"),
             format!("  {record}\nVERDICT: PASS"),

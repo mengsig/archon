@@ -61,6 +61,13 @@ pub(super) async fn result(
                 outcome, verdict, evidenced,
             )));
         }
+        // A reviewer owed its one ask for a record is asked before it is replaced.
+        let read = (summary.as_str(), structured.as_ref());
+        if super::restate::record_owed(ctx, stage, reviewer, read).await? {
+            return Ok(Some(reask::unreadable(
+                "its result holds no review record; it is asked once more for one",
+            )));
+        }
     }
     let range = assigned_range(structured.as_ref());
     super::fresh::unreachable(ctx, stage, reviewer, range)

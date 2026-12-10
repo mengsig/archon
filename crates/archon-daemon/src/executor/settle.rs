@@ -580,8 +580,8 @@ async fn held_on_text(
         let gated = stage_spec.is_some_and(|of| of.gate != archon_core::catalog::Gate::None);
         (owed, gated)
     };
-    // A final restated verdict stands whatever the text says.
-    let gated = gated && !super::restatement::restated(&*ctx.store.lock().await, &stage)?;
+    // A final restated verdict that is no pass stands whatever the text says.
+    let gated = gated && !super::restatement::restated_against(&*ctx.store.lock().await, &stage)?;
     assert_eq!(stage.id, *id, "the stage asked for");
     super::text_end::hold(ctx, (&run, &stage), owed, gated, outcome).await
 }

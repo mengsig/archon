@@ -2196,8 +2196,9 @@ pub struct AgentResumed {
     pub item: QueueItemId,
     pub stage: String,
     /// The task the agent now works on: a new one after a wake, its own
-    /// after a message to a kept agent.
-    pub task: crate::aether_ids::AetherTaskId,
+    /// after a message to a kept agent, none for a kept agent Aether holds on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::aether_ids::AetherTaskId>,
     pub how: ResumedHow,
 }
 
@@ -2224,9 +2225,13 @@ impl AgentResumed {
             }
             ResumedHow::Messaged => "messaged between turns",
         };
+        let on = self
+            .task
+            .as_ref()
+            .map_or_else(String::new, |task| format!(", on task {task}"));
         format!(
-            "Agent {} of stage {} ({}) is {how}, on task {}.",
-            self.agent, self.stage, self.item, self.task
+            "Agent {} of stage {} ({}) is {how}{on}.",
+            self.agent, self.stage, self.item
         )
     }
 }

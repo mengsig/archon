@@ -48,7 +48,7 @@ use archon_core::id::StageRunId;
 use archon_core::notify::NotificationKind;
 use archon_core::ports::{AgentTurn, AgentTurnState};
 use archon_core::protocol::{AgentResumed, ResumedHow};
-use archon_core::run::{StageRun, StageState};
+use archon_core::run::{StageOutcome, StageRun, StageState};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 
@@ -76,8 +76,9 @@ pub(crate) enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Intent {
     pub agent: AetherAgentId,
-    /// The task the agent was on when the wake was decided.
-    pub from: AetherTaskId,
+    /// The task the agent was on when the wake was decided; `None` for a
+    /// kept agent Aether holds on no task.
+    pub from: Option<AetherTaskId>,
     /// The stage recorded no task: a kept agent handed over, on `from`.
     #[serde(default)]
     pub taskless: bool,
@@ -90,10 +91,26 @@ pub(crate) struct Intent {
     pub at: Timestamp,
 }
 
+/// The key segment of a wake decided on no task.
+const NO_TASK: &str = "kept";
+
 impl Intent {
     /// The task the stage recorded when the wake was decided.
     fn stage_task(&self) -> Option<&AetherTaskId> {
-        (!self.taskless).then_some(&self.from)
+        assert!(
+            self.taskless || self.from.is_some(),
+            "a stage's task is the wake's"
+        );
+        if self.taskless {
+            None
+        } else {
+            self.from.as_ref()
+        }
+    }
+
+    /// The key segment naming the task the wake was decided on.
+    fn task_segment(&self) -> &str {
+        self.from.as_ref().map_or(NO_TASK, AetherTaskId::as_str)
     }
 }
 
@@ -127,7 +144,7 @@ pub(crate) fn pending(store: &Store, stage: &StageRunId) -> Result<Option<Intent
         .map_err(|e| ArchonError::Corrupt(format!("wake intent of {stage}: {e}")))?;
     assert!(!intent.message.is_empty(), "a wake says something");
     assert!(
-        intent.key.contains(intent.from.as_str()),
+        intent.key.contains(intent.task_segment()),
         "a wake's key names the task it was decided on"
     );
     Ok(Some(intent))
@@ -184,7 +201,10 @@ pub(crate) fn settled_by_decision(
     }
     let hold = text_end::held(store, &stage.id)?
         .filter(|hold| Some(&hold.task) == stage.aether_task.as_ref());
-    if let Some(intent) = pending(store, &stage.id)? {
+    let intent = pending(store, &stage.id)?;
+    // A wake decided on a task the stage left applies to nothing.
+    let intent = intent.filter(|intent| intent.stage_task() == stage.aether_task.as_ref());
+    if let Some(intent) = intent {
         let decides = intent.mode == Mode::Reopen || hold.is_some() || !completion;
         return Ok(decides.then(|| format!("its resume {} is pending", intent.key)));
     }
@@ -205,9 +225,9 @@ enum Driven {
     Pending(ArchonError),
     /// Aether refused: the intent is gone and the decision open again.
     Refused(ArchonError),
-    /// The stage or its run ended or moved on meanwhile: the intent is gone,
-    /// and the follow-up stops an agent the wake may have revived.
-    Superseded(Box<(ArchonError, FollowUp)>),
+    /// The stage or its run ended or moved on meanwhile: an agent the wake
+    /// may have revived is stopped, and then the intent is gone.
+    Superseded(ArchonError),
 }
 
 /// Wake `agent`, the lead of a running stage, with `message`.
@@ -239,12 +259,7 @@ pub(crate) async fn resume_agent(
             "Aether gave no answer to the resume of {agent} ({error}); archond keeps it and \
              asks again under the same key"
         ))),
-        Driven::Refused(error) => Err(error),
-        Driven::Superseded(superseded) => {
-            let (error, follow) = *superseded;
-            Box::pin(super::run_follow_up(ctx, follow)).await?;
-            Err(error)
-        }
+        Driven::Refused(error) | Driven::Superseded(error) => Err(error),
     }
 }
 
@@ -264,12 +279,8 @@ async fn decide(
         resumable(&store, stage, agent, observed)?
     };
     let state = ctx.backend.agent_turn(agent).await?;
-    let Some(from) = led.aether_task.clone().or_else(|| state.task.clone()) else {
-        return Err(ArchonError::Invalid(format!(
-            "Aether holds agent {agent} on no task; there is no turn to resume"
-        )));
-    };
-    let mode = mode_for(agent, &from, hold.as_ref(), &state)?;
+    let from = led.aether_task.clone().or_else(|| state.task.clone());
+    let mode = mode_for(agent, from.as_ref(), hold.as_ref(), &state)?;
     let mut store = ctx.store.lock().await;
     let (_, again) = resumable(&store, stage, agent, observed)?;
     if again.map(|hold| hold.task) != hold.map(|hold| hold.task) {
@@ -310,7 +321,7 @@ fn store_intent(
     store: &mut Store,
     stage: &StageRunId,
     agent: &AetherAgentId,
-    (from, taskless, mode): (AetherTaskId, bool, Mode),
+    (from, taskless, mode): (Option<AetherTaskId>, bool, Mode),
     message: &str,
 ) -> Result<Intent, ArchonError> {
     assert!(pending(store, stage)?.is_none(), "one wake at a time");
@@ -318,6 +329,7 @@ fn store_intent(
         !taskless || mode == Mode::Message,
         "only a kept agent's note needs no recorded task"
     );
+    assert!(from.is_some() || taskless, "a stage's task is the wake's");
     let decided = store.kv_get(&decisions_key(stage))?;
     let earlier: u32 = match decided {
         None => 0,
@@ -326,9 +338,10 @@ fn store_intent(
             .map_err(|e| ArchonError::Corrupt(format!("wake count of {stage}: {raw:?}: {e}")))?,
     };
     let decision = earlier + 1;
+    let segment = from.as_ref().map_or(NO_TASK, AetherTaskId::as_str);
     let intent = Intent {
         agent: agent.clone(),
-        key: format!("archon:resume:{stage}:{from}:{decision}"),
+        key: format!("archon:resume:{stage}:{segment}:{decision}"),
         from,
         taskless,
         decision,
@@ -348,19 +361,21 @@ fn store_intent(
 }
 
 /// How a wake reaches `agent` in `state` on `task`, held on `hold` or not.
+/// Only a kept agent between turns may be on no task.
 fn mode_for(
     agent: &AetherAgentId,
-    task: &AetherTaskId,
+    task: Option<&AetherTaskId>,
     hold: Option<&text_end::Hold>,
     state: &AgentTurnState,
 ) -> Result<Mode, ArchonError> {
     assert!(
-        hold.is_none_or(|hold| hold.task == *task),
+        hold.is_none_or(|hold| Some(&hold.task) == task),
         "a stage's hold is of its current task"
     );
+    let task = task.map_or_else(|| "no task".to_owned(), |task| format!("task {task}"));
     match state.turn {
         AgentTurn::Running => Err(ArchonError::Invalid(format!(
-            "agent {agent} is still in its turn on task {task}; resume_agent wakes an agent \
+            "agent {agent} is still in its turn on {task}; resume_agent wakes an agent \
              that ended it"
         ))),
         AgentTurn::Gone => Err(ArchonError::Invalid(format!(
@@ -369,7 +384,7 @@ fn mode_for(
         ))),
         AgentTurn::Ended if hold.is_some() => Ok(Mode::Reopen),
         AgentTurn::Ended => Err(ArchonError::Invalid(format!(
-            "agent {agent} ended task {task} and its stage settles on that end; resume_agent \
+            "agent {agent} ended {task} and its stage settles on that end; resume_agent \
              wakes an agent held on a text-only end, or a kept agent between turns"
         ))),
         AgentTurn::Idle => Ok(Mode::Message),
@@ -383,6 +398,10 @@ async fn drive(
     stage: &StageRunId,
     intent: &Intent,
 ) -> Result<Driven, ArchonError> {
+    // A wake that applies to nothing is never sent: a replay could revive the agent.
+    if let Some(superseded) = supersede(ctx, stage, intent).await? {
+        return Ok(superseded);
+    }
     let led = ctx.store.lock().await.stage_run(stage)?;
     assert_eq!(
         led.aether_agent.as_ref(),
@@ -399,7 +418,7 @@ async fn drive(
             let reopened = (ctx.backend)
                 .reopen(&intent.agent, &intent.message, &intent.key)
                 .await;
-            reopened.map(|woken| (woken.task, Some(woken.session)))
+            reopened.map(|woken| (Some(woken.task), Some(woken.session)))
         }
         Mode::Message => (ctx.backend)
             .send_note(&intent.agent, &intent.message, &intent.key)
@@ -454,12 +473,32 @@ fn superseded(
     Ok(Some((why, run_ended || intent.mode == Mode::Reopen)))
 }
 
-/// Stop `agent`, which a superseded wake may have revived, when `stop`.
-fn stopping(agent: &AetherAgentId, stop: bool) -> FollowUp {
-    FollowUp {
-        kept: stop.then(|| Kept::End(agent.clone())).into_iter().collect(),
-        ..FollowUp::default()
+/// Drop `intent` when it applies to nothing now, once the agent it may have
+/// revived is stopped: a stop that fails leaves the intent for the sweep to
+/// stop again. `None` while it still applies. The caller holds the turn lock.
+async fn supersede(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    intent: &Intent,
+) -> Result<Option<Driven>, ArchonError> {
+    let found = superseded(&*ctx.store.lock().await, stage, intent)?;
+    let Some((why, stop)) = found else {
+        return Ok(None);
+    };
+    if stop {
+        // Ending a kept agent owes no follow-up.
+        let _: FollowUp = super::resume::settle_kept(ctx, Kept::End(intent.agent.clone())).await?;
     }
+    let mut store = ctx.store.lock().await;
+    let stored = pending(&store, stage)?;
+    assert_eq!(
+        stored.as_ref(),
+        Some(intent),
+        "the intent dropped is stored"
+    );
+    store.kv_delete(&intent_key(stage))?;
+    tracing::info!(%stage, key = %intent.key, why, "a pending wake was superseded; dropped");
+    Ok(Some(Driven::Superseded(ArchonError::Invalid(why))))
 }
 
 /// Move the stage to `task`, the agent's task after the wake, dropping the
@@ -469,7 +508,7 @@ async fn apply(
     ctx: &DaemonContext,
     led: &StageRun,
     intent: &Intent,
-    task: AetherTaskId,
+    task: Option<AetherTaskId>,
     session: Option<bool>,
 ) -> Result<Driven, ArchonError> {
     let how = match (intent.mode, session) {
@@ -479,28 +518,43 @@ async fn apply(
     };
     let item = {
         let mut store = ctx.store.lock().await;
-        let item = store.run(&led.run)?.item;
-        if let Some((why, stop)) = superseded(&store, &led.id, intent)? {
-            store.kv_delete(&intent_key(&led.id))?;
-            let follow = stopping(&intent.agent, stop);
-            let error = ArchonError::Invalid(why);
-            return Ok(Driven::Superseded(Box::new((error, follow))));
+        if superseded(&store, &led.id, intent)?.is_some() {
+            None
+        } else {
+            let (intent_at, hold_at) = (intent_key(&led.id), text_end::key(&led.id));
+            let delete = [intent_at.as_str(), hold_at.as_str()];
+            match intent.mode {
+                Mode::Reopen => {
+                    let task = task
+                        .as_ref()
+                        .expect("Aether names the task it woke an agent on");
+                    move_stage(&mut store, led, intent, task, &delete)?;
+                }
+                // A resumed attempt settles on the answer to this note, not an earlier reply.
+                Mode::Message => {
+                    if super::resume::resumed_on(&store, &led.id)?.is_some() {
+                        super::resume::told(&mut store, &led.id, &intent.message)?;
+                    }
+                    store.kv_update(&[], &delete)?;
+                }
+            }
+            Some(store.run(&led.run)?.item)
         }
-        let (intent_at, hold_at) = (intent_key(&led.id), text_end::key(&led.id));
-        let delete = [intent_at.as_str(), hold_at.as_str()];
-        match intent.mode {
-            Mode::Reopen => move_stage(&mut store, led, intent, &task, &delete)?,
-            Mode::Message => store.kv_update(&[], &delete)?,
-        }
-        item
+    };
+    let Some(item) = item else {
+        let superseded = supersede(ctx, &led.id, intent).await?;
+        return Ok(superseded.expect("a superseded wake stays superseded under the turn lock"));
     };
     assert!(
         intent.mode == Mode::Message || task != intent.from,
         "a reopen moves the stage to a new task"
     );
-    let follow = match intent.mode {
-        Mode::Reopen => Box::pin(check_new_task(ctx, &led.id, &task)).await?,
-        Mode::Message => FollowUp::default(),
+    let follow = match (intent.mode, &task) {
+        (Mode::Reopen, Some(task)) => Box::pin(check_new_task(ctx, &led.id, task)).await?,
+        (Mode::Message, Some(task)) if led.aether_task.as_ref() == Some(task) => {
+            Box::pin(check_after_note(ctx, &led.id, task)).await?
+        }
+        _ => FollowUp::default(),
     };
     let resumed = AgentResumed {
         agent: intent.agent.clone(),
@@ -526,11 +580,13 @@ fn move_stage(
         delete.contains(&intent_at.as_str()),
         "a move drops its intent"
     );
+    let from = intent.from.as_ref();
+    let from = from.expect("only a held stage with a task is reopened");
     assert!(
         !intent.taskless,
         "only a held stage with a task is reopened"
     );
-    if *task == intent.from {
+    if task == from {
         store.kv_delete(&intent_at)?;
         return Err(ArchonError::Protocol(format!(
             "Aether reopened {} on its ended task {task}",
@@ -545,7 +601,7 @@ fn move_stage(
     let key = reopened_key(&led.id);
     let set = [(key.as_str(), raw.as_str())];
     store
-        .reopen_stage_task(&led.id, (&intent.from, task.clone()), &set, delete)
+        .reopen_stage_task(&led.id, (from, task.clone()), &set, delete)
         .map(drop)
 }
 
@@ -578,6 +634,34 @@ async fn check_new_task(
     }
     assert_eq!(&current.id, stage, "the stage asked about");
     Ok(follow)
+}
+
+/// Settle `stage` when its `task`, whose agent a note just reached, failed
+/// or was stopped while the note was pending: that end was held for the
+/// decision. A completion is an earlier reply, and settles as events say.
+/// The caller holds the stage's turn lock.
+async fn check_after_note(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<FollowUp, ArchonError> {
+    let outcome = match ctx.backend.task_outcome(task).await {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => {
+            tracing::warn!(%stage, %task, %error, "a messaged stage's task unread; its events settle it");
+            return Ok(FollowUp::default());
+        }
+    };
+    let Some(outcome) = outcome.filter(|o| !matches!(o, StageOutcome::Completed { .. })) else {
+        return Ok(FollowUp::default());
+    };
+    let current = ctx.store.lock().await.stage_run(stage)?;
+    assert_eq!(&current.id, stage, "the stage asked about");
+    if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+        return Ok(FollowUp::default());
+    }
+    Box::pin(settle::settle(ctx, stage, outcome)).await
 }
 
 /// Tell the feed what a resume did.
@@ -664,18 +748,8 @@ pub(super) async fn sweep(ctx: &DaemonContext) -> Result<FollowUp, ArchonError> 
 /// nothing any more.
 async fn retry(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp, ArchonError> {
     let turn = super::turn_lock(ctx, id).await;
-    let intent = {
-        let store = ctx.store.lock().await;
-        let Some(intent) = pending(&store, id)? else {
-            return Ok(FollowUp::default());
-        };
-        if let Some((why, stop)) = superseded(&store, id, &intent)? {
-            tracing::info!(stage = %id, key = %intent.key, why, "a pending wake was superseded; dropped");
-            drop(store);
-            ctx.store.lock().await.kv_delete(&intent_key(id))?;
-            return Ok(stopping(&intent.agent, stop));
-        }
-        intent
+    let Some(intent) = pending(&*ctx.store.lock().await, id)? else {
+        return Ok(FollowUp::default());
     };
     let driven = drive(ctx, id, &intent).await;
     drop(turn);
@@ -700,10 +774,9 @@ async fn report(
             tracing::info!(stage = %id, key = %intent.key, %error, "resume still unanswered; asked again next sweep");
             Ok(FollowUp::default())
         }
-        Ok(Driven::Superseded(superseded)) => {
-            let (error, follow) = *superseded;
-            tracing::info!(stage = %id, key = %intent.key, %error, "a pending wake was superseded; dropped");
-            Ok(follow)
+        Ok(Driven::Superseded(error)) => {
+            tracing::info!(stage = %id, key = %intent.key, %error, "a pending wake was superseded");
+            Ok(FollowUp::default())
         }
         Ok(Driven::Refused(error)) => {
             let text = format!(
@@ -821,25 +894,25 @@ mod tests {
             failing: None,
         };
         let (a, t) = (agent(), task());
-        let running = mode_for(&a, &t, Some(&hold), &at(AgentTurn::Running));
+        let running = mode_for(&a, Some(&t), Some(&hold), &at(AgentTurn::Running));
         assert!(
             running
                 .unwrap_err()
                 .to_string()
                 .contains("still in its turn")
         );
-        assert!(mode_for(&a, &t, None, &at(AgentTurn::Gone)).is_err());
+        assert!(mode_for(&a, Some(&t), None, &at(AgentTurn::Gone)).is_err());
         assert_eq!(
-            mode_for(&a, &t, Some(&hold), &at(AgentTurn::Ended)).unwrap(),
+            mode_for(&a, Some(&t), Some(&hold), &at(AgentTurn::Ended)).unwrap(),
             Mode::Reopen
         );
-        let unheld = mode_for(&a, &t, None, &at(AgentTurn::Ended)).unwrap_err();
+        let unheld = mode_for(&a, Some(&t), None, &at(AgentTurn::Ended)).unwrap_err();
         assert!(
             unheld.to_string().contains("settles on that end"),
             "{unheld}"
         );
         assert_eq!(
-            mode_for(&a, &t, None, &at(AgentTurn::Idle)).unwrap(),
+            mode_for(&a, Some(&t), None, &at(AgentTurn::Idle)).unwrap(),
             Mode::Message
         );
     }

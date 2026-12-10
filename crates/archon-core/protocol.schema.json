@@ -265,15 +265,21 @@
           "type": "string"
         },
         "task": {
-          "$ref": "#/$defs/AetherTaskId",
-          "description": "The task the agent now works on: a new one after a wake, its own\nafter a message to a kept agent."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AetherTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The task the agent now works on: a new one after a wake, its own\nafter a message to a kept agent, none for a kept agent Aether holds on none."
         }
       },
       "required": [
         "agent",
         "item",
         "stage",
-        "task",
         "how"
       ],
       "type": "object"

@@ -23,9 +23,9 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
-use archon_core::ports::{Descendant, DescendantState};
+use archon_core::ports::{Descendant, DescendantState, RoleResultReader};
 use archon_core::run::{StageOutcome, StageRun, Verdict as Said};
-use archon_pipeline::review::roles::{RoleVerdict, VerificationRole};
+use archon_pipeline::review::roles::VerificationRole;
 use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record};
 
 use self::again::Shape;
@@ -123,9 +123,8 @@ async fn ask_for_record(
         return Ok(false);
     }
     let task = child.task.as_ref().expect("a settled reviewer has a task");
-    let reader = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
-    let roles = reader.is_some();
-    let reader = reader.as_ref().map(|r| r as _);
+    let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+    let reader = roles.as_ref().map(|r| r as _);
     let read = ctx.backend.review_outcome(&child.agent, task, reader).await;
     let (summary, structured) = match read {
         Ok(Some(StageOutcome::Completed {
@@ -139,19 +138,20 @@ async fn ask_for_record(
     let recorded = carries_record(&summary, structured.as_ref());
     // A reviewer asked while it ran had its one ask.
     let clarified = super::reask::clarified(ctx, &child.agent).await?;
-    if !roles {
+    let Some(roles) = roles else {
         // A standalone review may give its verdict as a line alone.
         if clarified || recorded || Said::stated(&summary, None).is_some() {
             return Ok(false);
         }
         let why = format!("{NO_RECORD}: it states no verdict");
         return again::ask(ctx, stage, child, &why, Shape::Verdict).await;
-    }
-    let parsed = RoleVerdict::parse(child.agent.as_str(), &summary, structured.as_ref());
-    let why = match parsed.map(|verdict| verdict.coverage_error) {
-        Ok(None) => return Ok(false),
-        Ok(Some(why)) | Err(why) => why,
     };
+    // Read as the gate reads it, so a head that does not resolve is unreadable too.
+    let why = match roles.read(&summary, structured.as_ref()).await? {
+        Ok(_) => return Ok(false),
+        Err(unread) => unread.why,
+    };
+    assert!(!why.is_empty(), "an unreadable role result says why");
     let shape = Shape::Role(assigned_role(ctx, child).await?);
     if !recorded && !clarified && again::ask(ctx, stage, child, &why, shape).await? {
         return Ok(true);
@@ -162,6 +162,27 @@ async fn ask_for_record(
     }
     tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
     Ok(true)
+}
+
+/// Whether the completed `reviewer` of an explicit review is still owed its
+/// one ask for a record: its result holds none, states no verdict, and was never asked.
+pub(super) async fn record_owed(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    (summary, structured): (&str, Option<&serde_json::Value>),
+) -> Result<bool, ArchonError> {
+    assert!(reviewer.task.is_some(), "a settled reviewer has a task");
+    if reviewer.state != DescendantState::Completed {
+        return Ok(false);
+    }
+    if carries_record(summary, structured) || Said::stated(summary, None).is_some() {
+        return Ok(false);
+    }
+    if super::reask::clarified(ctx, &reviewer.agent).await? {
+        return Ok(false);
+    }
+    Ok(!again::was_asked(ctx, stage, reviewer).await?)
 }
 
 /// The verification role `reviewer`'s task assigned it; the code review when

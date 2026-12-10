@@ -487,26 +487,41 @@ pub async fn stage_agent_ended(
         "an agent's end is no completion"
     );
     let turn = turn_lock(ctx, &stage.id).await;
-    if end_is_stale(ctx, &stage.id, agent, task).await? {
-        tracing::info!(%agent, ?task, "an end the stage does not settle on; ignored");
-        return Ok(());
-    }
+    let outcome = match read_end(ctx, &stage.id, agent, task).await? {
+        EndReading::Stale => {
+            tracing::info!(%agent, ?task, "an end the stage does not settle on; ignored");
+            return Ok(());
+        }
+        EndReading::Event => outcome,
+        EndReading::Outcome(current) => current,
+    };
     let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
     drop(turn);
     run_follow_up(ctx, follow).await
 }
 
-/// Whether an end of `agent`, naming `task` when Aether did, settles nothing
-/// of stage `id`: it ended, a resume moved it from that task, or only a
-/// decision settles it. An end naming no task after a resume is the old
-/// task's while Aether shows the agent in a turn. The caller holds the turn lock.
-async fn end_is_stale(
+/// What an end of a stage's agent settles the stage with.
+enum EndReading {
+    /// Nothing: see [`read_end`].
+    Stale,
+    /// The event's own outcome.
+    Event,
+    /// The outcome of the task a wake moved the stage to, which ended too.
+    Outcome(StageOutcome),
+}
+
+/// How an end of `agent`, naming `task` when Aether did, settles stage `id`:
+/// not at all when it ended, a resume moved it from that task, or only a
+/// decision settles it. An end naming no task after a resume may be the old
+/// task's: it settles nothing while Aether shows the agent in a turn, and
+/// otherwise the new task's own outcome comes first. The caller holds the turn lock.
+async fn read_end(
     ctx: &DaemonContext,
     id: &StageRunId,
     agent: &AetherAgentId,
     task: Option<&AetherTaskId>,
-) -> Result<bool, ArchonError> {
-    let unscoped = {
+) -> Result<EndReading, ArchonError> {
+    let (unscoped, current) = {
         let store = ctx.store.lock().await;
         let current = store.stage_run(id)?;
         assert_eq!(
@@ -518,18 +533,26 @@ async fn end_is_stale(
             || wake::left_task(&store, &current, task)?
             || wake::settled_by_decision(&store, &current, false)?.is_some()
         {
-            return Ok(true);
+            return Ok(EndReading::Stale);
         }
-        wake::unscoped_after_wake(&store, &current, task)?
+        (wake::unscoped_after_wake(&store, &current, task)?, current)
     };
     if !unscoped {
-        return Ok(false);
+        return Ok(EndReading::Event);
     }
     let state = ctx.backend.agent_turn(agent).await?;
-    Ok(matches!(
+    if matches!(
         state.turn,
         archon_core::ports::AgentTurn::Running | archon_core::ports::AgentTurn::Idle
-    ))
+    ) {
+        return Ok(EndReading::Stale);
+    }
+    let moved_to = current.aether_task.as_ref();
+    let moved_to = moved_to.expect("a stage a wake moved is on the new task");
+    Ok(match ctx.backend.task_outcome(moved_to).await? {
+        Some(outcome) => EndReading::Outcome(outcome),
+        None => EndReading::Event,
+    })
 }
 
 /// Called by the event pump when Aether stopped `agent`, a stage agent, on
@@ -551,11 +574,14 @@ pub async fn stage_deadline_stopped(
         "the stage the agent holds"
     );
     let turn = turn_lock(ctx, &stage.id).await;
-    if end_is_stale(ctx, &stage.id, agent, task).await? {
-        tracing::info!(%agent, ?task, "a deadline stop the stage does not settle on; ignored");
-        return Ok(());
-    }
-    let follow = settle::deadline_stopped(ctx, &stage.id).await?;
+    let follow = match read_end(ctx, &stage.id, agent, task).await? {
+        EndReading::Stale => {
+            tracing::info!(%agent, ?task, "a deadline stop the stage does not settle on; ignored");
+            return Ok(());
+        }
+        EndReading::Event => settle::deadline_stopped(ctx, &stage.id).await?,
+        EndReading::Outcome(outcome) => Box::pin(settle::settle(ctx, &stage.id, outcome)).await?,
+    };
     drop(turn);
     run_follow_up(ctx, follow).await
 }

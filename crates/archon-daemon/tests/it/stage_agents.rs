@@ -240,7 +240,7 @@ async fn resume_agent_continues_the_same_stage_on_a_new_task() {
     let h = Harness::new().await;
     let (_, stage) = ended_in_text(&h).await;
     let resumed = resumed(&h, &stage, RECORD_PLEASE).await;
-    assert_ne!(resumed.task, task(&stage), "a new task");
+    assert_ne!(resumed.task, Some(task(&stage)), "a new task");
     assert_eq!(resumed.how, ResumedHow::InSession);
     assert!(resumed.describe().contains("resumed in its own session"));
     let woken = h.backend.reopens();
@@ -252,7 +252,7 @@ async fn resume_agent_continues_the_same_stage_on_a_new_task() {
     let now = stage_now(&h, &stage).await;
     assert_eq!(
         now.aether_task.as_ref(),
-        Some(&resumed.task),
+        resumed.task.as_ref(),
         "the same stage follows"
     );
     assert_eq!(
@@ -353,7 +353,7 @@ async fn aethers_agent_state_decides_whether_and_how_a_resume_wakes() {
     assert_eq!(messaged.how, ResumedHow::Messaged);
     assert_eq!(
         messaged.task,
-        task(&stage),
+        Some(task(&stage)),
         "a kept agent stays on its task"
     );
     assert!(h.backend.reopens().is_empty(), "no new task");
@@ -424,13 +424,34 @@ async fn a_kept_agent_with_no_recorded_task_is_messaged_on_aethers_task() {
         other => panic!("resume_agent: {other:?}"),
     };
     assert_eq!(messaged.how, ResumedHow::Messaged);
-    assert_eq!(messaged.task, aethers, "Aether's task names the turn");
+    assert_eq!(messaged.task, Some(aethers), "Aether's task names the turn");
     assert!(h.backend.reopens().is_empty(), "no new task");
     assert_eq!(
         stage_now(&h, &kept).await.aether_task,
         None,
         "still recorded as kept"
     );
+
+    // Aether may hold a kept agent on no task at all: it is messaged still.
+    h.backend.on_no_task(&lead);
+    let messaged = match h
+        .orchestrator(Request::ResumeAgent {
+            agent: lead.clone(),
+            message: "Carry on with the record.".into(),
+        })
+        .await
+    {
+        Ok(Reply::AgentResumed(resumed)) => resumed,
+        other => panic!("resume_agent on no task: {other:?}"),
+    };
+    assert_eq!(messaged.how, ResumedHow::Messaged);
+    assert_eq!(messaged.task, None, "no task to name");
+    let carried = h
+        .backend
+        .notes()
+        .iter()
+        .any(|(to, text)| *to == lead && text.contains("Carry on with the record."));
+    assert!(carried, "the note reached the kept agent");
 }
 
 /// A late result and a late `agent.failed` of the task a resume left behind
@@ -456,20 +477,27 @@ async fn the_task_a_resume_left_behind_settles_nothing() {
         .expect("a stale deadline stop is no error");
     let now = stage_now(&h, &stage).await;
     assert_eq!(now.state, StageState::Running, "the stage goes on");
-    assert_eq!(now.aether_task.as_ref(), Some(&resumed.task));
+    assert_eq!(now.aether_task.as_ref(), resumed.task.as_ref());
     let again = fail_stage(&h, &stage, "late")
         .await
         .expect_err("the resume released the hold");
     assert!(matches!(again, ArchonError::Invalid(_)), "{again:?}");
 
+    // The new task ended too: an end naming no task settles with its outcome, read first.
+    let new = resumed.task.clone().expect("a wake names its new task");
+    let own = StageOutcome::Failed {
+        error: "the reopened turn's own failure".into(),
+        infra: false,
+    };
+    h.backend.settle_task(&new, own);
     h.backend.set_turn(&lead, AgentTurn::Ended);
     executor::stage_agent_ended(&h.ctx, &lead, None, late_failure())
         .await
         .expect("the reopened task's end");
     let state = stage_now(&h, &stage).await.state;
     assert!(
-        matches!(state, StageState::Failed { .. }),
-        "an end Aether shows as the agent's own settles it: {state:?}"
+        matches!(&state, StageState::Failed { error } if error.contains("reopened turn's own")),
+        "the new task's outcome settles it, not the event's: {state:?}"
     );
 }
 
@@ -551,7 +579,7 @@ async fn a_pending_wake_is_asked_again_by_its_message_only() {
     let keys = h.backend.reopen_keys();
     assert_eq!((keys.len(), &keys[0]), (2, &keys[1]), "{keys:?}");
     assert_eq!(h.backend.reopens().len(), 1);
-    assert_eq!(stage_now(&h, &stage).await.aether_task, Some(resumed.task));
+    assert_eq!(stage_now(&h, &stage).await.aether_task, resumed.task);
 }
 
 /// archond stopped after it stored a wake and before Aether had it: the
@@ -655,7 +683,7 @@ async fn an_old_task_neither_times_out_nor_settles_a_stage_a_resume_moves_on() {
     };
     let now = stage_now(&h, &stage).await;
     assert_eq!(now.state, StageState::Running, "the stage goes on");
-    assert_eq!(now.aether_task.as_ref(), Some(&resumed.task));
+    assert_eq!(now.aether_task.as_ref(), resumed.task.as_ref());
 }
 
 /// A decision past the hold's window is refused: the sweep fails the stage.

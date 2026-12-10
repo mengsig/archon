@@ -330,12 +330,14 @@ pub(super) fn bound(store: &Store, mut settled: StageRun) -> Result<StageRun, Ar
     Ok(settled)
 }
 
-/// Whether `stage`'s attempt holds a final restated verdict: what its next
-/// text says can no longer change the verdict.
-pub(super) fn restated(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+/// Whether `stage`'s attempt holds a final restated verdict that is no pass:
+/// it stands over whatever the result says. A restated pass does not stand
+/// in for a result that states none, as [`Restatement::bind`] takes the weaker.
+pub(super) fn restated_against(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
     let key = Attempt::of(stage).key(KEY_PREFIX);
     assert!(key.ends_with(&stage.stage_id), "the key names the stage");
-    Ok(load(store, &key)?.is_some_and(|restatement| restatement.restated.is_some()))
+    let restated = load(store, &key)?.and_then(|restatement| restatement.restated);
+    Ok(restated.is_some_and(|reading| reading.verdict != Verdict::Pass))
 }
 
 /// The store key prefixes of what a live stage attempt keeps.

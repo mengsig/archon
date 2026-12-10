@@ -91,7 +91,7 @@ requirement. It pins `aether update` to that release if the installed Aether
 is older. At or above the requirement it runs `aether update --yes` to look
 for a newer release. Check the installed release with `aether --version`.
 The protocol compatibility probe is separate from the release requirement:
-Archon asks for protocol 24 and accepts down to 17.
+Archon asks for protocol 26 and accepts down to 17.
 Since Aether 1.2.7,
 Archon uses two features when they are offered: `subtree_update`, which
 raises a steer's deadline or budget for a stage agent and its helpers in one

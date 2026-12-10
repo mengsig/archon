@@ -12,8 +12,9 @@ migration.
 
 ### Upgrading
 
-Upgrade Aether first: `aether update --version v1.5.3`, then restart aetherd.
-Then run `archon update --yes --version v1.7.1`. There is no store migration.
+Upgrade Aether first when `aether --version` is older than 1.5.3: run
+`aether update --version v1.5.3`, then restart aetherd. An Aether at 1.5.3
+or later needs no change. Then run `archon update --yes --version v1.7.1`.
 
 ### Benchmark
 
@@ -26,7 +27,7 @@ Hard set v3, paired blocks, pass counts per arm. The runs were stopped at
 | Luna | 40 | 14 | 18 | 15 | 17 / 18 |
 
 "Corrected" re-grades the same runs with two v3 grader bugs fixed; it is
-not a new run. Per block on Haiku, Archon cost $0.158 and 409 s, native
+not a new run. Per block on Haiku, Archon cost $0.158 (notional API-equivalent) and 409 s, native
 $0.040 and 155 s. On Luna, Archon took about 1030 s per block, native 132 s.
 Details are in
 [bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).

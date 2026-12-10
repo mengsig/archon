@@ -41,12 +41,13 @@ charges.
 17 of the Haiku failures and 4 of the Luna failures are one loop: a reviewer
 ends without a structured result, Archon sends the repair message to that
 already finished reviewer, and then delegates reviewers again. These trials
-are counted as failures in every row above. Archon 1.7.2 fixes the loop.
+are counted as failures in the raw and corrected Archon counts. Archon 1.7.2 fixes the loop.
 
 ## Verdict
 
-On Haiku, Archon passes more blocks than native and Aether, raw (50, 47, 46)
-and corrected (85 against 76), at about 4 times native's cost and 2.6 times
-its time. On Luna, Archon passes fewer blocks than native, raw (14 against
+On Haiku, raw, Archon passes more blocks than native and Aether (50, 47,
+46). Corrected, where only Archon and native were re-graded, Archon passes
+85 against native's 76. Archon costs about 4 times native and takes 2.6
+times its time. On Luna, Archon passes fewer blocks than native, raw (14 against
 18) and corrected (17 against 18), and takes about 8 times as long. The
 known issue above accounts for part of both gaps.

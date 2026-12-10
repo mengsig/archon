@@ -1,0 +1,217 @@
+//! How a pause is lifted from a tree that is no longer all paused by Archon:
+//! a pause asked anew is settled first, a member not paused keeps its
+//! provider suspension, and a lead that ended under the pause wakes unpaused.
+
+use super::pause::{GLOBAL, entry, held, item_of, lift, pause, running_item};
+use super::{
+    RECORD_PLEASE, REVIEWED, REVIEWED_TOML, agent, plan, resumed, task, text, unavailable,
+};
+
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
+use archon_core::ports::{AgentBackend, AgentTurn};
+use archon_core::protocol::AgentHoldState;
+use common::Harness;
+use serde_json::json;
+
+use crate::common;
+
+/// `helper` runs beneath `lead`.
+fn helper(h: &Harness, lead: &AetherAgentId, name: &str) -> AetherAgentId {
+    let helper = AetherAgentId::parse(&format!("{lead}_{name}")).expect("an agent id");
+    h.backend.add_helper(lead, &helper);
+    helper
+}
+
+/// A tree whose pause spares `theirs`, which another paused alone, with the
+/// minute before the pause is asked anew already over.
+async fn held_beside_another(h: &Harness, title: &str) -> (PausedTree, AetherAgentId) {
+    let (item, _, lead) = running_item(h, title).await;
+    let theirs = helper(h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(h, item_of(&item.id)).await.expect("item pause");
+    let key = format!("agent_hold:{lead}");
+    let mut store = h.ctx.store.lock().await;
+    let raw = store.kv_get(&key).unwrap().expect("the entry is stored");
+    let mut stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stored["spared"], json!([theirs]), "{stored}");
+    stored["foreign"] = json!(archon_core::now() - chrono::Duration::seconds(61));
+    store.kv_set(&key, &stored.to_string()).unwrap();
+    let target = item_of(&item.id);
+    (PausedTree { lead, target }, theirs)
+}
+
+struct PausedTree {
+    lead: AetherAgentId,
+    target: archon_core::protocol::PauseTarget,
+}
+
+/// The pause asked anew beside another's pause is applied with its answer
+/// lost, then the last scope lifts: the release asks that pause again under
+/// its key, takes its answer, and resumes the lead alone. Nothing panics.
+#[tokio::test]
+async fn a_lift_settles_a_pause_asked_anew_and_unanswered_before_it_resumes() {
+    let h = Harness::new().await;
+    let (tree, theirs) = held_beside_another(&h, "asked anew, unheard").await;
+    let lead = &tree.lead;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    let stored = entry(&h, lead).await.expect("on record");
+    assert_eq!(
+        stored["pending"]["op"], "pause",
+        "still unanswered: {stored}"
+    );
+    assert_eq!(stored["paused"], true, "over a pause acknowledged before");
+
+    lift(&h, tree.target).await.expect("item resume");
+    let asked = h.backend.pause_keys(lead);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(asked[1], asked[2], "asked again under its own key");
+    let alone = format!("archon:release:{lead}:3:{lead}");
+    assert_eq!(h.backend.resume_keys(lead), vec![alone], "the lead alone");
+    assert!(h.backend.resume_keys(&theirs).is_empty(), "spared");
+    assert_eq!(h.backend.paused(), vec![theirs], "the other's pause holds");
+    assert_eq!(entry(&h, lead).await, None);
+}
+
+/// The same lift when the pause asked anew never reached Aether, and the
+/// other let go of its member meanwhile: asked under its stored key it takes
+/// that member, and the release resumes the tree, now all Archon's.
+#[tokio::test]
+async fn a_lift_asks_a_pause_that_never_reached_aether_and_resumes_what_it_took() {
+    let h = Harness::new().await;
+    let (tree, theirs) = held_beside_another(&h, "asked anew, never sent").await;
+    let lead = &tree.lead;
+    h.backend.pause_outside(&theirs, false);
+    h.backend.fail_next_pause(unavailable());
+    h.dispatch().await;
+    assert_eq!(h.backend.paused(), vec![lead.clone()], "nothing applied");
+    let stored = entry(&h, lead).await.expect("on record");
+    assert_eq!(stored["pending"]["op"], "pause", "{stored}");
+
+    lift(&h, tree.target).await.expect("item resume");
+    let whole = format!("archon:release:{lead}:3");
+    assert_eq!(h.backend.resume_keys(lead), vec![whole], "the whole tree");
+    assert!(h.backend.paused().is_empty(), "what it took is resumed too");
+    assert_eq!(entry(&h, lead).await, None);
+}
+
+/// Someone resumed one member alone inside the tree Archon paused, and its
+/// provider is spent. Aether's subtree resume would lift that suspension, so
+/// the lift resumes each member Archon holds paused alone.
+#[tokio::test]
+async fn a_member_that_is_not_paused_keeps_its_provider_suspension() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "one member was resumed alone").await;
+    let (paused, spent) = (helper(&h, &lead, "paused"), helper(&h, &lead, "spent"));
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    assert_eq!(h.backend.paused().len(), 3, "the whole tree is held");
+    assert_eq!(
+        entry(&h, &lead).await.expect("on record")["spared"],
+        json!([])
+    );
+    h.backend.pause_outside(&spent, false);
+    h.backend.suspend(&spent);
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    assert!(h.backend.suspensions_lifted().is_empty(), "left suspended");
+    for own in [&lead, &paused] {
+        let key = format!("archon:release:{lead}:2:{own}");
+        assert_eq!(h.backend.resume_keys(own), vec![key], "resumed alone");
+    }
+    assert!(h.backend.resume_keys(&spent).is_empty());
+    assert!(h.backend.paused().is_empty());
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// The older archond's pause over a tree with one member resumed alone and
+/// its provider spent, whose lead ended since: the paused helper is resumed
+/// alone. Only a subtree resume clears the ended lead's stamp, so the release
+/// stays open, and visible, until no member is left that can act unpaused.
+#[tokio::test]
+async fn an_ended_lead_s_stamp_waits_for_a_member_that_is_not_paused() {
+    let h = Harness::new().await;
+    let (_, _, lead) = running_item(&h, "a mixed tree crosses the upgrade").await;
+    let (paused, spent) = (helper(&h, &lead, "paused"), helper(&h, &lead, "spent"));
+    h.backend.pause_outside(&lead, true);
+    h.backend.pause_outside(&paused, true);
+    h.backend.suspend(&spent);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let mut state = store.pause_state().unwrap();
+        state.global = true;
+        store.set_pause_state(&state).unwrap();
+        store.kv_set("global_pause_hard", "1").unwrap();
+    }
+    h.backend.set_turn(&lead, AgentTurn::Ended);
+
+    let waits = lift(&h, GLOBAL)
+        .await
+        .expect_err("the lead's stamp is left");
+    assert!(
+        matches!(&waits, ArchonError::Unavailable(why) if why.contains("its lead ended under")),
+        "{waits:?}"
+    );
+    assert!(h.backend.suspensions_lifted().is_empty(), "left suspended");
+    assert_eq!(h.backend.resume_keys(&paused).len(), 1, "resumed alone");
+    assert_eq!(h.backend.paused(), vec![lead.clone()], "the stamp is kept");
+    let (state, _) = held(&h, &lead).await.expect("still on record");
+    assert_eq!(state, AgentHoldState::Resuming);
+
+    // Both helpers ran to their end: no member is left for the resume to reach.
+    h.backend.set_turn(&paused, AgentTurn::Ended);
+    h.dispatch().await;
+    assert!(h.backend.resume_keys(&lead).is_empty(), "one can still act");
+    h.backend.set_turn(&spent, AgentTurn::Ended);
+    h.dispatch().await;
+    let stamp = h.backend.resume_keys(&lead);
+    assert_eq!(stamp.len(), 1, "one subtree resume: {stamp:?}");
+    assert!(
+        !stamp[0].ends_with(&lead.to_string()),
+        "of the tree: {stamp:?}"
+    );
+    assert!(h.backend.paused().is_empty(), "the stamp is cleared");
+    assert!(h.backend.suspensions_lifted().is_empty());
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// The turn in flight when the pause came ends under it, so no member is
+/// left that can act, and Aether keeps the pause on the ended lead for its
+/// next wake. The lift still sends the subtree resume: the wake finds none.
+#[tokio::test]
+async fn a_lead_that_ended_under_the_pause_is_resumed_and_wakes_unpaused() {
+    let h = Harness::new().await;
+    h.add_pipeline(REVIEWED, REVIEWED_TOML);
+    let item = (h.enqueue_in(REVIEWED, "ends under a pause", plan()).await).expect("enqueue");
+    h.dispatch().await;
+    let stage = h.running().await.pop().expect("its first stage");
+    let lead = agent(&stage);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.end_in_text(&task(&stage));
+    h.settle_running(|_| text("I committed the greeting."))
+        .await;
+    let ended = h.backend.tree_pause(&lead).await.expect("the tree is read");
+    assert!(
+        ended.paused.is_empty() && ended.unpaused.is_empty(),
+        "{ended:?}"
+    );
+    assert_eq!(ended.stamped.len(), 1, "the stamp is kept: {ended:?}");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    let whole = format!("archon:release:{lead}:2");
+    assert_eq!(
+        h.backend.resume_keys(&lead),
+        vec![whole],
+        "the tree's resume"
+    );
+    assert_eq!(entry(&h, &lead).await, None);
+    h.dispatch().await;
+    resumed(&h, &stage, RECORD_PLEASE).await;
+    let woken = h.backend.tree_pause(&lead).await.expect("the tree is read");
+    assert_eq!(
+        woken.unpaused,
+        vec![lead],
+        "woken, and not paused: {woken:?}"
+    );
+    assert!(h.backend.paused().is_empty());
+}

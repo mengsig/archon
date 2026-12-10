@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
-use archon_core::ports::PausedMember;
+use archon_core::ports::{PausedMember, TreePause};
 use archon_core::run::{StageRun, StageState};
 use archon_queue::Store;
 
@@ -17,6 +17,11 @@ use crate::executor::{text_end, turn_lock, wake};
 const MAX_STEPS: usize = 3;
 /// How long a pause Aether refused waits before it is asked again.
 const REFUSED_RETRY_SECS: i64 = 60;
+
+/// Why a release that resumed its members one by one is not done.
+const LEAD_WAITS: &str = "its lead ended under the pause, which Aether lifts from an ended agent \
+    only with a resume of its whole tree; that waits while another member is not paused or is \
+    held by a pause that is not Archon's";
 
 /// How far one pass got in Aether.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -41,7 +46,8 @@ enum Answer {
 /// What one agent's pass came to.
 enum Settled {
     Done,
-    /// Aether refused or gave no answer now: the line says which.
+    /// Aether refused or gave no answer now, or a release waits on its tree:
+    /// the line says which.
     Failed(String),
     /// Refused before, and not asked again yet.
     Waiting(String),
@@ -185,7 +191,12 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
         }
         let answer = match step.op {
             Op::Pause => pause(ctx, agent, &step).await,
-            Op::Release => release(ctx, agent, &step).await.map(|()| Vec::new()),
+            Op::Release => match release(ctx, agent, &step).await {
+                Ok(None) => Ok(Vec::new()),
+                // The step stays as stored: the next pass reads the tree again.
+                Ok(Some(waits)) => return Ok(Settled::Failed(waits)),
+                Err(error) => Err(error),
+            },
         };
         // Bound here: a guard in the `match` would be held through its arms.
         let said = answered(&mut *ctx.store.lock().await, agent, &step, answer)?;
@@ -214,8 +225,8 @@ async fn pause(
     assert_eq!(step.op, Op::Pause, "only a pause is asked here");
     assert!(!step.key.is_empty(), "a step is keyed before it is asked");
     if step.spared.is_none() || step.refused.is_some() {
-        let held = ctx.backend.paused_members(agent).await?;
-        spare(&mut *ctx.store.lock().await, agent, step, &held)?;
+        let tree = ctx.backend.tree_pause(agent).await?;
+        spare(&mut *ctx.store.lock().await, agent, step, &tree.paused)?;
     }
     ctx.backend.pause_tree(agent, &step.key).await
 }
@@ -247,27 +258,65 @@ fn spare(
     save(store, &entry, None)
 }
 
-/// Lift Archon's pause under `step` from what Aether shows paused now: the
-/// whole tree when the step spares no one, else each member alone.
+/// How Archon's pause is lifted from a tree, as Aether shows the tree now.
+#[derive(Debug, PartialEq, Eq)]
+enum Lift {
+    /// Every pause in it is Archon's and every member that can act is paused:
+    /// one subtree resume, which also clears the stamps of the ended members.
+    Tree,
+    /// Each of `own` alone. `lead_stamped`: the lead ended under Archon's
+    /// pause, whose stamp only the subtree resume lifts.
+    Members {
+        own: Vec<AetherAgentId>,
+        lead_stamped: bool,
+    },
+}
+
+/// Decide the lift of `lead`'s tree, of which Archon never resumes `spared`.
+/// Aether's subtree resume unpauses every member and lifts a provider
+/// suspension from one not paused, so it is sent only when neither can be.
+fn lift_of(lead: &AetherAgentId, spared: &[AetherAgentId], tree: &TreePause) -> Lift {
+    let theirs = |member: &&PausedMember| spared.contains(&member.agent);
+    let lead_stamp = tree.stamped.iter().find(|member| member.agent == *lead);
+    // The stamp of a pause rooted above the lead is that pause's, not Archon's.
+    let above = lead_stamp.is_some_and(|stamp| stamp.via.as_ref() != Some(lead));
+    let another_s = above || tree.paused.iter().chain(&tree.stamped).any(|m| theirs(&m));
+    if !another_s && tree.unpaused.is_empty() {
+        return Lift::Tree;
+    }
+    let own: Vec<AetherAgentId> = (tree.paused.iter().filter(|m| !theirs(m)))
+        .map(|member| member.agent.clone())
+        .collect();
+    let lead_stamped = lead_stamp.is_some_and(|stamp| !above && !theirs(&stamp));
+    assert!(
+        own.iter().all(|member| !spared.contains(member)),
+        "a spared member is never resumed"
+    );
+    assert!(
+        !(lead_stamped && own.contains(lead)),
+        "the lead ended or can act, not both"
+    );
+    Lift::Members { own, lead_stamped }
+}
+
+/// Lift Archon's pause under `step` from what Aether shows paused now (see
+/// [`lift_of`]). `Some` says why the release is not done yet and is asked again.
 async fn release(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     step: &Step,
-) -> Result<(), ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert_eq!(step.op, Op::Release, "only a release resumes");
     let spared = step.spared.as_deref().unwrap_or_default();
-    let held = ctx.backend.paused_members(agent).await?;
-    let own: Vec<&AetherAgentId> = (held.iter().map(|member| &member.agent))
-        .filter(|member| !spared.contains(member))
-        .collect();
-    // Aether's resume lifts a provider suspension where it finds no pause.
-    if own.is_empty() {
-        return Ok(());
-    }
-    if spared.is_empty() {
-        return ctx.backend.resume_tree(agent, &step.key).await;
-    }
-    for member in own {
+    let tree = ctx.backend.tree_pause(agent).await?;
+    let (own, lead_stamped) = match lift_of(agent, spared, &tree) {
+        Lift::Tree => {
+            ctx.backend.resume_tree(agent, &step.key).await?;
+            return Ok(None);
+        }
+        Lift::Members { own, lead_stamped } => (own, lead_stamped),
+    };
+    for member in &own {
         let key = format!("{}:{member}", step.key);
         assert!(key.len() <= 200, "Aether takes a key of at most 200 bytes");
         match ctx.backend.resume_paused(member, &key).await {
@@ -277,7 +326,7 @@ async fn release(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(lead_stamped.then(|| LEAD_WAITS.to_owned()))
 }
 
 /// Record Archon's pause of `entry`'s tree, acknowledged under `step`, which
@@ -411,11 +460,15 @@ fn plan_release(
 ) -> Result<Option<Step>, ArchonError> {
     let before = entry.clone();
     entry.scopes.clear();
-    entry.foreign = None;
     // A pause Aether refused applied nothing: none is left to confirm.
     let refused = |step: &Step| step.op == Op::Pause && step.refused.is_some();
     if entry.pending.as_ref().is_some_and(refused) {
         entry.pending = None;
+    }
+    // A pause asked anew beside another's is answered first (rule 3): it may
+    // have taken what the other let go of, and its answer says what to resume.
+    if entry.pending.is_none() {
+        entry.foreign = None;
     }
     let mut serial = None;
     if entry.pending.is_none() && entry.paused {

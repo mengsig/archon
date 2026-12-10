@@ -1088,6 +1088,25 @@ impl FakeState {
         }
     }
 
+    /// Where a member of a tree stands for a pause: a helper runs unless a
+    /// test said otherwise, a lead is where its turn is.
+    fn member_turn(&self, agent: &AetherAgentId) -> AgentTurn {
+        let helper = self.helpers.values().any(|helpers| helpers.contains(agent));
+        let told = self.turn_status.contains_key(agent) || self.dead.contains(agent);
+        match helper && !told {
+            true => AgentTurn::Running,
+            false => self.agent_turn(agent),
+        }
+    }
+
+    /// Whether `agent` can still act: Aether pauses and resumes only such a one.
+    fn can_act(&self, agent: &AetherAgentId) -> bool {
+        matches!(
+            self.member_turn(agent),
+            AgentTurn::Running | AgentTurn::Idle
+        )
+    }
+
     fn agent_turn(&self, agent: &AetherAgentId) -> AgentTurn {
         if let Some(turn) = self.turn_status.get(agent) {
             return *turn;
@@ -2542,20 +2561,33 @@ impl AgentBackend for FakeBackend {
         Ok(vec![lead.clone()])
     }
 
-    async fn paused_members(
+    /// As Aether lists a tree: who can act, paused or not, and who ended
+    /// under a subtree pause, whose stamp a wake brings back.
+    async fn tree_pause(
         &self,
         root: &AetherAgentId,
-    ) -> Result<Vec<archon_core::ports::PausedMember>, ArchonError> {
+    ) -> Result<archon_core::ports::TreePause, ArchonError> {
+        use archon_core::ports::PausedMember;
         let state = self.state();
         assert!(
             state.knows(root),
             "read the tree of an agent Aether never made"
         );
-        let held = |agent: AetherAgentId| {
-            let via = state.paused.get(&agent)?.clone();
-            Some(archon_core::ports::PausedMember { agent, via })
-        };
-        Ok(state.tree(root).into_iter().filter_map(held).collect())
+        let mut found = archon_core::ports::TreePause::default();
+        for agent in state.tree(root) {
+            let via = state.paused.get(&agent).cloned();
+            match (state.member_turn(&agent), via) {
+                (AgentTurn::Running | AgentTurn::Idle, Some(via)) => {
+                    found.paused.push(PausedMember { agent, via });
+                }
+                (AgentTurn::Running | AgentTurn::Idle, None) => found.unpaused.push(agent),
+                (AgentTurn::Ended, Some(via @ Some(_))) => {
+                    found.stamped.push(PausedMember { agent, via });
+                }
+                (AgentTurn::Ended | AgentTurn::Gone, _) => {}
+            }
+        }
+        Ok(found)
     }
 
     /// As Aether: keyed, a repeat replays, only a live root is paused, and
@@ -2592,9 +2624,11 @@ impl AgentBackend for FakeBackend {
         }
         let mut moved = Vec::new();
         for member in state.tree(agent) {
+            let live = state.can_act(&member);
             // Only a member this root's subtree pause holds already is passed over.
             let via = Some(agent.clone());
-            if state.paused.insert(member.clone(), via.clone()) != Some(via) {
+            // An ended member is stamped too, and not named in the answer.
+            if state.paused.insert(member.clone(), via.clone()) != Some(via) && live {
                 moved.push(member);
             }
         }
@@ -2607,7 +2641,8 @@ impl AgentBackend for FakeBackend {
         }
     }
 
-    /// As Aether: a paused tree is unpaused; a member not paused has its
+    /// As Aether: a paused tree is unpaused, and the stamp of a member that
+    /// ended, the root included, is cleared; a member not paused has its
     /// provider suspension lifted instead, which is why Archon must not ask.
     async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
         let mut state = self.state();
@@ -2622,7 +2657,10 @@ impl AgentBackend for FakeBackend {
             return Ok(());
         }
         for member in state.tree(agent) {
-            state.lift(&member);
+            match state.can_act(&member) {
+                true => state.lift(&member),
+                false => drop(state.paused.remove(&member)),
+            }
         }
         state.pause_receipts.insert(key.to_owned(), Vec::new());
         match std::mem::take(&mut state.resume_reply_lost) {
@@ -2634,6 +2672,7 @@ impl AgentBackend for FakeBackend {
     }
 
     /// As Aether's resume of one agent: keyed, and it lifts what holds it.
+    /// An agent that ended is refused: only a subtree resume clears its stamp.
     async fn resume_paused(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
         let mut state = self.state();
         assert!(key.ends_with(&agent.to_string()), "keyed by its agent");
@@ -2642,6 +2681,11 @@ impl AgentBackend for FakeBackend {
             .push((false, agent.clone(), key.to_owned()));
         if state.pause_receipts.contains_key(key) {
             return Ok(());
+        }
+        if !state.can_act(agent) {
+            return Err(ArchonError::Invalid(format!(
+                "aether: agent {agent} is completed and cannot be a resume target"
+            )));
         }
         state.lift(agent);
         state.pause_receipts.insert(key.to_owned(), Vec::new());

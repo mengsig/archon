@@ -1152,12 +1152,21 @@ replaced. `archon resume --repo R` and a plain `archon resume` also lift the
   `archon` call made from an agent's shell are refused with `forbidden`, for
   the lift too, whether or not it says `hard`. The orchestrator may pause
   and resume a pipeline or an item.
+- archond resumes a tree as a whole only when every agent in it that can
+  still act is paused by archond. If someone resumed one of them alone
+  meanwhile, archond resumes its own agents one by one, so a quota
+  suspension of that agent is not lifted. A lead whose turn ended under the
+  pause is kept paused by Aether for its next wake, and the resume lifts that
+  too. It cannot while another agent of the tree is not paused or is paused
+  by someone else: `archon resume` then says the lead's resume waits, status
+  shows it as `being resumed`, and archond finishes once the tree's other
+  agents have ended.
 - An agent that someone else paused in Aether, for example with Aether's own
   CLI, is not archond's to resume. archond reads which agents of a tree are
-  paused before it pauses the tree, and spares those: status adds `a pause
-  in Aether that is not Archon's`, and on resume archond resumes the other
-  agents one by one and leaves the spared ones paused for whoever paused
-  them. While its own pause is in force archond asks again every minute, so
+  paused before it pauses the tree, beneath archived helpers too, and spares
+  those: status adds `a pause in Aether that is not Archon's`, and on resume
+  archond resumes the other agents one by one and leaves the spared ones
+  paused for whoever paused them. While its own pause is in force archond asks again every minute, so
   it takes an agent once the other pause is gone. Two limits: an agent
   someone else pauses in the instant between that read and archond's pause
   counts as archond's, and so does one paused in a tree archond already

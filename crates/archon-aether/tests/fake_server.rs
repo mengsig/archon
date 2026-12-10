@@ -1018,6 +1018,55 @@ async fn descendants_lists_the_agents_run_once_and_keeps_only_its_subtree() {
     assert_eq!(fake.received_named("list_agents").len(), 1);
 }
 
+/// Aether's subtree pause and resume reach a live agent beneath an archived
+/// helper, so the read of a tree's pause does too: Aether lists an archived
+/// agent only when asked, and without it nothing links the grandchild.
+#[tokio::test]
+async fn a_tree_s_pause_is_read_through_an_archived_helper() {
+    let (_dir, fake) = fake_aether().await;
+    let member = |id: &str, parent: &str, state: &str, paused: bool| {
+        let mut agent = fake::agent(id, None);
+        agent["parent"] = json!(parent);
+        agent["status"] = json!({"state": state});
+        agent["paused"] = json!(paused);
+        agent
+    };
+    let mut helper = member("agt_helper", AGENT, "completed", false);
+    helper["archived"] = json!(true);
+    let stored = [
+        fake::agent(NODE, None),
+        member(AGENT, NODE, "running", false),
+        helper,
+        member("agt_grandchild", "agt_helper", "waiting", true),
+        member("agt_other_stage", NODE, "running", true),
+    ];
+    fake.set_default(
+        "get_agent",
+        Scripted::reply("agent", member(AGENT, NODE, "running", false)),
+    );
+    fake.set_responder(
+        "list_agents",
+        Arc::new(move |frame| {
+            let all = frame["query"]["include_archived"] == json!(true);
+            let listed = |agent: &&Value| all || agent["archived"] != json!(true);
+            let agents: Vec<&Value> = stored.iter().filter(listed).collect();
+            Scripted::reply("agents", json!(agents))
+        }),
+    );
+    let backend = backend(&fake, any_model()).await;
+    let lead = AetherAgentId::parse(AGENT).unwrap();
+
+    let found = backend.tree_pause(&lead).await.unwrap();
+    let paused: Vec<&str> = found.paused.iter().map(|m| m.agent.as_str()).collect();
+    assert_eq!(paused, ["agt_grandchild"], "{found:?}");
+    assert_eq!(found.paused[0].via, None, "paused alone, by someone else");
+    assert_eq!(found.unpaused, vec![lead], "the lead runs: {found:?}");
+    assert!(found.stamped.is_empty(), "{found:?}");
+    let query = &fake.received_named("list_agents")[0]["query"];
+    assert_eq!(query["run"], fake::FAKE_RUN);
+    assert_eq!(fake.received_named("list_agents").len(), 1, "one read");
+}
+
 /// A delegated agent's effort is its config's; an agent Aether forgot, or
 /// one whose config states none, has none.
 #[tokio::test]

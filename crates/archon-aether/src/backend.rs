@@ -14,7 +14,7 @@ use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
     AgentBackend, AgentTurn, AgentTurnState, AgentUpdate, CheckedOn, CostBilling, CreatedNode,
     Descendant, DescendantState, OpenToolCall, PausedMember, RoleResultReader, RunNodeRequest,
-    SpawnRequest, SpawnedAgent, TreePulse,
+    SpawnRequest, SpawnedAgent, TreePause, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -419,15 +419,33 @@ pub fn subtree(root: &AetherAgentId, agents: &[Agent]) -> Vec<Descendant> {
     found
 }
 
-/// The agents of `tree` that are paused and can still act: an ended agent
-/// has no pause a resume lifts.
-fn paused_in<'a>(tree: impl Iterator<Item = &'a Agent>) -> Vec<PausedMember> {
-    tree.filter(|agent| agent.paused && !agent_is_stopped(agent))
-        .map(|agent| PausedMember {
+/// How a pause stands among the agents of `tree`: those that can still act,
+/// paused or not, and those a wake reopens under the subtree pause they
+/// ended in. A pause of one agent alone lapses with its end.
+fn pause_of<'a>(tree: impl Iterator<Item = &'a Agent>) -> TreePause {
+    let mut found = TreePause::default();
+    let mut read = 0;
+    for agent in tree {
+        read += 1;
+        let member = || PausedMember {
             agent: agent.id.clone(),
             via: agent.paused_via.clone(),
-        })
-        .collect()
+        };
+        let reopened_paused = agent.paused && agent.paused_via.is_some();
+        match agent_state(agent).as_str() {
+            "completed" | "failed" if reopened_paused => found.stamped.push(member()),
+            _ if agent_is_stopped(agent) => {}
+            _ if agent.paused => found.paused.push(member()),
+            _ => found.unpaused.push(agent.id.clone()),
+        }
+    }
+    let sorted = found.paused.len() + found.unpaused.len() + found.stamped.len();
+    assert!(sorted <= read, "an agent is one of the three, or none");
+    assert!(
+        found.stamped.iter().all(|member| member.via.is_some()),
+        "a stamp names the root of its subtree pause"
+    );
+    found
 }
 
 /// `agent` and the live view of the agents beneath it; `None` when Aether
@@ -435,6 +453,16 @@ fn paused_in<'a>(tree: impl Iterator<Item = &'a Agent>) -> Vec<PausedMember> {
 async fn live_tree(
     client: &AetherClient,
     agent: &AetherAgentId,
+) -> Result<Option<(Agent, Vec<Agent>)>, ArchonError> {
+    tree_of(client, agent, false).await
+}
+
+/// `agent` and the agents beneath it, through archived ones when
+/// `include_archived`; `None` when Aether has no such agent.
+async fn tree_of(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    include_archived: bool,
 ) -> Result<Option<(Agent, Vec<Agent>)>, ArchonError> {
     let root = match client.get_agent(agent).await {
         Ok(root) => root,
@@ -446,6 +474,7 @@ async fn live_tree(
     };
     let query = AgentQuery {
         run: Some(run),
+        include_archived,
         ..AgentQuery::default()
     };
     let agents = client.list_agents(query).await?;
@@ -1069,13 +1098,19 @@ impl AgentBackend for AetherBackend {
         Ok(task_outcome(&task))
     }
 
-    async fn paused_members(&self, root: &AetherAgentId) -> Result<Vec<PausedMember>, ArchonError> {
+    async fn tree_pause(&self, root: &AetherAgentId) -> Result<TreePause, ArchonError> {
         let client = self.link.client()?;
-        let Some((lead, beneath)) = live_tree(&client, root).await? else {
+        // An archived helper still links what it delegated: Aether's subtree
+        // pause and resume reach through it, so this read does too.
+        let Some((lead, beneath)) = tree_of(&client, root, true).await? else {
             return Err(ArchonError::NotFound(format!("aether agent {root}")));
         };
         assert_eq!(lead.id, *root, "the tree read is of the agent asked about");
-        Ok(paused_in(std::iter::once(&lead).chain(&beneath)))
+        assert!(
+            beneath.iter().all(|agent| agent.id != *root),
+            "the root is read once"
+        );
+        Ok(pause_of(std::iter::once(&lead).chain(&beneath)))
     }
 
     async fn pause_tree(
@@ -1560,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn the_paused_members_of_a_tree_name_what_holds_each_and_skip_ended_ones() {
+    fn a_tree_s_pause_sorts_who_can_act_from_who_ended_under_a_subtree_pause() {
         // As Aether serializes it: `paused_via` is left out of a pause of one agent.
         let paused = |id: &str, state: &str, via: Option<&str>| -> Agent {
             let mut value = crate::fake::agent(id, None);
@@ -1575,18 +1610,36 @@ mod tests {
             paused("agt_lead", "ready", Some("agt_lead")),
             paused("agt_alone", "waiting", None),
             paused("agt_ended", "completed", Some("agt_lead")),
+            paused("agt_failed", "failed", Some("agt_node")),
+            paused("agt_ended_alone", "completed", None),
+            paused("agt_cancelled", "cancelled", Some("agt_lead")),
             held("agt_running", Some("agt_lead"), "running"),
+            held("agt_spent", Some("agt_lead"), "blocked"),
+            held("agt_done", Some("agt_lead"), "completed"),
         ];
-        let found: Vec<(String, Option<String>)> = paused_in(tree.iter())
-            .into_iter()
-            .map(|m| (m.agent.to_string(), m.via.map(|via| via.to_string())))
-            .collect();
+        let found = pause_of(tree.iter());
+        let named = |members: &[PausedMember]| -> Vec<(String, Option<String>)> {
+            let pair =
+                |m: &PausedMember| (m.agent.to_string(), m.via.as_ref().map(|v| v.to_string()));
+            members.iter().map(pair).collect()
+        };
+        let lead = Some("agt_lead".to_owned());
         assert_eq!(
-            found,
+            named(&found.paused),
             [
-                ("agt_lead".to_owned(), Some("agt_lead".to_owned())),
-                ("agt_alone".to_owned(), None),
+                ("agt_lead".to_owned(), lead.clone()),
+                ("agt_alone".to_owned(), None)
             ]
+        );
+        let unpaused: Vec<&str> = found.unpaused.iter().map(|a| a.as_str()).collect();
+        assert_eq!(unpaused, ["agt_running", "agt_spent"]);
+        assert_eq!(
+            named(&found.stamped),
+            [
+                ("agt_ended".to_owned(), lead),
+                ("agt_failed".to_owned(), Some("agt_node".to_owned())),
+            ],
+            "a pause of one agent alone lapses with its end; a cancelled one is not woken"
         );
     }
 

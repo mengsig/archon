@@ -7,6 +7,7 @@ mod carried;
 mod notes;
 mod pause;
 mod pause_owned;
+mod pause_release;
 mod pause_spared;
 
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};

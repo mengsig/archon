@@ -26,14 +26,21 @@
 //!    resumed once, when the last one lets go, and only if the entry says
 //!    Aether acknowledged Archon's pause. Aether's subtree pause also takes
 //!    over a member someone else paused, and its answer does not tell the two
-//!    apart. So Archon reads which members are paused before it first asks a
-//!    pause and stores them with the step: those are *spared*, never resumed
-//!    by Archon. A tree with none spared is resumed whole. Otherwise each
-//!    member Aether shows paused at the lift, the spared left out, is resumed
-//!    alone, and while the pause holds it is asked anew every minute for what
-//!    the other let go of. Archon reads the tree again before any resume and
-//!    sends none when nothing of its own is paused: Aether's resume lifts a
-//!    provider suspension from an agent that is not paused.
+//!    apart. So Archon reads which members are paused, beneath archived
+//!    helpers too, before it first asks a pause and stores them with the
+//!    step: those are *spared*, never resumed by Archon, and while the pause
+//!    holds it is asked anew every minute for what the other let go of.
+//!
+//!    Archon reads the tree again before any resume. Aether's subtree resume
+//!    unpauses every member, lifts a provider suspension from one that is not
+//!    paused, and alone clears the pause Aether keeps on a member that ended:
+//!    a wake brings a lead that ended under the pause back paused. So a tree
+//!    is resumed whole only when every pause in it is Archon's and every
+//!    member that can still act is paused, also when none can act any more.
+//!    Otherwise each member Aether shows paused, the spared left out, is
+//!    resumed alone. A lead that ended under Archon's pause then keeps the
+//!    release pending, read again every sweep, until the tree can be resumed
+//!    whole.
 //!
 //!    The hard pause an archond before 1.7.2 left has no record of what it
 //!    paused. Archon takes as that pause the members the lead's own subtree
@@ -41,8 +48,9 @@
 //!    subtree pause of the same lead by someone else looks the same and is
 //!    lifted with it: the one pause Archon cannot tell from its own.
 //! 3. A release that finds its pause unanswered asks that pause again under
-//!    its key first. Acknowledged, it is resumed; refused (the agent ended),
-//!    it is dropped with no resume.
+//!    its key first, one asked anew beside another's pause included.
+//!    Acknowledged, it is resumed; refused (the agent ended), it is dropped
+//!    with no resume.
 //! 4. A pause and a wake of one stage hold its turn lock in turn. While a
 //!    pause holds a stage no wake is decided, sent or committed for it, and
 //!    its decision window, stall watchdog, inspection clear and quota release

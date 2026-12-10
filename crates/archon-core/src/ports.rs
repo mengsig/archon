@@ -302,6 +302,20 @@ pub struct PausedMember {
     pub via: Option<AetherAgentId>,
 }
 
+/// How a pause stands in one agent's tree, the root included, from one read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreePause {
+    /// The paused members that can still act.
+    pub paused: Vec<PausedMember>,
+    /// The members that can still act and are not paused: Aether's subtree
+    /// resume lifts a provider suspension from such a one.
+    pub unpaused: Vec<AetherAgentId>,
+    /// The members that completed or failed under a subtree pause: Aether
+    /// keeps its stamp, a wake brings them back paused, and only a subtree
+    /// resume lifts it from one that ended.
+    pub stamped: Vec<PausedMember>,
+}
+
 /// What Aether reports of an agent tree's pulse, for the stage watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreePulse {
@@ -585,11 +599,9 @@ pub trait AgentBackend: Send + Sync {
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
-    /// The agents of `root`'s tree Aether holds paused now, ended ones left out.
-    async fn paused_members(
-        &self,
-        _root: &AetherAgentId,
-    ) -> Result<Vec<PausedMember>, ArchonError> {
+    /// How a pause stands in `root`'s tree now: every member that can still
+    /// act, paused or not, and the ended ones a subtree pause still stamps.
+    async fn tree_pause(&self, _root: &AetherAgentId) -> Result<TreePause, ArchonError> {
         Err(ArchonError::Unavailable(
             "this backend cannot read which agents of a tree are paused".into(),
         ))
@@ -608,7 +620,8 @@ pub trait AgentBackend: Send + Sync {
     }
 
     /// Unpause the tree [`Self::pause_tree`] paused, under the same `key` on a
-    /// repeat. Aether lifts a provider suspension from a member not paused.
+    /// repeat, and clear the stamp of its ended members, the root's included.
+    /// Aether lifts a provider suspension from a member not paused.
     async fn resume_tree(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
         Err(ArchonError::Unavailable(
             "this backend cannot resume an agent tree".into(),

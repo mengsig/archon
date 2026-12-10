@@ -648,6 +648,19 @@ fn span_in_text(message: &str) -> Option<ExpiredSpan> {
     ExpiredSpan::new(first.parse().ok()?, last.parse().ok()?)
 }
 
+/// The reply to `pause`: the agents it moved, root first; none when the
+/// tree was paused already.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Paused {
+    pub agents: Vec<PausedAgent>,
+}
+
+/// One agent a pause moved; the rest of its record is not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PausedAgent {
+    pub id: AetherAgentId,
+}
+
 /// The fields of Aether's `Agent` Archon reads; the rest are ignored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Agent {

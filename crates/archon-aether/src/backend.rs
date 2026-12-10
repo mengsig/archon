@@ -1058,8 +1058,16 @@ impl AgentBackend for AetherBackend {
         Ok(task_outcome(&task))
     }
 
-    async fn pause_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+    async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
         self.link.client()?.pause_tree(agent, key).await
+    }
+
+    async fn resume_paused(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        self.link.client()?.resume(agent, key).await
     }
 
     async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {

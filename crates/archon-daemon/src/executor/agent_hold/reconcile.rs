@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::run::{StageRun, StageState};
@@ -46,7 +47,7 @@ enum Settled {
 }
 
 impl Step {
-    fn new(op: Op, agent: &AetherAgentId, serial: u64) -> Self {
+    pub(super) fn new(op: Op, agent: &AetherAgentId, serial: u64) -> Self {
         let verb = match op {
             Op::Pause => "pause",
             Op::Release => "release",
@@ -64,6 +65,8 @@ impl Step {
             asked: now,
             tries: 0,
             refused: None,
+            singly: Vec::new(),
+            adopted: false,
         }
     }
 }
@@ -85,6 +88,7 @@ pub(crate) async fn reconcile(ctx: &DaemonContext) -> Result<Tally, ArchonError>
     let _pass = pass_lock(ctx).await;
     let agents = {
         let mut store = ctx.store.lock().await;
+        super::adopt_legacy(&mut store)?;
         prune(&mut store)?;
         due(&store)?
     };
@@ -123,7 +127,12 @@ fn prune(store: &mut Store) -> Result<(), ArchonError> {
             Scope::Global => flags.global,
             Scope::Repo(repo) => flags.repos.contains(repo),
             Scope::Pipeline(name) => flags.pipelines.contains(name),
-            Scope::Item(item) => !store.item(item)?.state.is_terminal(),
+            Scope::Item(item) => match store.item(item) {
+                Ok(found) => !found.state.is_terminal(),
+                // History retention took the item: nothing of it is left to hold.
+                Err(ArchonError::NotFound(_)) => false,
+                Err(error) => return Err(error),
+            },
         };
         if !live {
             stale.push(&record.scope);
@@ -174,9 +183,11 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
         }
         let answer = match step.op {
             Op::Pause => ctx.backend.pause_tree(agent, &step.key).await,
-            Op::Release => ctx.backend.resume_tree(agent, &step.key).await,
+            Op::Release => release(ctx, agent, &step).await.map(|()| Vec::new()),
         };
-        match answered(&mut *ctx.store.lock().await, agent, &step, answer)? {
+        // Bound here: a guard in the `match` would be held through its arms.
+        let said = answered(&mut *ctx.store.lock().await, agent, &step, answer)?;
+        match said {
             Answer::Settled => {}
             Answer::Unanswered(why) => return Ok(Settled::Failed(why)),
             Answer::Refused(why) => {
@@ -189,6 +200,52 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
     Ok(Settled::Failed(
         "still being settled; the next sweep goes on".to_owned(),
     ))
+}
+
+/// Lift Archon's pause under `step`: of the whole tree, or singly of the
+/// agents it paused beneath a root that another's pause holds.
+async fn release(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+) -> Result<(), ArchonError> {
+    assert_eq!(step.op, Op::Release, "only a release resumes");
+    if step.singly.is_empty() {
+        return ctx.backend.resume_tree(agent, &step.key).await;
+    }
+    for member in &step.singly {
+        let key = format!("{}:{member}", step.key);
+        assert!(key.len() <= 200, "Aether takes a key of at most 200 bytes");
+        match ctx.backend.resume_paused(member, &key).await {
+            Ok(()) => {}
+            // One that ended or was resumed since has no pause left to lift.
+            Err(ArchonError::Invalid(_) | ArchonError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// What Archon's acknowledged pause of `entry`'s tree took: the tree when it
+/// moved the root, else only what it `moved` beneath another's pause.
+fn took(entry: &mut Entry, step: &Step, moved: Vec<AetherAgentId>) {
+    assert_eq!(step.op, Op::Pause, "only a pause takes a tree");
+    let whole = step.adopted || moved.contains(&entry.agent);
+    if whole {
+        entry.moved.clear();
+    }
+    let beneath = moved.into_iter().filter(|_| !whole);
+    for member in beneath {
+        if !entry.moved.contains(&member) {
+            entry.moved.push(member);
+        }
+    }
+    entry.paused = whole || !entry.moved.is_empty();
+    entry.foreign = (!whole).then(archon_core::now);
+    assert!(
+        entry.paused || entry.foreign.is_some(),
+        "held by one of the two"
+    );
 }
 
 /// The refusal a step waits out before Aether is asked again.
@@ -219,8 +276,8 @@ async fn let_go_of_stopped(
         Some(&step.key),
         "one pass at a time settles an agent"
     );
-    entry.paused = false;
     entry.pending = None;
+    released(&mut entry);
     let_go(&mut store, &mut entry)?;
     save(&mut store, &entry, None)?;
     Ok(true)
@@ -277,7 +334,11 @@ fn plan_hold(
     entry.stage = stage.id.clone();
     entry.stage_id = stage.stage_id.clone();
     let mut serial = None;
-    if entry.pending.is_none() && !entry.paused {
+    // A root another's pause holds is asked for again once that wait is over.
+    let wait = chrono::Duration::seconds(REFUSED_RETRY_SECS);
+    let waits = |at: Timestamp| archon_core::now() - at < wait;
+    let whole = entry.paused && entry.foreign.is_none();
+    if entry.pending.is_none() && !whole && !entry.foreign.is_some_and(waits) {
         let next = next_serial(store)?;
         entry.task = stage.aether_task.clone();
         entry.pending = Some(Step::new(Op::Pause, &entry.agent, next));
@@ -298,6 +359,7 @@ fn plan_release(
 ) -> Result<Option<Step>, ArchonError> {
     let before = entry.clone();
     entry.scopes.clear();
+    entry.foreign = None;
     // A pause Aether refused applied nothing: none is left to confirm.
     let refused = |step: &Step| step.op == Op::Pause && step.refused.is_some();
     if entry.pending.as_ref().is_some_and(refused) {
@@ -306,7 +368,9 @@ fn plan_release(
     let mut serial = None;
     if entry.pending.is_none() && entry.paused {
         let next = next_serial(store)?;
-        entry.pending = Some(Step::new(Op::Release, &entry.agent, next));
+        let mut step = Step::new(Op::Release, &entry.agent, next);
+        step.singly = entry.moved.clone();
+        entry.pending = Some(step);
         serial = Some(next);
     }
     if !entry.pause_held() && (before.pause_held() || entry.quota) {
@@ -326,12 +390,19 @@ fn plan_release(
     Ok(entry.pending)
 }
 
+/// Archon's pause of `entry`'s tree is lifted: nothing of it is left to resume.
+fn released(entry: &mut Entry) {
+    assert!(entry.pending.is_none(), "its release step is answered");
+    entry.paused = false;
+    entry.moved.clear();
+}
+
 /// Store Aether's `answer` to `step`, and say what it came to.
 fn answered(
     store: &mut Store,
     agent: &AetherAgentId,
     step: &Step,
-    answer: Result<(), ArchonError>,
+    answer: Result<Vec<AetherAgentId>, ArchonError>,
 ) -> Result<Answer, ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
@@ -340,9 +411,12 @@ fn answered(
     pending.asked = archon_core::now();
     pending.tries += 1;
     let said = match answer {
-        Ok(()) => {
-            entry.paused = step.op == Op::Pause;
+        Ok(moved) => {
             entry.pending = None;
+            match step.op {
+                Op::Pause => took(&mut entry, step, moved),
+                Op::Release => released(&mut entry),
+            }
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
@@ -351,8 +425,8 @@ fn answered(
         )),
         // Nothing is left to resume of an agent Aether no longer knows.
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
-            entry.paused = false;
             entry.pending = None;
+            released(&mut entry);
             Answer::Settled
         }
         // A refused pause was never Archon's: with no scope left it goes, unresumed.

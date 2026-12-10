@@ -41,12 +41,13 @@ and pipeline pauses hold running agents with their context. It requires
 
 - **Item pause.** `archon pause --item <qi_…>`, `/pause item <qi_…>` and the
   `pause` tool's `item` scope hold the stage agents of one running item in
-  Aether, and `resume` continues them. An item that has not started or has
-  ended is refused. The pause ends with the item.
+  Aether, and `resume` continues them. An item that has not started, is
+  blocked with no run or has ended is refused. The pause ends with the item.
 - **`--hard` for a repository.** `archon pause --repo R --hard` (`/pause repo
   R hard`) also pauses R's running agents. Like the global `--hard`, it is set
-  and lifted by the operator only: the orchestrator's tools and the web app
-  get `forbidden`.
+  and lifted only from the `archon` CLI on archond's host: the orchestrator's
+  tools, the web app, a paired device of any role and an `archon` call made
+  from an agent's shell get `forbidden`.
 - **Status shows held agents.** `archon status`, the chat header and
   `queue_status` list the pauses that hold agents and each held agent with
   its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
@@ -68,13 +69,18 @@ and pipeline pauses hold running agents with their context. It requires
   sweep under the stored key, so nothing is paused or resumed twice. An agent
   covered by several pauses is resumed once, when the last is lifted, and
   only if archond's own pause of it was acknowledged: Aether's resume lifts a
-  provider's quota suspension from an agent that is not paused.
+  provider's quota suspension from an agent that is not paused. Aether's
+  answer names the agents a pause moved. A tree someone else had already
+  paused is never resumed by archond: it resumes only the helpers its own
+  pause stopped, one by one, shows `a pause in Aether that is not Archon's`
+  in status, and asks for its own pause again every minute.
 - **A paused stage waits.** While a pause holds a stage it is not counted as
   stalled, its text-end decision window does not run out (it starts again in
   full on resume), `resume_agent` is refused, and an inspection clear or a
   reviewer's quota release waits for the resume. A lead that had already
-  ended its turn is not paused by Aether; only its wake is held. A stage's
-  timeout and an item's deadline keep running under a pause.
+  ended its turn is not paused by Aether; only its wake is held, and its
+  stage's timeout keeps running. A stage Aether holds paused has its timeout
+  moved like any held stage. An item's deadline keeps running under a pause.
 
 ### Fixed
 
@@ -84,13 +90,16 @@ and pipeline pauses hold running agents with their context. It requires
   paused agents, and its resume was sent to every running agent, paused by it
   or not. The dispatch flag and the record of what the pause holds are now
   one write, made before Aether is asked, and only agents archond paused are
-  resumed. A marker an older archond left is read as the hard pause.
+  resumed. A hard pause an older archond left is taken over with its agents
+  by the first sweep or the first pause or resume, so `archon resume` right
+  after the upgrade resumes them.
 - **An inspection block is cleared under its own key.** The clear was keyed
   by the stage and the clock hour, so a retry in the next hour sent a second
   note and resume. It is keyed by the block now.
 - **A resume Aether never answers no longer holds a stage for good.** It is
   given up after 30 minutes and three tries, one answered unreadably fails at
-  once, and the orchestrator is asked to decide again. A note's answer that
+  once, and the orchestrator is asked to decide again, also when the resume
+  came from `archon resume-agent`. A note's answer that
   repeats the held end's words with the owed record now settles the stage,
   and an agent cancelled after a note no longer leaves its stage live.
 - **A reviewer's record written in its final text is read.** A reviewer that

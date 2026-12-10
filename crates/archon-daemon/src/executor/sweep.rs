@@ -504,8 +504,18 @@ async fn stall(
     reason: &str,
     seen: Option<Seen<'_>>,
 ) -> Result<FollowUp, ArchonError> {
+    let _turn = super::turn_lock(ctx, id).await;
+    // The verdict is of a pulse read before this turn: a pause since silences the tree.
+    let paused = {
+        let store = ctx.store.lock().await;
+        super::agent_hold::held_by(&store, &store.stage_run(id)?)?
+    };
+    if let Some(pause) = paused {
+        tracing::info!(stage = %id, reason, %pause, "paused since it was seen; not stopped");
+        return Ok(FollowUp::default());
+    }
     tracing::warn!(stage = %id, reason, "stage watchdog fired");
-    stop_marked(ctx, id, reason, seen).await
+    stop_marked_in_turn(ctx, id, reason, seen).await
 }
 
 /// Fail a `running` stage whose review failed too many rounds with the

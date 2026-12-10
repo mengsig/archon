@@ -25,7 +25,11 @@
 //! 2. A tree is paused while at least one pause scope covers its stage, and
 //!    resumed once, when the last one lets go, and only if the entry says
 //!    Aether acknowledged Archon's pause: Aether's resume lifts a provider
-//!    suspension from an agent that is not paused.
+//!    suspension from an agent that is not paused. Aether's answer names the
+//!    agents a pause moved. A root it did not move was paused by someone else
+//!    and is never resumed by Archon: only what the pause moved beneath it
+//!    is, each agent alone, and the pause is asked anew a minute later. The
+//!    hard pause an archond before 1.7.2 left is taken up as Archon's own.
 //! 3. A release that finds its pause unanswered asks that pause again under
 //!    its key first. Acknowledged, it is resumed; refused (the agent ended),
 //!    it is dropped with no resume.
@@ -59,6 +63,7 @@ const SERIAL_KEY: &str = "agent_hold_serial";
 const LEGACY_HARD_KEY: &str = "global_pause_hard";
 const INSPECTION: &str = "inspection";
 const QUOTA: &str = "quota hold";
+const FOREIGN: &str = "a pause in Aether that is not Archon's";
 
 /// A pause that holds the agents of the running stages it covers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -119,6 +124,10 @@ struct Step {
     tries: u32,
     /// Aether's last refusal, if it gave one.
     refused: Option<String>,
+    /// A release of these alone: the agents Archon paused under another's root.
+    singly: Vec<AetherAgentId>,
+    /// A pause of a tree an archond before 1.7.2 paused: Archon's whatever it moves.
+    adopted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +150,10 @@ struct Entry {
     scopes: Vec<String>,
     /// Aether acknowledged Archon's pause of the tree, not yet released.
     paused: bool,
+    /// What that pause moved beneath a root another's pause held; else empty.
+    moved: Vec<AetherAgentId>,
+    /// When Aether last said the root was paused already: not Archon's to resume.
+    foreign: Option<Timestamp>,
     pending: Option<Step>,
     /// The open inspection block's own id, which keys its clear.
     inspection: Option<String>,
@@ -160,6 +173,8 @@ impl Entry {
             task: stage.aether_task.clone(),
             scopes: Vec::new(),
             paused: false,
+            moved: Vec::new(),
+            foreign: None,
             pending: None,
             inspection: None,
             quota: false,
@@ -182,7 +197,7 @@ impl Entry {
             Some(step) if step.op == Op::Release => AgentHoldState::Resuming,
             Some(step) if step.refused.is_some() => AgentHoldState::Refused,
             Some(_) => AgentHoldState::Pausing,
-            None if self.paused => AgentHoldState::Paused,
+            None if self.paused || self.foreign.is_some() => AgentHoldState::Paused,
             // Between two steps of one pass, as a status read may find it.
             None => AgentHoldState::Pausing,
         }
@@ -233,9 +248,10 @@ fn save(store: &mut Store, entry: &Entry, serial: Option<u64>) -> Result<(), Arc
             .is_none_or(|step| !step.key.is_empty()),
         "a step is keyed before it is stored"
     );
+    let pausing = entry.pending.as_ref().is_some_and(|s| s.op == Op::Pause);
     assert!(
-        !(entry.paused && entry.pending.as_ref().is_some_and(|s| s.op == Op::Pause)),
-        "an acknowledged pause is no longer pending"
+        !(pausing && entry.paused && entry.moved.is_empty()),
+        "an acknowledged pause of the whole tree is no longer pending"
     );
     let key = entry_key(&entry.agent);
     let serial = serial.map(|serial| serial.to_string());
@@ -281,6 +297,45 @@ fn scopes(store: &Store) -> Result<Vec<ScopeRecord>, ArchonError> {
     }
     found.sort_by_key(|record| record.since);
     Ok(found)
+}
+
+/// Take up the hard pause an archond before 1.7.2 left, in one write: its
+/// scope, and a pause step for each running lead, whose tree that archond paused.
+pub(crate) fn adopt_legacy(store: &mut Store) -> Result<(), ArchonError> {
+    if store.kv_get(LEGACY_HARD_KEY)?.is_none_or(|v| v != "1") {
+        return Ok(());
+    }
+    let first = next_serial(store)?;
+    let mut serial = first;
+    let mut writes = vec![(SERIAL_KEY.to_owned(), String::new())];
+    for stage in store.live_stage_runs()? {
+        let lead = stage.aether_agent.as_ref();
+        let Some(lead) = lead.filter(|_| stage.state == StageState::Running) else {
+            continue;
+        };
+        if load(store, lead)?.is_some() {
+            continue;
+        }
+        let mut entry = Entry::new(&stage, lead, store.run(&stage.run)?.item);
+        entry.scopes = vec![Scope::Global.label()];
+        let mut step = Step::new(Op::Pause, lead, serial);
+        step.adopted = true;
+        entry.pending = Some(step);
+        writes.push((entry_key(lead), serde_json::to_string(&entry)?));
+        serial += 1;
+    }
+    let scope = Scope::Global;
+    if store.kv_get(&scope.key())?.is_none() {
+        let since = archon_core::now();
+        let raw = serde_json::to_string(&ScopeRecord { scope, since })?;
+        writes.push((Scope::Global.key(), raw));
+    }
+    assert!(serial >= first && first >= 1, "serials only grow");
+    writes[0].1 = (serial - 1).to_string();
+    let set: Vec<(&str, &str)> = (writes.iter())
+        .map(|(key, raw)| (key.as_str(), raw.as_str()))
+        .collect();
+    store.kv_update(&set, &[LEGACY_HARD_KEY])
 }
 
 /// Whether `scope` is in force.
@@ -440,6 +495,7 @@ pub(crate) fn status(store: &Store) -> Result<(Vec<PausedAgent>, Vec<String>), A
         let mut holds = entry.scopes.clone();
         holds.extend(entry.inspection.as_ref().map(|_| INSPECTION.to_owned()));
         holds.extend(entry.quota.then(|| QUOTA.to_owned()));
+        holds.extend(entry.foreign.map(|_| FOREIGN.to_owned()));
         if entry.scopes.is_empty() {
             holds.insert(0, "a lifted pause".to_owned());
         }

@@ -1292,22 +1292,27 @@ async fn legacy_aether_receives_design_note_text_without_attachments() {
 }
 
 /// A tree pause and its resume are keyed subtree commands; a plain resume
-/// is keyed too and names the one agent.
+/// is keyed too and names the one agent. A pause says which agents it moved.
 #[tokio::test]
 async fn a_pause_and_a_resume_carry_their_key_and_their_reach() {
     let (_dir, fake) = fake_aether().await;
-    let paused = json!({"agents": [], "mid_turn": []});
-    fake.set_default("pause", Scripted::reply("paused", paused));
+    let moved = json!({"agents": [fake::agent(AGENT, Some(TASK))], "mid_turn": []});
+    fake.script("pause", Scripted::reply("paused", moved));
+    let none = json!({"agents": [], "mid_turn": []});
+    fake.set_default("pause", Scripted::reply("paused", none));
     fake.set_default("resume", Scripted::reply("agents", json!([])));
     let client = connect(&fake).await;
     let agent = AetherAgentId::parse(AGENT).unwrap();
-    client.pause_tree(&agent, "pause_1").await.unwrap();
+    let first = client.pause_tree(&agent, "pause_1").await.unwrap();
+    assert_eq!(first, vec![agent.clone()], "the root it paused");
+    let again = client.pause_tree(&agent, "pause_0").await.unwrap();
+    assert!(again.is_empty(), "a tree paused already is not Archon's");
     client.resume_tree(&agent, "resume_1").await.unwrap();
     client.resume(&agent, "resume_2").await.unwrap();
 
     let reach = |frame: &Value| (frame["subtree"].clone(), frame["idempotency_key"].clone());
     let (pauses, resumes) = (fake.received_named("pause"), fake.received_named("resume"));
-    assert_eq!((pauses.len(), resumes.len()), (1, 2));
+    assert_eq!((pauses.len(), resumes.len()), (2, 2));
     assert_eq!(pauses[0]["agent"], AGENT);
     assert_eq!(reach(&pauses[0]), (json!(true), json!("pause_1")));
     assert_eq!(reach(&resumes[0]), (json!(true), json!("resume_1")));

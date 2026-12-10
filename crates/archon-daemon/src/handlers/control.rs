@@ -10,9 +10,9 @@ use archon_core::config::{AetherMode, RepoConfig};
 use archon_core::error::ArchonError;
 use archon_core::github::GithubWatch;
 use archon_core::protocol::{
-    AetherLinkStatus, ClientKind, DaemonStatus, DiskStatus, ItemQuery, ItemSummary,
-    MAX_WAITING_PAGE, McpHealth, McpStatus, OrchestratorInfo, PauseTarget, Reply, RepoRef,
-    StatusHealth, StatusQuery, WAITING_PAGE,
+    AetherLinkStatus, DaemonStatus, DiskStatus, ItemQuery, ItemSummary, MAX_WAITING_PAGE,
+    McpHealth, McpStatus, OrchestratorInfo, PauseTarget, Reply, RepoRef, StatusHealth, StatusQuery,
+    WAITING_PAGE,
 };
 use archon_core::queue::{Caps, PauseState};
 use archon_core::settings::OperatorSettings;
@@ -510,17 +510,21 @@ async fn repo_env(ctx: &DaemonContext, repo: Option<&RepoRef>) -> Result<RepoEnv
 /// the dispatch flag and the scope's record are one write, before Aether is asked.
 pub(super) async fn pause(
     ctx: &DaemonContext,
-    client: ClientKind,
+    operator_at_host: bool,
     target: PauseTarget,
     paused: bool,
 ) -> Result<Reply, ArchonError> {
     check_pause_target(ctx, &target, paused).await?;
     let change = {
         let mut store = ctx.store.lock().await;
+        // Before the change is read: a lift must find the agents an older pause holds.
+        agent_hold::adopt_legacy(&mut store)?;
         let change = pause_change(&store, &target, paused)?;
-        if change.hard && matches!(client, ClientKind::ArchonMcp | ClientKind::ArchonWeb) {
+        if change.hard && !operator_at_host {
             return Err(ArchonError::Forbidden(
-                "the operator's hard pause is set and lifted only from the archon CLI".into(),
+                "the operator's hard pause is set and lifted only from the archon CLI on \
+                 archond's host"
+                    .into(),
             ));
         }
         let scope = change.scope.as_ref().map(|scope| (scope, paused));
@@ -629,20 +633,30 @@ fn check_item_pausable(
     item: &archon_core::id::QueueItemId,
     paused: bool,
 ) -> Result<(), ArchonError> {
-    let found = store.item(item)?;
-    assert_eq!(found.id, *item, "the store answers for the item asked");
+    // A lift names what is in force, whatever became of the item since.
     if !paused {
         return Ok(());
     }
+    let found = store.item(item)?;
+    assert_eq!(found.id, *item, "the store answers for the item asked");
+    use archon_core::queue::QueueState;
     let why = match &found.state {
         state if state.is_terminal() => "has ended, so it has no agents to pause",
-        archon_core::queue::QueueState::Queued => {
+        QueueState::Queued | QueueState::Dispatching => {
             "has not started, so it has no agents to pause; pause its pipeline or repository \
              to keep it from starting"
+        }
+        QueueState::Blocked { .. } if !has_live_run(store, item)? => {
+            "is blocked with no run, so it has no agents to pause"
         }
         _ => return Ok(()),
     };
     Err(ArchonError::Invalid(format!("item {item} {why}")))
+}
+
+fn has_live_run(store: &Store, item: &archon_core::id::QueueItemId) -> Result<bool, ArchonError> {
+    let runs = store.runs_for_item(item)?;
+    Ok(runs.iter().any(|run| !run.state.is_terminal()))
 }
 
 /// The reply to a pause or resume that holds agents: `Ok` when Aether

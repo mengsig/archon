@@ -95,8 +95,11 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
             }
         }
         Request::SetCaps { .. } => super::settings::snapshot(ctx, &None).await,
+        // With the scopes holding agents: a pause made hard changes what a resume lifts.
         Request::Pause(_) | Request::Resume(_) => {
-            Ok(serde_json::to_value(ctx.store.lock().await.pause_state()?)?)
+            let store = ctx.store.lock().await;
+            let (_, agent_pauses) = crate::executor::agent_hold::status(&store)?;
+            Ok(json!({"dispatch": store.pause_state()?, "agent_pauses": agent_pauses}))
         }
         Request::SetDirective { .. } | Request::ClearDirective { .. } => Ok(serde_json::to_value(
             ctx.store.lock().await.directives(archon_core::now())?,

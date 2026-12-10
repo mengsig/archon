@@ -132,11 +132,37 @@ async fn a_wake_answered_unreadably_fails_and_leaves_the_decision_open() {
         None,
         "nothing stays pending"
     );
+    let told = escalations(&h, &stage).await;
+    assert!(told.is_empty(), "it asked and got the answer: {told:?}");
     fail_stage(&h, &stage, "its resume cannot be read")
         .await
         .expect("fail_stage is open again");
     let state = stage_now(&h, &stage).await.state;
     assert!(matches!(state, StageState::Failed { .. }), "{state:?}");
+}
+
+/// The same failure of a wake the operator asked for from the CLI reaches
+/// only that CLI: the orchestrator, which decides the hold, is told once.
+#[tokio::test]
+async fn a_cli_wake_that_fails_for_good_is_reported_to_the_orchestrator() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    h.backend
+        .fail_next_reopen(ArchonError::Protocol("`agent` reply did not decode".into()));
+    let failed = h
+        .cli(resume(&stage, RECORD_PLEASE))
+        .await
+        .expect_err("an unreadable answer");
+    assert!(matches!(failed, ArchonError::Protocol(_)), "{failed:?}");
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+
+    let told = escalations(&h, &stage).await;
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    assert!(told[0].contains("resume_agent"), "{}", told[0]);
+    h.dispatch().await;
+    assert_eq!(escalations(&h, &stage).await.len(), 1, "and not again");
+    let state = stage_now(&h, &stage).await.state;
+    assert_eq!(state, StageState::Running, "the hold decides again");
 }
 
 /// A wake Aether never answers is asked again a bounded number of times,

@@ -367,6 +367,26 @@ pub(crate) async fn fail(
     Box::pin(settle_failure(ctx, stage, error)).await
 }
 
+/// Why a timeout may not fail held `current` at `now`: its window is open, or
+/// a pause holds it. Read in the stage's turn, so no pause lands unseen.
+fn timeout_waits(
+    store: &Store,
+    current: &StageRun,
+    hold: &Hold,
+    now: Timestamp,
+) -> Result<Option<String>, ArchonError> {
+    assert!(!current.state.is_terminal(), "only a live stage waits");
+    assert_eq!(current.aether_task.as_ref(), Some(&hold.task), "its hold");
+    let stage = &current.id;
+    if now < hold.decide_by {
+        return Ok(Some(format!(
+            "stage {stage}'s decision window is still open"
+        )));
+    }
+    let paused = super::agent_hold::held_by(store, current)?;
+    Ok(paused.map(|by| format!("stage {stage} is paused ({by}); its decision waits")))
+}
+
 /// The failure to settle held `stage` with, stored before it is returned;
 /// `Err` with why when it may not be failed now. Called under the store lock.
 fn failing_error(
@@ -404,11 +424,9 @@ fn failing_error(
         )));
     }
     if let FailedBy::Timeout(now) = by
-        && *now < hold.decide_by
+        && let Some(waits) = timeout_waits(store, &current, &hold, *now)?
     {
-        return Ok(Err(format!(
-            "stage {stage}'s decision window is still open"
-        )));
+        return Ok(Err(waits));
     }
     // A decision after the window closed is too late: the stage fails as unattended.
     let timed_out = match by {
@@ -519,9 +537,7 @@ pub(super) async fn sweep(ctx: &DaemonContext, now: Timestamp) -> Result<FollowU
                 store.kv_delete(&key(&id))?;
                 continue;
             }
-            // A paused stage's decision waits with it; a failure decided goes on.
-            let paused = super::agent_hold::held_by(&store, &stage)?.is_some();
-            hold.failing.is_some() || (now >= hold.decide_by && !paused)
+            hold.failing.is_some() || now >= hold.decide_by
         };
         if !due {
             continue;

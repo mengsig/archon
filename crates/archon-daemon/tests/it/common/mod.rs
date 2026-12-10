@@ -1016,12 +1016,17 @@ struct FakeState {
     inspections_cleared: Vec<(AetherAgentId, String)>,
     /// The key of every `clear_inspection` call, refused ones included.
     inspection_keys: Vec<String>,
-    /// The roots of the trees Aether holds paused.
+    /// The agents Aether holds paused.
     paused: BTreeSet<AetherAgentId>,
-    /// Every `pause_tree` (`true`) and `resume_tree` call: its root and key.
+    /// The helpers beneath a lead: a tree pause and resume reach them too.
+    helpers: BTreeMap<AetherAgentId, Vec<AetherAgentId>>,
+    /// Every pause (`true`) and resume call: the agent it names and its key.
     pause_calls: Vec<(bool, AetherAgentId, String)>,
-    /// The keys of the pauses and resumes Aether applied: a repeat replays.
-    pause_receipts: BTreeSet<String>,
+    /// The pauses and resumes Aether applied, by key, with the agents each
+    /// pause moved: a repeat replays.
+    pause_receipts: BTreeMap<String, Vec<AetherAgentId>>,
+    /// The next `clear_inspection` waits for its gate.
+    inspection_hold: Option<Arc<tokio::sync::Semaphore>>,
     /// The next `pause_tree` and `resume_tree` calls fail with these, unapplied.
     pause_failures: VecDeque<ArchonError>,
     resume_failures: VecDeque<ArchonError>,
@@ -1058,6 +1063,19 @@ impl FakeState {
                 .values()
                 .find(|s| s.agent == *agent)
                 .map(|s| s.task.clone()),
+        }
+    }
+
+    /// `root` and the helpers beneath it, root first.
+    fn tree(&self, root: &AetherAgentId) -> Vec<AetherAgentId> {
+        let helpers = self.helpers.get(root).cloned().unwrap_or_default();
+        std::iter::once(root.clone()).chain(helpers).collect()
+    }
+
+    /// Aether's resume of `agent`: its pause, else its provider suspension.
+    fn lift(&mut self, agent: &AetherAgentId) {
+        if !self.paused.remove(agent) && self.suspended.remove(agent) {
+            self.suspensions_lifted.push(agent.clone());
         }
     }
 
@@ -1840,9 +1858,32 @@ impl FakeBackend {
         self.state().inspection_keys.clone()
     }
 
-    /// The roots of the trees Aether holds paused now.
+    /// The agents Aether holds paused now.
     pub fn paused(&self) -> Vec<AetherAgentId> {
         self.state().paused.iter().cloned().collect()
+    }
+
+    /// Someone other than Archon pauses (`true`) or resumes `agent` alone.
+    pub fn pause_outside(&self, agent: &AetherAgentId, paused: bool) {
+        let mut state = self.state();
+        match paused {
+            true => state.paused.insert(agent.clone()),
+            false => state.paused.remove(agent),
+        };
+    }
+
+    /// `helper` runs beneath `lead`: a pause or resume of its tree reaches it.
+    pub fn add_helper(&self, lead: &AetherAgentId, helper: &AetherAgentId) {
+        let mut state = self.state();
+        let helpers = state.helpers.entry(lead.clone()).or_default();
+        helpers.push(helper.clone());
+    }
+
+    /// Hold the next `clear_inspection` until the gate opens; `calls_held` counts it.
+    pub fn hold_next_inspection_clear(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state().inspection_hold = Some(gate.clone());
+        gate
     }
 
     /// The key of every `pause_tree` call for `agent`, repeats included.
@@ -2450,6 +2491,15 @@ impl AgentBackend for FakeBackend {
         note: &str,
         idempotency_key: &str,
     ) -> Result<Vec<AetherAgentId>, ArchonError> {
+        let hold = {
+            let mut state = self.state();
+            let hold = state.inspection_hold.take();
+            state.calls_held += u32::from(hold.is_some());
+            hold
+        };
+        if let Some(gate) = hold {
+            let _open = gate.acquire().await.expect("the hold's gate stays open");
+        }
         let mut state = self.state();
         state.inspection_keys.push(idempotency_key.to_owned());
         if let Some((error, resumed_elsewhere)) = state.inspection_failures.pop_front() {
@@ -2464,14 +2514,21 @@ impl AgentBackend for FakeBackend {
             return Ok(Vec::new());
         };
         pulse.inspection = false;
+        // As Aether: the resume that clears a block unpauses a paused agent.
+        state.paused.remove(lead);
         state
             .inspections_cleared
             .push((lead.clone(), note.to_owned()));
         Ok(vec![lead.clone()])
     }
 
-    /// As Aether: keyed, a repeat replays, and only a live root is paused.
-    async fn pause_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+    /// As Aether: keyed, a repeat replays, only a live root is paused, and
+    /// the answer names the agents this pause moved.
+    async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
         let hold = {
             let mut state = self.state();
             let hold = state.pause_hold.take();
@@ -2489,26 +2546,31 @@ impl AgentBackend for FakeBackend {
         if let Some(error) = state.pause_failures.pop_front() {
             return Err(error);
         }
-        if state.pause_receipts.contains(key) {
-            return Ok(());
+        if let Some(moved) = state.pause_receipts.get(key) {
+            return Ok(moved.clone());
         }
         if state.agent_turn(agent) != AgentTurn::Running {
             return Err(ArchonError::Invalid(format!(
                 "aether: agent {agent} is not live; only a live agent's subtree is paused"
             )));
         }
-        state.paused.insert(agent.clone());
-        state.pause_receipts.insert(key.to_owned());
+        let mut moved = Vec::new();
+        for member in state.tree(agent) {
+            if state.paused.insert(member.clone()) {
+                moved.push(member);
+            }
+        }
+        state.pause_receipts.insert(key.to_owned(), moved.clone());
         match std::mem::take(&mut state.pause_reply_lost) {
             true => Err(ArchonError::Unavailable(
                 "aetherd closed the connection".into(),
             )),
-            false => Ok(()),
+            false => Ok(moved),
         }
     }
 
-    /// As Aether: a paused tree is unpaused; one not paused has its provider
-    /// suspension lifted instead, which is why Archon must not ask for it.
+    /// As Aether: a paused tree is unpaused; a member not paused has its
+    /// provider suspension lifted instead, which is why Archon must not ask.
     async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
         let mut state = self.state();
         assert!(!key.is_empty(), "a resume is keyed");
@@ -2518,19 +2580,34 @@ impl AgentBackend for FakeBackend {
         if let Some(error) = state.resume_failures.pop_front() {
             return Err(error);
         }
-        if state.pause_receipts.contains(key) {
+        if state.pause_receipts.contains_key(key) {
             return Ok(());
         }
-        if !state.paused.remove(agent) && state.suspended.remove(agent) {
-            state.suspensions_lifted.push(agent.clone());
+        for member in state.tree(agent) {
+            state.lift(&member);
         }
-        state.pause_receipts.insert(key.to_owned());
+        state.pause_receipts.insert(key.to_owned(), Vec::new());
         match std::mem::take(&mut state.resume_reply_lost) {
             true => Err(ArchonError::Unavailable(
                 "aetherd closed the connection".into(),
             )),
             false => Ok(()),
         }
+    }
+
+    /// As Aether's resume of one agent: keyed, and it lifts what holds it.
+    async fn resume_paused(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        let mut state = self.state();
+        assert!(key.ends_with(&agent.to_string()), "keyed by its agent");
+        state
+            .pause_calls
+            .push((false, agent.clone(), key.to_owned()));
+        if state.pause_receipts.contains_key(key) {
+            return Ok(());
+        }
+        state.lift(agent);
+        state.pause_receipts.insert(key.to_owned(), Vec::new());
+        Ok(())
     }
 
     async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {

@@ -18,35 +18,35 @@ use common::Harness;
 
 use crate::common;
 
-const HARD: PauseTarget = PauseTarget::Global { hard: true };
-const GLOBAL: PauseTarget = PauseTarget::Global { hard: false };
+pub(super) const HARD: PauseTarget = PauseTarget::Global { hard: true };
+pub(super) const GLOBAL: PauseTarget = PauseTarget::Global { hard: false };
 
-fn item_of(id: &QueueItemId) -> PauseTarget {
+pub(super) fn item_of(id: &QueueItemId) -> PauseTarget {
     PauseTarget::Item { item: id.clone() }
 }
 
-fn pipeline() -> PauseTarget {
+pub(super) fn pipeline() -> PauseTarget {
     PauseTarget::Pipeline {
         name: common::PIPELINE.into(),
     }
 }
 
-fn repo(hard: bool) -> PauseTarget {
+pub(super) fn repo(hard: bool) -> PauseTarget {
     PauseTarget::Repo {
         name: RepoRef(common::REPO_NAME.into()),
         hard,
     }
 }
 
-async fn pause(h: &Harness, target: PauseTarget) -> Result<Reply, ArchonError> {
+pub(super) async fn pause(h: &Harness, target: PauseTarget) -> Result<Reply, ArchonError> {
     h.cli(Request::Pause(target)).await
 }
 
-async fn lift(h: &Harness, target: PauseTarget) -> Result<Reply, ArchonError> {
+pub(super) async fn lift(h: &Harness, target: PauseTarget) -> Result<Reply, ArchonError> {
     h.cli(Request::Resume(target)).await
 }
 
-async fn status(h: &Harness) -> DaemonStatus {
+pub(super) async fn status(h: &Harness) -> DaemonStatus {
     match h.cli(Request::Status(Default::default())).await {
         Ok(Reply::Status(status)) => *status,
         other => panic!("status: {other:?}"),
@@ -54,7 +54,7 @@ async fn status(h: &Harness) -> DaemonStatus {
 }
 
 /// A new item whose `implement` stage runs, with the stage and its lead.
-async fn running_item(h: &Harness, title: &str) -> (QueueItem, StageRun, AetherAgentId) {
+pub(super) async fn running_item(h: &Harness, title: &str) -> (QueueItem, StageRun, AetherAgentId) {
     let item = h.enqueue(title).await;
     h.dispatch().await;
     let stage = h.stages(&item.id).await.pop().expect("its first stage");
@@ -64,13 +64,16 @@ async fn running_item(h: &Harness, title: &str) -> (QueueItem, StageRun, AetherA
 }
 
 /// The ledger's entry of `lead`, as stored.
-async fn entry(h: &Harness, lead: &AetherAgentId) -> Option<serde_json::Value> {
+pub(super) async fn entry(h: &Harness, lead: &AetherAgentId) -> Option<serde_json::Value> {
     let raw = kv(h, &format!("agent_hold:{lead}")).await?;
     Some(serde_json::from_str(&raw).expect("an entry is JSON"))
 }
 
 /// How status shows `lead`: its state and what holds it.
-async fn held(h: &Harness, lead: &AetherAgentId) -> Option<(AgentHoldState, Vec<String>)> {
+pub(super) async fn held(
+    h: &Harness,
+    lead: &AetherAgentId,
+) -> Option<(AgentHoldState, Vec<String>)> {
     let agents = status(h).await.paused_agents;
     let found = agents.into_iter().find(|held| held.agent == *lead)?;
     Some((found.state, found.scopes))
@@ -514,6 +517,21 @@ async fn an_item_pause_needs_a_running_item_and_ends_with_it() {
         matches!(&refused, ArchonError::Invalid(why) if why.contains("has not started")),
         "{refused:?}"
     );
+    for (state, why) in [
+        (
+            QueueState::Blocked {
+                reason: "needs a re-plan".into(),
+            },
+            "blocked with no run",
+        ),
+        (QueueState::Queued, "has not started"),
+    ] {
+        let moved =
+            (h.ctx.store.lock().await).transition_item(&queued.id, state, archon_core::now());
+        moved.expect("a legal move");
+        let refused = pause(&h, item_of(&queued.id)).await.expect_err("no agents");
+        assert!(refused.to_string().contains(why), "{refused}");
+    }
     lift(&h, GLOBAL).await.expect("dispatch again");
     h.dispatch().await;
     pause(&h, item_of(&queued.id)).await.expect("it runs now");

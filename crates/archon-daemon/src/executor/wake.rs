@@ -316,11 +316,13 @@ enum Driven {
     Superseded(ArchonError),
 }
 
-/// Wake `agent`, the lead of a running stage, with `message`.
+/// Wake `agent`, the lead of a running stage, with `message`. A wake Aether
+/// refuses is reported to the orchestrator unless it asked (`by_orchestrator`).
 pub(crate) async fn resume_agent(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     message: &str,
+    by_orchestrator: bool,
 ) -> Result<AgentResumed, ArchonError> {
     let message = checked_message(message)?;
     let Some(led) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
@@ -345,8 +347,14 @@ pub(crate) async fn resume_agent(
             "Aether gave no answer to the resume of {agent} ({error}); archond keeps it and \
              asks again under the same key"
         ))),
-        Driven::Paused(error) => Err(error),
-        Driven::Refused(error) | Driven::Superseded(error) => Err(error),
+        Driven::Paused(error) | Driven::Superseded(error) => Err(error),
+        Driven::Refused(error) => {
+            // The orchestrator decides again: it must learn of a refusal it did not see.
+            if !by_orchestrator {
+                escalate_refusal(ctx, &led, &intent, &error).await?;
+            }
+            Err(error)
+        }
     }
 }
 
@@ -1096,7 +1104,7 @@ async fn report(
     }
 }
 
-/// Tell the orchestrator that the resume the sweep retried for `stage` did
+/// Tell the orchestrator that a resume of `stage` it did not see fail did
 /// not go through: it decides again, by `resume_agent` or `fail_stage`.
 async fn escalate_refusal(
     ctx: &DaemonContext,

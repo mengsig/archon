@@ -1127,23 +1127,38 @@ continues them where they were. The stage is not restarted and no agent is
 replaced. `archon resume --repo R` and a plain `archon resume` also lift the
 `--hard` part.
 
-- An item pause needs an item that runs. For one still queued, pause its
-  pipeline or repository instead. The pause ends with the item.
+- An item pause needs an item that runs. One still queued, or blocked with
+  no run, has no agents: pause its pipeline or repository instead. The pause
+  ends with the item.
 - A stage that starts while a pause covers it, such as review after
   implement, is paused within one sweep (seconds).
 - An agent that several pauses cover is resumed once, when the last of them
   is lifted.
 - A paused stage is not counted as stalled, and its 30-minute decision window
   after a text-only end waits; the window starts again in full when the pause
-  is lifted. `resume_agent` is refused for it until then. A stage's own
-  timeout and an item's deadline keep running.
+  is lifted. `resume_agent` is refused for it until then. While Aether holds
+  a paused stage its timeout is moved, as for any held stage. The item's
+  deadline keeps running, and so does the timeout of a lead that had already
+  ended its turn.
 - A lead that had already ended its turn has nothing running to pause.
   Status shows it as `not running (Aether refused the pause), wake held`:
   nothing wakes it until the pause is lifted, but helpers of its that still
   run are not paused.
-- `--hard`, global or for a repository, is set and lifted by the operator
-  only: the orchestrator's `pause` and `resume` tools and the web app are
-  refused. The orchestrator may pause and resume a pipeline or an item.
+- `--hard`, global or for a repository, is set and lifted only from the
+  `archon` CLI on archond's host. The orchestrator's `pause` and `resume`
+  tools, the web app, a paired device of any role and an `archon` call made
+  from an agent's shell are refused with `forbidden`, for the lift too,
+  whether or not it says `hard`. The orchestrator may pause and resume a
+  pipeline or an item.
+- A tree that someone else paused in Aether, for example with Aether's own
+  CLI, is not archond's. Its pause then holds only the helpers that were
+  still running, and status adds `a pause in Aether that is not Archon's`.
+  On resume archond resumes those helpers alone and leaves the lead paused
+  for whoever paused it. While its own pause is in force archond asks again
+  every minute, so it takes the lead once the other pause is gone.
+- A `--hard` pause set by an archond before 1.7.2 is taken over by the first
+  sweep or the first pause or resume after the upgrade, whichever comes
+  first. `archon resume` lifts it and resumes its agents.
 
 `archon status` shows the pauses that hold agents (`agent pauses: …`) and one
 `held in aether: …` line per agent with its stage, item, state and what holds

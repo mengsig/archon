@@ -577,9 +577,13 @@ pub trait AgentBackend: Send + Sync {
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
-    /// Pause `agent` and every live agent beneath it, keeping their context.
-    /// A repeat under `key` replays the first answer; an ended agent is refused.
-    async fn pause_tree(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
+    /// Pause `agent` and every live agent beneath it, keeping their context:
+    /// `Ok` names those it paused, none when the tree was paused already.
+    async fn pause_tree(
+        &self,
+        _agent: &AetherAgentId,
+        _key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
         Err(ArchonError::Unavailable(
             "this backend cannot pause an agent tree".into(),
         ))
@@ -590,6 +594,14 @@ pub trait AgentBackend: Send + Sync {
     async fn resume_tree(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
         Err(ArchonError::Unavailable(
             "this backend cannot resume an agent tree".into(),
+        ))
+    }
+
+    /// Unpause `agent` alone under `key`: one [`Self::pause_tree`] paused
+    /// beneath a root that someone else holds paused.
+    async fn resume_paused(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot resume a paused agent".into(),
         ))
     }
 

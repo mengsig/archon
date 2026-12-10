@@ -34,8 +34,10 @@ pub(super) async fn clear(
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(stage.state, StageState::Running, "only a running stage");
     assert_eq!(stage.aether_agent.as_ref(), Some(lead), "the stage's lead");
-    // Keyed by the block's own id: a lost reply repeats the same clear, and
-    // under a pause the clear waits, as a resume would only unpause the agent.
+    // In the stage's turn: a pause of its tree is asked before or after, never between
+    // the read below and Aether's resume of a member, which would undo that pause.
+    let _turn = super::turn_lock(ctx, &stage.id).await;
+    // Keyed by the block's own id; under a pause the clear waits.
     let key = super::agent_hold::inspection_key(&mut *ctx.store.lock().await, stage)?;
     let Some(key) = key else {
         return Ok(None);
@@ -89,6 +91,8 @@ async fn refused(
     match ctx.backend.pulse(lead).await {
         Ok(Some(pulse)) if !pulse.inspection => {
             tracing::info!(stage = %stage.id, %refusal, "inspection resume refused, but none is blocked now");
+            // That block is over: one seen later is another and gets its own id.
+            super::agent_hold::inspection_cleared(&mut *ctx.store.lock().await, stage)?;
             Ok(None)
         }
         Ok(_) => {

@@ -871,16 +871,21 @@ impl AetherClient {
         Ok(successor)
     }
 
-    /// Pause `agent` and every live agent beneath it under `key`; an agent
-    /// created beneath it later is born paused. Aether refuses an ended root.
-    pub async fn pause_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+    /// Pause `agent` and every live agent beneath it under `key`; one created
+    /// beneath it later is born paused. `Ok` names the agents this pause moved.
+    pub async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
         check_key(key)?;
         let command = Command::Pause {
             agent: agent.clone(),
             subtree: true,
             idempotency_key: Some(key.to_owned()),
         };
-        self.request(command, "paused").await.map(drop)
+        let paused: crate::wire::Paused = self.typed(command, "paused").await?;
+        Ok(paused.agents.into_iter().map(|moved| moved.id).collect())
     }
 
     /// Unpause `agent`'s subtree under `key`. Only for a tree Archon paused:

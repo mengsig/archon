@@ -121,6 +121,21 @@ pub(crate) struct Reopened {
     /// Whether its outcome was read once since: until then the sweep reads it.
     #[serde(default)]
     pub checked: bool,
+    /// [`text_end::end_print`] of the held end a note on this same task
+    /// answered: read again, it is a replay, never a new end.
+    #[serde(default)]
+    pub replayed: Option<String>,
+    /// An end naming no task came while this task showed no outcome: the
+    /// sweep reads it until it settles or Aether shows the agent going on.
+    #[serde(default)]
+    pub ended: bool,
+}
+
+impl Reopened {
+    /// Whether `outcome`, read from this task, is the held end a note answered.
+    fn replays(&self, outcome: &StageOutcome) -> bool {
+        self.replayed.is_some() && self.replayed == text_end::end_print(outcome)
+    }
 }
 
 fn intent_key(stage: &StageRunId) -> String {
@@ -234,7 +249,11 @@ pub(crate) fn settled_by_decision(
 /// Note on `stage`'s hold that its task ended again, when a completion is
 /// left unsettled while a note to its agent is pending: the end may be the
 /// note's answer, which applying the note then settles.
-pub(crate) fn completion_left(store: &mut Store, stage: &StageRun) -> Result<(), ArchonError> {
+pub(crate) fn completion_left(
+    store: &mut Store,
+    stage: &StageRun,
+    outcome: &StageOutcome,
+) -> Result<(), ArchonError> {
     let Some(task) = stage.aether_task.as_ref() else {
         return Ok(());
     };
@@ -243,7 +262,35 @@ pub(crate) fn completion_left(store: &mut Store, stage: &StageRun) -> Result<(),
     if !noting {
         return Ok(());
     }
-    text_end::mark_ended_again(store, &stage.id, task)
+    text_end::mark_ended_again(store, &stage.id, (task, outcome))
+}
+
+/// Whether `outcome` of `stage`'s current task is the held end a note on
+/// that task answered, read again: it settles nothing.
+pub(crate) fn replays_noted_end(
+    store: &Store,
+    stage: &StageRun,
+    outcome: &StageOutcome,
+) -> Result<bool, ArchonError> {
+    let Some(moved) = reopened(store, &stage.id)? else {
+        return Ok(false);
+    };
+    Ok(stage.aether_task.as_ref() == Some(&moved.task) && moved.replays(outcome))
+}
+
+/// Have the sweep read `stage`'s current task, a wake's, until it settles:
+/// an end naming no task came while that task showed no outcome.
+pub(crate) fn end_unread(store: &mut Store, stage: &StageRun) -> Result<(), ArchonError> {
+    let Some(mut moved) = reopened(store, &stage.id)? else {
+        return Ok(());
+    };
+    if stage.aether_task.as_ref() != Some(&moved.task) {
+        return Ok(());
+    }
+    (moved.checked, moved.ended) = (false, true);
+    store.kv_set(&reopened_key(&stage.id), &serde_json::to_string(&moved)?)?;
+    assert!(!moved.checked, "the sweep reads it again");
+    Ok(())
 }
 
 /// What one attempt to apply a stored wake came to.
@@ -548,7 +595,8 @@ async fn apply(
         }
         _ => None,
     };
-    let applied = commit(&mut *ctx.store.lock().await, led, intent, task.as_ref())?;
+    let answer = (task.as_ref(), noted.as_ref());
+    let applied = commit(&mut *ctx.store.lock().await, led, intent, answer)?;
     let Some((item, answered)) = applied else {
         let superseded = supersede(ctx, &led.id, intent).await?;
         return Ok(superseded.expect("a superseded wake stays superseded under the turn lock"));
@@ -575,19 +623,22 @@ async fn apply(
 }
 
 /// Apply `intent`'s answer, `task`, in one write: the stage's item, and
-/// whether a completion of the held task was left while a note was pending;
-/// `None` when the wake applies to nothing now.
+/// whether `noted`, the task's end read as a note reached its agent, is the
+/// note's answer; `None` when the wake applies to nothing now.
 fn commit(
     store: &mut Store,
     led: &StageRun,
     intent: &Intent,
-    task: Option<&AetherTaskId>,
+    (task, noted): (Option<&AetherTaskId>, Option<&StageOutcome>),
 ) -> Result<Option<(QueueItemId, bool)>, ArchonError> {
     if superseded(store, &led.id, intent)?.is_some() {
         return Ok(None);
     }
     let hold = text_end::held(store, &led.id)?;
-    let answered = hold.is_some_and(|hold| hold.ended_again && Some(&hold.task) == task);
+    let answered = hold.as_ref().is_some_and(|hold| {
+        let fresh = noted.is_some_and(|end| !hold.replays(end));
+        hold.ended_again && Some(&hold.task) == task && fresh
+    });
     let (intent_at, hold_at) = (intent_key(&led.id), text_end::key(&led.id));
     let delete = [intent_at.as_str(), hold_at.as_str()];
     match intent.mode {
@@ -600,7 +651,14 @@ fn commit(
             if super::resume::resumed_on(store, &led.id)?.is_some() {
                 super::resume::told(store, &led.id, &intent.message)?;
             }
-            store.kv_update(&[], &delete)?;
+            let own = task.filter(|task| led.aether_task.as_ref() == Some(*task));
+            let noted = own.and_then(|task| noted_on(task, hold.as_ref(), (noted, answered)));
+            let raw = noted
+                .map(|noted| serde_json::to_string(&noted))
+                .transpose()?;
+            let key = reopened_key(&led.id);
+            let set: Vec<_> = raw.iter().map(|raw| (key.as_str(), raw.as_str())).collect();
+            store.kv_update(&set, &delete)?;
         }
     }
     assert!(
@@ -608,6 +666,28 @@ fn commit(
         "an applied wake is gone"
     );
     Ok(Some((store.run(&led.run)?.item, answered)))
+}
+
+/// The record a note on the stage's own `task` leaves, if any: unread while
+/// `noted` is to be settled on it, so the sweep reads it until it is; and,
+/// where the task was held, so that a replay of the held end settles nothing.
+fn noted_on(
+    task: &AetherTaskId,
+    hold: Option<&text_end::Hold>,
+    (noted, answered): (Option<&StageOutcome>, bool),
+) -> Option<Reopened> {
+    let completion = matches!(noted, Some(StageOutcome::Completed { .. }));
+    let settles = noted.is_some() && (answered || !completion);
+    let held = hold.filter(|hold| hold.task == *task);
+    if held.is_none() && !settles {
+        return None;
+    }
+    Some(Reopened {
+        task: task.clone(),
+        checked: !settles,
+        replayed: held.and_then(|hold| hold.held_end.clone()),
+        ended: false,
+    })
 }
 
 /// Move `led` from the intent's task to `task` in one transaction, deleting
@@ -640,6 +720,8 @@ fn move_stage(
     let moved = Reopened {
         task: task.clone(),
         checked: false,
+        replayed: None,
+        ended: false,
     };
     let raw = serde_json::to_string(&moved)?;
     let key = reopened_key(&led.id);
@@ -665,19 +747,82 @@ async fn check_new_task(
             return Ok(FollowUp::default());
         }
     };
-    let current = ctx.store.lock().await.stage_run(stage)?;
+    let (current, moved) = {
+        let store = ctx.store.lock().await;
+        let moved = reopened(&store, stage)?.filter(|moved| moved.task == *task);
+        (store.stage_run(stage)?, moved)
+    };
+    assert_eq!(&current.id, stage, "the stage asked about");
     let on_task = current.aether_task.as_ref() == Some(task) && !current.state.is_terminal();
-    let follow = match outcome {
+    // A replay of the held end a note answered is no outcome of the task's.
+    let fresh = outcome.filter(|end| !moved.as_ref().is_some_and(|moved| moved.replays(end)));
+    let ended = moved.is_some_and(|moved| moved.ended);
+    let follow = match fresh {
         Some(outcome) if on_task => Box::pin(settle::settle(ctx, stage, outcome)).await?,
+        None if on_task && ended => return Box::pin(ended_unsettled(ctx, &current, task)).await,
         _ => FollowUp::default(),
     };
-    let mut store = ctx.store.lock().await;
-    if let Some(mut moved) = reopened(&store, stage)?.filter(|moved| moved.task == *task) {
-        moved.checked = true;
-        store.kv_set(&reopened_key(stage), &serde_json::to_string(&moved)?)?;
-    }
-    assert_eq!(&current.id, stage, "the stage asked about");
+    mark_read(ctx, stage, task).await?;
     Ok(follow)
+}
+
+/// Settle `stage`, whose agent ended with no task named while `task`
+/// showed no outcome, by Aether's agent state: one still going on had ended
+/// the old task; one that ended or is gone left `task` unsettled for good.
+async fn ended_unsettled(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    task: &AetherTaskId,
+) -> Result<FollowUp, ArchonError> {
+    assert_eq!(
+        stage.aether_task.as_ref(),
+        Some(task),
+        "the stage's own task"
+    );
+    let agent = stage
+        .aether_agent
+        .as_ref()
+        .expect("a running stage has an agent");
+    let turn = match ctx.backend.agent_turn(agent).await {
+        Ok(state) => state.turn,
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => {
+            tracing::warn!(stage = %stage.id, %task, %error, "agent state unread; the sweep reads it again");
+            return Ok(FollowUp::default());
+        }
+    };
+    let outcome = match turn {
+        AgentTurn::Running | AgentTurn::Idle => None,
+        AgentTurn::Ended => Some(StageOutcome::Failed {
+            error: format!("its agent {agent} ended without settling its resumed task {task}"),
+            infra: true,
+        }),
+        AgentTurn::Gone => Some(StageOutcome::Cancelled {
+            reason: Some(format!(
+                "its agent {agent} is gone from its resumed task {task}"
+            )),
+        }),
+    };
+    let follow = match outcome {
+        Some(outcome) => Box::pin(settle::settle(ctx, &stage.id, outcome)).await?,
+        None => FollowUp::default(),
+    };
+    mark_read(ctx, &stage.id, task).await?;
+    Ok(follow)
+}
+
+/// Record `stage`'s wake-moved `task` read: the sweep reads it no more.
+async fn mark_read(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<(), ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let Some(mut moved) = reopened(&store, stage)?.filter(|moved| moved.task == *task) else {
+        return Ok(());
+    };
+    (moved.checked, moved.ended) = (true, false);
+    store.kv_set(&reopened_key(stage), &serde_json::to_string(&moved)?)
 }
 
 /// The outcome Aether shows for `task`, whose agent a note just reached;
@@ -719,7 +864,10 @@ async fn settle_after_note(
     if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
         return Ok(FollowUp::default());
     }
-    Box::pin(settle::settle(ctx, stage, outcome)).await
+    // Until this settles, the unread record has the sweep read the task again.
+    let follow = Box::pin(settle::settle(ctx, stage, outcome)).await?;
+    mark_read(ctx, stage, task).await?;
+    Ok(follow)
 }
 
 /// Tell the feed what a resume did.
@@ -951,6 +1099,7 @@ mod tests {
             decide_by: archon_core::now() + chrono::Duration::minutes(1),
             failing: None,
             ended_again: false,
+            held_end: None,
         };
         let (a, t) = (agent(), task());
         let running = mode_for(&a, Some(&t), Some(&hold), &at(AgentTurn::Running));

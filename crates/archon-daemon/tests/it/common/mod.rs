@@ -945,6 +945,7 @@ struct FakeState {
     assignments: BTreeMap<AetherTaskId, serde_json::Value>,
     /// Tasks whose agent ended its turn in text (`ended_without_completion`).
     text_ends: BTreeSet<AetherTaskId>,
+    text_end_failures: VecDeque<ArchonError>,
     /// What `agent_turn` reports of an agent, over what its tasks show.
     turn_status: BTreeMap<AetherAgentId, AgentTurn>,
     turn_failures: VecDeque<ArchonError>,
@@ -1299,6 +1300,11 @@ impl FakeBackend {
     /// `task`'s agent ended its turn in text, without `complete_task`.
     pub fn end_in_text(&self, task: &AetherTaskId) {
         self.state().text_ends.insert(task.clone());
+    }
+
+    /// The next `ended_in_text` read fails with `error`.
+    pub fn fail_next_text_end_read(&self, error: ArchonError) {
+        self.state().text_end_failures.push_back(error);
     }
 
     /// `agent_turn` reports `turn` for `agent` from now on.
@@ -2103,7 +2109,11 @@ impl AgentBackend for FakeBackend {
     }
 
     async fn ended_in_text(&self, task: &AetherTaskId) -> Result<bool, ArchonError> {
-        Ok(self.state().text_ends.contains(task))
+        let mut state = self.state();
+        if let Some(error) = state.text_end_failures.pop_front() {
+            return Err(error);
+        }
+        Ok(state.text_ends.contains(task))
     }
 
     async fn review_assignment(

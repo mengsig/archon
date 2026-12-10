@@ -113,3 +113,30 @@ async fn a_bare_standalone_verdict_line_is_asked_for_the_gate_s_shape() {
     ends_with(&h, &lead, &reviewer, legacy).await;
     assert_eq!(h.backend.reopens().len(), 1, "never asked twice");
 }
+
+/// A standalone reviewer's whole record, its structured head, base and
+/// findings with the final verdict line, is read as the gate reads it: no ask.
+#[tokio::test]
+async fn a_valid_standalone_record_is_not_asked_again() {
+    let (h, lead, reviewer) = review_under(ReviewStrategy::Legacy).await;
+    let build = only_running(&h, "build").await;
+    let workspace = h.ctx.store.lock().await.run(&build.run).unwrap().workspace;
+    let head = crate::common::delivery::change(&workspace)["commit"].clone();
+    let head = head.as_str().expect("a commit").to_owned();
+    let base = crate::common::git(&workspace, &["rev-parse", &format!("{head}^")]);
+    let record = json!({"head": head, "base": base.trim(), "findings": []});
+    let outcome = archon_core::run::StageOutcome::Completed {
+        summary: "Read the whole change.\nVERDICT: PASS".into(),
+        structured: Some(record),
+    };
+    h.backend.complete_delegated_with(&reviewer, outcome);
+    archon_daemon::executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+        .await
+        .unwrap();
+    let asked = h.backend.reopens();
+    assert!(
+        asked.is_empty(),
+        "a readable record is not asked for: {asked:?}"
+    );
+    assert_eq!(replacements(&h, &lead, &reviewer), 0);
+}

@@ -206,10 +206,15 @@ async fn settle_verified(
         let outcome = stall::intended(&store, id, outcome)?;
         let stage = store.stage_run(id)?;
         let completion = matches!(outcome, StageOutcome::Completed { .. });
+        let replayed = !decided && super::wake::replays_noted_end(&store, &stage, &outcome)?;
+        if replayed && !stage.state.is_terminal() {
+            tracing::info!(stage = %id, "the held end a note answered, read again; not settled");
+            return Ok(FollowUp::default());
+        }
         let waits = super::wake::settled_by_decision(&store, &stage, completion)?;
         if let Some(why) = waits.filter(|_| !decided && !stage.state.is_terminal()) {
             if completion {
-                super::wake::completion_left(&mut store, &stage)?;
+                super::wake::completion_left(&mut store, &stage, &outcome)?;
             }
             tracing::info!(stage = %id, why, "an outcome no decision gave is not settled");
             return Ok(FollowUp::default());

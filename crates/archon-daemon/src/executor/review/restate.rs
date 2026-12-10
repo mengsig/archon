@@ -159,7 +159,8 @@ async fn ask_for_record(
         if clarified || recorded {
             return Ok(false);
         }
-        let Err(unread) = super::reask::checked(ctx, stage, &summary, None).await? else {
+        let read = super::reask::checked(ctx, stage, &summary, structured.as_ref()).await?;
+        let Err(unread) = read else {
             return Ok(false);
         };
         let why = format!("{NO_RECORD}: {unread}");
@@ -198,8 +199,8 @@ pub(super) async fn record_owed(
     if carries_record(summary, structured) {
         return Ok(false);
     }
-    // A verdict line alone is a record only where the gate reads it alone.
-    if super::reask::checked(ctx, stage, summary, None)
+    // Read as the gate reads it: the verdict line with the structured record.
+    if super::reask::checked(ctx, stage, summary, structured)
         .await?
         .is_ok()
     {

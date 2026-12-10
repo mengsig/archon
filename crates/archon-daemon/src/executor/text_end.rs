@@ -49,6 +49,30 @@ pub(crate) struct Hold {
     /// applying the note settles that end, which no event repeats.
     #[serde(default)]
     pub ended_again: bool,
+    /// [`end_print`] of the held end: read again, it is that end replayed
+    /// (a reconnect re-reads every task), never an answer to a note.
+    #[serde(default)]
+    pub held_end: Option<String>,
+}
+
+/// A fingerprint of a completion's final message, by which a replay of a
+/// held end is told from a new end; `None` for any other outcome.
+pub(crate) fn end_print(outcome: &StageOutcome) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let StageOutcome::Completed { summary, .. } = outcome else {
+        return None;
+    };
+    let digest = Sha256::digest(summary.trim().as_bytes());
+    let print: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(print.len(), 64, "a sha256 is 32 bytes");
+    Some(print)
+}
+
+impl Hold {
+    /// Whether `outcome` is the end this hold was made on, read again.
+    pub(crate) fn replays(&self, outcome: &StageOutcome) -> bool {
+        self.held_end.is_some() && self.held_end == end_print(outcome)
+    }
 }
 
 pub(crate) fn key(stage: &StageRunId) -> String {
@@ -176,7 +200,9 @@ pub(super) async fn hold(
         decide_by: at + chrono::Duration::minutes(DECISION_WINDOW_MINUTES),
         failing: None,
         ended_again: false,
+        held_end: end_print(outcome),
     };
+    assert!(hold.held_end.is_some(), "a held end is a completion");
     announce(ctx, &stage.id, &hold, summary).await
 }
 
@@ -184,12 +210,16 @@ pub(super) async fn hold(
 pub(super) fn mark_ended_again(
     store: &mut Store,
     stage: &StageRunId,
-    task: &AetherTaskId,
+    (task, outcome): (&AetherTaskId, &StageOutcome),
 ) -> Result<(), ArchonError> {
     let Some(mut hold) = held(store, stage)? else {
         return Ok(());
     };
     if hold.task != *task || hold.failing.is_some() || hold.ended_again {
+        return Ok(());
+    }
+    if hold.replays(outcome) {
+        tracing::info!(%stage, %task, "the held end read again; not a note's answer");
         return Ok(());
     }
     hold.ended_again = true;
@@ -560,6 +590,7 @@ mod tests {
             decide_by: archon_core::now() + chrono::Duration::minutes(1),
             failing: None,
             ended_again: false,
+            held_end: None,
         };
         let decided = failure_error(&hold, "the orchestrator failed it", false);
         assert!(decided.starts_with(TEXT_END_FAILURE), "{decided}");

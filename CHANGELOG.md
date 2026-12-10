@@ -44,10 +44,11 @@ and pipeline pauses hold running agents with their context. It requires
   Aether, and `resume` continues them. An item that has not started, is
   blocked with no run or has ended is refused. The pause ends with the item.
 - **`--hard` for a repository.** `archon pause --repo R --hard` (`/pause repo
-  R hard`) also pauses R's running agents. Like the global `--hard`, it is set
-  and lifted only from the `archon` CLI on archond's host: the orchestrator's
-  tools, the web app, a paired device of any role and an `archon` call made
-  from an agent's shell get `forbidden`.
+  R hard`) also pauses R's running agents. Like the global `--hard`, it is
+  the operator's, set and lifted from the `archon` CLI on archond's host or
+  by the operator's own `/archon` command: the orchestrator's tools, the web
+  app, a paired device of any role and an `archon` call made from an agent's
+  shell get `forbidden`.
 - **Status shows held agents.** `archon status`, the chat header and
   `queue_status` list the pauses that hold agents and each held agent with
   its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
@@ -69,11 +70,15 @@ and pipeline pauses hold running agents with their context. It requires
   sweep under the stored key, so nothing is paused or resumed twice. An agent
   covered by several pauses is resumed once, when the last is lifted, and
   only if archond's own pause of it was acknowledged: Aether's resume lifts a
-  provider's quota suspension from an agent that is not paused. Aether's
-  answer names the agents a pause moved. A tree someone else had already
-  paused is never resumed by archond: it resumes only the helpers its own
-  pause stopped, one by one, shows `a pause in Aether that is not Archon's`
-  in status, and asks for its own pause again every minute.
+  provider's quota suspension from an agent that is not paused, so archond
+  reads the tree before any resume and sends none when none of its agents is
+  paused. Aether's pause of a tree also takes over an agent someone else
+  paused and names it in its answer like the rest, so archond reads which
+  agents are paused before it pauses a tree and never resumes those: it
+  resumes the other agents one by one, shows `a pause in Aether that is not
+  Archon's` in status, and asks for its own pause again every minute. An
+  agent someone else pauses between that read and archond's pause, or in a
+  tree archond already holds, counts as archond's.
 - **A paused stage waits.** While a pause holds a stage it is not counted as
   stalled, its text-end decision window does not run out (it starts again in
   full on resume), `resume_agent` is refused, and an inspection clear or a
@@ -90,9 +95,19 @@ and pipeline pauses hold running agents with their context. It requires
   paused agents, and its resume was sent to every running agent, paused by it
   or not. The dispatch flag and the record of what the pause holds are now
   one write, made before Aether is asked, and only agents archond paused are
-  resumed. A hard pause an older archond left is taken over with its agents
-  by the first sweep or the first pause or resume, so `archon resume` right
-  after the upgrade resumes them.
+  resumed. A hard pause an older archond left is taken over by the first
+  sweep or the first pause or resume, so `archon resume` right after the
+  upgrade resumes its agents, also when their lead has ended since or a
+  quota hold was recorded for it first. That archond kept no list of what it
+  paused: archond takes as its pause the agents held by a whole-tree pause
+  made at the stage's lead, and leaves an agent paused alone or from above
+  the lead as it is. A whole-tree pause someone else made at the same lead
+  cannot be told from the old one and is resumed with it.
+- **A pause refused and then applied is released.** A pause Aether refused
+  was asked again a minute later with the refusal still on record. When that
+  retry paused the tree and its answer was lost, lifting the pause dropped
+  the step and left the agents paused. The refusal is now cleared, in the
+  store, before the pause is asked again.
 - **An inspection block is cleared under its own key.** The clear was keyed
   by the stage and the clock hour, so a retry in the next hour sent a second
   note and resume. It is keyed by the block now.

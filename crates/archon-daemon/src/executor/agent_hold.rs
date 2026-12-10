@@ -24,12 +24,22 @@
 //!    no other path and is never asked twice under two keys.
 //! 2. A tree is paused while at least one pause scope covers its stage, and
 //!    resumed once, when the last one lets go, and only if the entry says
-//!    Aether acknowledged Archon's pause: Aether's resume lifts a provider
-//!    suspension from an agent that is not paused. Aether's answer names the
-//!    agents a pause moved. A root it did not move was paused by someone else
-//!    and is never resumed by Archon: only what the pause moved beneath it
-//!    is, each agent alone, and the pause is asked anew a minute later. The
-//!    hard pause an archond before 1.7.2 left is taken up as Archon's own.
+//!    Aether acknowledged Archon's pause. Aether's subtree pause also takes
+//!    over a member someone else paused, and its answer does not tell the two
+//!    apart. So Archon reads which members are paused before it first asks a
+//!    pause and stores them with the step: those are *spared*, never resumed
+//!    by Archon. A tree with none spared is resumed whole. Otherwise each
+//!    member Aether shows paused at the lift, the spared left out, is resumed
+//!    alone, and while the pause holds it is asked anew every minute for what
+//!    the other let go of. Archon reads the tree again before any resume and
+//!    sends none when nothing of its own is paused: Aether's resume lifts a
+//!    provider suspension from an agent that is not paused.
+//!
+//!    The hard pause an archond before 1.7.2 left has no record of what it
+//!    paused. Archon takes as that pause the members the lead's own subtree
+//!    pause holds, the only shape it leaves, and spares every other one. A
+//!    subtree pause of the same lead by someone else looks the same and is
+//!    lifted with it: the one pause Archon cannot tell from its own.
 //! 3. A release that finds its pause unanswered asks that pause again under
 //!    its key first. Acknowledged, it is resumed; refused (the agent ended),
 //!    it is dropped with no resume.
@@ -64,6 +74,7 @@ const LEGACY_HARD_KEY: &str = "global_pause_hard";
 const INSPECTION: &str = "inspection";
 const QUOTA: &str = "quota hold";
 const FOREIGN: &str = "a pause in Aether that is not Archon's";
+const LEGACY: &str = "the hard pause of an archond before 1.7.2";
 
 /// A pause that holds the agents of the running stages it covers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -124,9 +135,10 @@ struct Step {
     tries: u32,
     /// Aether's last refusal, if it gave one.
     refused: Option<String>,
-    /// A release of these alone: the agents Archon paused under another's root.
-    singly: Vec<AetherAgentId>,
-    /// A pause of a tree an archond before 1.7.2 paused: Archon's whatever it moves.
+    /// The members another's pause holds, never resumed. A pause reads them
+    /// before it is first asked (`None` until then); a release has its entry's.
+    spared: Option<Vec<AetherAgentId>>,
+    /// A pause of a tree an archond before 1.7.2 paused with no record of it.
     adopted: bool,
 }
 
@@ -150,10 +162,12 @@ struct Entry {
     scopes: Vec<String>,
     /// Aether acknowledged Archon's pause of the tree, not yet released.
     paused: bool,
-    /// What that pause moved beneath a root another's pause held; else empty.
-    moved: Vec<AetherAgentId>,
-    /// When Aether last said the root was paused already: not Archon's to resume.
+    /// The members another's pause held before Archon's: never resumed by Archon.
+    spared: Vec<AetherAgentId>,
+    /// When Archon last found such members: the pause is asked anew a minute on.
     foreign: Option<Timestamp>,
+    /// The pause was taken over from an archond before 1.7.2.
+    adopted: bool,
     pending: Option<Step>,
     /// The open inspection block's own id, which keys its clear.
     inspection: Option<String>,
@@ -173,8 +187,9 @@ impl Entry {
             task: stage.aether_task.clone(),
             scopes: Vec::new(),
             paused: false,
-            moved: Vec::new(),
+            spared: Vec::new(),
             foreign: None,
+            adopted: false,
             pending: None,
             inspection: None,
             quota: false,
@@ -250,7 +265,7 @@ fn save(store: &mut Store, entry: &Entry, serial: Option<u64>) -> Result<(), Arc
     );
     let pausing = entry.pending.as_ref().is_some_and(|s| s.op == Op::Pause);
     assert!(
-        !(pausing && entry.paused && entry.moved.is_empty()),
+        !(pausing && entry.paused && entry.foreign.is_none()),
         "an acknowledged pause of the whole tree is no longer pending"
     );
     let key = entry_key(&entry.agent);
@@ -300,7 +315,7 @@ fn scopes(store: &Store) -> Result<Vec<ScopeRecord>, ArchonError> {
 }
 
 /// Take up the hard pause an archond before 1.7.2 left, in one write: its
-/// scope, and a pause step for each running lead, whose tree that archond paused.
+/// scope, and a pause step for each running lead, whose tree it may have paused.
 pub(crate) fn adopt_legacy(store: &mut Store) -> Result<(), ArchonError> {
     if store.kv_get(LEGACY_HARD_KEY)?.is_none_or(|v| v != "1") {
         return Ok(());
@@ -313,10 +328,12 @@ pub(crate) fn adopt_legacy(store: &mut Store) -> Result<(), ArchonError> {
         let Some(lead) = lead.filter(|_| stage.state == StageState::Running) else {
             continue;
         };
-        if load(store, lead)?.is_some() {
-            continue;
-        }
-        let mut entry = Entry::new(&stage, lead, store.run(&stage.run)?.item);
+        let mut entry = match load(store, lead)? {
+            // Only what waits on that pause is recorded yet: a block, a quota hold.
+            Some(entry) if !entry.pause_held() => entry,
+            Some(_) => continue,
+            None => Entry::new(&stage, lead, store.run(&stage.run)?.item),
+        };
         entry.scopes = vec![Scope::Global.label()];
         let mut step = Step::new(Op::Pause, lead, serial);
         step.adopted = true;
@@ -496,6 +513,8 @@ pub(crate) fn status(store: &Store) -> Result<(Vec<PausedAgent>, Vec<String>), A
         holds.extend(entry.inspection.as_ref().map(|_| INSPECTION.to_owned()));
         holds.extend(entry.quota.then(|| QUOTA.to_owned()));
         holds.extend(entry.foreign.map(|_| FOREIGN.to_owned()));
+        let adopting = entry.pending.as_ref().is_some_and(|step| step.adopted);
+        holds.extend((entry.adopted || adopting).then(|| LEGACY.to_owned()));
         if entry.scopes.is_empty() {
             holds.insert(0, "a lifted pause".to_owned());
         }

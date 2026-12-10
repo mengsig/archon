@@ -1016,8 +1016,9 @@ struct FakeState {
     inspections_cleared: Vec<(AetherAgentId, String)>,
     /// The key of every `clear_inspection` call, refused ones included.
     inspection_keys: Vec<String>,
-    /// The agents Aether holds paused.
-    paused: BTreeSet<AetherAgentId>,
+    /// The agents Aether holds paused, each with the root of the subtree
+    /// pause holding it: `None` under a pause of it alone.
+    paused: BTreeMap<AetherAgentId, Option<AetherAgentId>>,
     /// The helpers beneath a lead: a tree pause and resume reach them too.
     helpers: BTreeMap<AetherAgentId, Vec<AetherAgentId>>,
     /// Every pause (`true`) and resume call: the agent it names and its key.
@@ -1072,9 +1073,17 @@ impl FakeState {
         std::iter::once(root.clone()).chain(helpers).collect()
     }
 
+    /// The root of the tree `agent` is in: its lead, or itself.
+    fn root_of(&self, agent: &AetherAgentId) -> AetherAgentId {
+        let leads = |(lead, helpers): (&AetherAgentId, &Vec<AetherAgentId>)| {
+            helpers.contains(agent).then(|| lead.clone())
+        };
+        (self.helpers.iter().find_map(leads)).unwrap_or_else(|| agent.clone())
+    }
+
     /// Aether's resume of `agent`: its pause, else its provider suspension.
     fn lift(&mut self, agent: &AetherAgentId) {
-        if !self.paused.remove(agent) && self.suspended.remove(agent) {
+        if self.paused.remove(agent).is_none() && self.suspended.remove(agent) {
             self.suspensions_lifted.push(agent.clone());
         }
     }
@@ -1860,16 +1869,27 @@ impl FakeBackend {
 
     /// The agents Aether holds paused now.
     pub fn paused(&self) -> Vec<AetherAgentId> {
-        self.state().paused.iter().cloned().collect()
+        self.state().paused.keys().cloned().collect()
     }
 
-    /// Someone other than Archon pauses (`true`) or resumes `agent` alone.
+    /// Someone other than Archon holds `agent` under a subtree pause of its
+    /// tree's root, as an archond before 1.7.2 did (`true`), or resumes it alone.
     pub fn pause_outside(&self, agent: &AetherAgentId, paused: bool) {
         let mut state = self.state();
-        match paused {
-            true => state.paused.insert(agent.clone()),
-            false => state.paused.remove(agent),
-        };
+        let root = state.root_of(agent);
+        if paused {
+            state.paused.insert(agent.clone(), Some(root));
+        } else {
+            state.paused.remove(agent);
+        }
+    }
+
+    /// Someone other than Archon pauses `agent` alone (`via` is `None`) or
+    /// under a subtree pause rooted at `via`, an agent above its tree.
+    pub fn pause_outside_via(&self, agent: &AetherAgentId, via: Option<&AetherAgentId>) {
+        let mut state = self.state();
+        assert_ne!(via, Some(&state.root_of(agent)), "`pause_outside` is that");
+        state.paused.insert(agent.clone(), via.cloned());
     }
 
     /// `helper` runs beneath `lead`: a pause or resume of its tree reaches it.
@@ -2522,8 +2542,24 @@ impl AgentBackend for FakeBackend {
         Ok(vec![lead.clone()])
     }
 
+    async fn paused_members(
+        &self,
+        root: &AetherAgentId,
+    ) -> Result<Vec<archon_core::ports::PausedMember>, ArchonError> {
+        let state = self.state();
+        assert!(
+            state.knows(root),
+            "read the tree of an agent Aether never made"
+        );
+        let held = |agent: AetherAgentId| {
+            let via = state.paused.get(&agent)?.clone();
+            Some(archon_core::ports::PausedMember { agent, via })
+        };
+        Ok(state.tree(root).into_iter().filter_map(held).collect())
+    }
+
     /// As Aether: keyed, a repeat replays, only a live root is paused, and
-    /// the answer names the agents this pause moved.
+    /// the answer names each agent it paused or stamped over another's pause.
     async fn pause_tree(
         &self,
         agent: &AetherAgentId,
@@ -2556,7 +2592,9 @@ impl AgentBackend for FakeBackend {
         }
         let mut moved = Vec::new();
         for member in state.tree(agent) {
-            if state.paused.insert(member.clone()) {
+            // Only a member this root's subtree pause holds already is passed over.
+            let via = Some(agent.clone());
+            if state.paused.insert(member.clone(), via.clone()) != Some(via) {
                 moved.push(member);
             }
         }

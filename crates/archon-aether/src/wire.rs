@@ -675,6 +675,9 @@ pub struct Agent {
     pub status: serde_json::Value,
     #[serde(default)]
     pub paused: bool,
+    /// The root of the subtree pause holding it; absent under a pause of it alone.
+    #[serde(default)]
+    pub paused_via: Option<AetherAgentId>,
     #[serde(default)]
     pub current_task: Option<AetherTaskId>,
     /// The Aether run it belongs to; a child's is its parent's.

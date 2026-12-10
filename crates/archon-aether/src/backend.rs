@@ -13,8 +13,8 @@ use archon_core::model::{Effort, ModelChoice};
 use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
     AgentBackend, AgentTurn, AgentTurnState, AgentUpdate, CheckedOn, CostBilling, CreatedNode,
-    Descendant, DescendantState, OpenToolCall, RoleResultReader, RunNodeRequest, SpawnRequest,
-    SpawnedAgent, TreePulse,
+    Descendant, DescendantState, OpenToolCall, PausedMember, RoleResultReader, RunNodeRequest,
+    SpawnRequest, SpawnedAgent, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -417,6 +417,17 @@ pub fn subtree(root: &AetherAgentId, agents: &[Agent]) -> Vec<Descendant> {
         "the root is no descendant"
     );
     found
+}
+
+/// The agents of `tree` that are paused and can still act: an ended agent
+/// has no pause a resume lifts.
+fn paused_in<'a>(tree: impl Iterator<Item = &'a Agent>) -> Vec<PausedMember> {
+    tree.filter(|agent| agent.paused && !agent_is_stopped(agent))
+        .map(|agent| PausedMember {
+            agent: agent.id.clone(),
+            via: agent.paused_via.clone(),
+        })
+        .collect()
 }
 
 /// `agent` and the live view of the agents beneath it; `None` when Aether
@@ -1058,6 +1069,15 @@ impl AgentBackend for AetherBackend {
         Ok(task_outcome(&task))
     }
 
+    async fn paused_members(&self, root: &AetherAgentId) -> Result<Vec<PausedMember>, ArchonError> {
+        let client = self.link.client()?;
+        let Some((lead, beneath)) = live_tree(&client, root).await? else {
+            return Err(ArchonError::NotFound(format!("aether agent {root}")));
+        };
+        assert_eq!(lead.id, *root, "the tree read is of the agent asked about");
+        Ok(paused_in(std::iter::once(&lead).chain(&beneath)))
+    }
+
     async fn pause_tree(
         &self,
         agent: &AetherAgentId,
@@ -1537,6 +1557,37 @@ mod tests {
         value["status"] = serde_json::json!({"state": state});
         value["config"] = serde_json::json!({"effort": "medium"});
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_paused_members_of_a_tree_name_what_holds_each_and_skip_ended_ones() {
+        // As Aether serializes it: `paused_via` is left out of a pause of one agent.
+        let paused = |id: &str, state: &str, via: Option<&str>| -> Agent {
+            let mut value = crate::fake::agent(id, None);
+            value["status"] = serde_json::json!({"state": state});
+            value["paused"] = serde_json::json!(true);
+            if let Some(via) = via {
+                value["paused_via"] = serde_json::json!(via);
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let tree = [
+            paused("agt_lead", "ready", Some("agt_lead")),
+            paused("agt_alone", "waiting", None),
+            paused("agt_ended", "completed", Some("agt_lead")),
+            held("agt_running", Some("agt_lead"), "running"),
+        ];
+        let found: Vec<(String, Option<String>)> = paused_in(tree.iter())
+            .into_iter()
+            .map(|m| (m.agent.to_string(), m.via.map(|via| via.to_string())))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("agt_lead".to_owned(), Some("agt_lead".to_owned())),
+                ("agt_alone".to_owned(), None),
+            ]
+        );
     }
 
     #[test]

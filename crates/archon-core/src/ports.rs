@@ -294,6 +294,14 @@ pub struct Descendant {
     pub cost_budget_usd: Option<f64>,
 }
 
+/// A paused agent of a tree, as Aether holds it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausedMember {
+    pub agent: AetherAgentId,
+    /// The root of the subtree pause holding it; `None` under a pause of it alone.
+    pub via: Option<AetherAgentId>,
+}
+
 /// What Aether reports of an agent tree's pulse, for the stage watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreePulse {
@@ -577,8 +585,18 @@ pub trait AgentBackend: Send + Sync {
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
 
-    /// Pause `agent` and every live agent beneath it, keeping their context:
-    /// `Ok` names those it paused, none when the tree was paused already.
+    /// The agents of `root`'s tree Aether holds paused now, ended ones left out.
+    async fn paused_members(
+        &self,
+        _root: &AetherAgentId,
+    ) -> Result<Vec<PausedMember>, ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot read which agents of a tree are paused".into(),
+        ))
+    }
+
+    /// Pause `agent` and every live agent beneath it, keeping their context.
+    /// `Ok` names those it paused or took over from another pause of them.
     async fn pause_tree(
         &self,
         _agent: &AetherAgentId,
@@ -597,8 +615,8 @@ pub trait AgentBackend: Send + Sync {
         ))
     }
 
-    /// Unpause `agent` alone under `key`: one [`Self::pause_tree`] paused
-    /// beneath a root that someone else holds paused.
+    /// Unpause `agent` alone under `key`: one [`Self::pause_tree`] paused in
+    /// a tree where someone else holds another member paused.
     async fn resume_paused(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
         Err(ArchonError::Unavailable(
             "this backend cannot resume a paused agent".into(),

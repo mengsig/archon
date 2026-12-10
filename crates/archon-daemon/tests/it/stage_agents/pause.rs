@@ -305,10 +305,10 @@ async fn a_lost_pause_answer_is_asked_again_under_the_same_key() {
     assert_eq!(h.backend.resume_keys(&lead).len(), 1);
 }
 
-/// A resume whose answer was lost is asked again under its stored key: the
-/// replay lifts nothing from an agent a provider suspended in between.
+/// A resume whose answer was lost is settled by what Aether shows: its tree
+/// is paused no more, so no second resume lifts a suspension set in between.
 #[tokio::test]
-async fn a_lost_resume_answer_is_asked_again_under_the_same_key() {
+async fn a_lost_resume_answer_is_settled_without_a_second_resume() {
     let h = Harness::new().await;
     let (item, _, lead) = running_item(&h, "its resume is not acknowledged").await;
     pause(&h, item_of(&item.id)).await.expect("pause");
@@ -327,11 +327,10 @@ async fn a_lost_resume_answer_is_asked_again_under_the_same_key() {
     h.dispatch().await;
     h.dispatch().await;
     let keys = h.backend.resume_keys(&lead);
-    assert_eq!(keys.len(), 2, "{keys:?}");
-    assert_eq!(keys[0], keys[1], "the retry carries the stored key");
+    assert_eq!(keys.len(), 1, "nothing is paused: none is sent {keys:?}");
     assert!(
         h.backend.suspensions_lifted().is_empty(),
-        "a replayed resume lifts no provider suspension"
+        "no resume reaches an agent that is not paused"
     );
     assert_eq!(entry(&h, &lead).await, None);
 }

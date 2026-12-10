@@ -1144,21 +1144,33 @@ replaced. `archon resume --repo R` and a plain `archon resume` also lift the
   Status shows it as `not running (Aether refused the pause), wake held`:
   nothing wakes it until the pause is lifted, but helpers of its that still
   run are not paused.
-- `--hard`, global or for a repository, is set and lifted only from the
-  `archon` CLI on archond's host. The orchestrator's `pause` and `resume`
-  tools, the web app, a paired device of any role and an `archon` call made
-  from an agent's shell are refused with `forbidden`, for the lift too,
-  whether or not it says `hard`. The orchestrator may pause and resume a
-  pipeline or an item.
-- A tree that someone else paused in Aether, for example with Aether's own
-  CLI, is not archond's. Its pause then holds only the helpers that were
-  still running, and status adds `a pause in Aether that is not Archon's`.
-  On resume archond resumes those helpers alone and leaves the lead paused
-  for whoever paused it. While its own pause is in force archond asks again
-  every minute, so it takes the lead once the other pause is gone.
+- `--hard`, global or for a repository, is the operator's: it is set and
+  lifted from the `archon` CLI on archond's host, or by the operator's own
+  `/archon pause --hard` in chat and a repository's GitHub thread as
+  [Operator authority](operator-authority.md) lists them. The orchestrator's
+  `pause` and `resume` tools, the web app, a paired device of any role and an
+  `archon` call made from an agent's shell are refused with `forbidden`, for
+  the lift too, whether or not it says `hard`. The orchestrator may pause
+  and resume a pipeline or an item.
+- An agent that someone else paused in Aether, for example with Aether's own
+  CLI, is not archond's to resume. archond reads which agents of a tree are
+  paused before it pauses the tree, and spares those: status adds `a pause
+  in Aether that is not Archon's`, and on resume archond resumes the other
+  agents one by one and leaves the spared ones paused for whoever paused
+  them. While its own pause is in force archond asks again every minute, so
+  it takes an agent once the other pause is gone. Two limits: an agent
+  someone else pauses in the instant between that read and archond's pause
+  counts as archond's, and so does one paused in a tree archond already
+  holds, because Aether does not say who paused an agent.
 - A `--hard` pause set by an archond before 1.7.2 is taken over by the first
   sweep or the first pause or resume after the upgrade, whichever comes
-  first. `archon resume` lifts it and resumes its agents.
+  first, and status shows `the hard pause of an archond before 1.7.2`. That
+  archond kept no list of what it paused. archond takes as its pause the
+  agents held by a pause of the whole tree made at the stage's lead, which
+  is how the old pause looks in Aether, and `archon resume` resumes them. An
+  agent paused alone, or by a pause made above the lead, is left paused. A
+  whole-tree pause someone else made at the same lead looks the same and is
+  resumed with the rest.
 
 `archon status` shows the pauses that hold agents (`agent pauses: …`) and one
 `held in aether: …` line per agent with its stage, item, state and what holds
@@ -1169,8 +1181,10 @@ resume under a key of its own. When Aether does not answer for an agent, the
 command says which agents did not follow, status shows them as `being paused`
 or `being resumed`, and archond asks again under the same key every sweep,
 across a restart too, so nothing is paused or resumed twice. An agent is
-resumed only if archond's own pause of it was acknowledged: Aether's resume
-also lifts a provider's quota suspension, which archond must not do by
+resumed only if archond's own pause of it was acknowledged, and archond
+reads the tree again before it resumes: it sends no resume when none of its
+agents is paused any more. Aether's resume also lifts a provider's quota
+suspension from an agent that is not paused, which archond must not do by
 accident.
 
 ### A stage that ends in text

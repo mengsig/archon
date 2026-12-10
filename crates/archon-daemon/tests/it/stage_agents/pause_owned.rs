@@ -1,6 +1,6 @@
-//! Whose pause it is: Archon resumes only what Aether said its own pause
-//! moved, a hard pause is the operator's at archond's host, and a clear, a
-//! stall or a stale scope never undoes or outlives a pause.
+//! Whose pause it is: Archon never resumes what another paused, a hard pause
+//! is the operator's at archond's host, and a clear, a stall or a stale scope
+//! never undoes or outlives a pause.
 
 use std::time::Duration;
 
@@ -108,8 +108,8 @@ async fn a_tree_another_paused_is_never_resumed_by_archon() {
     assert_eq!(entry(&h, &lead).await, None);
 }
 
-/// Beneath a root another paused, Archon's pause moves the helpers only:
-/// its lift resumes each of them alone and leaves the root paused.
+/// Beneath a root another paused, Archon's pause spares the root: its lift
+/// resumes each helper alone and leaves the root paused.
 #[tokio::test]
 async fn only_the_helpers_archon_paused_beneath_another_s_root_are_resumed() {
     let h = Harness::new().await;
@@ -124,7 +124,7 @@ async fn only_the_helpers_archon_paused_beneath_another_s_root_are_resumed() {
     paused.sort();
     assert_eq!(paused, both, "the helper is Archon's");
     let stored = entry(&h, &lead).await.expect("on record");
-    assert_eq!(stored["moved"], serde_json::json!([helper]));
+    assert_eq!(stored["spared"], serde_json::json!([lead]));
 
     lift(&h, item_of(&item.id)).await.expect("item resume");
     assert!(h.backend.resume_keys(&lead).is_empty(), "not the root");

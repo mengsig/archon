@@ -701,6 +701,23 @@ impl Store {
     pub fn set_pause_state(&mut self, pause: &PauseState) -> Result<(), ArchonError> {
         settings::set_pause(&mut self.conn, pause)
     }
+    /// [`Self::set_pause_state`] and [`Self::kv_update`] in one transaction:
+    /// a pause's dispatch flag and the record of what it holds, all or none.
+    pub fn set_pause_state_with(
+        &mut self,
+        pause: &PauseState,
+        set: &[(&str, &str)],
+        delete: &[&str],
+    ) -> Result<(), ArchonError> {
+        for key in set
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(delete.iter().copied())
+        {
+            intent::check_public_key(key)?;
+        }
+        settings::set_pause_with(&mut self.conn, pause, set, delete)
+    }
 
     // ----- feed and questions -------------------------------------------------
     /// Appends with the next gapless `seq`.

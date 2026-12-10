@@ -307,6 +307,8 @@ enum Driven {
     Applied(Box<(AgentResumed, FollowUp)>),
     /// Aether gave no answer: the intent stays for the sweep.
     Pending(ArchonError),
+    /// A pause holds the stage: the intent stays, unsent, until it is lifted.
+    Paused(ArchonError),
     /// Aether refused: the intent is gone and the decision open again.
     Refused(ArchonError),
     /// The stage or its run ended or moved on meanwhile: an agent the wake
@@ -343,6 +345,7 @@ pub(crate) async fn resume_agent(
             "Aether gave no answer to the resume of {agent} ({error}); archond keeps it and \
              asks again under the same key"
         ))),
+        Driven::Paused(error) => Err(error),
         Driven::Refused(error) | Driven::Superseded(error) => Err(error),
     }
 }
@@ -360,7 +363,13 @@ async fn decide(
         if let Some(intent) = pending(&store, stage)? {
             return replayed(intent, agent, (message, observed));
         }
-        resumable(&store, stage, agent, observed)?
+        let (led, hold) = resumable(&store, stage, agent, observed)?;
+        if let Some(paused) = paused(&store, &led)? {
+            return Err(ArchonError::Invalid(format!(
+                "{paused}; lift the pause with resume first, then resume_agent"
+            )));
+        }
+        (led, hold)
     };
     let state = ctx.backend.agent_turn(agent).await?;
     let from = led.aether_task.clone().or_else(|| state.task.clone());
@@ -480,12 +489,23 @@ async fn drive(
     if let Some(superseded) = supersede(ctx, stage, intent).await? {
         return Ok(superseded);
     }
-    let led = ctx.store.lock().await.stage_run(stage)?;
+    let (led, held) = {
+        let store = ctx.store.lock().await;
+        let led = store.stage_run(stage)?;
+        let held = paused(&store, &led)?;
+        (led, held)
+    };
     assert_eq!(
         led.aether_agent.as_ref(),
         Some(&intent.agent),
         "a wake is of its stage's agent"
     );
+    // The pause and this wake took the turn lock in turn: the pause was first.
+    if let Some(held) = held {
+        return Ok(Driven::Paused(ArchonError::Unavailable(format!(
+            "{held}; archond applies the resume once the pause is lifted"
+        ))));
+    }
     let answer = match intent.mode {
         Mode::Reopen => {
             // Aether refuses to wake an agent past its deadline, which a hold let pass.
@@ -518,7 +538,7 @@ async fn drive(
 /// Whether Aether gave a wake no answer, so asking again under its key may
 /// get one: it was not reached, or failed inside. An answer that cannot be
 /// read (`Protocol`) is an answer, and a replay repeats it.
-fn unanswered(error: &ArchonError) -> bool {
+pub(super) fn unanswered(error: &ArchonError) -> bool {
     assert!(
         !error.is_store(),
         "a store failure is no answer of Aether's"
@@ -651,7 +671,15 @@ async fn apply(
         _ => None,
     };
     let answer = (task.as_ref(), noted.as_ref());
-    let applied = commit(&mut *ctx.store.lock().await, led, intent, answer)?;
+    let applied = {
+        let mut store = ctx.store.lock().await;
+        // No pause lands while this wake holds the turn lock; were one to,
+        // the stage would not move to a task its pause record does not name.
+        if let Some(held) = super::agent_hold::paused_tree(&store, &intent.agent)? {
+            return Ok(Driven::Paused(ArchonError::Unavailable(held)));
+        }
+        commit(&mut store, led, intent, answer)?
+    };
     let Some((item, answered)) = applied else {
         let superseded = supersede(ctx, &led.id, intent).await?;
         return Ok(superseded.expect("a superseded wake stays superseded under the turn lock"));
@@ -952,6 +980,19 @@ fn checked_message(message: &str) -> Result<&str, ArchonError> {
     Ok(message)
 }
 
+/// Why no wake reaches `led` now, when a pause holds it.
+fn paused(store: &Store, led: &StageRun) -> Result<Option<String>, ArchonError> {
+    let held = super::agent_hold::held_by(store, led)?;
+    let lead = led.aether_agent.as_ref().map(ToString::to_string);
+    Ok(held.map(|by| {
+        format!(
+            "stage {} of agent {} is paused ({by})",
+            led.stage_id,
+            lead.unwrap_or_default()
+        )
+    }))
+}
+
 /// Running stage `id` of `agent`, if a resume decided on `observed` may wake
 /// it now, with its hold.
 fn resumable(
@@ -1037,6 +1078,10 @@ async fn report(
         }
         Ok(Driven::Superseded(error)) => {
             tracing::info!(stage = %id, key = %intent.key, %error, "a pending wake was superseded");
+            Ok(FollowUp::default())
+        }
+        Ok(Driven::Paused(error)) => {
+            tracing::debug!(stage = %id, key = %intent.key, %error, "a pending wake waits for a pause");
             Ok(FollowUp::default())
         }
         Ok(Driven::Refused(error)) => {

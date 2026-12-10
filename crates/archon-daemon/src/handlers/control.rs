@@ -15,17 +15,14 @@ use archon_core::protocol::{
     StatusHealth, StatusQuery, WAITING_PAGE,
 };
 use archon_core::queue::{Caps, PauseState};
-use archon_core::run::StageState;
 use archon_core::settings::OperatorSettings;
 use archon_queue::{Store, store::keys};
 
 use crate::context::DaemonContext;
+use crate::executor::agent_hold::{self, Scope};
 use crate::resolve::{self, RepoEnv};
 use crate::status_health::{Probe, STATUS_WAIT, Targets};
 use crate::{dispatcher, github, ops, supervisor, triggers};
-
-/// Set while `pause --hard` holds running stage agents paused in Aether.
-const HARD_PAUSE_KEY: &str = "global_pause_hard";
 
 /// Store reads take what they take; Aether and the disk probes share one
 /// deadline of [`STATUS_WAIT`], past which their last readings stand.
@@ -45,6 +42,7 @@ pub(super) async fn status(ctx: &DaemonContext, query: StatusQuery) -> Result<Re
     let message_caps = crate::agent_messages::caps(&*ctx.read_store().await?, None)?;
     let (held_news, held_news_due) = triggers::held_news_status(ctx).await?;
     let (github_outbox, github_outbox_pending) = crate::github::outbox::pending(ctx).await?;
+    let (paused_agents, agent_pauses) = agent_hold::status(&*ctx.read_store().await?)?;
     let status = DaemonStatus {
         work_units: Some(counts.work_units),
         waiting_items: waiting.items,
@@ -95,6 +93,8 @@ pub(super) async fn status(ctx: &DaemonContext, query: StatusQuery) -> Result<Re
         github_outbox,
         github_outbox_pending,
         engine_holds: engine_holds(ctx),
+        paused_agents,
+        agent_pauses,
     };
     assert!(
         status.spend_today_usd <= status.spend_total_usd + 1e-9,
@@ -506,40 +506,45 @@ async fn repo_env(ctx: &DaemonContext, repo: Option<&RepoRef>) -> Result<RepoEnv
     RepoEnv::new(repo)
 }
 
-/// Pause or resume a scope. `pause --hard` also pauses running stage
-/// agents in Aether; resuming the global scope releases them, which only
-/// the operator may do (a hard pause is operator-only).
+/// Pause or resume a scope, and the stage agents it holds (see `agent_hold`):
+/// the dispatch flag and the scope's record are one write, before Aether is asked.
 pub(super) async fn pause(
     ctx: &DaemonContext,
     client: ClientKind,
     target: PauseTarget,
     paused: bool,
 ) -> Result<Reply, ArchonError> {
-    let hard_pause = matches!(target, PauseTarget::Global { hard: true }) && paused;
     check_pause_target(ctx, &target, paused).await?;
-    let release = {
+    let change = {
         let mut store = ctx.store.lock().await;
-        let (_, state, release) = pause_change(&store, &target, paused)?;
-        if release && matches!(client, ClientKind::ArchonMcp | ClientKind::ArchonWeb) {
+        let change = pause_change(&store, &target, paused)?;
+        if change.hard && matches!(client, ClientKind::ArchonMcp | ClientKind::ArchonWeb) {
             return Err(ArchonError::Forbidden(
-                "the operator's hard pause is lifted only from the archon CLI".into(),
+                "the operator's hard pause is set and lifted only from the archon CLI".into(),
             ));
         }
-        store.set_pause_state(&state)?;
-        if hard_pause && paused {
-            store.kv_set(HARD_PAUSE_KEY, "1")?;
-        } else if hard_pause || release {
-            store.kv_delete(HARD_PAUSE_KEY)?;
-        }
-        release
+        let scope = change.scope.as_ref().map(|scope| (scope, paused));
+        agent_hold::record(&mut store, &change.after, scope)?;
+        change
     };
     if !paused {
         ctx.dispatch.notify_one();
     }
-    if hard_pause || release {
-        pause_stage_agents(ctx, paused).await?;
-    }
-    Ok(Reply::Ok)
+    let Some(scope) = &change.scope else {
+        return Ok(Reply::Ok);
+    };
+    let tally = agent_hold::reconcile(ctx).await?;
+    agents_settled(scope, &target, paused, &tally)
+}
+
+/// What a pause or resume of `target` changes.
+struct PauseChange {
+    before: PauseState,
+    after: PauseState,
+    /// The scope holding agents that it puts in force or lifts, if any.
+    scope: Option<Scope>,
+    /// It sets or lifts a hard pause, which only the operator's CLI may.
+    hard: bool,
 }
 
 pub(crate) async fn resume_in_force(
@@ -547,8 +552,8 @@ pub(crate) async fn resume_in_force(
     target: &PauseTarget,
 ) -> Result<bool, ArchonError> {
     check_pause_target(ctx, target, false).await?;
-    let (before, after, releases_agents) = pause_change(&*ctx.store.lock().await, target, false)?;
-    Ok(before == after && !releases_agents)
+    let change = pause_change(&*ctx.store.lock().await, target, false)?;
+    Ok(change.before == change.after && change.scope.is_none())
 }
 
 async fn check_pause_target(
@@ -576,14 +581,94 @@ fn pause_change(
     store: &Store,
     target: &PauseTarget,
     paused: bool,
-) -> Result<(PauseState, PauseState, bool), ArchonError> {
-    let release = matches!(target, PauseTarget::Global { .. })
-        && !paused
-        && store.kv_get(HARD_PAUSE_KEY)?.is_some_and(|v| v == "1");
+) -> Result<PauseChange, ArchonError> {
     let before = store.pause_state()?;
     let mut after = before.clone();
-    apply_pause(store, &mut after, target, paused)?;
-    Ok((before, after, release))
+    let (held, hard) = match target {
+        PauseTarget::Global { hard } => {
+            after.global = paused;
+            (Scope::Global, *hard)
+        }
+        PauseTarget::Repo { name, hard } => {
+            let id = store.repo(name)?.id;
+            toggle(&mut after.repos, id.clone(), paused);
+            (Scope::Repo(id), *hard)
+        }
+        PauseTarget::Pipeline { name } => {
+            if name.trim().is_empty() {
+                return Err(ArchonError::Invalid("name the pipeline to pause".into()));
+            }
+            toggle(&mut after.pipelines, name.clone(), paused);
+            (Scope::Pipeline(name.clone()), false)
+        }
+        PauseTarget::Item { item } => {
+            check_item_pausable(store, item, paused)?;
+            (Scope::Item(item.clone()), false)
+        }
+    };
+    let hard_scope = matches!(held, Scope::Global | Scope::Repo(_));
+    let in_force = agent_hold::in_force(store, &held)?;
+    // A soft pause holds no agent; a resume lifts whatever is in force.
+    let scope = match paused {
+        true => (hard || !hard_scope).then_some(held),
+        false => in_force.then_some(held),
+    };
+    assert!(scope.is_some() || before != after || !paused || hard_scope);
+    Ok(PauseChange {
+        hard: hard_scope && scope.is_some(),
+        before,
+        after,
+        scope,
+    })
+}
+
+/// An item pause holds the agents of an item that runs: one that has not
+/// started has none, and one that ended has none left.
+fn check_item_pausable(
+    store: &Store,
+    item: &archon_core::id::QueueItemId,
+    paused: bool,
+) -> Result<(), ArchonError> {
+    let found = store.item(item)?;
+    assert_eq!(found.id, *item, "the store answers for the item asked");
+    if !paused {
+        return Ok(());
+    }
+    let why = match &found.state {
+        state if state.is_terminal() => "has ended, so it has no agents to pause",
+        archon_core::queue::QueueState::Queued => {
+            "has not started, so it has no agents to pause; pause its pipeline or repository \
+             to keep it from starting"
+        }
+        _ => return Ok(()),
+    };
+    Err(ArchonError::Invalid(format!("item {item} {why}")))
+}
+
+/// The reply to a pause or resume that holds agents: `Ok` when Aether
+/// followed for every one, else what is paused and which agents are not yet.
+fn agents_settled(
+    scope: &Scope,
+    target: &PauseTarget,
+    paused: bool,
+    tally: &agent_hold::Tally,
+) -> Result<Reply, ArchonError> {
+    assert!(tally.failures.len() <= tally.agents, "{tally:?}");
+    if tally.failures.is_empty() {
+        return Ok(Reply::Ok);
+    }
+    let what = match target {
+        PauseTarget::Global { .. } => "dispatch".to_owned(),
+        _ => scope.label(),
+    };
+    let verb = if paused { "paused" } else { "resumed" };
+    Err(ArchonError::Unavailable(format!(
+        "{what} is {verb}, but {} of {} held stage agent(s) did not follow in Aether yet: {}. \
+         The pause is on record and archond asks Aether again under the same keys.",
+        tally.failures.len(),
+        tally.agents,
+        tally.failures.join("; ")
+    )))
 }
 
 /// Built-in, user and every registered repository's pipelines count,
@@ -613,28 +698,6 @@ async fn check_pipeline_known(ctx: &DaemonContext, name: &str) -> Result<(), Arc
     )))
 }
 
-fn apply_pause(
-    store: &archon_queue::Store,
-    state: &mut PauseState,
-    target: &PauseTarget,
-    paused: bool,
-) -> Result<(), ArchonError> {
-    match target {
-        PauseTarget::Global { .. } => state.global = paused,
-        PauseTarget::Repo { name } => {
-            let id = store.repo(name)?.id;
-            toggle(&mut state.repos, id, paused);
-        }
-        PauseTarget::Pipeline { name } => {
-            if name.trim().is_empty() {
-                return Err(ArchonError::Invalid("name the pipeline to pause".into()));
-            }
-            toggle(&mut state.pipelines, name.clone(), paused);
-        }
-    }
-    Ok(())
-}
-
 fn toggle<T: PartialEq>(list: &mut Vec<T>, value: T, present: bool) {
     let before = list.len();
     list.retain(|v| *v != value);
@@ -645,54 +708,4 @@ fn toggle<T: PartialEq>(list: &mut Vec<T>, value: T, present: bool) {
     if present {
         list.push(value);
     }
-}
-
-/// Pause or unpause every running stage agent; every agent is tried, and
-/// the failures are reported together. Dispatch is already updated.
-async fn pause_stage_agents(ctx: &DaemonContext, paused: bool) -> Result<(), ArchonError> {
-    let agents: Vec<AetherAgentId> = {
-        let store = ctx.store.lock().await;
-        store
-            .live_stage_runs()?
-            .into_iter()
-            .filter(|s| s.state == StageState::Running)
-            .filter_map(|s| s.aether_agent)
-            .collect()
-    };
-    if agents.is_empty() {
-        return Ok(());
-    }
-    let client = match ctx.aether.client() {
-        Ok(client) => client,
-        Err(error) => {
-            let (all, why) = (agents.len(), error.to_string());
-            return Err(stage_agents_untouched(paused, all, all, &why));
-        }
-    };
-    let mut failures = Vec::new();
-    for agent in &agents {
-        if let Err(error) = client.pause(agent, paused).await {
-            failures.push(format!("{agent}: {error}"));
-        }
-    }
-    if failures.is_empty() {
-        return Ok(());
-    }
-    let why = failures.join("; ");
-    Err(stage_agents_untouched(
-        paused,
-        failures.len(),
-        agents.len(),
-        &why,
-    ))
-}
-
-fn stage_agents_untouched(paused: bool, failed: usize, total: usize, why: &str) -> ArchonError {
-    assert!(failed > 0 && failed <= total, "{failed} of {total} failed");
-    assert!(!why.is_empty(), "a failure says why");
-    let verb = if paused { "paused" } else { "resumed" };
-    ArchonError::Unavailable(format!(
-        "dispatch is {verb}, but {failed} of {total} running stage agent(s) could not be {verb} \
-         in Aether: {why}"
-    ))
 }

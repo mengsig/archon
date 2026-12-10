@@ -84,7 +84,9 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// 28: `retry_item` may confirm the item's autonomy; an older archond
 /// would drop the field and retry even if the requested settings differed.
 /// 29: `resume_agent` and `fail_stage`; an older archond knows neither.
-pub const PROTOCOL_VERSION: u32 = 29;
+/// 30: an `item` pause scope and a repository pause's `hard`; an older
+/// archond refuses the first and would drop the second, pausing no agent.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -1348,8 +1350,12 @@ impl Request {
                 ..
             } => OperatorChange,
             Self::RepoAdd(add) if add.auto_merge || add.github_watch => OperatorChange,
-            Self::Pause(PauseTarget::Global { hard: true })
-            | Self::Resume(PauseTarget::Global { hard: true }) => OperatorChange,
+            Self::Pause(
+                PauseTarget::Global { hard: true } | PauseTarget::Repo { hard: true, .. },
+            )
+            | Self::Resume(
+                PauseTarget::Global { hard: true } | PauseTarget::Repo { hard: true, .. },
+            ) => OperatorChange,
             Self::RepoAdd(_)
             | Self::Pause(_)
             | Self::Resume(_)
@@ -1664,10 +1670,16 @@ pub enum PauseTarget {
     },
     Repo {
         name: RepoRef,
+        /// Also pause the agents of the repository's running items in Aether.
+        /// CLI only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hard: bool,
     },
-    Pipeline {
-        name: String,
-    },
+    /// Starts no new item on the pipeline and pauses the agents of its
+    /// running items in Aether, with their context.
+    Pipeline { name: String },
+    /// Pause a live item's agents in Aether, with their context.
+    Item { item: QueueItemId },
 }
 
 /// Advice that accompanies an enqueue's item.
@@ -2187,6 +2199,62 @@ pub struct DaemonStatus {
     /// one, and its stages wait until a probe finds it logged in again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_holds: Vec<EngineHoldStatus>,
+    /// Stage agents an item, pipeline, hard repository or hard global pause
+    /// holds in Aether with their context; resume continues them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused_agents: Vec<PausedAgent>,
+    /// The pauses in force that hold agents, e.g. `item qi_...`, whether or
+    /// not a stage of theirs runs now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_pauses: Vec<String>,
+}
+
+/// `DaemonStatus::paused_agents`: a stage agent a pause holds with its tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PausedAgent {
+    pub agent: AetherAgentId,
+    pub item: QueueItemId,
+    pub stage: String,
+    /// What holds it, e.g. `item qi_...`, `pipeline adaptive`, `inspection`.
+    pub scopes: Vec<String>,
+    pub since: Timestamp,
+    pub state: AgentHoldState,
+}
+
+/// How far Aether is with a pause Archon holds an agent under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHoldState {
+    /// Aether acknowledged the pause of the agent's tree.
+    Paused,
+    /// Asked, not yet answered; archond asks again under the same key.
+    Pausing,
+    /// Aether refused the pause, as for an agent that ended its turn: nothing
+    /// of it runs, and Archon holds its wake and its timers.
+    Refused,
+    /// The last pause let go; Aether has not yet answered the resume.
+    Resuming,
+}
+
+impl PausedAgent {
+    /// One line, as `status` and `queue_status` show it.
+    pub fn describe(&self) -> String {
+        assert!(!self.scopes.is_empty(), "a held agent names what holds it");
+        let state = match self.state {
+            AgentHoldState::Paused => "paused",
+            AgentHoldState::Pausing => "being paused",
+            AgentHoldState::Refused => "not running (Aether refused the pause), wake held",
+            AgentHoldState::Resuming => "being resumed",
+        };
+        format!(
+            "agent {} of stage {} ({}) {state} since {} by {}",
+            self.agent,
+            self.stage,
+            self.item,
+            self.since.format("%Y-%m-%d %H:%M UTC"),
+            self.scopes.join(", ")
+        )
+    }
 }
 
 /// What `resume_agent` did.
@@ -3457,6 +3525,29 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_agent_is_described_with_its_state_and_what_holds_it() {
+        let mut held: PausedAgent = serde_json::from_value(serde_json::json!({
+            "agent": "agt_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "item": "qi_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "stage": "implement",
+            "scopes": ["pipeline direct", "hard global"],
+            "since": "2026-12-10T16:00:00Z",
+            "state": "paused",
+        }))
+        .unwrap();
+        let line = held.describe();
+        assert!(
+            line.contains("of stage implement (qi_01BX5ZZKBKACTAV9WEVGEMMVS1) paused since")
+                && line.ends_with("by pipeline direct, hard global"),
+            "{line}"
+        );
+        held.state = AgentHoldState::Refused;
+        assert!(held.describe().contains("Aether refused the pause"));
+        held.state = AgentHoldState::Resuming;
+        assert!(held.describe().contains("being resumed"));
+    }
+
+    #[test]
     fn operator_only_requests_are_flagged() {
         assert!(
             Request::Say {
@@ -3793,7 +3884,18 @@ mod tests {
         assert!(!Request::Resume(soft).is_operator_only());
         let repo = PauseTarget::Repo {
             name: RepoRef("web".into()),
+            hard: false,
         };
         assert!(!Request::Pause(repo).is_operator_only());
+        let hard_repo = PauseTarget::Repo {
+            name: RepoRef("web".into()),
+            hard: true,
+        };
+        assert!(Request::Pause(hard_repo.clone()).is_operator_only());
+        assert!(Request::Resume(hard_repo).is_operator_only());
+        let item = PauseTarget::Item {
+            item: QueueItemId::new(),
+        };
+        assert!(!Request::Pause(item).is_operator_only());
     }
 }

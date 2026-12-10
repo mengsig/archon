@@ -35,6 +35,9 @@ pub const LIVE_STATES: &[&str] = &["created", "ready", "running", "waiting", "bl
 /// children. A state in neither list may still act.
 pub const STOPPED_STATES: &[&str] = &["completed", "failed", "cancelled", "imported"];
 
+/// How Aether refuses a subtree resume that finds nothing paused.
+const NOTHING_PAUSED: &str = "nothing is paused or suspended";
+
 fn review_event_seq(
     event: &serde_json::Value,
     agent: &AetherAgentId,
@@ -318,9 +321,12 @@ fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
 
-/// Whether `agent` waits on a person, a quota or a dependency: `blocked`
-/// for anything but inspection, or `waiting` on an approval.
+/// Whether `agent` waits on a person, a quota or a dependency: paused,
+/// `blocked` for anything but inspection, or `waiting` on an approval.
 fn is_held(agent: &Agent) -> bool {
+    if agent.paused {
+        return true;
+    }
     match agent_state(agent).as_str() {
         "blocked" => !is_blocked_for_inspection(agent),
         "waiting" => agent.status.get("condition").is_some_and(names_approval),
@@ -1023,14 +1029,15 @@ impl AgentBackend for AetherBackend {
         };
         let blocked: Vec<AetherAgentId> = std::iter::once(&root)
             .chain(&beneath)
-            .filter(|agent| is_blocked_for_inspection(agent))
+            // A resume only unpauses a paused agent: its block waits for that.
+            .filter(|agent| is_blocked_for_inspection(agent) && !agent.paused)
             .map(|agent| agent.id.clone())
             .collect();
         let mut resumed = Vec::with_capacity(blocked.len());
         for agent in blocked {
             let key = format!("{idempotency_key}:{agent}");
             trigger_note(&client, &agent, note, &key).await?;
-            match client.resume(&agent).await {
+            match client.resume(&agent, &format!("{key}:resume")).await {
                 Ok(()) => resumed.push(agent),
                 // Someone else may have resumed it since the tree was read.
                 Err(refusal) => match client.get_agent(&agent).await {
@@ -1049,6 +1056,18 @@ impl AgentBackend for AetherBackend {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let task = self.link.client()?.get_task(task).await?;
         Ok(task_outcome(&task))
+    }
+
+    async fn pause_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        self.link.client()?.pause_tree(agent, key).await
+    }
+
+    async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        match self.link.client()?.resume_tree(agent, key).await {
+            // Every member ended or was resumed by someone else: nothing is left to lift.
+            Err(error) if error.to_string().contains(NOTHING_PAUSED) => Ok(()),
+            result => result,
+        }
     }
 
     async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
@@ -1241,10 +1260,18 @@ impl AgentBackend for AetherBackend {
         let client = self.link.client()?;
         let exhausted = |agent: &Agent| block_reason(agent) == Some("exhausted");
         trigger_note(&client, to, note, idempotency_key).await?;
-        if !exhausted(&client.get_agent(to).await?) {
+        let told = client.get_agent(to).await?;
+        if !exhausted(&told) {
             return Ok(());
         }
-        match client.resume(to).await {
+        // A resume only unpauses a paused agent: its hold waits for that.
+        if told.paused {
+            return Err(ArchonError::Unavailable(format!(
+                "agent {to} is paused; its quota hold is lifted once it is resumed"
+            )));
+        }
+        let resume_key = format!("{idempotency_key}:resume");
+        match client.resume(to, &resume_key).await {
             Ok(()) => Ok(()),
             // Its probe may have run, or someone resumed it, since it was read.
             Err(refusal) => match client.get_agent(to).await {

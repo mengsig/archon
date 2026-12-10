@@ -726,6 +726,7 @@ async fn pausing_an_unknown_repository_is_an_error() {
     let h = Harness::new().await;
     let target = PauseTarget::Repo {
         name: RepoRef("nope".into()),
+        hard: false,
     };
     let refused = h
         .cli(Request::Pause(target))
@@ -752,19 +753,25 @@ async fn a_hard_pause_without_aether_still_pauses_dispatch_and_says_so() {
     h.enqueue("running").await;
     h.dispatch().await;
     let running = h.running().await.len();
-    assert!(running > 0, "a stage agent runs");
+    assert_eq!(running, 1, "a stage agent runs");
+    h.backend
+        .fail_next_pause(ArchonError::Unavailable("aetherd is not connected".into()));
     let error = h.cli(hard).await.expect_err("Aether is not connected");
     let text = error.to_string();
     assert!(matches!(error, ArchonError::Unavailable(_)), "{error:?}");
     assert!(
-        text.contains("dispatch is paused")
-            && text.contains(&format!("{running} of {running} running stage agent(s)")),
+        text.contains("dispatch is paused") && text.contains("1 of 1 held stage agent(s)"),
         "{text}"
     );
     let Ok(Reply::Status(status)) = h.cli(Request::Status(Default::default())).await else {
         panic!("status");
     };
     assert!(status.pause.global, "the soft part of the pause holds");
+    assert_eq!(
+        status.agent_pauses,
+        vec!["hard global".to_owned()],
+        "and so does its hard scope, for the sweep to finish"
+    );
 }
 
 #[tokio::test]

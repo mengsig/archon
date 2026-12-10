@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::id::QueueItemId;
 use archon_core::protocol::{ErrorCode, PauseTarget, Reply, RepoRef, Request};
 use archon_core::update_progress::{self, Phase, Snapshot};
 
@@ -180,20 +181,26 @@ fn quarantine_note() -> String {
 }
 
 pub fn pause_target(args: PauseArgs) -> anyhow::Result<PauseTarget> {
-    let scoped = args.repo.is_some() || args.pipeline.is_some();
-    if args.hard && scoped {
+    let agents_always = args.pipeline.is_some() || args.item.is_some();
+    if args.hard && agents_always {
         return Err(archon_core::ArchonError::Invalid(
-            "--hard applies to a global pause only".into(),
+            "--hard applies to a global or --repo pause; a pipeline or item pause always \
+             pauses its agents"
+                .into(),
         )
         .into());
     }
-    let target = match (args.repo, args.pipeline) {
-        (Some(repo), None) => PauseTarget::Repo {
+    let target = match (args.repo, args.pipeline, args.item) {
+        (Some(repo), None, None) => PauseTarget::Repo {
             name: RepoRef(repo),
+            hard: args.hard,
         },
-        (None, Some(pipeline)) => PauseTarget::Pipeline { name: pipeline },
-        (None, None) => PauseTarget::Global { hard: args.hard },
-        (Some(_), Some(_)) => unreachable!("clap rejects --repo together with --pipeline"),
+        (None, Some(pipeline), None) => PauseTarget::Pipeline { name: pipeline },
+        (None, None, Some(item)) => PauseTarget::Item {
+            item: QueueItemId::parse(&item)?,
+        },
+        (None, None, None) => PauseTarget::Global { hard: args.hard },
+        _ => unreachable!("clap rejects more than one of --repo, --pipeline and --item"),
     };
     Ok(target)
 }
@@ -288,6 +295,7 @@ mod tests {
         PauseArgs {
             repo: repo.map(str::to_owned),
             pipeline: pipeline.map(str::to_owned),
+            item: None,
             hard,
         }
     }
@@ -305,13 +313,32 @@ mod tests {
         assert_eq!(
             pause_target(args(Some("api"), None, false)).unwrap(),
             PauseTarget::Repo {
-                name: RepoRef("api".into())
+                name: RepoRef("api".into()),
+                hard: false,
             }
         );
+        assert_eq!(
+            pause_target(args(Some("api"), None, true)).unwrap(),
+            PauseTarget::Repo {
+                name: RepoRef("api".into()),
+                hard: true,
+            }
+        );
+        let item = QueueItemId::new();
+        let by_item = PauseArgs {
+            item: Some(item.to_string()),
+            ..args(None, None, false)
+        };
+        assert_eq!(pause_target(by_item).unwrap(), PauseTarget::Item { item });
+        let bad_item = PauseArgs {
+            item: Some("nope".into()),
+            ..args(None, None, false)
+        };
+        assert!(pause_target(bad_item).is_err());
+        assert!(pause_target(args(None, Some("ask"), true)).is_err());
         assert_eq!(
             pause_target(args(None, Some("ask"), false)).unwrap(),
             PauseTarget::Pipeline { name: "ask".into() }
         );
-        assert!(pause_target(args(Some("api"), None, true)).is_err());
     }
 }

@@ -32,6 +32,21 @@ pub(super) fn write_pause(conn: &Connection, pause: &PauseState) -> Result<(), A
 /// Paused repositories must be registered; duplicates are refused so the
 /// stored lists stay sets.
 pub(super) fn set_pause(conn: &mut Connection, pause: &PauseState) -> Result<(), ArchonError> {
+    set_pause_with(conn, pause, &[], &[])
+}
+
+/// [`set_pause`] with the `kv` entries `set` written and `delete` removed in
+/// the same transaction: all or none.
+pub(super) fn set_pause_with(
+    conn: &mut Connection,
+    pause: &PauseState,
+    set: &[(&str, &str)],
+    delete: &[&str],
+) -> Result<(), ArchonError> {
+    assert!(
+        set.iter().all(|(key, _)| !delete.contains(key)),
+        "a key is either written or removed"
+    );
     let mut seen = std::collections::BTreeSet::new();
     if let Some(dup) = pause.repos.iter().find(|r| !seen.insert(r.as_str())) {
         return Err(ArchonError::Invalid(format!(
@@ -51,6 +66,12 @@ pub(super) fn set_pause(conn: &mut Connection, pause: &PauseState) -> Result<(),
         }
     }
     write_pause(&tx, pause)?;
+    for (key, value) in set {
+        kv_set(&tx, key, value)?;
+    }
+    for key in delete {
+        kv_delete(&tx, key)?;
+    }
     tx.commit().ctx("commit pause state")
 }
 

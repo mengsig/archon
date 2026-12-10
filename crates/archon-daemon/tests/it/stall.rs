@@ -827,3 +827,73 @@ async fn the_hung_call_mark_is_written_before_the_agent_is_interrupted() {
     let at_interrupt = seen.lock().unwrap().take().expect("interrupted");
     assert!(at_interrupt.is_some(), "the mark was there before the wake");
 }
+
+/// An inspection block is cleared under its own id: a lost answer repeats
+/// the same key, whatever the hour, and a later block gets another.
+#[tokio::test]
+async fn an_inspection_clear_is_keyed_by_the_block_not_the_clock() {
+    let h = Harness::new().await;
+    h.enqueue("blocked twice").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    h.backend.set_pulse(&lead, INSPECTED);
+    h.backend.fail_next_inspection(ArchonError::Unavailable(
+        "aetherd closed the connection".into(),
+    ));
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    let keys = h.backend.inspection_keys();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0], keys[1], "the retry repeats the block's key");
+    assert_eq!(keys[0], format!("archon:inspection:{lead}:1"));
+    assert_eq!(h.backend.inspections_cleared().len(), 1);
+
+    h.backend.set_pulse(&lead, INSPECTED);
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    let keys = h.backend.inspection_keys();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(
+        keys[2],
+        format!("archon:inspection:{lead}:2"),
+        "a new block"
+    );
+    assert_eq!(h.backend.inspections_cleared().len(), 2);
+}
+
+/// A paused stage is silent by design: the watchdog neither stalls it nor
+/// clears an inspection block, whose resume would only unpause the agent.
+#[tokio::test]
+async fn a_paused_stage_is_neither_stalled_nor_cleared_of_an_inspection() {
+    let h = Harness::new().await;
+    let item = h.enqueue("silent under a pause").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    let target = archon_core::protocol::PauseTarget::Item {
+        item: item.id.clone(),
+    };
+    h.cli(archon_core::protocol::Request::Pause(target.clone()))
+        .await
+        .expect("item pause");
+    h.backend.set_pulse(&lead, INSPECTED);
+    went_silent(&h, &lead, 90);
+    sweep(&h).await;
+    assert_eq!(the_only_running(&h).await.id, stage.id, "not stalled");
+    assert!(h.backend.inspection_keys().is_empty(), "the clear waits");
+
+    h.cli(archon_core::protocol::Request::Resume(target))
+        .await
+        .expect("item resume");
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    assert_eq!(
+        h.backend.inspections_cleared().len(),
+        1,
+        "cleared once free"
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
+}

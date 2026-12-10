@@ -1,0 +1,373 @@
+//! The pass that brings Aether in line with the ledger (rules 1 to 3 and 5).
+
+use std::collections::BTreeSet;
+
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
+use archon_core::run::{StageRun, StageState};
+use archon_queue::Store;
+
+use super::{Entry, Op, Scope, Step, covering, entries, load, next_serial, save, scopes};
+use crate::context::DaemonContext;
+use crate::executor::{text_end, turn_lock, wake};
+
+/// A pause confirmed, then released, then asked anew by a scope put back.
+const MAX_STEPS: usize = 3;
+/// How long a pause Aether refused waits before it is asked again.
+const REFUSED_RETRY_SECS: i64 = 60;
+
+/// How far one pass got in Aether.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// Agents the pass looked at: held, or with a hold to lift.
+    pub agents: usize,
+    /// One line per agent Aether did not answer or refused, naming it.
+    pub failures: Vec<String>,
+    /// Failures of agents asked in this pass, not waiting out a refusal.
+    pub asked: usize,
+}
+
+/// What Aether said to one step.
+enum Answer {
+    Settled,
+    /// No answer: the step may or may not have been applied.
+    Unanswered(String),
+    /// Aether applied nothing and said why.
+    Refused(String),
+}
+
+/// What one agent's pass came to.
+enum Settled {
+    Done,
+    /// Aether refused or gave no answer now: the line says which.
+    Failed(String),
+    /// Refused before, and not asked again yet.
+    Waiting(String),
+}
+
+impl Step {
+    fn new(op: Op, agent: &AetherAgentId, serial: u64) -> Self {
+        let verb = match op {
+            Op::Pause => "pause",
+            Op::Release => "release",
+        };
+        let key = format!("archon:{verb}:{agent}:{serial}");
+        assert!(
+            key.len() <= 200 && key.bytes().all(|byte| byte.is_ascii_graphic()),
+            "Aether takes a printable key of at most 200 bytes"
+        );
+        let now = archon_core::now();
+        Self {
+            op,
+            key,
+            at: now,
+            asked: now,
+            tries: 0,
+            refused: None,
+        }
+    }
+}
+
+/// Wait for the lock one pass holds, so a pause the operator asks for and
+/// the sweep never settle the same agent at once.
+async fn pass_lock(ctx: &DaemonContext) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = ctx.runs.lock().await.hold_pass.clone();
+    assert!(
+        std::sync::Arc::strong_count(&lock) >= 2,
+        "the run table keeps the lock"
+    );
+    lock.lock_owned().await
+}
+
+/// Pause every tree a scope covers and release every tree none covers any
+/// more. The tally names each agent left for the next pass and its stored key.
+pub(crate) async fn reconcile(ctx: &DaemonContext) -> Result<Tally, ArchonError> {
+    let _pass = pass_lock(ctx).await;
+    let agents = {
+        let mut store = ctx.store.lock().await;
+        prune(&mut store)?;
+        due(&store)?
+    };
+    let mut tally = Tally::default();
+    for agent in agents {
+        tally.agents += 1;
+        let settled = match settle(ctx, &agent).await {
+            Ok(settled) => settled,
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => Settled::Failed(error.to_string()),
+        };
+        match settled {
+            Settled::Done => {}
+            Settled::Waiting(why) => tally.failures.push(format!("{agent}: {why}")),
+            Settled::Failed(why) => {
+                tally.asked += 1;
+                tally.failures.push(format!("{agent}: {why}"));
+            }
+        }
+    }
+    assert!(tally.asked <= tally.failures.len() && tally.failures.len() <= tally.agents);
+    Ok(tally)
+}
+
+/// Lift every scope nothing can lift by name any more: one whose dispatch
+/// flag is gone, and an item's once the item ended.
+fn prune(store: &mut Store) -> Result<(), ArchonError> {
+    let in_force = scopes(store)?;
+    if in_force.is_empty() {
+        return Ok(());
+    }
+    let flags = store.pause_state()?;
+    let mut stale = Vec::new();
+    for record in &in_force {
+        let live = match &record.scope {
+            Scope::Global => flags.global,
+            Scope::Repo(repo) => flags.repos.contains(repo),
+            Scope::Pipeline(name) => flags.pipelines.contains(name),
+            Scope::Item(item) => !store.item(item)?.state.is_terminal(),
+        };
+        if !live {
+            stale.push(&record.scope);
+        }
+    }
+    assert!(stale.len() <= in_force.len(), "only scopes that were read");
+    for scope in stale {
+        tracing::info!(scope = %scope.label(), "lifting a pause scope left with nothing to hold");
+        super::record(store, &flags, Some((scope, false)))?;
+    }
+    Ok(())
+}
+
+/// The agents with an entry, and the leads of running stages a scope covers.
+fn due(store: &Store) -> Result<BTreeSet<AetherAgentId>, ArchonError> {
+    let mut agents: BTreeSet<AetherAgentId> =
+        entries(store)?.into_iter().map(|e| e.agent).collect();
+    let in_force = scopes(store)?;
+    if in_force.is_empty() {
+        return Ok(agents);
+    }
+    for stage in store.live_stage_runs()? {
+        if covering(store, &in_force, &stage)?.is_empty() {
+            continue;
+        }
+        let lead = stage.aether_agent.expect("a covered stage has a lead");
+        agents.insert(lead);
+    }
+    Ok(agents)
+}
+
+/// Take `agent` as far as Aether answers: each step is planned and stored
+/// under the store lock, asked without it, and its answer stored again.
+async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, ArchonError> {
+    let led = ctx.store.lock().await.stage_run_by_agent(agent)?;
+    // Rule 4: a wake of the stage holds this lock across its own Aether call.
+    let _turn = match &led {
+        Some(stage) => Some(turn_lock(ctx, &stage.id).await),
+        None => None,
+    };
+    for _ in 0..MAX_STEPS {
+        let planned = plan(&mut *ctx.store.lock().await, agent)?;
+        let Some(step) = planned else {
+            return Ok(Settled::Done);
+        };
+        if let Some(refused) = waits_out(&step) {
+            return Ok(Settled::Waiting(refused));
+        }
+        let answer = match step.op {
+            Op::Pause => ctx.backend.pause_tree(agent, &step.key).await,
+            Op::Release => ctx.backend.resume_tree(agent, &step.key).await,
+        };
+        match answered(&mut *ctx.store.lock().await, agent, &step, answer)? {
+            Answer::Settled => {}
+            Answer::Unanswered(why) => return Ok(Settled::Failed(why)),
+            Answer::Refused(why) => {
+                if !let_go_of_stopped(ctx, agent, &step).await? {
+                    return Ok(Settled::Failed(why));
+                }
+            }
+        }
+    }
+    Ok(Settled::Failed(
+        "still being settled; the next sweep goes on".to_owned(),
+    ))
+}
+
+/// The refusal a step waits out before Aether is asked again.
+fn waits_out(step: &Step) -> Option<String> {
+    let refused = step.refused.as_ref()?;
+    let since = archon_core::now() - step.asked;
+    assert!(step.tries > 0, "a refusal answers a step that was asked");
+    let waiting = since < chrono::Duration::seconds(REFUSED_RETRY_SECS);
+    waiting.then(|| format!("Aether refused: {refused}"))
+}
+
+/// Whether the release Aether refused is of an agent that stopped: nothing of
+/// it is left to resume, so its entry lets go.
+async fn let_go_of_stopped(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+) -> Result<bool, ArchonError> {
+    if step.op != Op::Release || !ctx.backend.is_stopped(agent).await? {
+        return Ok(false);
+    }
+    let mut store = ctx.store.lock().await;
+    let Some(mut entry) = load(&store, agent)? else {
+        return Ok(true);
+    };
+    assert_eq!(
+        entry.pending.as_ref().map(|pending| &pending.key),
+        Some(&step.key),
+        "one pass at a time settles an agent"
+    );
+    entry.paused = false;
+    entry.pending = None;
+    let_go(&mut store, &mut entry)?;
+    save(&mut store, &entry, None)?;
+    Ok(true)
+}
+
+/// What waited on the pause of `entry`'s agent, now that none holds it, goes
+/// on: its quota note is dropped and its stage's decision window starts anew.
+fn let_go(store: &mut Store, entry: &mut Entry) -> Result<(), ArchonError> {
+    assert!(
+        !entry.pause_held(),
+        "only an agent no pause holds is let go"
+    );
+    entry.quota = false;
+    text_end::extend_window(store, &entry.stage)
+}
+
+/// The step `agent` needs now, stored before it is returned; `None` when the
+/// ledger and Aether agree.
+fn plan(store: &mut Store, agent: &AetherAgentId) -> Result<Option<Step>, ArchonError> {
+    let led = (store.stage_run_by_agent(agent)?).filter(|s| s.state == StageState::Running);
+    let wanted = match &led {
+        Some(stage) => covering(store, &scopes(store)?, stage)?,
+        None => Vec::new(),
+    };
+    let entry = match (load(store, agent)?, &led) {
+        (Some(entry), _) => entry,
+        (None, Some(stage)) if !wanted.is_empty() => {
+            Entry::new(stage, agent, store.run(&stage.run)?.item)
+        }
+        (None, _) => return Ok(None),
+    };
+    match &led {
+        Some(stage) if !wanted.is_empty() => plan_hold(store, entry, stage, wanted),
+        _ => plan_release(store, entry, led.is_some()),
+    }
+}
+
+/// Keep `stage`'s lead under the scopes `wanted`: a tree neither paused nor
+/// being asked gets a pause step, keyed and stored here.
+fn plan_hold(
+    store: &mut Store,
+    mut entry: Entry,
+    stage: &StageRun,
+    wanted: Vec<String>,
+) -> Result<Option<Step>, ArchonError> {
+    assert!(!wanted.is_empty(), "a held stage has a scope covering it");
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(&entry.agent),
+        "an entry is of its stage's lead"
+    );
+    let before = entry.clone();
+    entry.scopes = wanted;
+    entry.stage = stage.id.clone();
+    entry.stage_id = stage.stage_id.clone();
+    let mut serial = None;
+    if entry.pending.is_none() && !entry.paused {
+        let next = next_serial(store)?;
+        entry.task = stage.aether_task.clone();
+        entry.pending = Some(Step::new(Op::Pause, &entry.agent, next));
+        serial = Some(next);
+    }
+    if entry != before || serial.is_some() {
+        save(store, &entry, serial)?;
+    }
+    Ok(entry.pending)
+}
+
+/// Let go of an agent no scope covers: a pending step first (rule 3), then
+/// one release step, and none for an agent Archon never paused (rule 2).
+fn plan_release(
+    store: &mut Store,
+    mut entry: Entry,
+    running: bool,
+) -> Result<Option<Step>, ArchonError> {
+    let before = entry.clone();
+    entry.scopes.clear();
+    // A pause Aether refused applied nothing: none is left to confirm.
+    let refused = |step: &Step| step.op == Op::Pause && step.refused.is_some();
+    if entry.pending.as_ref().is_some_and(refused) {
+        entry.pending = None;
+    }
+    let mut serial = None;
+    if entry.pending.is_none() && entry.paused {
+        let next = next_serial(store)?;
+        entry.pending = Some(Step::new(Op::Release, &entry.agent, next));
+        serial = Some(next);
+    }
+    if !entry.pause_held() && (before.pause_held() || entry.quota) {
+        let_go(store, &mut entry)?;
+    }
+    if !running && entry.pending.is_none() {
+        // What an ended stage's lead was blocked for went with it.
+        entry.inspection = None;
+    }
+    assert!(
+        entry.pending.is_some() || !entry.paused,
+        "a paused tree has its release step"
+    );
+    if entry != before || serial.is_some() {
+        save(store, &entry, serial)?;
+    }
+    Ok(entry.pending)
+}
+
+/// Store Aether's `answer` to `step`, and say what it came to.
+fn answered(
+    store: &mut Store,
+    agent: &AetherAgentId,
+    step: &Step,
+    answer: Result<(), ArchonError>,
+) -> Result<Answer, ArchonError> {
+    let mut entry = load(store, agent)?
+        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    let pending = entry.pending.as_mut().expect("the step asked is stored");
+    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
+    pending.asked = archon_core::now();
+    pending.tries += 1;
+    let said = match answer {
+        Ok(()) => {
+            entry.paused = step.op == Op::Pause;
+            entry.pending = None;
+            Answer::Settled
+        }
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) if wake::unanswered(&error) => Answer::Unanswered(format!(
+            "Aether gave no answer ({error}); archond asks again under the same key"
+        )),
+        // Nothing is left to resume of an agent Aether no longer knows.
+        Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
+            entry.paused = false;
+            entry.pending = None;
+            Answer::Settled
+        }
+        // A refused pause was never Archon's: with no scope left it goes, unresumed.
+        Err(_) if step.op == Op::Pause && entry.scopes.is_empty() => {
+            entry.pending = None;
+            Answer::Settled
+        }
+        Err(refusal) => {
+            pending.refused = Some(refusal.to_string());
+            Answer::Refused(format!("Aether refused: {refusal}"))
+        }
+    };
+    if !entry.pause_held() {
+        let_go(store, &mut entry)?;
+    }
+    save(store, &entry, None)?;
+    Ok(said)
+}

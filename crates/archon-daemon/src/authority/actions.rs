@@ -184,7 +184,9 @@ pub(super) async fn needs_confirmation(
             }
             Ok(false)
         }
-        Request::Resume(PauseTarget::Global { hard: true }) => Ok(true),
+        Request::Resume(
+            PauseTarget::Global { hard: true } | PauseTarget::Repo { hard: true, .. },
+        ) => Ok(true),
         // Conservative for actions whose direction cannot be ordered safely.
         _ => Ok(true),
     }

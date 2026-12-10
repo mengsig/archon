@@ -200,13 +200,20 @@ pub enum Command {
         target: ArchiveTarget,
         archived: bool,
     },
+    /// Under an `idempotency_key` Aether replays its first answer to a repeat.
     Pause {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
+    /// Unpauses a paused agent; one that is not paused has its provider
+    /// suspension or inspection block lifted instead, so a repeat needs the key.
     Resume {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     GetTask {
         id: AetherTaskId,

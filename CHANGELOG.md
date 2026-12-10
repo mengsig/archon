@@ -5,8 +5,9 @@
 Released YYYY-MM-DD.
 
 Archon 1.7.2 stops a stage agent's text-only end from passing or failing a
-stage silently, and lets the orchestrator resume a stage agent. It requires
-**Aether 1.5.4**. Archon protocol is 29. There is no store migration.
+stage silently, lets the orchestrator resume a stage agent, and makes item
+and pipeline pauses hold running agents with their context. It requires
+**Aether 1.5.4**. Archon protocol is 30. There is no store migration.
 
 ### Added
 
@@ -38,8 +39,60 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   that message. A resume whose stage or run ended meanwhile stops any agent
   it may have woken before it is dropped.
 
+- **Item pause.** `archon pause --item <qi_…>`, `/pause item <qi_…>` and the
+  `pause` tool's `item` scope hold the stage agents of one running item in
+  Aether, and `resume` continues them. An item that has not started or has
+  ended is refused. The pause ends with the item.
+- **`--hard` for a repository.** `archon pause --repo R --hard` (`/pause repo
+  R hard`) also pauses R's running agents. Like the global `--hard`, it is set
+  and lifted by the operator only: the orchestrator's tools and the web app
+  get `forbidden`.
+- **Status shows held agents.** `archon status`, the chat header and
+  `queue_status` list the pauses that hold agents and each held agent with
+  its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
+  running` when Aether refused the pause) and what holds it.
+
+### Changed
+
+- **A pipeline pause also holds the pipeline's running agents.** Until now it
+  only kept new items from starting. Item and pipeline pauses, and the
+  `--hard` ones, use Aether's keyed subtree pause: the stage's lead and every
+  reviewer and worker under it, on any engine, finish their turn and wait
+  with their conversation, worktree and task. Resume continues them where
+  they were instead of restarting the stage. A plain global or repository
+  pause still only starts no new work.
+- **Pauses are recorded before Aether is asked and retried under one key.**
+  archond keeps what each pause holds and, for every held agent, the pause or
+  resume it still owes with that step's own key. A lost answer, a stage that
+  starts or ends under a pause and a restart are all settled by the next
+  sweep under the stored key, so nothing is paused or resumed twice. An agent
+  covered by several pauses is resumed once, when the last is lifted, and
+  only if archond's own pause of it was acknowledged: Aether's resume lifts a
+  provider's quota suspension from an agent that is not paused.
+- **A paused stage waits.** While a pause holds a stage it is not counted as
+  stalled, its text-end decision window does not run out (it starts again in
+  full on resume), `resume_agent` is refused, and an inspection clear or a
+  reviewer's quota release waits for the resume. A lead that had already
+  ended its turn is not paused by Aether; only its wake is held. A stage's
+  timeout and an item's deadline keep running under a pause.
+
 ### Fixed
 
+- **A hard pause cut short keeps its hard part.** `archon pause --hard` wrote
+  the dispatch pause and its hard marker in two writes and kept no list of
+  the agents it paused. A crash between the two left a plain pause over
+  paused agents, and its resume was sent to every running agent, paused by it
+  or not. The dispatch flag and the record of what the pause holds are now
+  one write, made before Aether is asked, and only agents archond paused are
+  resumed. A marker an older archond left is read as the hard pause.
+- **An inspection block is cleared under its own key.** The clear was keyed
+  by the stage and the clock hour, so a retry in the next hour sent a second
+  note and resume. It is keyed by the block now.
+- **A resume Aether never answers no longer holds a stage for good.** It is
+  given up after 30 minutes and three tries, one answered unreadably fails at
+  once, and the orchestrator is asked to decide again. A note's answer that
+  repeats the held end's words with the owed record now settles the stage,
+  and an agent cancelled after a note no longer leaves its stage live.
 - **A reviewer's record written in its final text is read.** A reviewer that
   ended its turn in text with its JSON review record in the message (bare,
   fenced, or after `Review result:`) was refused with "include a findings

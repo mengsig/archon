@@ -35,9 +35,11 @@ pub(super) async fn check_action(
             .as_ref()
             .ok_or_else(|| refused("global settings need the operator's own channel"))?,
         Request::RepoUpdate { repo, .. } | Request::RepoRemove { repo } => repo,
-        Request::Pause(PauseTarget::Repo { name })
-        | Request::Resume(PauseTarget::Repo { name }) => name,
-        Request::UpdateItem { item, .. } => return item_in(ctx, &own, item).await,
+        Request::Pause(PauseTarget::Repo { name, .. })
+        | Request::Resume(PauseTarget::Repo { name, .. }) => name,
+        Request::UpdateItem { item, .. }
+        | Request::Pause(PauseTarget::Item { item })
+        | Request::Resume(PauseTarget::Item { item }) => return item_in(ctx, &own, item).await,
         _ => {
             return Err(refused(
                 "this change is global or not tied to the thread's repository",

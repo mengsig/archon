@@ -209,6 +209,31 @@
     "AetherTaskId": {
       "type": "string"
     },
+    "AgentHoldState": {
+      "description": "How far Aether is with a pause Archon holds an agent under.",
+      "oneOf": [
+        {
+          "const": "paused",
+          "description": "Aether acknowledged the pause of the agent's tree.",
+          "type": "string"
+        },
+        {
+          "const": "pausing",
+          "description": "Asked, not yet answered; archond asks again under the same key.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "Aether refused the pause, as for an agent that ended its turn: nothing\nof it runs, and Archon holds its wake and its timers.",
+          "type": "string"
+        },
+        {
+          "const": "resuming",
+          "description": "The last pause let go; Aether has not yet answered the resume.",
+          "type": "string"
+        }
+      ]
+    },
     "AgentNoteStatus": {
       "description": "The status an agent reports for a note.",
       "oneOf": [
@@ -5482,6 +5507,13 @@
         "aether": {
           "$ref": "#/$defs/AetherLinkStatus"
         },
+        "agent_pauses": {
+          "description": "The pauses in force that hold agents, e.g. `item qi_...`, whether or\nnot a stage of theirs runs now.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "autonomy": {
           "$ref": "#/$defs/AutonomyPolicy",
           "description": "Global autonomy defaults and ceiling."
@@ -5668,6 +5700,13 @@
         },
         "pause": {
           "$ref": "#/$defs/PauseState"
+        },
+        "paused_agents": {
+          "description": "Stage agents an item, pipeline, hard repository or hard global pause\nholds in Aether with their context; resume continues them.",
+          "items": {
+            "$ref": "#/$defs/PausedAgent"
+          },
+          "type": "array"
         },
         "pid": {
           "format": "uint32",
@@ -12952,6 +12991,10 @@
         },
         {
           "properties": {
+            "hard": {
+              "description": "Also pause the agents of the repository's running items in Aether.\nCLI only.",
+              "type": "boolean"
+            },
             "name": {
               "$ref": "#/$defs/RepoRef"
             },
@@ -12967,6 +13010,7 @@
           "type": "object"
         },
         {
+          "description": "Starts no new item on the pipeline and pauses the agents of its\nrunning items in Aether, with their context.",
           "properties": {
             "name": {
               "type": "string"
@@ -12981,8 +13025,62 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Pause a live item's agents in Aether, with their context.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "scope": {
+              "const": "item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "item"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "PausedAgent": {
+      "description": "`DaemonStatus::paused_agents`: a stage agent a pause holds with its tree.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AetherAgentId"
+        },
+        "item": {
+          "$ref": "#/$defs/QueueItemId"
+        },
+        "scopes": {
+          "description": "What holds it, e.g. `item qi_...`, `pipeline adaptive`, `inspection`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "since": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/AgentHoldState"
+        }
+      },
+      "required": [
+        "agent",
+        "item",
+        "stage",
+        "scopes",
+        "since",
+        "state"
+      ],
+      "type": "object"
     },
     "PipelineEvidence": {
       "properties": {
@@ -23928,7 +24026,7 @@
     "item_status"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 29,
+  "protocol_version": 30,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

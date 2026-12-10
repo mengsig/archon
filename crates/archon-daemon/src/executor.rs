@@ -8,6 +8,7 @@
 //! is returned as a `FollowUp` and run once the run table is released.
 
 pub(crate) mod acceptance;
+pub(crate) mod agent_hold;
 pub mod archive;
 pub mod coordination;
 mod dependencies;
@@ -142,6 +143,8 @@ pub struct RunTable {
     /// Per-stage turn locks: a task's settlement and a resume to a new task
     /// never interleave. Weak, so an idle stage keeps none.
     pub turn_locks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    /// Held by one pass of the pause ledger at a time.
+    pub hold_pass: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Wait for stage `id`'s turn lock, held by whoever settles one of its tasks

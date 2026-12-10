@@ -889,7 +889,8 @@ In `archon chat`, just talk. Slash commands cover the rest: `/questions`,
 `/queue running failed`), `/item <id>` (one item), `/merge <id>
 [--ignore-checks]` (merge its pull request; see
 [Merging on request](#merging-on-request)), `/pause` and `/resume` (optionally `hard`,
-`repo <name>` or `pipeline <name>`), `/image <path>` (attach an image file),
+`repo <name> [hard]`, `pipeline <name>` or `item <qi_…>`; see
+[pausing](#pausing)), `/image <path>` (attach an image file),
 `/help` and `/quit`. Start a line with `//` to send a message that begins
 with `/`.
 
@@ -950,7 +951,7 @@ reference, `[image: shot.png, 14.2 KB]`, not the image. In the terminal UI
 | `archon diff <id> [--full]` | show the branch, repository, base and diffstat a `ship = local` item left, and whether `archon merge` would land it now (`/diff <id>` in the chat) |
 | `archon reports` / `archon reports reopen <rpt_…>` | list published reports with their state and URL, or show a closed one again |
 | `archon github-watcher …` | route `@archon` on GitHub issues and PRs to the orchestrator. `operators <LOGIN>...` lets the GitHub accounts you list instruct it with your authority (off by default); see [`docs/github-watcher.md`](github-watcher.md) |
-| `archon pause` / `archon resume` | hold dispatch globally, per repo or per pipeline; `--hard` also pauses running agents |
+| `archon pause` / `archon resume` | hold dispatch globally, per repo or per pipeline, or hold one item's agents (`--item`); `--hard` also pauses running agents. See [pausing](#pausing) |
 | `archon resume-agent <agt_…> "…"` / `archon fail-stage <agt_…> "…"` | wake a running stage's agent with a message, or fail a stage whose agent ended in text; see [a stage that ends in text](#a-stage-that-ends-in-text) |
 | `archon gc [--offline]` | delete finished runs' build caches and remove their old worktrees now, then have Aether clean up the workspaces it delegated and prune git's stale worktree entries; `--offline` works without archond, e.g. on a full disk, and only prunes git. See [disk use](configuration.md#disk-use) |
 | `archon aether …` | Aether's CLI on Archon's own Aether |
@@ -1105,6 +1106,58 @@ start while they hold it. `archon lessons`, which reads the store
 directly while archond is not running, opens it read-only and takes no
 lock.
 
+### Pausing
+
+`archon pause` holds work until `archon resume` with the same scope. What it
+holds depends on the scope:
+
+| Command | New work | Running stage agents |
+| --- | --- | --- |
+| `archon pause` | none starts | finish their stage |
+| `archon pause --hard` | none starts | paused in Aether |
+| `archon pause --repo R` | none starts in R | finish their stage |
+| `archon pause --repo R --hard` | none starts in R | R's are paused in Aether |
+| `archon pause --pipeline P` | none starts in P | P's are paused in Aether |
+| `archon pause --item qi_…` | unchanged | that item's are paused in Aether |
+
+A paused agent is held by Aether's subtree pause: the stage's lead and every
+reviewer and worker under it, on any engine. Each finishes the turn it is in,
+then waits with its conversation, worktree and task. `archon resume`
+continues them where they were. The stage is not restarted and no agent is
+replaced. `archon resume --repo R` and a plain `archon resume` also lift the
+`--hard` part.
+
+- An item pause needs an item that runs. For one still queued, pause its
+  pipeline or repository instead. The pause ends with the item.
+- A stage that starts while a pause covers it, such as review after
+  implement, is paused within one sweep (seconds).
+- An agent that several pauses cover is resumed once, when the last of them
+  is lifted.
+- A paused stage is not counted as stalled, and its 30-minute decision window
+  after a text-only end waits; the window starts again in full when the pause
+  is lifted. `resume_agent` is refused for it until then. A stage's own
+  timeout and an item's deadline keep running.
+- A lead that had already ended its turn has nothing running to pause.
+  Status shows it as `not running (Aether refused the pause), wake held`:
+  nothing wakes it until the pause is lifted, but helpers of its that still
+  run are not paused.
+- `--hard`, global or for a repository, is set and lifted by the operator
+  only: the orchestrator's `pause` and `resume` tools and the web app are
+  refused. The orchestrator may pause and resume a pipeline or an item.
+
+`archon status` shows the pauses that hold agents (`agent pauses: …`) and one
+`held in aether: …` line per agent with its stage, item, state and what holds
+it. The orchestrator's `queue_status` and the chat header show the same.
+
+archond records a pause before it asks Aether, and sends each pause and
+resume under a key of its own. When Aether does not answer for an agent, the
+command says which agents did not follow, status shows them as `being paused`
+or `being resumed`, and archond asks again under the same key every sweep,
+across a restart too, so nothing is paused or resumed twice. An agent is
+resumed only if archond's own pause of it was acknowledged: Aether's resume
+also lifts a provider's quota suspension, which archond must not do by
+accident.
+
 ### A stage that ends in text
 
 A stage agent should finish with Aether's `complete_task`. One that ends its
@@ -1123,7 +1176,10 @@ With no decision within 30 minutes, the stage fails with
 `TEXT-ONLY END: … no resume or fail decision came within 30 minutes`; when
 the owed record is a ship or review record, that refusal leads the error, so
 the usual record repair still runs. The window does not run out while a
-resume is being applied.
+resume is being applied or a [pause](#pausing) holds the stage. A resume
+Aether never answers is given up after 30 minutes and three tries, and one it
+answers unreadably fails at once; the orchestrator is then asked to decide
+again.
 
 `resume_agent` wakes a held stage's agent, or messages a kept agent Aether
 shows between turns (`ready` or `waiting`) on its own task, the task Aether

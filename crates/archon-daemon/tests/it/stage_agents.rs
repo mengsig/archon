@@ -5,6 +5,7 @@ use crate::common;
 
 mod carried;
 mod notes;
+mod pause;
 
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;

@@ -24,9 +24,24 @@ const DEADLINE_GRACE_SECS: i64 = 60;
 /// How often the review of a stage that waits on nothing is counted again.
 const REVIEW_RECOUNT_EVERY: Duration = Duration::from_secs(60);
 
+/// Bring Aether in line with the pause ledger; what lags is asked again next sweep.
+async fn settle_pauses(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let holds = super::agent_hold::reconcile(ctx).await?;
+    assert!(holds.asked <= holds.failures.len(), "each asked is named");
+    if holds.asked > 0 {
+        tracing::warn!(
+            failures = %holds.failures.join("; "),
+            "Aether has not followed every pause or resume yet; asked again next sweep"
+        );
+    }
+    Ok(())
+}
+
 /// One pass over every live stage run (ARCHITECTURE §6.3, §16).
 pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonError> {
     super::acceptance::resume_decisions(ctx).await?;
+    // The pause ledger first: what it holds, the timers below leave alone.
+    settle_pauses(ctx).await?;
     let now = archon_core::now();
     let (in_flight, merge, ship, retry) = {
         let table = ctx.runs.lock().await;
@@ -296,10 +311,19 @@ async fn settle_stalled(
         })
     };
     let mut first_error = None;
-    let escalations = stall::owed_escalations(&*ctx.store.lock().await, running)?;
+    let (escalations, paused) = {
+        let store = ctx.store.lock().await;
+        let escalations = stall::owed_escalations(&store, running)?;
+        (
+            escalations,
+            super::agent_hold::held_stages(&store, running)?,
+        )
+    };
+    // A paused tree is silent by design: neither a stall nor a long hold.
     let watched: Vec<StageRun> = running
         .iter()
         .filter(|s| !escalations.iter().any(|(id, _)| *id == s.id))
+        .filter(|s| !paused.contains(&s.id))
         .cloned()
         .collect();
     for (stage, reason) in escalations {

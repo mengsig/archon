@@ -480,6 +480,21 @@ pub(super) fn reopen_window(
     Ok(reopened)
 }
 
+/// Give `stage`'s hold, if it has one and is not being failed, a full
+/// decision window from now: a pause held the decision with the stage.
+pub(super) fn extend_window(store: &mut Store, stage: &StageRunId) -> Result<(), ArchonError> {
+    let Some(mut hold) = held(store, stage)?.filter(|hold| hold.failing.is_none()) else {
+        return Ok(());
+    };
+    let until = archon_core::now() + chrono::Duration::minutes(DECISION_WINDOW_MINUTES);
+    assert!(until > hold.at, "a window ends after its hold began");
+    if until > hold.decide_by {
+        hold.decide_by = until;
+        save(store, stage, &hold)?;
+    }
+    Ok(())
+}
+
 /// Settle every held stage being failed, fail each whose decision window
 /// passed with no decision, and forget the holds of stages that ended or
 /// moved on. A stage whose resume is pending is left to [`wake::sweep`].
@@ -504,7 +519,9 @@ pub(super) async fn sweep(ctx: &DaemonContext, now: Timestamp) -> Result<FollowU
                 store.kv_delete(&key(&id))?;
                 continue;
             }
-            hold.failing.is_some() || now >= hold.decide_by
+            // A paused stage's decision waits with it; a failure decided goes on.
+            let paused = super::agent_hold::held_by(&store, &stage)?.is_some();
+            hold.failing.is_some() || (now >= hold.decide_by && !paused)
         };
         if !due {
             continue;

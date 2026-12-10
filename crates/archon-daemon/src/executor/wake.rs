@@ -13,6 +13,7 @@
 //! Waking --Aether woke it on T2--> Running(T2)              one transaction
 //! Waking --Aether refused--> Held(T) with a new window | Running(T)
 //! Waking --no answer--> Waking (the sweep asks again under the same key)
+//! Waking --no answer for the retry window, or one unreadable--> as refused
 //! Waking --stage or run ended--> dropped; a reopened agent is stopped
 //! ```
 //!
@@ -53,11 +54,15 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 
 use super::resume::Kept;
-use super::{FollowUp, held, settle, sweep, text_end};
+use super::{FollowUp, held, settle, text_end};
 use crate::context::DaemonContext;
 
 /// Most characters a resume message may carry.
 pub(crate) const MAX_MESSAGE_CHARS: usize = 8_000;
+/// A wake Aether gives no answer to is asked again at least this often,
+/// and for [`UNANSWERED_MINUTES`]; then it is given up as refused.
+const MIN_UNANSWERED_TRIES: u32 = 3;
+const UNANSWERED_MINUTES: i64 = text_end::DECISION_WINDOW_MINUTES;
 const INTENT_PREFIX: &str = "wake:";
 const DECISIONS_PREFIX: &str = "wake_decisions:";
 const REOPENED_PREFIX: &str = "reopened:";
@@ -89,6 +94,9 @@ pub(crate) struct Intent {
     pub message: String,
     pub mode: Mode,
     pub at: Timestamp,
+    /// How often Aether gave this wake no answer.
+    #[serde(default)]
+    pub unanswered: u32,
 }
 
 /// The key segment of a wake decided on no task.
@@ -417,6 +425,7 @@ fn store_intent(
         message: message.to_owned(),
         mode,
         at: archon_core::now(),
+        unanswered: 0,
     };
     let raw = serde_json::to_string(&intent)?;
     let count = decision.to_string();
@@ -496,13 +505,59 @@ async fn drive(
     };
     match answer {
         Err(error) if error.is_store() => Err(error),
-        Err(error) if sweep::is_passing(&error) => Ok(Driven::Pending(error)),
+        Err(error) if unanswered(&error) => unanswered_again(ctx, stage, intent, error).await,
+        // An answer Archon cannot read is the one a keyed replay repeats.
         Err(error) => {
             forget(ctx, stage, intent).await?;
             Ok(Driven::Refused(error))
         }
         Ok((task, session)) => apply(ctx, &led, intent, task, session).await,
     }
+}
+
+/// Whether Aether gave a wake no answer, so asking again under its key may
+/// get one: it was not reached, or failed inside. An answer that cannot be
+/// read (`Protocol`) is an answer, and a replay repeats it.
+fn unanswered(error: &ArchonError) -> bool {
+    assert!(
+        !error.is_store(),
+        "a store failure is no answer of Aether's"
+    );
+    matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. })
+        || archon_aether::wire::is_internal(error)
+}
+
+/// Count one more try of `intent` that Aether gave no answer to. Within the
+/// retry bound the wake stays pending for the sweep; past it the wake is
+/// given up as refused, so the stage's timeout and `fail_stage` decide again.
+async fn unanswered_again(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    intent: &Intent,
+    error: ArchonError,
+) -> Result<Driven, ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let stored = pending(&store, stage)?;
+    assert_eq!(stored.as_ref(), Some(intent), "the intent driven is stored");
+    let tries = intent.unanswered + 1;
+    let waited = archon_core::now() - intent.at;
+    let spent =
+        tries >= MIN_UNANSWERED_TRIES && waited >= chrono::Duration::minutes(UNANSWERED_MINUTES);
+    if !spent {
+        let counted = Intent {
+            unanswered: tries,
+            ..intent.clone()
+        };
+        store.kv_set(&intent_key(stage), &serde_json::to_string(&counted)?)?;
+        return Ok(Driven::Pending(error));
+    }
+    text_end::reopen_window(&mut store, stage, &[&intent_key(stage)])?;
+    assert!(pending(&store, stage)?.is_none(), "a wake given up is gone");
+    Ok(Driven::Refused(ArchonError::Unavailable(format!(
+        "Aether gave no answer in {tries} tries over {} minutes ({error}); the resume is given \
+         up, and Aether may still have woken the agent",
+        waited.num_minutes()
+    ))))
 }
 
 /// Drop `intent`, refused by Aether, and open the hold's decision again, in
@@ -590,7 +645,7 @@ async fn apply(
         (Mode::Message, Some(task)) if led.aether_task.as_ref() == Some(task) => {
             match read_after_note(ctx, &led.id, task).await? {
                 Ok(outcome) => outcome,
-                Err(unread) => return Ok(Driven::Pending(unread)),
+                Err(unread) => return unanswered_again(ctx, &led.id, intent, unread).await,
             }
         }
         _ => None,
@@ -835,7 +890,7 @@ async fn read_after_note(
     match ctx.backend.task_outcome(task).await {
         Ok(outcome) => Ok(Ok(outcome)),
         Err(error) if error.is_store() => Err(error),
-        Err(error) if sweep::is_passing(&error) => Ok(Err(error)),
+        Err(error) if unanswered(&error) => Ok(Err(error)),
         Err(error) => {
             tracing::warn!(%stage, %task, %error, "a messaged stage's task unread; its events settle it");
             Ok(Ok(None))
@@ -985,14 +1040,7 @@ async fn report(
             Ok(FollowUp::default())
         }
         Ok(Driven::Refused(error)) => {
-            let text = format!(
-                "Aether refused the resume of agent {} ({error}); stage {} waits for a new \
-                 resume_agent or fail_stage decision.",
-                intent.agent, stage.stage_id
-            );
-            let item = ctx.store.lock().await.run(&stage.run)?.item;
-            let (item, run) = (Some(&item), Some(&stage.run));
-            super::notify(ctx, NotificationKind::Decision, &text, item, run).await?;
+            escalate_refusal(ctx, &stage, intent, &error).await?;
             Ok(FollowUp::default())
         }
         Err(error) if error.is_store() => Err(error),
@@ -1001,6 +1049,46 @@ async fn report(
             Ok(FollowUp::default())
         }
     }
+}
+
+/// Tell the orchestrator that the resume the sweep retried for `stage` did
+/// not go through: it decides again, by `resume_agent` or `fail_stage`.
+async fn escalate_refusal(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    intent: &Intent,
+    error: &ArchonError,
+) -> Result<(), ArchonError> {
+    use archon_core::agent_message::{AgentMessage, MessageKind, MessageSender};
+    assert_eq!(
+        stage.aether_agent.as_ref(),
+        Some(&intent.agent),
+        "a wake is of its stage's agent"
+    );
+    let mut store = ctx.store.lock().await;
+    let text = format!(
+        "The resume of agent {} did not go through ({error}). Stage {} ({}) waits for a new \
+         resume_agent or fail_stage decision.",
+        intent.agent, stage.stage_id, stage.id
+    );
+    let message = AgentMessage {
+        item: store.run(&stage.run)?.item,
+        run: stage.run.clone(),
+        stage: Some(stage.stage_id.clone()),
+        stage_run: Some(stage.id.clone()),
+        attempt: Some(stage.attempt),
+        agent: Some(intent.agent.clone()),
+        kind: MessageKind::Escalation,
+        text,
+        original_sender: MessageSender::System,
+        addressed_to_run_node: None,
+    };
+    let quiet = ctx.config.orchestrator.quiet_info;
+    let saved = crate::triggers::record_message(&mut store, message, &[], quiet)?;
+    drop(store);
+    crate::feed::publish(ctx, vec![saved]);
+    crate::triggers::wake(ctx);
+    Ok(())
 }
 
 /// The stages with a stored wake, and those on a new task whose outcome was

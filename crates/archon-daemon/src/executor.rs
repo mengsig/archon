@@ -551,10 +551,18 @@ async fn read_end(
     let moved_to = moved_to.expect("a stage a wake moved is on the new task");
     // An end naming no task is never taken for the new task's: until Aether
     // shows that task's outcome, its own event or the sweep's read settles it.
-    if let Some(outcome) = ctx.backend.task_outcome(moved_to).await? {
+    let outcome = ctx.backend.task_outcome(moved_to).await?;
+    let mut store = ctx.store.lock().await;
+    // The held end a note answered, read again, is no outcome of this end:
+    // the sweep settles the stage by Aether's agent state instead.
+    let replayed = match &outcome {
+        Some(outcome) => wake::replays_noted_end(&store, &current, outcome)?,
+        None => false,
+    };
+    if let Some(outcome) = outcome.filter(|_| !replayed) {
         return Ok(EndReading::Outcome(outcome));
     }
-    wake::end_unread(&mut *ctx.store.lock().await, &current)?;
+    wake::end_unread(&mut store, &current)?;
     Ok(EndReading::Stale)
 }
 

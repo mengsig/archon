@@ -55,15 +55,28 @@ pub(crate) struct Hold {
     pub held_end: Option<String>,
 }
 
-/// A fingerprint of a completion's final message, by which a replay of a
-/// held end is told from a new end; `None` for any other outcome.
+/// A fingerprint of a completion, its final message and its record, by which
+/// a replay of a held end is told from a new end; `None` for any other
+/// outcome. The same words with a record are a new end: a note's answer.
 pub(crate) fn end_print(outcome: &StageOutcome) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let StageOutcome::Completed { summary, .. } = outcome else {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = outcome
+    else {
         return None;
     };
-    let digest = Sha256::digest(summary.trim().as_bytes());
-    let print: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut hash = Sha256::new();
+    hash.update(summary.trim().as_bytes());
+    if let Some(record) = structured {
+        // A byte no text holds parts the words from the record.
+        hash.update([0xff]);
+        hash.update(record.to_string().as_bytes());
+    }
+    let print: String = (hash.finalize().iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert_eq!(print.len(), 64, "a sha256 is 32 bytes");
     Some(print)
 }
@@ -601,6 +614,28 @@ mod tests {
             "an unattended end keeps the record repair: {unattended}"
         );
         assert!(unattended.contains(TEXT_END_FAILURE), "{unattended}");
+    }
+
+    /// The record is part of an end's identity: the held words handed in
+    /// again with a record are no replay of the held end.
+    #[test]
+    fn an_end_is_told_apart_by_its_record_as_by_its_words() {
+        let held = text("I committed the greeting.");
+        let recorded = |record: serde_json::Value| StageOutcome::Completed {
+            summary: "I committed the greeting.".into(),
+            structured: Some(record),
+        };
+        let with_record = recorded(serde_json::json!({"commit": "abc123"}));
+        assert_eq!(
+            end_print(&held),
+            end_print(&text(" I committed the greeting.\n"))
+        );
+        assert_ne!(end_print(&held), end_print(&with_record));
+        assert_ne!(
+            end_print(&with_record),
+            end_print(&recorded(serde_json::json!({"commit": "def456"})))
+        );
+        assert_eq!(end_print(&with_record), end_print(&with_record.clone()));
     }
 
     #[test]

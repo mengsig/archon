@@ -110,11 +110,14 @@ in Aether, and their resume continues them ([guide](guide.md#pausing)).
 Neither is operator-only: the orchestrator may set and lift them with its
 `pause` and `resume` tools. A pause with `--hard`, global or for a
 repository, and its lift are the operator's: from the `archon` CLI on
-archond's host, or by the operator's own `/archon` command in chat and, for
-its repository alone, in a GitHub thread, as the table above lists. The
-orchestrator's tools, the web app, a paired device of any role (an
-operator's phone included) and an `archon` call made from an agent's shell
-are refused with `forbidden`, whether or not the lift itself says `hard`. A resume relayed through `request_authority` is confirmed
+archond's host, by the operator's own `/archon` command in chat and, for
+its repository alone, in a GitHub thread, or by a request the orchestrator
+relays through `request_authority`, as the table above lists: the hard pause
+applies as relayed, and its lift once the operator confirms it. The
+orchestrator's `pause` and `resume` tools, the web app, a paired device of
+any role (an operator's phone included) and an `archon` call made from an
+agent's shell are refused with `forbidden`, whether or not the lift itself
+says `hard`. A resume relayed through `request_authority` is confirmed
 against the pauses in force: if a soft pause was made hard before the
 operator answered, the confirmation is refused as changed and nothing is
 lifted.

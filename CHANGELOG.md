@@ -69,16 +69,26 @@ and pipeline pauses hold running agents with their context. It requires
   starts or ends under a pause and a restart are all settled by the next
   sweep under the stored key, so nothing is paused or resumed twice. An agent
   covered by several pauses is resumed once, when the last is lifted, and
-  only if archond's own pause of it was acknowledged: Aether's resume lifts a
-  provider's quota suspension from an agent that is not paused, so archond
-  reads the tree before any resume and sends none when none of its agents is
-  paused. Aether's pause of a tree also takes over an agent someone else
-  paused and names it in its answer like the rest, so archond reads which
-  agents are paused before it pauses a tree and never resumes those: it
-  resumes the other agents one by one, shows `a pause in Aether that is not
-  Archon's` in status, and asks for its own pause again every minute. An
-  agent someone else pauses between that read and archond's pause, or in a
-  tree archond already holds, counts as archond's.
+  only if archond's own pause of it was acknowledged. Aether's resume of a
+  tree lifts a provider's quota suspension from an agent that is not paused,
+  so archond reads the tree before any resume and resumes it whole only when
+  every agent in it that can still act is paused by archond. Otherwise, for
+  example after someone resumed one agent alone, it resumes its own paused
+  agents one by one. Aether keeps the pause on a lead whose turn ended under
+  it and brings the lead back paused at its next wake: archond's resume of
+  the tree lifts that too. Where it cannot send that resume yet, because
+  another agent of the tree is not paused or is paused by someone else,
+  `archon resume` says so, status shows the agent as `being resumed`, and
+  archond finishes the resume once the tree's other agents have ended and
+  no pause of someone else is left in it.
+  Aether's pause of a tree also takes over an agent someone else paused and
+  names it in its answer like the rest, so archond reads which agents are
+  paused before it pauses a tree, beneath archived helpers too and with
+  those that ended under someone's pause of a tree, and never resumes
+  those: it resumes the other agents one by one, shows `a pause in
+  Aether that is not Archon's` in status, and asks for its own pause again
+  every minute. An agent someone else pauses between that read and archond's
+  pause, or in a tree archond already holds, counts as archond's.
 - **A paused stage waits.** While a pause holds a stage it is not counted as
   stalled, its text-end decision window does not run out (it starts again in
   full on resume), `resume_agent` is refused, and an inspection clear or a

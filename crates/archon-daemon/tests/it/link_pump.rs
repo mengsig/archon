@@ -2253,6 +2253,91 @@ async fn a_lead_issued_policy_bounded_reviewers_is_held_to_no_plan_named_later()
     );
 }
 
+fn script_clamp_disconnects(harness: &Harness, agents: &Agents) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (c1, c2, c3) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let table = agents.clone();
+    harness.fake.set_responder(
+        "interrupt",
+        Arc::new(move |cmd| {
+            let id = cmd["agent"].as_str().unwrap_or_default();
+            if id == "agt_0111" && c1.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Scripted::Hangup { notice: None };
+            }
+            let was_running = table
+                .get(id)
+                .is_some_and(|a| a["status"]["state"] == "running");
+            if let Some(a) = table.0.lock().unwrap().get_mut(id) {
+                a["status"]["state"] = json!("idle");
+            }
+            if id == "agt_0113" && c3.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Scripted::Hangup { notice: None };
+            }
+            Scripted::reply("interrupted", json!({"was_running": was_running}))
+        }),
+    );
+    harness.fake.set_responder(
+        "trigger",
+        Arc::new(move |cmd| {
+            if cmd["agent"] == "agt_0112" && c2.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Scripted::Hangup { notice: None };
+            }
+            Scripted::ok()
+        }),
+    );
+}
+
+/// A disconnect after `update_agent` or after `interrupt` must still finish
+/// interrupting the old turn and sending the keyed resume note on replay,
+/// without re-interrupting once the resume phase is reached.
+#[tokio::test]
+async fn effort_clamp_recovers_interrupt_and_resume_across_disconnect_replays() {
+    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
+    harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    let (agents, pump) = running_pump(&harness).await;
+    script_clamp_disconnects(&harness, &agents);
+    for id in ["agt_0111", "agt_0112", "agt_0113"] {
+        let mut a = agents.set(id, "running");
+        a["role"] = json!("reviewer");
+        a["config"] = json!({"effort": "xhigh"});
+        agents.0.lock().unwrap().insert(id.to_owned(), a);
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None);
+    }
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    let count = |name: &str, id: &str| {
+        harness
+            .fake
+            .received_named(name)
+            .into_iter()
+            .filter(|c| c["agent"] == id || c["id"] == id)
+            .count()
+    };
+    assert_eq!(
+        (count("interrupt", "agt_0111"), count("trigger", "agt_0111")),
+        (2, 1)
+    );
+    assert_eq!(
+        (
+            count("update_agent", "agt_0112"),
+            count("interrupt", "agt_0112"),
+            count("trigger", "agt_0112"),
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        (count("interrupt", "agt_0113"), count("trigger", "agt_0113")),
+        (2, 1)
+    );
+}
+
 /// With no reviewer plan on the item, a lead's reviewers are held to the
 /// models its contract named, as its sent policy lists them: a clone of the
 /// lead passed off as a reviewer is cancelled, and a worker is Aether's.

@@ -60,6 +60,13 @@ fn cancelled_key(agent: &AetherAgentId) -> String {
     format!("link_cancelled_{agent}")
 }
 
+/// `kv`: pending effort clamp (`"<from>:<cap>:patch"` or `"<from>:<cap>:resume"`),
+/// set before `update_agent` and cleared once the clamp finishes so an
+/// `agent.created` replay after a disconnect finishes `interrupt` and resume.
+fn clamp_key(agent: &AetherAgentId) -> String {
+    format!("link_clamp_{agent}")
+}
+
 /// `kv`: how many delegations a watched child is below a stage agent or the
 /// orchestrator, neither of which has an entry.
 fn depth_key(agent: &AetherAgentId) -> String {
@@ -102,7 +109,10 @@ pub(super) async fn agent_created(
         run.is_some()
     };
     if belongs_to_run {
-        record_effort(ctx, agent, parent, model).await?;
+        let pending = pending_clamp(&*ctx.store.lock().await, agent)?;
+        if pending.is_none() {
+            record_effort(ctx, agent, parent, model).await?;
+        }
         executor::lift_new_child(ctx, agent, parent).await?;
     }
     if already_checked(ctx, agent).await? {
@@ -283,6 +293,16 @@ async fn violation(
         }
         return Ok(refusal);
     };
+    let pending = pending_clamp(&*ctx.store.lock().await, agent)?;
+    if let Some((from, cap, resume_only)) = pending {
+        let step = if resume_only {
+            ClampStep::ReplayResume
+        } else {
+            ClampStep::ReplayPatch
+        };
+        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap, step).await?;
+        return Ok(None);
+    }
     let policy = item_policy(ctx, item, aliases).await?;
     if let Some(refusal) = model_refusal(&policy, model) {
         return Ok(Some(refusal.to_string()));
@@ -300,7 +320,7 @@ async fn violation(
         return Ok(Some(refusal));
     }
     if let Some((from, cap)) = clamp {
-        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap).await?;
+        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap, ClampStep::Initial).await?;
     }
     Ok(None)
 }
@@ -377,80 +397,152 @@ fn reviewer_over_cap(policy: &ModelPolicy, held: &Value) -> Option<(Effort, Effo
     }
 }
 
+/// Progress of a durable effort clamp across `agent.created` replays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClampStep {
+    /// First attempt: persist `patch`, patch + interrupt, then resume if running.
+    Initial,
+    /// Replayed before `resume` was persisted: re-run patch + interrupt, then resume.
+    ReplayPatch,
+    /// Replayed after `interrupt` finished: only send the keyed resume note.
+    ReplayResume,
+}
+
+fn parse_pending_clamp(raw: &str) -> Result<(Effort, Effort, bool), ArchonError> {
+    let mut parts = raw.split(':');
+    let (Some(from), Some(cap), Some(phase), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ArchonError::Corrupt(format!("kv clamp = {raw:?}")));
+    };
+    let from = Effort::from_str(from)
+        .map_err(|e| ArchonError::Corrupt(format!("kv clamp from {from:?}: {e}")))?;
+    let cap = Effort::from_str(cap)
+        .map_err(|e| ArchonError::Corrupt(format!("kv clamp cap {cap:?}: {e}")))?;
+    let resume_only = match phase {
+        "patch" => false,
+        "resume" => true,
+        _ => return Err(ArchonError::Corrupt(format!("kv clamp phase {phase:?}"))),
+    };
+    Ok((from, cap, resume_only))
+}
+
+fn pending_clamp(
+    store: &Store,
+    agent: &AetherAgentId,
+) -> Result<Option<(Effort, Effort, bool)>, ArchonError> {
+    match store.kv_get(&clamp_key(agent))? {
+        Some(raw) => parse_pending_clamp(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Lower an over-cap reviewer's effort in Aether to `cap` and update the recorded effort.
+/// Persists progress in `kv` before `update_agent` and before `trigger` so an `agent.created`
+/// replay after a disconnect finishes `interrupt` and the keyed resume note (ARCHITECTURE §7.1).
 async fn clamp_reviewer_effort(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
     model: &ModelRef,
     from: Effort,
     cap: Effort,
+    step: ClampStep,
 ) -> Result<(), ArchonError> {
     assert!(from > cap, "a clamped effort exceeded the policy cap");
     assert_ne!(agent, parent, "an agent is not its own parent");
     let client = ctx.aether.client()?;
-    if apply_effort_clamp(&client, agent, from, cap).await? {
+    let key = clamp_key(agent);
+    let need_resume = match step {
+        ClampStep::ReplayResume => true,
+        ClampStep::Initial | ClampStep::ReplayPatch => {
+            ctx.store
+                .lock()
+                .await
+                .kv_set(&key, &format!("{from}:{cap}:patch"))?;
+            let Some(was_running) = patch_and_interrupt(&client, agent, from, cap).await? else {
+                ctx.store.lock().await.kv_delete(&key)?;
+                return Ok(());
+            };
+            was_running || step == ClampStep::ReplayPatch
+        }
+    };
+    if need_resume {
         ctx.store
             .lock()
             .await
-            .record_delegated(agent, parent, model, Some(cap))?;
+            .kv_set(&key, &format!("{from}:{cap}:resume"))?;
+        if !send_clamp_resume(&client, agent, from, cap).await? {
+            ctx.store.lock().await.kv_delete(&key)?;
+            return Ok(());
+        }
     }
+    let mut store = ctx.store.lock().await;
+    store.record_delegated(agent, parent, model, Some(cap))?;
+    store.kv_delete(&key)?;
+    tracing::info!(%agent, %from, to = %cap, need_resume, "clamped over-cap reviewer effort");
     Ok(())
 }
 
-/// Patch `agent`'s effort down to `cap` in Aether. If its turn already started
-/// at the higher effort, interrupt that turn and send a keyed note so the next
-/// turn runs at `cap` (ARCHITECTURE §7.1). Returns `false` if the agent ended.
-async fn apply_effort_clamp(
+fn agent_ended(err: &ArchonError) -> bool {
+    matches!(
+        err,
+        ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)
+    )
+}
+
+/// Patch `agent`'s effort to `cap` and interrupt any running turn. Returns `Ok(None)`
+/// if the agent already ended, or `Ok(Some(was_running))`.
+async fn patch_and_interrupt(
     client: &AetherClient,
     agent: &AetherAgentId,
     from: Effort,
     cap: Effort,
-) -> Result<bool, ArchonError> {
+) -> Result<Option<bool>, ArchonError> {
     assert!(from > cap, "a clamped effort exceeded the policy cap");
-    assert_ne!(from, cap, "clamping lowers the effort");
-    let ended = |err: &ArchonError| {
-        matches!(
-            err,
-            ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)
-        )
-    };
     let patch = AgentPatch {
         effort: Some(cap),
         ..Default::default()
     };
     match client.update_agent(agent, patch).await {
         Ok(_) => {}
-        Err(err) if ended(&err) => {
+        Err(err) if agent_ended(&err) => {
             tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp applied");
-            return Ok(false);
+            return Ok(None);
         }
         Err(err) => return Err(err),
     }
-    let was_running = match client.interrupt(agent).await {
-        Ok(running) => running,
-        Err(err) if ended(&err) => {
+    match client.interrupt(agent).await {
+        Ok(was_running) => Ok(Some(was_running)),
+        Err(err) if agent_ended(&err) => {
             tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp interrupt");
-            return Ok(false);
+            Ok(None)
         }
-        Err(err) => return Err(err),
-    };
-    if was_running {
-        let note = format!(
-            "Policy effort cap applied: effort clamped from {from} to {cap}. Continue your review."
-        );
-        let key = format!("archon:effort-clamp:{agent}");
-        let payload = serde_json::json!({ "note": note });
-        match client.trigger(agent, payload, &key).await {
-            Ok(()) => {}
-            Err(err) if ended(&err) => {
-                tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp resume note");
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
-        }
+        Err(err) => Err(err),
     }
-    tracing::info!(%agent, %from, to = %cap, was_running, "clamped over-cap reviewer effort");
-    Ok(true)
+}
+
+/// Send the keyed resume note after interrupting a clamped reviewer. Returns `Ok(false)`
+/// if the agent already ended.
+async fn send_clamp_resume(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    from: Effort,
+    cap: Effort,
+) -> Result<bool, ArchonError> {
+    assert!(from > cap, "a clamped effort exceeded the policy cap");
+    let note = format!(
+        "Policy effort cap applied: effort clamped from {from} to {cap}. Continue your review."
+    );
+    let key = format!("archon:effort-clamp:{agent}");
+    let payload = serde_json::json!({ "note": note });
+    match client.trigger(agent, payload, &key).await {
+        Ok(()) => Ok(true),
+        Err(err) if agent_ended(&err) => {
+            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp resume note");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// `named` under the ids the catalog gives them, as the child's model is read:
@@ -767,6 +859,7 @@ async fn cancel_child(
     // Still Archon's (`adopt`): its spend so far, and its subtree's, counts.
     let mut store = ctx.store.lock().await;
     store.kv_set(&cancelled_key(agent), "1")?;
+    store.kv_delete(&clamp_key(agent))?;
     store.kv_delete(&unchecked_key(agent))
 }
 
@@ -865,6 +958,7 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     store.kv_delete(&child_key(agent))?;
     store.kv_delete(&unchecked_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
+    store.kv_delete(&clamp_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
     store.kv_delete(&ended_key(agent))
 }
@@ -1010,7 +1104,7 @@ mod reviewer_tests {
     }
 
     #[tokio::test]
-    async fn apply_effort_clamp_sends_update_agent_interrupt_and_resume_note() {
+    async fn patch_interrupt_and_resume_clamp_without_cancelling() {
         use archon_aether::fake::{self, FakeAether, Scripted};
         use std::sync::{Arc, Mutex};
 
@@ -1040,15 +1134,22 @@ mod reviewer_tests {
         fake.set_default("trigger", Scripted::ok());
         fake.set_default("cancel", Scripted::ok());
         let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
+        assert_eq!(
+            patch_and_interrupt(&client, &running, Effort::XHigh, Effort::Medium)
+                .await
+                .unwrap(),
+            Some(true)
+        );
         assert!(
-            apply_effort_clamp(&client, &running, Effort::XHigh, Effort::Medium)
+            send_clamp_resume(&client, &running, Effort::XHigh, Effort::Medium)
                 .await
                 .unwrap()
         );
-        assert!(
-            apply_effort_clamp(&client, &ready, Effort::XHigh, Effort::Medium)
+        assert_eq!(
+            patch_and_interrupt(&client, &ready, Effort::XHigh, Effort::Medium)
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(false)
         );
         assert!(fake.received_named("cancel").is_empty(), "never cancelled");
         assert_eq!(fake.received_named("update_agent").len(), 2);
@@ -1061,10 +1162,19 @@ mod reviewer_tests {
             "archon:effort-clamp:agt_run"
         );
         let gone = AetherAgentId::parse("agt_gone").unwrap();
-        assert!(
-            !apply_effort_clamp(&client, &gone, Effort::XHigh, Effort::Medium)
+        assert_eq!(
+            patch_and_interrupt(&client, &gone, Effort::XHigh, Effort::Medium)
                 .await
-                .unwrap()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_pending_clamp("x_high:medium:patch").unwrap(),
+            (Effort::XHigh, Effort::Medium, false)
+        );
+        assert_eq!(
+            parse_pending_clamp("x_high:medium:resume").unwrap(),
+            (Effort::XHigh, Effort::Medium, true)
         );
     }
 }

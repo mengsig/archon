@@ -16,6 +16,15 @@ use serde_json::{Value, json};
 
 /// A strict `adaptive` item, dispatched, in a repository with an `origin`.
 pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
+    strict_pipeline(h, "adaptive").await
+}
+
+pub(crate) async fn structured_strict_item(h: &Harness) -> QueueItem {
+    crate::executor::install_structured_review(h);
+    strict_pipeline(h, "structured-review").await
+}
+
+async fn strict_pipeline(h: &Harness, pipeline: &str) -> QueueItem {
     add_origin(h);
     let request = EnqueueRequest {
         intent: None,
@@ -23,7 +32,7 @@ pub(crate) async fn strict_item(h: &Harness) -> QueueItem {
         stage_timeouts: Default::default(),
         deadline: None,
         repo: Some(RepoRef(common::REPO_NAME.into())),
-        pipeline: Some("adaptive".into()),
+        pipeline: Some(pipeline.into()),
         title: "a strict change".into(),
         brief: "brief for a strict change".into(),
         priority: Default::default(),
@@ -89,7 +98,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
     h.backend
         .complete_delegated(&worker, verdict_on(&read, "pass"));
     let mut failing = verdict_on(&read, "fail");
-    failing["findings"] = json!([{"title": "drops the tail", "blocking": true}]);
+    failing["findings"] = json!([crate::common::delivery::blocker("drops the tail")]);
     h.backend.complete_delegated(&reviewers[0], failing);
     for passing in &reviewers[1..] {
         h.backend
@@ -105,6 +114,7 @@ async fn first_run_reviews(h: &Harness) -> FirstRun {
 /// Retry `item`, `fresh` or not, and return the new run's lead.
 pub(crate) async fn retried(h: &Harness, item: &QueueItem, fresh: bool) -> StageRun {
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -133,7 +143,10 @@ async fn one_delta_pass(
     let mut verdict = verdict_on(&built, "pass");
     verdict["base"] = base.clone();
     if let Some(original) = resolved {
-        verdict["resolved_findings"] = json!([format!("{original}:1")]);
+        verdict["resolved_findings"] = json!([crate::common::delivery::closure(
+            &format!("{original}:1"),
+            &verdict["head"]
+        )]);
     }
     h.backend.complete_delegated(&delta, verdict);
     h.settle_running(|_| built.clone()).await;
@@ -189,7 +202,7 @@ async fn a_retry_on_the_branch_ships_on_one_delta_pass_of_the_new_commits() {
 #[tokio::test]
 async fn a_retry_delta_pass_cannot_leave_an_earlier_runs_blocker_open() {
     let h = Harness::new().await;
-    let item = strict_item(&h).await;
+    let item = structured_strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, false).await;
     one_delta_pass(&h, &lead, &first.head, None).await;
@@ -211,9 +224,36 @@ async fn a_fresh_retry_owes_the_whole_review_again() {
     let item = strict_item(&h).await;
     let first = first_run_escalates(&h, &item).await;
     let lead = retried(&h, &item, true).await;
+    let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
+    git(
+        &workspace,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Start a fresh history",
+        ],
+    );
+    assert!(
+        !git(&workspace, &["rev-list", "HEAD"])
+            .lines()
+            .any(|id| Some(id) == first.head.as_str())
+    );
     one_delta_pass(&h, &lead, &first.head, None).await;
-    let error = refused(&h, &item).await;
-    assert!(error.contains("names 1 reviewer"), "{error}");
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("adaptive delivers a review it could not verify as unreviewed");
+    };
+    assert!(summary.contains("delivered unreviewed"), "{summary}");
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&lead.run)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// The new lead rewrote the reviewed commit away: the first run's reads are of
@@ -251,7 +291,7 @@ async fn amending_only_the_failed_fix_drops_the_earlier_runs_reviews() {
     let fix = shipped_by(&h, &lead, "a fix", json!({})).await;
     let mut failing = verdict_on(&fix, "fail");
     failing["base"] = first.head.clone();
-    failing["findings"] = json!([{"title": "still drops the tail", "blocking": true}]);
+    failing["findings"] = json!([crate::common::delivery::blocker("still drops the tail")]);
     h.backend.complete_delegated(&delta, failing);
     escalate(&h, &item).await;
     let lead = retried(&h, &item, false).await;
@@ -329,7 +369,7 @@ async fn a_recorded_fail_aether_forgot_stops_the_carry() {
     .await;
     h.dispatch().await;
     let error = refused(&h, &item).await;
-    assert!(error.contains("names 1 reviewer"), "{error}");
+    assert!(error.contains("only 1 completed reviewer"), "{error}");
 }
 
 /// A worker's fail the first run's tally recorded is no lost review while Aether still

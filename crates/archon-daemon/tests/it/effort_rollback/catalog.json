@@ -10,7 +10,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "For a repository change where one lead that keeps its context through fixes, or integrates parts that split, saves restarts. A change one author can make and check belongs in direct, and unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (one) or strict (three)."
+        "notes": "For a repository change where one lead that keeps its context through fixes, or integrates parts that split, saves restarts. A change one author can make and check, and that needs no review, belongs in direct; risky work and anything needing review stays here. Unrelated changes are never bundled to fit here. The item's review level sets how many independent reviewers the lead owes: none, standard (at least one) or strict (at least two roles, three legacy reviewers)."
       },
       "stages": [
         {
@@ -199,7 +199,7 @@
     },
     {
       "name": "direct",
-      "description": "One agent makes, checks and commits a change one author can own; Archon ships it",
+      "description": "Quick build: a lead builds, alone or with workers, and commits; no review; Archon ships a normal pull request",
       "source": "builtin",
       "path": null,
       "workspace": "worktree",
@@ -207,7 +207,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": false,
-        "notes": "The cheapest path to a shipped change: one agent, and no review unless the item's review level asks for one. For any change one author can make and check, whatever its size: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Raise the review level by risk; use adaptive when parts must be integrated, and for work that names concurrency, locking, security or a migration."
+        "notes": "The quick build: one lead builds, alone or with workers, and Archon ships a normal pull request. No review: review levels apply to adaptive, never here. For a change one lead can make and check: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Anything that needs review, and risky work (concurrency, locking, security, migrations, public APIs, CI), goes to adaptive."
       },
       "stages": [
         {
@@ -217,10 +217,9 @@
           "gate": "none",
           "timeout_minutes": 180,
           "effort": "medium",
-          "nudge": "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. The agent escalates a change that turns out risky: concurrency, locking, security or a migration; re-queue that on adaptive.",
+          "nudge": "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]). The lead escalates a change that turns out risky: concurrency, locking, security, a migration, a public API or CI; re-queue that on adaptive.",
           "loops_to": null,
-          "max_loops": 0,
-          "delegates_reviewers": true
+          "max_loops": 0
         }
       ]
     },
@@ -415,7 +414,7 @@
       "nudges": {
         "tier": "balanced",
         "independent_reviewers": true,
-        "notes": "Structure-only change (rename, extract, split module, replace pattern), with behaviour-preservation checks. Not for changes that also alter behaviour: use direct."
+        "notes": "Structure-only change (rename, extract, split module, replace pattern), with behaviour-preservation checks. Not for changes that also alter behaviour: use direct, or adaptive for risky or reviewed work."
       },
       "stages": [
         {

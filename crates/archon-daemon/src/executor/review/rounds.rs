@@ -1,5 +1,6 @@
-//! The cap counts distinct heads with a blocking fail. Committed fixes for
-//! all capped blockers admit one confirmation in the same attempt.
+//! Live review bookkeeping for adaptive and legacy review contracts.
+
+mod adaptive_live;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,6 +79,9 @@ pub(in crate::executor) async fn capped_on_failure(
     if rounds_of(&tally.fails) < REVIEW_ROUND_CAP && tally.stopped.is_none() {
         return Ok(None);
     }
+    if uses_adaptive_reviews(&store, stage)? {
+        return Ok(None);
+    }
     let stage = store.stage_run(stage)?;
     drop(store);
     if stage.state.is_terminal() {
@@ -104,7 +108,9 @@ pub(in crate::executor) async fn confirmation_reviewer_stopped(
     else {
         return Ok(None);
     };
-    if rounds_of(&load_from(&store, &stage.id)?.fails) < REVIEW_ROUND_CAP {
+    if rounds_of(&load_from(&store, &stage.id)?.fails) < REVIEW_ROUND_CAP
+        || uses_adaptive_reviews(&store, &stage.id)?
+    {
         return Ok(None);
     }
     drop(store);
@@ -128,7 +134,8 @@ pub(in crate::executor) fn review_fix_waiting(
     );
     // A tally saved before `lead_wait` existed may wait on a delivered confirmation alone.
     let confirming = tally.confirm.is_some() && !tally.confirmed && tally.stopped.is_none();
-    Ok(tally.fix_wait.is_some() || tally.lead_wait.is_some() || confirming)
+    let waiting = tally.fix_wait.is_some() || tally.lead_wait.is_some() || confirming;
+    Ok(waiting && !uses_adaptive_reviews(store, stage)?)
 }
 
 /// Count `stage`'s review again from the sweep: events alone can miss a
@@ -247,15 +254,15 @@ async fn count(
     trigger: Trigger<'_>,
 ) -> Result<Option<Capped>, ArchonError> {
     let _hold = ctx.coordination.review_rounds.hold(&stage.id).await;
-    if matches!(trigger, Trigger::Sweep)
-        && ctx
-            .store
-            .lock()
-            .await
-            .stage_run(&stage.id)?
-            .state
-            .is_terminal()
-    {
+    let adaptive = {
+        let store = ctx.store.lock().await;
+        if matches!(trigger, Trigger::Sweep) && store.stage_run(&stage.id)?.state.is_terminal() {
+            return Ok(None);
+        }
+        uses_adaptive_reviews(&store, &stage.id)?
+    };
+    if adaptive {
+        adaptive_live::count(ctx, stage, lead, trigger).await?;
         return Ok(None);
     }
     let counted = tally_children(ctx, stage, lead, trigger).await;
@@ -264,6 +271,13 @@ async fn count(
         return counted;
     }
     bound_failures(ctx, stage, lead, counted).await
+}
+
+fn uses_adaptive_reviews(
+    store: &archon_queue::Store,
+    stage: &StageRunId,
+) -> Result<bool, ArchonError> {
+    Ok(crate::executor::issuing_spawn(store, stage)?.is_some_and(|spawn| spawn.explicit_reviews))
 }
 
 /// A review that is or may be capped, and cannot be counted or handed to its
@@ -523,14 +537,20 @@ async fn await_cited(
     if unread.is_empty() {
         return Ok(());
     }
-    let Ok(StageOutcome::Completed {
+    let Ok(review) = result_of(ctx, child).await? else {
+        return Ok(());
+    };
+    let StageOutcome::Completed {
         summary,
         structured,
-    }) = result_of(ctx, child).await?
+    } = review.raw()
     else {
         return Ok(());
     };
-    let said = format!("{summary}\n{}", structured.unwrap_or_default());
+    let said = format!(
+        "{summary}\n{}",
+        structured.as_ref().unwrap_or(&serde_json::Value::Null)
+    );
     let handed_on = record::prior_findings(&*ctx.store.lock().await, stage)?;
     let cited = unread.into_iter().find(|d| {
         let id = format!("{}:", d.agent);
@@ -1294,6 +1314,7 @@ impl Fail {
         assert!(!self.agent.is_empty() && !self.head.is_empty());
         assert!(!self.findings.is_empty());
         Report {
+            coverage_error: None,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1312,6 +1333,7 @@ impl Fail {
                 })
                 .collect(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
             seen: None,
         }
     }
@@ -1320,13 +1342,16 @@ impl Fail {
 /// The failing verdicts of one stage attempt, and every child read for one.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Tally {
+    /// Includes live reviewers so a late result keeps its original slot after another reader disappears.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) review_order: Vec<String>,
     fails: Vec<Fail>,
     /// Tallies written before children were rescanned kept fails alone.
     #[serde(default)]
     read: Vec<String>,
     /// For an attempt that resumed its lead, the children the lead held then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    earlier: Option<Vec<String>>,
+    pub(super) earlier: Option<Vec<String>>,
     /// Each fail read that names nothing blocking, as (agent, head): it adds
     /// no round, but stands for coverage once Aether no longer lists its agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1398,6 +1423,32 @@ impl FixWait {
 }
 
 impl Tally {
+    pub(super) fn stopped_with_blocking_failures(&self) -> bool {
+        self.stopped.is_some() && !self.fails.is_empty()
+    }
+
+    pub(super) fn reads_for_delivery(&self) -> Vec<super::Read> {
+        let mut reads: Vec<_> = self
+            .reports
+            .iter()
+            .filter_map(|report| Some((report.agent.clone(), report.verdict()?)))
+            .collect();
+        for fail in &self.fails {
+            if !reads.iter().any(|(agent, _)| *agent == fail.agent) {
+                reads.push((
+                    fail.agent.clone(),
+                    super::tallied_fail(fail.head.clone(), None),
+                ));
+            }
+        }
+        assert!(
+            reads
+                .iter()
+                .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
+        );
+        reads
+    }
+
     fn has_read(&self, agent: &AetherAgentId) -> bool {
         let agent = agent.as_str();
         self.read.iter().any(|a| a == agent) || self.fails.iter().any(|f| f.agent == agent)
@@ -1732,6 +1783,7 @@ mod tests {
         );
         assert!(tally.owes_reread(&old) && tally.owes_reread(&other));
         let blocking = Verdict {
+            coverage_error: None,
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,
@@ -1740,6 +1792,7 @@ mod tests {
             blocking_findings: vec!["drops the tail".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         tally.record(&old, Some(blocking));
         assert_eq!(rounds_of(&tally.fails), 1, "the reread fail is a round");

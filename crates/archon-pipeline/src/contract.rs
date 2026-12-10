@@ -25,7 +25,7 @@ pub use initiative::initiative_rules;
 pub use lessons::lesson_rules;
 pub use reviewers::{
     governed_review_refusal, governed_reviewer_rules, provider_reports_cost, reviewer_models,
-    reviewer_profile_rules,
+    reviewer_profile_rules, roles_reviewer_models, roles_reviewer_rules,
 };
 pub use storage::{artifact_rules, build_cache_rules};
 
@@ -96,6 +96,10 @@ pub fn instructions(
         .filter(|d| d.reviewers > 0 || stage.allow_delegation)
     {
         out.push_str(&review_rules(duty));
+    }
+    if owed.refuses_review {
+        assert!(owed.review.is_none(), "a build-only stage holds no review");
+        out.push_str(BUILD_ONLY_RULES);
     }
     if owed.ship_record {
         out.push_str(&ship_record_rules(stage.kind));
@@ -201,8 +205,74 @@ pub fn delegation_rules(
         WorkspaceMode::Worktree | WorkspaceMode::Scratch => DELEGATE_WRITABLE,
         WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
     };
+    let rules = ChildRules {
+        no_workers: NO_WORKERS_RULE,
+        workspaces,
+        hand_off: DELEGATE_HAND_OFF.to_owned(),
+        child: DELEGATE_CHILD_RULES.to_owned(),
+        bounds: review_bounds(experiments),
+    };
+    delegation_section(models, depth, effort_sizing, rules)
+}
+
+/// [`delegation_rules`] for a stage that only builds ([`BUILD_ONLY_RULES`]):
+/// the same rules for workers, and none that would send it a reviewer.
+pub fn build_only_delegation_rules(
+    mode: WorkspaceMode,
+    models: &str,
+    depth: u32,
+    effort_sizing: bool,
+) -> String {
+    assert!(!models.trim().is_empty(), "the policy is always stated");
+    let workspaces = match mode {
+        WorkspaceMode::Worktree | WorkspaceMode::Scratch => BUILD_ONLY_WRITABLE,
+        WorkspaceMode::RepoReadonly => DELEGATE_READ_ONLY,
+    };
+    let hand_off = DELEGATE_HAND_OFF.strip_suffix(REVIEWER_HAND_OFF);
+    let child = DELEGATE_CHILD_RULES.strip_suffix(REVIEWER_READ_ONLY);
+    let rules = ChildRules {
+        no_workers: BUILD_ONLY_NO_WORKERS,
+        workspaces,
+        hand_off: hand_off
+            .expect("the reviewer hand-off ends the hand-off rules")
+            .to_owned(),
+        child: format!(
+            "{}{BUILD_ONLY_READ_ONLY}",
+            child.expect("the reviewer bullet ends the child rules")
+        ),
+        bounds: String::new(),
+    };
+    let fixed = [
+        rules.no_workers,
+        rules.workspaces,
+        &rules.hand_off,
+        &rules.child,
+    ];
+    assert!(
+        fixed.iter().all(|part| !part.contains("reviewer")),
+        "a build-only stage is taught no reviewer"
+    );
+    delegation_section(models, depth, effort_sizing, rules)
+}
+
+/// The parts of a Delegation section that differ with whether the stage holds a review.
+struct ChildRules {
+    no_workers: &'static str,
+    workspaces: &'static str,
+    hand_off: String,
+    child: String,
+    bounds: String,
+}
+
+fn delegation_section(models: &str, depth: u32, effort_sizing: bool, rules: ChildRules) -> String {
+    let ChildRules {
+        no_workers,
+        workspaces,
+        hand_off,
+        child,
+        bounds,
+    } = rules;
     let depth = depth_rule(depth);
-    let bounds = review_bounds(experiments);
     let sizing = match effort_sizing {
         true => format!("- {SIZED_CHILDREN}, whatever yours is: {EFFORT_RUBRIC}\n"),
         false => String::new(),
@@ -211,6 +281,7 @@ pub fn delegation_rules(
         "\n## Delegation\n\n\
          - Aether's `delegate` hands a scoped part of this stage to a child agent. \
          {depth}\n\
+         {no_workers}\
          {workspaces}\
          - Choose each child's model and effort within Archon's policy for this item: \
          {models}. Archon cancels a child outside it. Aether's `list_models` lists what \
@@ -220,8 +291,8 @@ pub fn delegation_rules(
          finish: Archon cancels whatever still runs when your stage ends, and that work \
          is lost. A child that finished cannot be asked again: for a second look, \
          delegate a new one.\n\
-         {DELEGATE_HAND_OFF}\
-         {DELEGATE_CHILD_RULES}\
+         {hand_off}\
+         {child}\
          {bounds}"
     )
 }
@@ -254,6 +325,28 @@ pub fn worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
          what is allowed.{why}\n",
         policy.describe()
     )
+}
+
+/// [`worker_rule`] for a lead that only builds: every child is a worker, and
+/// it delegates no reviewer.
+pub fn build_only_worker_rule(narrowed: &archon_core::delegation::Narrowed) -> String {
+    let policy = &narrowed.policy;
+    let why = narrowed
+        .note
+        .as_ref()
+        .map(|note| format!(" Archon narrowed them: {note}."))
+        .unwrap_or_default();
+    if policy.workers.is_empty() {
+        return format!("- Workers: none. Do the work yourself and delegate no child.{why}\n");
+    }
+    let rule = format!(
+        "- Workers (every child; delegate no reviewer): {}. Not your own model unless it is \
+         listed: Aether's `delegate` refuses a worker outside this, and the error names \
+         what is allowed.{why}\n",
+        policy.describe()
+    );
+    assert!(rule.ends_with('\n'), "one rule line");
+    rule
 }
 
 /// How deep below this agent its children may delegate.
@@ -311,7 +404,8 @@ pub fn dependency_rules(base: &str, fork: &str, dependencies: &[Dependency]) -> 
         "\n## Dependencies\n\nArchon prepared this branch from `{base}`, with any other \
          parent in this repository merged in, and the change's pull request is for `{base}`. \
          Diff and review against the fork point `{fork}` (`git diff {fork}...HEAD`), \
-         whatever base an older prompt names, and pass this base to reviewers.\n\n{facts}"
+         whatever base an older prompt names, and pass this base to every child that \
+         diffs the change.\n\n{facts}"
     )
 }
 
@@ -321,6 +415,11 @@ fn dependency_fact(dependency: &Dependency) -> String {
     assert!(!fact.contains('\n'), "compact JSON is one line");
     format!("- {fact}\n")
 }
+
+/// Reviewers are the review's gate, so a request without sub-agents still gets them.
+const NO_WORKERS_RULE: &str = "\
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+worker and do the work yourself, but still delegate the reviewers this contract asks for.\n";
 
 const DELEGATE_WRITABLE: &str = "\
 - A child that edits files gets its own copy: pass `workspace_mode: \"isolated\"`, \
@@ -338,6 +437,22 @@ objective.\n\
 - A reviewer's hand-off is the exact base and head commits, the changed paths, the \
 checks you ran with their results and the commit they ran on, the risks you know of, \
 and the repository guidance it must apply.\n";
+
+/// The last of [`DELEGATE_HAND_OFF`]: a build-only stage has no reviewer to hand off to.
+const REVIEWER_HAND_OFF: &str = "\
+- A reviewer's hand-off is the exact base and head commits, the changed paths, the \
+checks you ran with their results and the commit they ran on, the risks you know of, \
+and the repository guidance it must apply.\n";
+
+const BUILD_ONLY_NO_WORKERS: &str = "\
+- A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+child and do the work yourself.\n";
+
+const BUILD_ONLY_WRITABLE: &str = "\
+- A child that edits files gets its own copy: pass `workspace_mode: \"isolated\"`, \
+then bring only the changes you accept into your workspace with \
+`integrate_workspace`; nothing integrates by itself. A child that only reads (a \
+researcher) shares your workspace and sees the change as it stands.\n";
 
 const DELEGATE_READ_ONLY: &str = "\
 - Your workspace is READ-ONLY, and so is every child's: each one shares it and only \
@@ -619,7 +734,16 @@ context;\n  \
 - stop only processes it started, by recorded PID, process group or Compose \
 project, and never kill by name or pattern;\n  \
 - read only, with no edits, commits, stashes or branch switches: for a reviewer \
-always, and for every child when your own workspace is READ-ONLY.\n";
+unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.\n";
+
+/// The last of [`DELEGATE_CHILD_RULES`], swapped for [`BUILD_ONLY_READ_ONLY`] where no reviewer runs.
+const REVIEWER_READ_ONLY: &str = "  \
+- read only, with no edits, commits, stashes or branch switches: for a reviewer \
+unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.\n";
+
+const BUILD_ONLY_READ_ONLY: &str = "  \
+- read only, with no edits, commits, stashes or branch switches, for every child when \
+your own workspace is READ-ONLY.\n";
 
 /// Who delegates the `many` reviewers a review asks for. A frozen review carries no
 /// earlier run's reads; a branch's earlier whole-change reads count toward `many`.
@@ -644,14 +768,9 @@ fn delegate_all(many: u32, records_verdict: bool) -> String {
     rule
 }
 
-/// What the stage holding its run's review does and records, for `duty`.
-fn review_rules(duty: ReviewDuty) -> String {
-    assert!(
-        !duty.may_skip || duty.reviewers == 1,
-        "a skip stands in for one reviewer"
-    );
-    let (who, named) = match duty.reviewers {
-        0 => return NO_REVIEW_RULES.to_owned(),
+fn reviewer_roster(duty: ReviewDuty) -> (String, String) {
+    match duty.reviewers {
+        0 => unreachable!("the stage owes review"),
         1 => (
             "an agent you delegate to that wrote none of it".to_owned(),
             "\"<agent id>\"".to_owned(),
@@ -667,11 +786,23 @@ fn review_rules(duty: ReviewDuty) -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-    };
-    let skip = match duty.may_skip {
-        true => REVIEW_SKIP_RULE,
-        false => "",
-    };
+    }
+}
+
+/// What the stage holding its run's review does and records, for `duty`.
+fn review_rules(duty: ReviewDuty) -> String {
+    assert!(
+        !duty.may_skip || duty.reviewers == 1,
+        "a skip stands in for one reviewer"
+    );
+    if duty.reviewers == 0 {
+        return NO_REVIEW_RULES.to_owned();
+    }
+    if duty.role_based {
+        return role_review_rules(duty);
+    }
+    let (who, named) = reviewer_roster(duty);
+    let skip = if duty.may_skip { REVIEW_SKIP_RULE } else { "" };
     // A review-only lead changes nothing: its findings are its verdict, never fixed.
     let (follow_ups, rests_on, rounds, coverage, open) = match duty.records_verdict {
         true => (
@@ -689,17 +820,79 @@ fn review_rules(duty: ReviewDuty) -> String {
             "with a blocking finding open, call `fail_task` and say which.",
         ),
     };
+    let (cap, open) = if duty.explicit_verdict {
+        (
+            ADAPTIVE_CAP_RULE,
+            "at the cap, submit the open findings with the ship record.",
+        )
+    } else if duty.records_verdict {
+        ("", open)
+    } else {
+        (CONFIRMATION_RULE, open)
+    };
+    let (findings, rounds, verdict) = if duty.explicit_verdict {
+        (
+            "- List follow-ups in your summary",
+            EVIDENCE_ROUNDS,
+            ADAPTIVE_REVIEWER_ENDING,
+        )
+    } else {
+        (FINDING_RULES, rounds, STRUCTURED_REVIEWER_ENDING)
+    };
     let rules = format!(
         "\n## Review on record\n\n\
          - Your stage holds this run's review: the change as it finally stands is reviewed \
          by {who}. {REVIEWER_COUNT_RULE}\n\
-         {REVIEWER_VERDICT_RULES}{follow_ups}\
+         {REVIEWER_VERDICT_RULES}{verdict}{findings}{follow_ups}\
          - In `complete_task`'s `structured`, use `agt_…` IDs from `delegate` \
          (`wait_for` takes `tsk_…` IDs). Name {rests_on}:\n\n\
          ```json\n{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [{named}]}}}}\n```\n\n\
          {skip}\
-         {rounds}{coverage}{open}\n\
+         {rounds}{cap}{coverage}{open}\n\
          {REVIEW_LINE_RULE}"
+    );
+    debug_assert!(rules.ends_with('\n'), "sections end with a newline");
+    rules
+}
+
+/// Concise role-based verification contract (`[review] strategy = "roles"`).
+fn role_review_rules(duty: ReviewDuty) -> String {
+    assert!(duty.role_based && duty.reviewers > 0);
+    let level_rule = match duty.reviewers {
+        1 => {
+            "at least 1 role (up to 3), one agent per role, in parallel against the same committed head"
+        }
+        _ => {
+            "at least 2 roles from different vendors where available (up to 3), one agent per role, in parallel against the same committed head"
+        }
+    };
+    let rules = format!(
+        "\n## Review on record\n\n\
+         - Verification roles (read-only; reviewers never edit the implementation):\n  \
+         - `code_reviewer`: {cr}\n  \
+         - `tester`: {tester}\n  \
+         - `qa`: {qa}\n\
+         - Selection: pick {level_rule}. Any change touching code (not docs-only) includes `code_reviewer`. \
+         Pick each role's model and effort within model policy. Delegate with `role: \"reviewer\"`, `wait: false`, \
+         and objective lines `Review role: <code_reviewer|tester|qa>`, `Review head: <full commit>`, `Review base: <full commit>`; \
+         every reviewer objective needs its own `Review role:` line, since the prose, agent name and instructions do not name a role. \
+         Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and the `structured` shape below, and instruct it to read only, with no edits, commits or stashes.\n\
+         - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
+         and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
+         Pass the object in complete_task's `structured` argument. JSON examples in the summary do not record a role review. \
+         Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
+         An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
+         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \
+         (warm: resume via `send_message` where possible; else a fresh agent with its finding list and fix diff). \
+         For a warm message include a single line `Review result: <structured JSON>` immediately before the verdict, with the previous head as base and the fixed head as head. Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
+         You may swap in a stronger permitted model for a role that is not converging.\n\
+         - Budget (persistent across retries/restarts): 1 full review + up to 2 fix/re-check cycles (hard cap 3 reviewed heads). \
+         On exhaustion with open blockers, submit the ship record for draft PR delivery listing the open finding IDs.\n\
+         - In `complete_task`'s `structured`, name the reviewers: `{{\"review\": {{\"verdict\": \"pass\", \"reviewers\": [\"<agt_…>\"]}}}}`.\n\
+         {REVIEW_LINE_RULE}",
+        cr = crate::review::roles::VerificationRole::CodeReviewer.prompt(),
+        tester = crate::review::roles::VerificationRole::Tester.prompt(),
+        qa = crate::review::roles::VerificationRole::Qa.prompt(),
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
@@ -980,6 +1173,13 @@ const NO_REVIEW_RULES: &str = "\n## Review on record\n\n\
 whatever the stage prompt says about one. Your own verification is all this change \
 gets, so run it in full.\n";
 
+/// A stage that explicitly forbids reviewer children and review records.
+pub const BUILD_ONLY_RULES: &str = "\n## Build only\n\n\
+- Build alone, or split independent parts to workers where your Delegation section \
+allows them. Integrate and check their work yourself, and run your own verification \
+in full.\n\
+- Archon refuses a `review` field in your result.\n";
+
 const REVIEW_SKIP_RULE: &str = "\
 or, only where the stage prompt lets a change go without review:\n\n\
 ```json\n\
@@ -996,11 +1196,38 @@ const REVIEWER_VERDICT_RULES: &str = "\
 never prose alone. Give full hashes for `head` (reviewed commit) and `base` (diff start):\n\n\
 ```json\n\
 {\"verdict\": \"pass\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": []}\n\
-```\n\n\
+```\n\n";
+
+const STRUCTURED_REVIEWER_ENDING: &str = "\
 Use `\"fail\"` with findings for failures. The `verdict` is exactly `\"pass\"` or \
 `\"fail\"`, or `\"unable\"` with a `reason` when tools prevent review. An unable review counts \
 for no round. A pass lists only follow-ups. Ask it to check its verdict with \
-`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n\
+`mcp__archon__submit_verdict` if available. Without `structured`, its last message is the JSON alone.\n\n";
+
+const ADAPTIVE_REVIEWER_ENDING: &str = "\
+Put `Review head: <hash>` and `Review base: <hash>` on separate objective lines. \
+End the summary with exactly `VERDICT: PASS` or `VERDICT: FAIL`. Include the findings array, empty for zero findings. \
+Precheck the record. Repair a malformed or missing record on the same head. If the reviewer is unreachable, \
+request one replacement on the same diff. A format slip spends no round.\n\n";
+
+const EVIDENCE_ROUNDS: &str = "\
+- Paste these reviewer evidence fields and round rules verbatim into each reviewer assignment. In round one read the whole change against the brief. Group known sibling sites under one invariant. \
+Each blocker gives `blocking: true`, a `category` (correctness, safety, security, data-loss, brief, or operator-rule \
+for an operator rule cited by the brief), reachable `failure_scenario`, `path`, positive `line`, failing `probe` \
+(command, expected, observed) or concrete `trace`, `suggested_patch`, and `siblings` (an array of `path:line` strings, empty when none). \
+Style, extra hardening, unmeasured performance, beyond-brief work and incomplete blocker evidence are follow-ups.\n\
+- Reviewers may commit behaviour-neutral corrections to typos, docs or formatting in an isolated workspace. \
+List the full hashes in `trivial_commits` and report the original assigned head. Integrate accepted corrections \
+after all readers finish. The next independent reviewer verifies those commits in the fix delta. \
+Anything changing behaviour stays a finding.\n\
+- Give one fresh reviewer the delta since the last reviewed head, all open stable IDs (reviewer-agent:ordinal), \
+and their original evidence. For each fix, include its ID in a `Review-Fix: <id>` commit trailer. \
+Mark each open ID resolved in `resolved_findings` with `id`, `head`, and `evidence` describing the code or test \
+at that commit, or keep it unresolved in `findings` with its ID. Missing closure evidence leaves the ID open. \
+Glance over the whole change. Only newly evidenced major defects with `severity: major`, concrete failure and material `impact` \
+may reopen unchanged code or add a blocker. Record other observations as follow-ups. A final pass covers the delivered head. ";
+
+const FINDING_RULES: &str = "\
 - Blocking findings are correctness bugs, security or safety issues, failing or missing \
 tests for changed behaviour, and broken documented behaviour, as scoped by the brief. Tell reviewers to mark every finding `\"blocking\": true` or \
 `false`: only blocking ones fail. A re-reviewer marks a missing or weak test it finds \
@@ -1026,7 +1253,15 @@ unless a pass covered the committed fix. \
 Tell every delta reviewer to fail only on a defect in its commits or an open finding \
 unfixed: a new finding in code a pass already read is `\"blocking\": false`. New blockers \
 need `failure_scenario` (input and wrong result or crash). The last pass reads the final head. \
-Use the merge base for a whole read. After 3 heads fail with blockers, commit all fixes and wait \
+Use the merge base for a whole read. ";
+
+const ADAPTIVE_CAP_RULE: &str = "\
+Review each head once. First-round peers reading the same head count as one round. \
+After three reviewed heads, end the loop. Submit the ship record with any open findings \
+listed in `pr.body`. Archon records the cap when a passing review is unavailable.\n";
+
+const CONFIRMATION_RULE: &str = "\
+After 3 heads fail with blockers, commit all fixes and wait \
 for Archon's one final confirmation. Use its base and head. On pass, precheck and complete. \
 The stage ends after 30 minutes with no new commit or running child. If you cannot commit every fix, fail.\n";
 
@@ -1192,7 +1427,12 @@ identity. Archon verifies the recorded tree against the current branch head and 
 delivers that head, failing the run when they differ. It adds the review and later \
 stages' results to the body.\n";
 
+/// A request's own limits outrank default process, this contract's included:
+/// leads delegated workers to requests that said "without sub-agents".
 const WORK_RULES: &str = "\n## Work stage\n\n\
+- Explicit constraints in the request (process, scope, \"no sub-agents\", files or \
+tools not to use) outrank the stage prompt's and this contract's default process: \
+follow them.\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
 list what changed and why, the files touched, the exact verification commands you ran \
 with their results, and any known gaps.\n\
@@ -1436,6 +1676,8 @@ mod tests {
             min_tier: None,
             tier: None,
             allow_delegation: false,
+            reviewers: None,
+            workers: None,
             nudge: None,
             on_fail: None,
             roles: Vec::new(),
@@ -1844,6 +2086,29 @@ mod tests {
         }
     }
 
+    /// A request's "without sub-agents" once lost to the default process: a work
+    /// stage reads that the request's constraints win before any other work rule.
+    #[test]
+    fn a_work_contract_puts_the_request_s_constraints_first() {
+        let rule = "- Explicit constraints in the request (process, scope, \"no sub-agents\"";
+        let work = work_contract(Owed::default());
+        let section = work
+            .split("\n## Work stage\n\n")
+            .nth(1)
+            .expect("a work section");
+        assert!(section.starts_with(rule), "{section}");
+        assert!(section.contains("outrank the stage prompt's and this contract's default process"));
+        let others = [StageKind::Review, StageKind::Test, StageKind::Design];
+        for kind in others {
+            assert!(!kind_rules(kind).contains(rule), "{kind:?} builds nothing");
+        }
+        let delegation = delegation_rules(WorkspaceMode::Worktree, "any", 2, None, false);
+        assert!(delegation.contains(
+            "A request that forbids sub-agents or workers outranks the stage prompt: delegate no \
+             worker and do the work yourself, but still delegate the reviewers this contract asks for."
+        ));
+    }
+
     #[test]
     fn propose_contract_forbids_edits_and_names_the_page() {
         let text = instructions(
@@ -1954,6 +2219,7 @@ mod tests {
             let owed = Owed {
                 review: None,
                 ship_record,
+                ..Owed::default()
             };
             let text = instructions(&spec, WorkspaceMode::Worktree, "/w", part, owed, None);
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -2169,7 +2435,7 @@ mod tests {
             !rules.contains("against `main`"),
             "a stale local base adds commits"
         );
-        assert!(rules.contains("pass this base to reviewers"));
+        assert!(rules.contains("pass this base to every child that diffs the change"));
     }
 
     /// Aether gives a child only the instructions `delegate` was passed, so
@@ -2193,7 +2459,7 @@ mod tests {
                 "\n  - stop only processes it started, by recorded PID, process group or \
                  Compose project, and never kill by name or pattern;",
                 "\n  - read only, with no edits, commits, stashes or branch switches: for a \
-                 reviewer always, and for every child when your own workspace is READ-ONLY.",
+                 reviewer unless its review contract permits isolated trivial commits, and for every child when your own workspace is READ-ONLY.",
             ] {
                 assert!(
                     rules.contains(said),
@@ -2206,11 +2472,14 @@ mod tests {
     fn owing(reviewers: u32, may_skip: bool) -> Owed {
         Owed {
             review: Some(ReviewDuty {
+                explicit_verdict: false,
+                role_based: false,
                 reviewers,
                 may_skip,
                 records_verdict: false,
             }),
             ship_record: false,
+            refuses_review: false,
         }
     }
 
@@ -2687,6 +2956,38 @@ mod tests {
 
     /// The item's review level sets how many reviewers the holder delegates
     /// to: none, one, or several working alone. Only a ship agent judges a skip.
+    /// `direct`'s lead builds and owes no review: no Review on record section,
+    /// a Build only one that names the refusals; adaptive's lead has none of it.
+    #[test]
+    fn a_build_only_lead_gets_build_and_result_rules() {
+        let builtin = |name: &str| crate::Catalog::builtin().get(name).unwrap().clone();
+        let contract_of = |spec: &crate::PipelineSpec| {
+            let stage = &spec.file.stages[0];
+            let owed = spec.owed(stage);
+            instructions(
+                stage,
+                WorkspaceMode::Worktree,
+                "/w",
+                TeamPart::Solo,
+                owed,
+                None,
+            )
+        };
+        let direct = contract_of(&builtin("direct"));
+        for said in [
+            "## Build only",
+            "Archon refuses a `review` field in your result.",
+            "## Ship record",
+        ] {
+            assert!(direct.contains(said), "missing {said:?} in {direct}");
+        }
+        assert!(!direct.contains("role `reviewer`"), "{direct}");
+        assert!(!direct.contains("## Review on record"), "{direct}");
+        let adaptive = contract_of(&builtin("adaptive"));
+        assert!(!adaptive.contains("## Build only"), "{adaptive}");
+        assert!(adaptive.contains("## Review on record"), "{adaptive}");
+    }
+
     #[test]
     fn the_review_rules_follow_the_run_s_review_level() {
         let leaf = work_contract(owing(0, false));
@@ -2757,6 +3058,7 @@ mod tests {
         let owed = Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         };
         let recording = work_contract(owed);
         assert!(
@@ -2794,6 +3096,7 @@ mod tests {
         let alone = work_contract(Owed {
             review: None,
             ship_record: true,
+            ..Owed::default()
         });
         for said in [
             "## Risk level",

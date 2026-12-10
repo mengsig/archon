@@ -365,6 +365,7 @@ async fn an_open_gate_survives_a_restart_without_asking_twice() {
 
 fn retry(item: &QueueItemId, fresh: bool, brief_append: Option<&str>) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.clone(),
         model_plan: None,
         model_reasons: None,
@@ -1381,24 +1382,38 @@ async fn a_pipeline_that_holds_its_review_runs_at_the_level_an_item_asks_for() {
     use archon_core::autonomy::ReviewLevel;
 
     let h = Harness::new().await;
-    for pipeline in [ADAPTIVE, DIRECT] {
-        for level in [
-            ReviewLevel::None,
-            ReviewLevel::Standard,
-            ReviewLevel::Strict,
-        ] {
-            let item = enqueue_reviewing(&h, pipeline, asking(level))
-                .await
-                .expect("any level may be asked of it");
-            assert_eq!(item.pipeline, pipeline.0, "the level reroutes nothing");
-            assert_eq!(item.autonomy.review, level);
-        }
+    for level in [
+        ReviewLevel::None,
+        ReviewLevel::Standard,
+        ReviewLevel::Strict,
+    ] {
+        let item = enqueue_reviewing(&h, ADAPTIVE, asking(level))
+            .await
+            .expect("any level may be asked of it");
+        assert_eq!(item.pipeline, ADAPTIVE.0, "the level reroutes nothing");
+        assert_eq!(item.autonomy.review, level);
     }
     let unasked = |pipeline| enqueue_reviewing(&h, pipeline, AutonomyPatch::default());
     let adaptive = unasked(ADAPTIVE).await.unwrap();
     assert_eq!(adaptive.autonomy.review, ReviewLevel::Standard);
     let direct = unasked(DIRECT).await.unwrap();
-    assert_eq!(direct.autonomy.review, ReviewLevel::None);
+    assert_eq!(
+        direct.autonomy.review,
+        ReviewLevel::None,
+        "no default applies"
+    );
+    let none = enqueue_reviewing(&h, DIRECT, asking(ReviewLevel::None)).await;
+    assert_eq!(none.unwrap().autonomy.review, ReviewLevel::None);
+    for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+        let refused = enqueue_reviewing(&h, DIRECT, asking(level))
+            .await
+            .expect_err("the quick build holds no review")
+            .to_string();
+        assert!(
+            refused.contains("use `adaptive` for reviewed work"),
+            "{refused}"
+        );
+    }
 }
 
 /// A pipeline that reviews in stages of its own keeps the level those run:
@@ -1438,24 +1453,23 @@ async fn a_pipeline_with_review_stages_refuses_another_level() {
         refused.contains("runs review=standard in its own stages"),
         "{refused}"
     );
-    assert!(
-        refused.contains("(`adaptive`, `direct`, `swarm`)"),
-        "{refused}"
-    );
+    assert!(refused.contains("(`adaptive`, `swarm`)"), "{refused}");
     h.cli(Request::Enqueue(request(ReviewLevel::Standard)))
         .await
         .expect("the level its stages run may be named");
 }
 
 /// The ceiling bounds the level: unasked, a pipeline that holds its review
-/// is raised to it, and an item may not ask for less.
+/// is raised to it, and an item may not ask for less; the quick build, which
+/// reviews nothing, cannot meet a review floor.
 #[tokio::test]
 async fn a_review_ceiling_raises_a_pipeline_that_holds_its_review() {
     use archon_core::autonomy::ReviewLevel;
 
     let h = Harness::new().await;
     h.repo_config("[autonomy.max]\nreview = \"strict\"\n");
-    for pipeline in [ADAPTIVE, DIRECT] {
+    {
+        let pipeline = ADAPTIVE;
         let raised = enqueue_reviewing(&h, pipeline, AutonomyPatch::default())
             .await
             .expect("the ceiling's level is run, not refused");
@@ -1474,8 +1488,11 @@ async fn a_review_ceiling_raises_a_pipeline_that_holds_its_review() {
     assert!(h.backend.requests().is_empty());
 
     h.repo_config("[autonomy.max]\nreview = \"standard\"\n");
-    let direct = enqueue_reviewing(&h, DIRECT, AutonomyPatch::default())
+    let refused = enqueue_reviewing(&h, DIRECT, AutonomyPatch::default())
         .await
-        .unwrap();
-    assert_eq!(direct.autonomy.review, ReviewLevel::Standard);
+        .expect_err("the quick build cannot meet a review floor");
+    let ArchonError::Forbidden(message) = &refused else {
+        panic!("a ceiling refusal is Forbidden: {refused:?}");
+    };
+    assert!(message.contains("review=none"), "{message}");
 }

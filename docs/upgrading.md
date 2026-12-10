@@ -5,6 +5,14 @@ that needs more than `archon update --yes` changes. The update command
 itself is in [install.md](install.md#updating), and every release's changes
 are in the [changelog](../CHANGELOG.md).
 
+## From 1.7.0 to 1.7.1
+
+Archon 1.7.1 requires Aether 1.5.3 or later (1.7.0 required 1.5.1). Upgrade
+Aether first when `aether --version` is older than 1.5.3: run `aether update
+--version v1.5.3`, then restart aetherd. An Aether at 1.5.3 or later needs no
+change. Then run `archon update --yes --version v1.7.1`. There is no store
+migration.
+
 ## From 1.6.x to 1.7.0
 
 Archon 1.7.0 requires Aether 1.5.1 or later (1.6.7 required 1.4.4).

@@ -20,6 +20,8 @@ pub(super) use previous::{prior_findings, same_run_blockers};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_error: Option<String>,
     pub agent: String,
     pub model: String,
     pub pass: Option<bool>,
@@ -28,6 +30,8 @@ pub(super) struct Report {
     pub finding_count: Option<usize>,
     pub findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trivial_commits: Vec<String>,
     /// How many children the lead had when its task settled: a reviewer created
     /// later was delegated after it. `None` in a tally an earlier archond kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +45,7 @@ impl Report {
         assert!(seen > 0, "the child is among those its lead had");
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
         Self {
+            coverage_error: verdict.coverage_error.clone(),
             agent: child.agent.to_string(),
             model: child.model.to_string(),
             pass: Some(verdict.pass),
@@ -49,6 +54,7 @@ impl Report {
             finding_count: verdict.findings,
             findings: verdict.listed_findings.clone(),
             resolved_findings: verdict.resolved_findings.clone(),
+            trivial_commits: verdict.trivial_commits.clone(),
             seen: Some(seen),
         }
     }
@@ -70,6 +76,7 @@ impl Report {
             "blocking findings are among those counted"
         );
         Some(Verdict {
+            coverage_error: self.coverage_error.clone(),
             pass,
             head,
             base: self.base.clone(),
@@ -78,6 +85,7 @@ impl Report {
             blocking_findings,
             listed_findings: self.findings.clone(),
             resolved_findings: self.resolved_findings.clone(),
+            trivial_commits: self.trivial_commits.clone(),
         })
     }
 
@@ -105,6 +113,7 @@ impl Report {
             .or_else(|| summary.as_ref().and_then(ReviewFinding::listed));
         let model = stage.current_choice();
         Some(Self {
+            coverage_error: None,
             agent,
             model: model.model.to_string(),
             pass,
@@ -119,6 +128,7 @@ impl Report {
             finding_count: listed.as_ref().map(Vec::len),
             findings: listed.unwrap_or_default(),
             resolved_findings: ReviewFinding::resolved(field("resolved_findings")),
+            trivial_commits: Vec::new(),
             // A review stage is no child of a lead.
             seen: None,
         })
@@ -328,6 +338,8 @@ struct Review<'a> {
     inferred_resolutions: Vec<String>,
     #[serde(skip)]
     reported: &'a [ReviewFinding],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    trivial_commits: &'a [String],
 }
 
 impl<'a> Rounds<'a> {
@@ -540,6 +552,7 @@ impl<'a> Round<'a> {
                 next_round_resolved: None,
                 inferred_resolutions: implicit,
                 reported: &report.findings,
+                trivial_commits: &report.trivial_commits,
             });
         }
         assert!(!self.reviews.is_empty(), "a round has at least one verdict");
@@ -579,6 +592,40 @@ fn record_finding(
     id
 }
 
+fn retain_resolutions(
+    store: &Store,
+    stage: &StageRun,
+    reports: &mut [Report],
+) -> Result<(), ArchonError> {
+    if !reports.iter().any(|r| !r.resolved_findings.is_empty())
+        || !crate::executor::issuing_spawn(store, &stage.id)?.is_some_and(|s| s.explicit_reviews)
+    {
+        return Ok(());
+    }
+    let run = store.run(&stage.run)?;
+    let head = crate::worktree::commit_id(&run.workspace, "HEAD")?;
+    let mut history = super::History::new(&run.workspace);
+    for report in reports
+        .iter_mut()
+        .filter(|r| !r.resolved_findings.is_empty())
+    {
+        let retained = match (report.head.as_deref(), head.as_deref()) {
+            (Some(read), Some(head)) if report.coverage_error.is_none() => {
+                let commit = crate::worktree::commit_id(&run.workspace, read)?;
+                match commit {
+                    Some(commit) => history.holds(&commit, head)?,
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        if !retained {
+            report.resolved_findings.clear();
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::executor) fn attach(
     store: &Store,
     stage: &mut StageRun,
@@ -588,7 +635,8 @@ pub(in crate::executor) fn attach(
     if let Some(object) = stage.structured.as_mut().and_then(Value::as_object_mut) {
         object.remove("review_rounds");
     }
-    let tally = load_from(store, &stage.id)?;
+    let mut tally = load_from(store, &stage.id)?;
+    retain_resolutions(store, stage, &mut tally.reports)?;
     let own;
     let (reports, first) = if tally.reports.is_empty() {
         if stage.kind != Some(StageKind::Review) && stage.only_reviews != Some(true) {

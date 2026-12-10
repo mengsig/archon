@@ -207,6 +207,32 @@ async fn missing_status_fails_build_and_old_daemon_receives_paths() {
 }
 
 #[tokio::test]
+async fn publishing_acceptance_preserves_literal_markers_in_an_existing_pr() {
+    let (h, _fake, item) = fixture(true).await;
+    let gh = common::delivery::FakeGh::install(&h);
+    let example = "```html\n<!-- archon:acceptance -->\nKeep the release criteria\n<!-- /archon:acceptance -->\n```";
+    let body = format!(
+        "{example}\n\n<!-- archon:acceptance -->\nPrevious readiness\n<!-- /archon:acceptance -->\n\nOperator tail"
+    );
+    gh.open(&h.run(&item.id).await.branch, "main");
+    gh.label_pr(7, &[], &body);
+    to_acceptance(&h, &item).await;
+    settle(&h, judgment(&h, &item, "pass").await).await;
+    assert_eq!(h.running().await[0].stage_id, "ship");
+    settle(&h, json!({"pr_url":"https://github.com/o/r/pull/7"})).await;
+    let published = gh.pr_labels(7).1;
+    assert!(
+        published.contains(example) && published.contains("Operator tail"),
+        "{published}"
+    );
+    assert!(
+        published.contains("Approved-intent acceptance: Passed")
+            && !published.contains("Previous readiness"),
+        "{published}"
+    );
+}
+
+#[tokio::test]
 async fn references_reach_build_review_and_independent_acceptance() {
     let (h, _fake, item) = fixture(true).await;
     to_acceptance(&h, &item).await;

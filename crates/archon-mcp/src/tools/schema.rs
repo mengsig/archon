@@ -281,7 +281,7 @@ fn submit_verdict() -> ToolDefinition {
         object(
             json!({
                 "summary": {"type": "string", "minLength": 1, "description": "The `summary` you will finish with."},
-                "structured": {"type": "object"},
+                "structured": {},
                 "restating": {"type": "boolean", "description": "Only when asked to restate."}
             }),
             &["summary"],
@@ -493,7 +493,7 @@ fn autonomy() -> Value {
         "description": "A knob left out takes autonomy_policy's default. `propose` and `report` stages \
             take the first stage's model unless model_plan names them.",
         "properties": {
-            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "Without `pipeline`, `direct` runs. `adaptive`, `direct` and `swarm` delegate 3, 1 or 0 reviewers; another pipeline's gates fix it."},
+            "review": {"type": "string", "enum": ["strict", "standard", "none"], "description": "Adaptive needs 2+ roles for strict (3 reviewers in legacy) or 1+ for standard. `none` skips review. Direct always runs at `none`. Other pipelines follow their gates."},
             "proposal": {"type": "string", "enum": ["off", "lavish"], "description": "lavish: a proposal page first, and the run waits for the operator's verdict on it. For an ambiguous direction or a requested plan."},
             "report": {"type": "string", "enum": ["off", "with-pr", "before-pr"], "description": "with-pr: a change report linked from the PR. before-pr: the operator approves it before the PR opens. For a diff that is hard to review alone."},
             "merge": {"type": "string", "enum": ["manual", "auto"], "description": "auto: GitHub merges the PR once its checks allow."},
@@ -729,16 +729,15 @@ fn enqueue() -> ToolDefinition {
     define(
         "enqueue",
         "Enqueue work",
-        "Queue one unit of work; returns its item (`qi_…`) at once. The daemon runs it through \
-         `pipeline` in a fresh worktree and branch when dependencies, caps and budgets allow. \
-         item_finished or items_finished reports it: do not poll.",
+        "Queue work and return its `qi_…` at once. The pipeline runs in a fresh worktree and branch \
+         when dependencies, caps and budgets allow. Wait for item_finished or items_finished.",
         object(
             json!({
                 "repo": repo_ref("Left out only for a pipeline with requires_repo = false (`ask`)."),
-                "pipeline": {"type": "string", "description": "Default: `direct` if `autonomy.review` is set, else the repository's, else `direct`."},
+                "pipeline": {"type": "string", "description": "Default: adaptive for review standard or strict, direct for none, otherwise the repo default or direct."},
                 "title": {"type": "string", "description": "One line; names the branch too."},
-                "brief": {"type": "string", "description": "All the stage agents get besides the repository: the request's own words, then goal, context, constraints, acceptance criteria."},
-                "direction_open": {"type": "boolean", "description": "The central direction is open and taste-dependent: force proposal=lavish so the operator chooses before building."},
+                "brief": {"type": "string", "description": "Give stage agents the request verbatim, plus goal, context, constraints and acceptance criteria."},
+                "direction_open": {"type": "boolean", "description": "Use for open design choices. Sets proposal=lavish so the operator chooses before building."},
                 "priority": priority(),
                 "depends_on": string_list("Items (`qi_…`) that must succeed first, else this one is blocked. Its agents are told their branches and pull requests."),
                 "onto": onto(),
@@ -811,18 +810,21 @@ fn cancel_item() -> ToolDefinition {
 }
 
 fn retry_item() -> ToolDefinition {
+    let mut retry_autonomy = autonomy_change();
+    retry_autonomy["description"] = json!("Confirm selected effective settings for this retry.");
     define(
         "retry_item",
         "Retry queue item",
-        "Queue a finished item again from its first stage. The run continues in the item's \
-         worktree and branch unless `fresh`. A succeeded item's retry delivers into its pull \
-         request again and counts against the run that passed: enqueue new work instead.",
+        "Retry a finished item from its first stage. The run continues in the item's \
+         worktree and branch unless `fresh`. A retry reuses a succeeded item's PR and \
+         counts against the run that passed: enqueue new work instead.",
         object(
             json!({
                 "item": item_id(""),
+                "autonomy": retry_autonomy,
                 "model_reasons": model_reasons(),
                 "model_plan": new_model_plan("Replaces the plan for the new run."),
-                "fresh": {"type": "boolean", "description": "New branch from the base head, when the earlier work is a dead end or the base moved on. The old branch stays and its worktree, uncommitted work included, is set aside until worktree gc. A new pull request is opened and the old one stays open: close it with a note."},
+                "fresh": {"type": "boolean", "description": "Branch from base head when the earlier work is a dead end or the base moved on. Keep the old branch and set aside the old worktree and uncommitted work until GC. Open a new PR, and the old one stays open: close it with a note."},
                 "brief_append": brief_append(),
                 "stage_timeouts": stage_timeouts(),
             }),

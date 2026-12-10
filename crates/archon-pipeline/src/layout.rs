@@ -98,7 +98,7 @@ fn without_owned(body: &str) -> String {
 /// The byte span of the first section between `start` and `end` in `body`:
 /// the first end-marker line with a start-marker line before it, and the
 /// nearest such start, so a stray marker never takes the text around it.
-fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
+pub fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
     let starts = marker_lines(body, start);
     marker_lines(body, end)
         .into_iter()
@@ -108,20 +108,17 @@ fn owned_span(body: &str, start: &str, end: &str) -> Option<(usize, usize)> {
         })
 }
 
-/// The byte spans of the lines of `text` that hold `marker` alone, give or
-/// take surrounding whitespace (GitHub may hand back `\r\n` line ends).
+/// The byte spans of prose lines that hold an owned marker.
 fn marker_lines(text: &str, marker: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\n', '\r']);
-        if content.trim() == marker {
-            spans.push((offset, offset + content.len()));
-        }
-        offset += line.len();
-    }
-    debug_assert_eq!(offset, text.len(), "every line counted");
-    spans
+    archon_core::run::markdown_lines(text)
+        .filter(|(kind, line)| {
+            *kind == archon_core::run::LineKind::Prose && line.trim_end() == marker
+        })
+        .map(|(_, line)| {
+            let start = line.as_ptr() as usize - text.as_ptr() as usize;
+            (start, start + line.len())
+        })
+        .collect()
 }
 
 #[cfg(test)]

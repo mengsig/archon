@@ -423,6 +423,7 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
     let wait = reason(&h, &item.id, Code::DependencyWaiting).await;
     assert!(wait.message.contains("required migration"));
     assert_eq!(wait.next_action, format!("archon queue show {}", dep.id));
+    assert_eq!(polled_failure(&h, &item.id).await, None);
     h.cli(Request::CancelItem {
         item: failed.id.clone(),
         reason: None,
@@ -430,6 +431,10 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
     .await
     .unwrap();
     let wait = reason(&h, &item.id, Code::DependencyFailed).await;
+    assert_eq!(
+        polled_failure(&h, &item.id).await.as_deref(),
+        Some(wait.message.as_str())
+    );
     assert!(wait.message.contains("required schema"));
     assert_eq!(
         wait.next_action,
@@ -441,6 +446,24 @@ async fn dependency_names_and_failure_precedence_survive_blocking() {
         QueueState::Blocked { .. }
     ));
     reason(&h, &item.id, Code::DependencyFailed).await;
+    assert_eq!(polled_failure(&h, &item.id).await, Some(wait.message));
+}
+
+async fn polled_failure(h: &Harness, id: &QueueItemId) -> Option<String> {
+    let reply = h
+        .cli(Request::GetItemStatus { item: id.clone() })
+        .await
+        .unwrap();
+    let Reply::ItemStatus {
+        item,
+        failed_dependency,
+    } = reply
+    else {
+        panic!("unexpected reply: {reply:?}");
+    };
+    assert_eq!(&item.id, id);
+    assert_eq!(item.dependencies.len(), 2);
+    failed_dependency
 }
 
 #[tokio::test]
@@ -606,6 +629,7 @@ async fn retry_run_never_absorbs_an_earlier_runs_late_usage() {
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -921,6 +945,7 @@ async fn delegated_descendant_cost_stays_with_its_run_after_retry_and_restart() 
         1.875
     );
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

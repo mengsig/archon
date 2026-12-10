@@ -243,7 +243,6 @@ async fn prepare(
     run_id: PipelineRunId,
     catalog: &archon_core::model_tier::ModelCatalog,
 ) -> Result<Option<Prepared>, ArchonError> {
-    assert_eq!(item.state, QueueState::Dispatching, "prepare follows claim");
     // A refresh with nothing to merge ends before its pipeline or models are read.
     if let Some(reason) = super::refresh::nothing_to_merge(ctx, item).await? {
         finish_unstarted(ctx, &item.id, reason).await?;
@@ -252,7 +251,9 @@ async fn prepare(
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
     // A steer may have given the item a stage list of its own (§6.6).
-    let current = super::steer::shaped(ctx, item, current).await?;
+    let mut current = super::steer::shaped(ctx, item, current).await?;
+    // A run keeps the review strategy it started with, whatever a reload says later.
+    current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;
     // The ceiling may have been lowered since the item was enqueued.
     let policy = env.autonomy(ctx);
@@ -279,8 +280,19 @@ async fn prepare(
     }
     env.policy_in(&ctx.config, &catalog.aliases())
         .check_plan(&item.model_plan)?;
+    prepare_workspace(ctx, &env, item, spec, run_id).await
+}
+
+async fn prepare_workspace(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    item: &QueueItem,
+    spec: Arc<PipelineSpec>,
+    run_id: PipelineRunId,
+) -> Result<Option<Prepared>, ArchonError> {
+    let header = &spec.file.pipeline;
     let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
-    let workspace = workspace(ctx, &env, item, header.workspace, team).await?;
+    let workspace = workspace(ctx, env, item, header.workspace, team).await?;
     let added = workspace.added.clone();
     let experiments = crate::experiments::item_dir(&ctx.paths, &item.id);
     let approved =
@@ -290,7 +302,7 @@ async fn prepare(
     let assembled = approved.and_then(|approved| {
         let fork = fork?;
         let workspace = (workspace, fork.as_str());
-        assemble(item, &env, spec, run_id, workspace, (experiments, approved))
+        assemble(item, env, spec, run_id, workspace, (experiments, approved))
     });
     match assembled {
         Ok(prepared) => Ok(Some(prepared)),

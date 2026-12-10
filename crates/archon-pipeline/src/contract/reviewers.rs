@@ -126,6 +126,106 @@ pub fn reviewer_models(
     placed.into_iter().collect()
 }
 
+/// The models [`roles_reviewer_rules`] permits for role-based verification:
+/// all policy-permitted catalog models (cost-reporting when `governed`) plus
+/// any explicit plan models the policy allows, so the lead can pick models per
+/// role across vendors and swap in a stronger model on non-convergence.
+pub fn roles_reviewer_models(
+    named: Option<&[ModelChoice]>,
+    own: &ModelRef,
+    policy: &ModelPolicy,
+    (profile, catalog): (&ReviewConfig, &ModelCatalog),
+    governed: bool,
+) -> Vec<ModelRef> {
+    let costed;
+    let catalog = if governed {
+        costed = cost_reporting(catalog);
+        &costed
+    } else {
+        catalog
+    };
+    let mut models = Vec::new();
+    let push_unique = |models: &mut Vec<ModelRef>, model: ModelRef| {
+        if policy.permits_model(&model)
+            && (!governed || provider_reports_cost(&model.provider))
+            && !models.contains(&model)
+        {
+            models.push(model);
+        }
+    };
+    for choice in named.into_iter().flatten() {
+        push_unique(&mut models, choice.model.clone());
+    }
+    for entry in catalog.models() {
+        if !catalog.is_retired(&entry.model) && catalog.picks_unasked(&entry.model, policy) {
+            push_unique(&mut models, entry.model.clone());
+        }
+    }
+    if models.is_empty() {
+        for model in reviewer_models(named, own, policy, (profile, catalog), governed) {
+            push_unique(&mut models, model);
+        }
+    }
+    assert!(
+        models.iter().all(|m| policy.permits_model(m)),
+        "every role reviewer model respects policy"
+    );
+    models
+}
+
+/// Reviewer model guidance for role-based adaptive verification: names policy-permitted
+/// models/defaults without locking all roles to a single model.
+pub fn roles_reviewer_rules(
+    named: Option<&[ModelChoice]>,
+    own: &ModelRef,
+    policy: &ModelPolicy,
+    (profile, catalog): (&ReviewConfig, &ModelCatalog),
+    governed: bool,
+    effort_sizing: bool,
+) -> String {
+    let models = roles_reviewer_models(named, own, policy, (profile, catalog), governed);
+    if models.is_empty() {
+        return governed_reviewer_rules(
+            named,
+            own,
+            policy,
+            (profile, catalog),
+            governed,
+            effort_sizing,
+        );
+    }
+    let default_hint = if let Some(choices) = named.filter(|c| !c.is_empty()) {
+        let listed: Vec<String> = choices
+            .iter()
+            .map(|c| format!("{} at effort {}", c.model, c.effort))
+            .collect();
+        format!("Planned defaults: {}. ", listed.join("; "))
+    } else if let Some((model, tier)) =
+        resolve_default(profile.default_tier, own, policy, profile, catalog)
+    {
+        format!(
+            "Default profile: {model} (tier {tier}, effort {}). ",
+            profile.default_effort
+        )
+    } else {
+        String::new()
+    };
+    let vendors: Vec<&str> = {
+        let mut set = std::collections::BTreeSet::new();
+        for m in &models {
+            set.insert(m.provider.as_str());
+        }
+        set.into_iter().collect()
+    };
+    let rules = format!(
+        "- Delegate each verification role with role `reviewer`. {default_hint}Pick each role's model and effort within model policy ({}; available vendors: {}), preferring different vendors for strict review where available; you may swap in a stronger permitted model if a role does not converge.\n",
+        policy.describe(),
+        vendors.join(", ")
+    );
+    assert!(rules.ends_with('\n'), "sections end with a newline");
+    rules
+}
+
 /// Why the reviewers owed cannot run under an item budget, `None` when they
 /// can. Checked before any work, so the run does not fail after its commit.
 pub fn governed_review_refusal(

@@ -1030,17 +1030,17 @@ pub(crate) mod tests {
             protocol_version: 26,
             instance_id: "test".into(),
         };
-        let old = aether_link(&link("1.5.0"), None, None);
-        assert!(old.contains("1.5.0") && old.contains("1.5.1"), "{old}");
+        let old = aether_link(&link("1.5.2"), None, None);
+        assert!(old.contains("1.5.2") && old.contains("1.5.3"), "{old}");
         assert!(old.contains("archon doctor"), "{old}");
-        let binary = "1.5.1".parse().unwrap();
-        let installed = aether_link(&link("1.5.0"), Some(&binary), Some(true));
+        let binary = "1.5.3".parse().unwrap();
+        let installed = aether_link(&link("1.5.2"), Some(&binary), Some(true));
         assert!(installed.contains("archon daemon restart"), "{installed}");
         assert!(
             !installed.contains("aether update --version"),
             "{installed}"
         );
-        let current = aether_link(&link("1.5.1"), None, None);
+        let current = aether_link(&link("1.5.3"), None, None);
         assert!(current.contains("connected"), "{current}");
         assert!(!current.contains("below required"), "{current}");
     }
@@ -1280,21 +1280,21 @@ pub(crate) mod tests {
         use archon_core::ops::{ProgramVersions, Versions};
 
         let mut up = status_with(AetherLinkStatus::Connected {
-            daemon_version: "1.5.0".into(),
+            daemon_version: "1.5.2".into(),
             protocol_version: 20,
             instance_id: "old".into(),
         });
         up.versions = Some(Versions {
             aether: ProgramVersions {
-                running: Some("1.5.0".into()),
-                installed: Some("1.5.0".into()),
-                latest: Some("1.5.1".into()),
+                running: Some("1.5.2".into()),
+                installed: Some("1.5.2".into()),
+                latest: Some("1.5.3".into()),
             },
             ..Versions::default()
         });
-        let installed = "1.5.1".parse().unwrap();
+        let installed = "1.5.3".parse().unwrap();
         let text = status_with_aether(&up, &RepoNames::new(), false, Some(&installed), Some(true));
-        assert!(text.contains("running 1.5.0, installed 1.5.1"), "{text}");
+        assert!(text.contains("running 1.5.2, installed 1.5.3"), "{text}");
         assert!(
             text.contains("restart Archon's aetherd with `archon daemon restart`"),
             "{text}"

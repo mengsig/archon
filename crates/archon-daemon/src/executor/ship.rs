@@ -12,6 +12,7 @@ mod existing;
 mod gate;
 mod pr_checks;
 pub(crate) mod remote;
+mod review_cap;
 pub(crate) mod risk;
 
 use archon_core::catalog::StageKind;
@@ -33,6 +34,7 @@ pub(super) use existing::Locks as OntoLocks;
 pub use gate::Gates;
 pub(crate) use pr_checks::look as look_at_checks;
 pub(super) use remote::{MergeRefusal, auto_merge as pin_auto_merge, merge_method};
+pub(super) use review_cap::reconcile_finished_ready;
 
 /// `outcome` with the pull request GitHub lists for a ship agent's stage, or
 /// failed without one; nothing to check when archond ships (`daemon_ships`).
@@ -246,6 +248,7 @@ async fn label_agent_pr(
             None,
         ),
         onto,
+        preserve_body: false,
         diff: None,
         against: "the base the ship agent chose; see the pull request's files".into(),
         checks: &[],

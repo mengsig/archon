@@ -181,6 +181,8 @@ fn inserted(id: &str, kind: StageKind, prompt: &str) -> StageSpec {
         min_tier: None,
         tier: None,
         allow_delegation: false,
+        reviewers: None,
+        workers: None,
         nudge: None,
         on_fail: None,
         roles: Vec::new(),
@@ -275,11 +277,16 @@ mod tests {
         }
     }
 
-    /// An enqueue that names no pipeline may ask for any review level.
+    /// An enqueue that names no pipeline runs the quick build, which holds no
+    /// review, or, asking for a review, the reviewed build at any level.
     #[test]
-    fn the_default_pipeline_ships_at_every_review_level() {
-        let spec = builtin_spec(crate::builtin::DEFAULT_PIPELINE);
-        assert!(ships(&spec) && review_is_chosen(&spec));
+    fn the_default_pipelines_are_the_quick_and_the_reviewed_build() {
+        let quick = builtin_spec(crate::builtin::DEFAULT_PIPELINE);
+        assert!(ships(&quick) && quick.forbids_item_review());
+        assert!(!review_is_chosen(&quick), "direct holds no review");
+        assert_eq!(review_level(&quick), ReviewLevel::None);
+        let spec = builtin_spec(crate::builtin::REVIEWED_PIPELINE);
+        assert!(ships(&spec) && review_is_chosen(&spec) && !spec.forbids_item_review());
         for level in [
             ReviewLevel::None,
             ReviewLevel::Standard,
@@ -346,21 +353,24 @@ mod tests {
 
     #[test]
     fn the_summary_marks_the_stage_that_delegates_the_reviewers() {
-        let summary = builtin_spec("direct").summary();
+        let summary = builtin_spec("adaptive").summary();
         let marked: Vec<&str> = summary
             .stages
             .iter()
             .filter(|stage| stage.delegates_reviewers)
             .map(|stage| stage.id.as_str())
             .collect();
-        assert_eq!(marked, ["implement"]);
-        assert!(
-            !builtin_spec("ask")
-                .summary()
-                .stages
-                .iter()
-                .any(|s| s.delegates_reviewers)
-        );
+        assert_eq!(marked, ["build"]);
+        for name in ["ask", "direct"] {
+            assert!(
+                !builtin_spec(name)
+                    .summary()
+                    .stages
+                    .iter()
+                    .any(|s| s.delegates_reviewers),
+                "{name} delegates no reviewer"
+            );
+        }
     }
 
     #[test]

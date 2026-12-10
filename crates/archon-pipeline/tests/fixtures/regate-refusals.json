@@ -1,0 +1,42 @@
+{
+  "note": "Synthetic review results covering alternate verdict forms.",
+  "reviewers": [
+    {
+      "agent": "reviewer-01",
+      "now": "refused",
+      "why": "a YAML-style `complete_task:` block with `verdict: approve`: a shape, not a verdict the gate reads",
+      "result": {
+        "summary": "complete_task:\n  verdict: approve\n  head: 000001100000000000000000000000000000000a\n  base: 000001200000000000000000000000000000000a\n  findings: []\n  risk:\n    level: high\n    why: \"The stock import changes its column order.\"\n  summary: \"The parser handles shelf labels with spaces and displays them in the report.\""
+      }
+    },
+    {
+      "agent": "reviewer-02",
+      "now": "pass",
+      "why": "a structured `approve_with_nonblocking_finding` with a head and one finding marked `\"blocking\": false`",
+      "result": {
+        "summary": "Reviewed only the test_inventory.py delta from 000001300000000000000000000000000000000a to 000001400000000000000000000000000000000a. The tests now check the row for an empty shelf. One nonblocking gap remains: the expected sample has only one shelf, so the test cannot detect a change in ordering.",
+        "structured": {
+          "findings": [
+            {
+              "blocking": false,
+              "file": "test_inventory.py",
+              "line": 120,
+              "summary": "Include two shelves in the example to cover the order of report rows."
+            }
+          ],
+          "head": "000001400000000000000000000000000000000a",
+          "risk": "medium; the stock report is consumed by other tools",
+          "verdict": "approve_with_nonblocking_finding"
+        }
+      }
+    },
+    {
+      "agent": "reviewer-03",
+      "now": "refused",
+      "why": "`complete_task ` before the JSON on its first line, so no JSON opens the summary",
+      "result": {
+        "summary": "complete_task {\n  \"verdict\": \"pass\",\n  \"head\": \"000001500000000000000000000000000000000a\",\n  \"base\": \"000001600000000000000000000000000000000a\",\n  \"findings\": [],\n  \"risk\": {\n    \"level\": \"medium\",\n    \"why\": \"The stock report now includes a column for reserved items.\"\n  }\n}\n\nChecks: `python3 -m unittest test_inventory` passed."
+      }
+    }
+  ]
+}

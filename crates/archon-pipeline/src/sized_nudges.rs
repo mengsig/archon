@@ -12,8 +12,8 @@ const SIZED_STAGE_NUDGES: [(&str, &str, &str); 3] = [
         "implement",
         "The balanced tier at medium effort for a routine change; high for non-trivial \
          design, a subtle change or a risky diff; low for lookups, docs, config, formatting \
-         and other mechanical edits. The agent escalates a \
-         change that turns out risky: concurrency, locking, security or a migration; re-queue \
+         and other mechanical edits. The lead may use up to two balanced workers at medium effort. It escalates a \
+         change that needs review or involves concurrency, locking, security, migrations, public APIs or CI; re-queue \
          that on adaptive.",
     ),
     (

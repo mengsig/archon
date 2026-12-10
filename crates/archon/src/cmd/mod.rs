@@ -27,7 +27,7 @@ mod settings;
 mod talk;
 pub(crate) mod update;
 
-pub(crate) const REQUIRED_AETHER_VERSION: &str = "1.5.1";
+pub(crate) const REQUIRED_AETHER_VERSION: &str = "1.5.3";
 
 use std::process::ExitCode;
 

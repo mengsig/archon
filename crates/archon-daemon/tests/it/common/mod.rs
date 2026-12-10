@@ -195,9 +195,12 @@ impl Drop for Harness {
 impl Harness {
     /// Default config with the scripted backend. A refused review fails the
     /// item at once: the automatic repair retry is off unless a test asks.
+    /// Existing integration tests pin the legacy review gate; tests for the
+    /// default `roles` strategy construct `Harness::with_config(Config::default())`.
     pub async fn new() -> Self {
         let mut config = Config::default();
         config.review.auto_repair = false;
+        config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
         config.learning.explore_rate = 0.0;
         Self::with_config(config).await
     }
@@ -791,6 +794,15 @@ pub fn plan() -> ModelPlan {
     ModelPlan(stages)
 }
 
+fn reviewer_summary(structured: &serde_json::Value) -> String {
+    match structured["verdict"].as_str() {
+        Some("pass") => "VERDICT: PASS",
+        Some("fail") => "VERDICT: FAIL",
+        _ => "reviewed",
+    }
+    .to_owned()
+}
+
 pub fn completed(summary: &str) -> StageOutcome {
     StageOutcome::Completed {
         summary: summary.into(),
@@ -950,6 +962,7 @@ struct FakeState {
     /// The images each keyed message carried (the latest call's).
     attachments: BTreeMap<String, Vec<archon_core::attachment::ImageAttachment>>,
     message_failures: VecDeque<ArchonError>,
+    next_delegated: usize,
     /// Agents a stage agent delegated to, as Aether holds them.
     delegated: Vec<Descendant>,
     /// Their creations and task settlements in Aether's event order.
@@ -1488,10 +1501,12 @@ impl FakeBackend {
         let mut state = self.state();
         let known = state.knows(parent) || state.delegated.iter().any(|d| d.agent == *parent);
         assert!(known, "only a created agent delegates: {parent}");
-        let n = state.delegated.len() + 1;
+        state.next_delegated += 1;
+        let n = state.next_delegated;
         // As Aether names an agent: `agt_` and the 26 characters of a ULID.
         let agent = AetherAgentId::parse(&format!("agt_{n:026}")).expect("agent id");
         let task = AetherTaskId::parse(&format!("tsk_child{n:04}")).expect("task id");
+        assert!(state.delegated.iter().all(|d| d.agent != agent));
         state.event_order.push(Event::Created(agent.clone()));
         state.delegated.push(Descendant {
             agent: agent.clone(),
@@ -1513,7 +1528,7 @@ impl FakeBackend {
         self.complete_delegated_with(
             agent,
             StageOutcome::Completed {
-                summary: "reviewed".into(),
+                summary: reviewer_summary(&structured),
                 structured: Some(structured),
             },
         );
@@ -1535,7 +1550,7 @@ impl FakeBackend {
             .clone()
             .expect("a delegated agent has a task");
         let outcome = StageOutcome::Completed {
-            summary: "reviewed".into(),
+            summary: reviewer_summary(&structured),
             structured: Some(structured),
         };
         state.settle(task, outcome);

@@ -8,7 +8,9 @@
 //! for verification and hand-off, and for the orchestrator withdrawing its stale
 //! questions, and for `unable` reviewers, later blockers' `failure_scenario`
 //! and finished work kept over a refused record, including the handoff instructions
-//! for a passed review. These changes apply with and without effort sizing.
+//! for a passed review, and for the request's own constraints outranking a
+//! stage's default process, and for `direct` becoming the quick build with no
+//! review. These changes apply with and without effort sizing.
 //! One input differs since: dispatch holds an item while the catalog lists no
 //! model, so the harness lists some, and the contracts' worker line reads as
 //! 1.6.3 worded it for such a catalog ("places none of", not "is empty").
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::common::{self, Harness, MODEL, REVIEW_MODEL, choice};
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::catalog::{CatalogListing, PipelineSource};
-use archon_core::config::Config;
+use archon_core::config::{Config, ReviewStrategy};
 use archon_core::model::{Effort, ModelPlan};
 use archon_core::ports::SpawnRequest;
 use archon_core::protocol::{EnqueueRequest, Reply, RepoRef, Request};
@@ -27,6 +29,7 @@ use archon_core::queue::QueueItem;
 fn rolled_back() -> Config {
     let mut config = Config::default();
     config.review.auto_repair = false;
+    config.review.strategy = ReviewStrategy::Legacy;
     config.models.effort_sizing = Some(false);
     // The harness's catalog lists models an exploring fill would pick among.
     config.learning.explore_rate = 0.0;
@@ -335,6 +338,7 @@ async fn a_lost_spawn_is_replayed_as_issued_across_the_switch() {
     for sizing in [true, false] {
         let mut config = Config::default();
         config.review.auto_repair = false;
+        config.review.strategy = ReviewStrategy::Legacy;
         config.models.max_effort = Some(Effort::XHigh);
         config.models.effort_sizing = Some(sizing);
         let mut h = Harness::with_config(config.clone()).await;

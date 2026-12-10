@@ -175,6 +175,7 @@ async fn dispatch_with_catalog(
         return Ok(DispatchPlan::default());
     }
     let mut first_error = None;
+    // A failed delivery remains a wait when the stage watchdog runs below.
     keep_error(
         &mut first_error,
         crate::clarifications::expire(ctx, archon_core::now()).await,

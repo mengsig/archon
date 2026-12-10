@@ -1,6 +1,7 @@
 //! The daemon's integration tests, built as one binary.
 
 mod adaptive_surface;
+mod adaptive_verification;
 mod agent_messages;
 mod archive;
 mod autonomy;
@@ -67,6 +68,7 @@ mod learning_feedback;
 mod learning_memory;
 mod learning_memory_feedback;
 mod legacy_config;
+mod legacy_direct;
 mod link_aetherd;
 mod link_authority;
 mod link_briefing;
@@ -107,6 +109,7 @@ mod pr_evidence;
 mod provider_routing;
 mod prune;
 mod push;
+mod quick_build;
 mod quiet_outcomes;
 mod quota_pace;
 mod quota_wait;

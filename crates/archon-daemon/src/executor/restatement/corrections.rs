@@ -47,7 +47,7 @@ impl Corrections {
     }
 
     /// Why `head`'s corrections are spent, once [`RECORD_CORRECTIONS`] are used.
-    fn spent_at(&self, head: &str) -> Option<&str> {
+    pub(super) fn spent_at(&self, head: &str) -> Option<&str> {
         assert!(!head.is_empty(), "a record is of a head");
         self.heads.get(head)?.spent.as_deref()
     }
@@ -184,12 +184,18 @@ pub(in crate::executor) async fn bound(
     let Some(state) = load(&*ctx.store.lock().await, stage)? else {
         return Ok(outcome);
     };
+    let explicit_review = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?
+        .is_some_and(|spawn| spawn.explicit_reviews);
     let repairable = stage.record_repair == Some(RecordRepair::Open);
     let barred = match head_of(&run.workspace).await {
         Ok(head) => {
             let spent = state.spent_at(&head).filter(|_| !repairable);
             let spent = spent.map(str::to_owned);
-            spent.or_else(|| state.changes_verdict(&head, claimed(structured.as_ref())))
+            if explicit_review {
+                spent
+            } else {
+                spent.or_else(|| state.changes_verdict(&head, claimed(structured.as_ref())))
+            }
         }
         // Nothing to compare with: what the cap already refused stays refused.
         Err(error) => state.any_spent().map(|why| format!("{why} ({error})")),

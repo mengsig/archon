@@ -145,7 +145,7 @@ async fn a_dependent_items_agents_are_told_where_each_dependency_left_its_work()
     assert!(
         implement
             .instructions
-            .contains("pass this base to reviewers")
+            .contains("pass this base to every child that diffs the change")
     );
     assert_eq!(
         h.ctx

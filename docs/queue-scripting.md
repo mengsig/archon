@@ -82,14 +82,16 @@ starts archond when it is not running, and says so on stderr.
 The default timeout is **30m**; override it
 with a positive whole number and `s`, `m`, `h`, `d` or `w`, e.g. `90s` or `2h`.
 The deadline covers connection, subscription and daemon requests as well as
-waiting for state changes. It subscribes before reading state and reconciles
-state periodically. A poll archond does not answer (`unavailable`, such as
-a request timeout on a busy daemon, or `recovering`) is retried after 1s,
-doubling to at most 16s, with a note on stderr; so is a connection,
-handshake or subscription that fails that way, and a dropped connection or
-feed reconnects. The wait fails with `unavailable` only when archond is gone, so
-it cannot reconnect, or after 8 failed polls in a row. Any other error ends
-the wait at once. A retry never reports a running item as failed.
+waiting for state changes. The command subscribes before reading state
+and reconciles state periodically. It uses the daemon's `item_status`
+feature to leave notification state alone. Older daemons are polled using
+item details, which mark the items viewed. The command retries
+`unavailable` and `recovering` errors after 1s, doubling to at most 16s,
+with a note on stderr. Each item read has its own limit of 8 consecutive
+failures, as does initial session setup. If archond is absent at startup,
+the command returns `unavailable`. After it establishes a session, it
+retries a lost connection or feed up to the command deadline. Any
+non-retryable error ends the wait at once.
 
 Exit statuses:
 

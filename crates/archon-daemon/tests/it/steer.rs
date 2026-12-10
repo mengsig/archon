@@ -1152,6 +1152,7 @@ async fn routing_misses_follow_each_failed_run_s_effective_pipeline_without_lear
     h.dispatch().await;
     fail_for_routing(&h, &item, escalated).await;
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -1376,11 +1377,11 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
     let h = harness().await;
     let reviewer = "claude-code/claude-haiku-5-5";
     let mut model_plan: archon_core::model::ModelPlanDraft = archon_core::model::ModelPlan(
-        [("implement".to_owned(), vec![choice(MODEL, Effort::Medium)])].into(),
+        [("build".to_owned(), vec![choice(MODEL, Effort::Medium)])].into(),
     )
     .into();
     model_plan.0.insert(
-        "implement.review".into(),
+        "build.review".into(),
         vec![archon_core::model::ModelChoiceDraft {
             model: Some(reviewer.parse().unwrap()),
             effort: Some(Effort::Low),
@@ -1392,7 +1393,7 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
             intent: None,
             onto: None,
             repo: Some(RepoRef(REPO_NAME.into())),
-            pipeline: Some("direct".into()),
+            pipeline: Some("adaptive".into()),
             title: "Keep reviewer".into(),
             brief: "Apply the fix".into(),
             priority: Default::default(),
@@ -1417,8 +1418,8 @@ async fn inserting_a_stage_preserves_the_delegated_reviewer_plan() {
     };
     let updated = steer(&h, &queued.id, insert("verify", None)).await.unwrap();
     assert_eq!(
-        updated.model_plan.0["implement.review"],
-        queued.model_plan.0["implement.review"]
+        updated.model_plan.0["build.review"],
+        queued.model_plan.0["build.review"]
     );
     h.dispatch().await;
     h.cli(Request::UpdateItem {

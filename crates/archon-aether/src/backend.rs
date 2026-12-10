@@ -1,5 +1,7 @@
 //! `AgentBackend` over a live Aether connection (ARCHITECTURE §4.5).
 
+mod review;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use archon_core::model::{Effort, ModelChoice};
 use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
     AgentBackend, AgentUpdate, CheckedOn, CostBilling, CreatedNode, Descendant, DescendantState,
-    OpenToolCall, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
+    OpenToolCall, RoleResultReader, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -1046,6 +1048,28 @@ impl AgentBackend for AetherBackend {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let task = self.link.client()?.get_task(task).await?;
         Ok(task_outcome(&task))
+    }
+
+    async fn review_outcome(
+        &self,
+        agent: &AetherAgentId,
+        task: &AetherTaskId,
+        roles: Option<&dyn RoleResultReader>,
+    ) -> Result<Option<StageOutcome>, ArchonError> {
+        review::outcome(&*self.link.client()?, agent, task, roles).await
+    }
+
+    async fn review_assignment(
+        &self,
+        task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        let record = self.link.client()?.get_task(task).await?;
+        if record.id != *task {
+            return Err(ArchonError::Protocol(format!(
+                "unexpected task for review assignment {task}"
+            )));
+        }
+        Ok(review::assignment(&record.objective))
     }
 
     async fn review_model(

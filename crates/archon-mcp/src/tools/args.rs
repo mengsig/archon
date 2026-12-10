@@ -81,10 +81,7 @@ fn query_request(tool: &str, args: &mut Args) -> Result<Option<Request>, ToolErr
         }
         "submit_verdict" => Request::SubmitVerdict {
             summary: args.required_text("summary")?,
-            // An object, as `complete_task` takes it: nothing else is read.
-            structured: args
-                .optional::<Map<String, Value>>("structured")?
-                .map(Value::Object),
+            structured: args.optional("structured")?,
             restating: args.optional("restating")?.unwrap_or(false),
             caller: None,
         },
@@ -562,6 +559,7 @@ fn model_evidence(args: &mut Args) -> Result<Request, ToolError> {
 fn retry_item(args: &mut Args) -> Result<Request, ToolError> {
     Ok(Request::RetryItem {
         item: args.required("item")?,
+        autonomy: args.optional("autonomy")?,
         model_plan: args.optional_plan("model_plan")?,
         model_reasons: args.optional_reasons()?,
         fresh: args.optional("fresh")?.unwrap_or(false),

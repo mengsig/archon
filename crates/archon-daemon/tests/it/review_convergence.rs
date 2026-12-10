@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL, git};
 use crate::deadline::stop_at_deadline;
-use crate::executor::adaptive_item;
+use crate::executor::{adaptive_item, structured_review_item};
 use crate::review_rounds::{
     Fixes, Loop, fail, findings_notes, finish, handle, read_tally, reporter,
 };
@@ -35,7 +35,7 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "an invalid input panics", "path": "change.txt", "blocking": true, "failure_scenario": "a crafted input reaches it"}]),
+        json!([crate::common::delivery::blocker("an invalid input panics")]),
     );
     handle(&h, &failed).await;
     let id = format!("{}:1", failed.agent.as_ref().unwrap());
@@ -56,7 +56,8 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
         &h,
         &lead,
         json!({
-            "verdict": "pass", "head": fixed["commit"], "base": first["commit"], "findings": []
+            "verdict": "pass", "head": fixed["commit"], "base": first["commit"], "findings": [],
+            "resolved_findings":[crate::common::delivery::closure(&id, &fixed["commit"])]
         }),
     );
     handle(&h, &passed).await;
@@ -72,10 +73,7 @@ async fn a_passing_delta_records_the_resolution_of_its_committed_fix() {
     let stage = stage_of(&h, &lead).await;
     let review = &stage.structured.unwrap()["review_rounds"];
     assert_eq!(review["findings"][&id]["resolved_in"]["number"], 2);
-    assert_eq!(
-        review["rounds"][1]["reviews"][0]["inferred_resolutions"],
-        json!([id])
-    );
+    assert!(review["rounds"][1]["reviews"][0]["inferred_resolutions"].is_null());
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -164,7 +162,7 @@ async fn a_tagged_commit_outside_the_retained_reviewed_fix_keeps_the_blocker_ope
 
 async fn assert_rejects_fix(case: RejectedFix) {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.run(&item.id).await.workspace;
     let first = change(&workspace);
@@ -217,9 +215,9 @@ async fn assert_rejects_fix(case: RejectedFix) {
 /// did until the stage timed out. The gaps become follow-ups: the defect the
 /// second round found is fixed, the third round passes and the change ships.
 #[tokio::test]
-async fn successive_new_test_gaps_converge_as_follow_ups() {
+async fn structured_reviews_reclassify_successive_new_test_gaps_as_follow_ups() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let first = change(&workspace);
@@ -267,7 +265,7 @@ async fn successive_new_test_gaps_converge_as_follow_ups() {
         &h,
         &lead,
         json!({
-            "verdict": "fail", "head": third["commit"], "base": second["commit"],
+            "verdict": "pass", "head": third["commit"], "base": second["commit"],
             "resolved_findings": [defect_id],
             "findings": [
                 {"title": "no test for a poisoned lock", "blocking": true, "category": "Test-Gap"}
@@ -315,14 +313,16 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         &lead,
         &first["commit"],
         None,
-        json!([{"title": "no test for concurrent writers", "blocking": true, "category": "test-gap"}]),
+        json!([crate::common::delivery::blocker(
+            "concurrent writers lose updates"
+        )]),
     );
     let first_id = format!("{}:1", whole.agent.as_ref().unwrap());
     handle(&h, &whole).await;
     assert_eq!(
         rounds(&read_tally(&h, &lead).await),
         1,
-        "a first read's gap blocks"
+        "the evidenced loss blocks"
     );
 
     let second = change(&workspace);
@@ -332,8 +332,8 @@ async fn a_defect_or_an_open_earlier_id_in_a_re_review_still_blocks() {
         json!({
             "verdict": "fail", "head": second["commit"], "base": first["commit"],
             "findings": [
-                {"title": "deadlock when both writers retry", "blocking": true, "category": "defect", "failure_scenario": "a crafted input reaches it"},
-                {"title": "writers test still missing", "blocking": true, "category": "test-gap", "id": first_id}
+                crate::common::delivery::blocker("deadlock when both writers retry"),
+                {"title": "lost update still reachable", "blocking": true, "id": first_id}
             ]
         }),
     );
@@ -583,7 +583,7 @@ async fn unacknowledged_confirmation_sends_end_the_stage_after_the_bound() {
 #[tokio::test]
 async fn a_capping_fail_no_event_counted_is_found_by_the_sweep() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let mut base = Value::Null;
@@ -801,7 +801,7 @@ async fn an_unreadable_backfill_never_leaves_a_capped_lead_waiting() {
 #[tokio::test]
 async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     never_settling_child(&h, &lead);
 
@@ -822,7 +822,7 @@ async fn an_unreadable_child_far_from_the_cap_ends_nothing() {
 /// A lead whose two rounds were counted, and the head the second one failed.
 async fn two_failed_rounds() -> (Harness, StageRun, Value) {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let base = fail_two_rounds(&h, &lead).await;
     (h, lead, base)
@@ -852,7 +852,7 @@ async fn two_failed_rounds_on_an_unrecorded_resume() -> (Harness, StageRun, Valu
 
 async fn unrecorded_resume() -> (Harness, StageRun) {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let first = h.running().await.remove(0);
     stop_at_deadline(&h, &first, true).await;
     let lead = h.running().await.remove(0);
@@ -878,7 +878,7 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
     let later = reporter(
         &h,
         &lead,
-        json!({"verdict": "fail", "head": second, "base": first,
+        json!({"verdict": "pass", "head": second, "base": first,
             "resolved_findings": [earlier_id],
             "findings": [{"title": "no test", "blocking": true, "category": "test-gap"}]}),
     );
@@ -888,7 +888,14 @@ async fn an_unrecorded_resume_reads_a_cited_reviewer_first_whatever_the_event_or
 
     let tally = read_tally(&h, &lead).await;
     assert_eq!(rounds(&tally), 1, "{tally}");
-    assert_eq!(tally["reports"][1]["pass"], true, "{tally}");
+    assert_eq!(
+        tally["reports"][0]["agent"],
+        earlier.agent.unwrap().as_str()
+    );
+    assert_eq!(
+        tally["reports"][1]["pass"], true,
+        "a structured fix review keeps a test gap as a follow-up: {tally}"
+    );
 }
 
 /// Only its event names such a lead's capping reviewer, still listed live then:
@@ -1012,7 +1019,7 @@ async fn write_tally(h: &Harness, lead: &StageRun, tally: &Value) {
 #[tokio::test]
 async fn a_sub_cap_fail_only_the_sweep_reads_still_tells_the_lead() {
     let mut h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     let head = change(&workspace)["commit"].clone();

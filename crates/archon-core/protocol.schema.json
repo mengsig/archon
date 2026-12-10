@@ -1989,6 +1989,23 @@
           "type": "object"
         },
         {
+          "description": "Observe an item for queue wait without marking it viewed.",
+          "properties": {
+            "cmd": {
+              "const": "get_item_status",
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            }
+          },
+          "required": [
+            "cmd",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Current lifecycle of delegated descendants of this item's recorded stage agents.",
           "properties": {
             "cmd": {
@@ -2080,6 +2097,17 @@
         },
         {
           "properties": {
+            "autonomy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutonomyPatch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Confirm the item's effective autonomy for the retry."
+            },
             "brief_append": {
               "default": null,
               "description": "Appended to the brief under a dated \"Amendment\" heading.",
@@ -14998,6 +15026,37 @@
         {
           "properties": {
             "data": {
+              "properties": {
+                "failed_dependency": {
+                  "description": "The failed or cancelled dependency that prevents the item from finishing.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "item": {
+                  "$ref": "#/$defs/QueueItem"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "type": "object"
+            },
+            "reply": {
+              "const": "item_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ItemAgentStates"
             },
             "reply": {
@@ -17041,6 +17100,23 @@
           "type": "object"
         },
         {
+          "description": "Observe an item for queue wait without marking it viewed.",
+          "properties": {
+            "cmd": {
+              "const": "get_item_status",
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            }
+          },
+          "required": [
+            "cmd",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Current lifecycle of delegated descendants of this item's recorded stage agents.",
           "properties": {
             "cmd": {
@@ -17132,6 +17208,17 @@
         },
         {
           "properties": {
+            "autonomy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AutonomyPatch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Confirm the item's effective autonomy for the retry."
+            },
             "brief_append": {
               "default": null,
               "description": "Appended to the brief under a dated \"Amendment\" heading.",
@@ -23681,10 +23768,11 @@
     "design_iterations",
     "design_unsubscribe",
     "update_handover",
-    "restart_control"
+    "restart_control",
+    "item_status"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 27,
+  "protocol_version": 28,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

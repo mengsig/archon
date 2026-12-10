@@ -1,26 +1,33 @@
 [pipeline]
 name = "direct"
-description = "One agent makes, checks and commits a change one author can own; Archon ships it"
+description = "Quick build: a lead builds, alone or with workers, and commits; no review; Archon ships a normal pull request"
 version = 1
 workspace = "worktree"
 requires_repo = true
 
-# The item's review level decides how many reviewers the agent delegates to.
-[pipeline.review]
-level = "none"
-stage = "implement"
+# No [pipeline.review]: direct only builds. Its review level is always none,
+# an item that asks for more is refused, and reviewed work runs on adaptive.
 
 # Archon ships the commits this stage records; no agent does.
 [pipeline.ship]
 stage = "implement"
 
+# What the lead's workers run on unless the item's plan names `<stage>.workers`;
+# Aether refuses a worker outside it. Direct delegates no reviewer.
+[pipeline.workers]
+tier = "balanced"
+effort = "medium"
+max_parallel = 2
+
 [nudges]
 tier = "balanced"
-notes = "The cheapest path to a shipped change: one agent, and no review unless the item's review level asks for one. For any change one author can make and check, whatever its size: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Raise the review level by risk; use adaptive when parts must be integrated, and for work that names concurrency, locking, security or a migration."
+notes = "The quick build: one lead builds, alone or with workers, and Archon ships a normal pull request. No review: review levels apply to adaptive, never here. For a change one lead can make and check: a fix, a feature, tests, docs, a dependency upgrade, a mechanical sweep. Anything that needs review, and risky work (concurrency, locking, security, migrations, public APIs, CI), goes to adaptive."
 
 [[stage]]
 id = "implement"
 kind = "work"
 prompt = "implement.md"
+allow_delegation = true
+reviewers = "never"
 timeout_minutes = 180
-nudge = "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. The agent escalates a change that turns out risky: concurrency, locking, security or a migration; re-queue that on adaptive."
+nudge = "The balanced tier at medium effort, high for a larger or subtle change; low only for docs, config or another trivial edit. Its workers run on the balanced tier at medium, at most 2 at once ([pipeline.workers]). The lead escalates a change that turns out risky: concurrency, locking, security, a migration, a public API or CI; re-queue that on adaptive."

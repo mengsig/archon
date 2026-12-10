@@ -9,7 +9,7 @@ use archon_daemon::executor;
 use serde_json::json;
 
 use crate::common::{Harness, MODEL, REVIEW_MODEL};
-use crate::executor::adaptive_item;
+use crate::executor::{adaptive_item, structured_review_item};
 use crate::review_rounds::handle;
 
 const BWRAP: &str = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
@@ -118,7 +118,9 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
 
     failed_reviewer(&h, &lead, &named).await;
     let read = h.backend.delegate(&lead, &named);
-    let verdict = json!({"verdict": "pass", "head": "0000003abcdef", "findings": []});
+    let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+    let head = crate::common::git(&workspace, &["rev-parse", "HEAD"]);
+    let verdict = json!({"verdict": "pass", "head": head, "findings": []});
     h.backend.complete_delegated(&read, verdict);
     executor::reviewer_settled(&h.ctx, &lead, &read)
         .await
@@ -129,6 +131,35 @@ async fn a_reviewer_whose_task_failed_is_replaced_then_stops_the_stage() {
         "a later one is left to the gate"
     );
     assert!(h.backend.interrupts().is_empty(), "no note interrupts");
+}
+
+#[tokio::test]
+async fn failed_tasks_and_malformed_results_share_one_replacement() {
+    for task_failed_first in [true, false] {
+        let h = Harness::new().await;
+        let (stage, parent) = lead(&h).await;
+        let workspace = h.ctx.store.lock().await.run(&stage.run).unwrap().workspace;
+        let head = crate::common::git(&workspace, &["rev-parse", "HEAD"]);
+        for fail_task in [task_failed_first, !task_failed_first] {
+            if fail_task {
+                failed_reviewer(&h, &parent, REVIEW_MODEL).await;
+            } else {
+                let malformed = crate::review_rounds::reporter(
+                    &h,
+                    &stage,
+                    json!({"head":head, "verdict":"pass"}),
+                );
+                handle(&h, &malformed).await;
+            }
+        }
+        let notes = h.backend.notes();
+        let notes: Vec<_> = notes.iter().filter(|(to, _)| to == &parent).collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].1.contains("one fresh reviewer"));
+        assert!(notes[1].1.contains("REVIEWER INFRASTRUCTURE"));
+        let tally = crate::review_rounds::read_tally(&h, &stage).await;
+        assert!(tally["reports"].as_array().is_none_or(Vec::is_empty));
+    }
 }
 
 /// A record an earlier archond kept, of agents alone, still reads: the next
@@ -157,7 +188,8 @@ async fn an_earlier_archonds_record_still_stops_a_failed_replacement() {
 #[tokio::test]
 async fn a_readable_verdict_between_failures_keeps_the_replacement() {
     let h = Harness::new().await;
-    let (_, lead) = lead(&h).await;
+    structured_review_item(&h).await;
+    let lead = h.running().await.remove(0).aether_agent.unwrap();
     let unable = h.backend.delegate(&lead, REVIEW_MODEL);
     let said = json!({"verdict": "unable", "reason": BWRAP});
     h.backend.complete_delegated(&unable, said);

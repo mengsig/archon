@@ -653,8 +653,8 @@ fn the_team_pr_example_builds_as_a_team_then_loops_e2e_and_review_back_to_build(
     assert!(listed.pipelines.iter().any(|p| p.name == "team-pr"));
 }
 
-/// `direct` is one agent and nothing else: archond ships what it records,
-/// and the item's review level, not a stage, says whether anyone reviews it.
+/// `direct` is the quick build: one lead that may delegate workers, whose
+/// commits archond ships; it holds no review, whatever an item asks.
 #[test]
 fn direct_is_one_work_stage_that_archond_ships() {
     let catalog = Catalog::builtin();
@@ -670,13 +670,76 @@ fn direct_is_one_work_stage_that_archond_ships() {
     assert_eq!(summary.nudges.tier, Some(Tier::Balanced));
     let record = spec.ship_record_stage().expect("archond ships it");
     assert_eq!(record.id, "implement");
-    assert!(spec.holds_review(record), "its one agent holds the review");
-    let duty = spec.review_duty(record).expect("the holder has a duty");
-    assert_eq!(
-        (duty.reviewers, duty.may_skip),
-        (0, false),
-        "none by default"
-    );
+    assert!(record.allow_delegation, "its lead may delegate workers");
+    assert!(spec.forbids_item_review(), "the quick build");
+    assert!(!spec.holds_review(record), "no stage holds a review");
+    assert_eq!(spec.reviewers_key(), None, "no reviewers plan key");
+    assert!(spec.owed(record).refuses_review);
+}
+
+#[test]
+fn reviewer_refusal_comes_from_each_stage_declaration() {
+    let catalog = Catalog::builtin();
+    let mut spec = catalog.get("direct").expect("direct loads").clone();
+    let mut split = spec.file.stages[0].clone();
+    split.id = "split".into();
+    split.reviewers = None;
+    spec.file.stages.insert(0, split);
+    assert!(spec.forbids_item_review());
+    let split = spec.stage("split").expect("split").clone();
+    assert!(!spec.owed(&split).refuses_review);
+    let record = spec.ship_record_stage().expect("archond ships it").clone();
+    assert!(spec.owed(&record).refuses_review);
+    for reviewed in ["adaptive", "swarm", "refactor", "performance"] {
+        let spec = catalog.get(reviewed).expect("built-in");
+        assert!(!spec.forbids_item_review(), "{reviewed} reviews");
+    }
+}
+
+#[test]
+fn repository_overrides_follow_their_manifests() {
+    let declared = archon_pipeline::spec::ReviewerPolicy::Never;
+    let mut spec = Catalog::builtin().get("direct").unwrap().clone();
+    spec.source = PipelineSource::Repo;
+    for name in ["direct", "adaptive", "arbitrary"] {
+        spec.file.pipeline.name = name.into();
+        spec.file.stages[0].reviewers = None;
+        spec.validate(name).unwrap();
+        assert!(!spec.forbids_item_review(), "{name} has no reviewer policy");
+        assert!(!spec.owed(&spec.file.stages[0]).refuses_review);
+
+        spec.file.stages[0].reviewers = Some(declared);
+        spec.validate(name).unwrap();
+        assert!(spec.forbids_item_review(), "{name} has an explicit refusal");
+        assert!(spec.owed(&spec.file.stages[0]).refuses_review);
+    }
+    spec.file.pipeline.review = Some(archon_pipeline::spec::InStageReview {
+        stage: "implement".into(),
+        level: archon_core::autonomy::ReviewLevel::Standard,
+    });
+    assert!(!spec.forbids_item_review(), "a declaration conflicts");
+    let error = spec.validate("arbitrary").unwrap_err().to_string();
+    assert!(error.contains("reviewers = \"never\""), "{error}");
+}
+
+/// A build-only lead's Delegation section keeps the worker rules and names
+/// no reviewer; a reviewed lead's is unchanged.
+#[test]
+fn a_build_only_delegation_section_names_no_reviewer() {
+    use archon_pipeline::contract;
+    let reviewed = contract::delegation_rules(WorkspaceMode::Worktree, "any model", 2, None, true);
+    let built =
+        contract::build_only_delegation_rules(WorkspaceMode::Worktree, "any model", 2, true);
+    assert!(reviewed.contains("A reviewer's hand-off is"), "{reviewed}");
+    assert!(reviewed.contains("delegate the reviewers this contract asks for"));
+    assert!(!built.contains("reviewer"), "{built}");
+    for kept in [
+        "`integrate_workspace`",
+        "delegate no child and do the work yourself",
+        "never override the git identity",
+    ] {
+        assert!(built.contains(kept), "{kept:?} in {built}");
+    }
 }
 
 /// Outcome evidence reads a review-only run's lead as the review: it fails

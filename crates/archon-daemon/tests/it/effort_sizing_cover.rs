@@ -80,6 +80,7 @@ async fn a_plan_sized_for_the_first_time_reads_the_size_its_run_measured() {
     record_large_diff(&h, &queued).await;
 
     let request = Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: Some(models()),
         model_reasons: None,

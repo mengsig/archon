@@ -96,6 +96,7 @@ impl FindingClaims {
 
 /// Ancestry in the run's workspace, each pair asked of git once.
 pub(super) struct History<'a> {
+    pub(super) adaptive: bool,
     dir: &'a Path,
     known: BTreeMap<(String, String), bool>,
     fixes: BTreeMap<(String, String), fixes::FixPaths>,
@@ -105,6 +106,7 @@ impl<'a> History<'a> {
     pub(super) fn new(dir: &'a Path) -> Self {
         Self {
             dir,
+            adaptive: false,
             known: BTreeMap::new(),
             fixes: BTreeMap::new(),
         }
@@ -152,9 +154,7 @@ pub(super) struct Verdicts<'a> {
     pub carried: &'a [(String, Verdict)],
 }
 
-/// The branch head and each verdict on its commits, `named` first, or why a named or
-/// left-out one is not on the branch (an `earlier` one is dropped). `base` gives the fork.
-pub(super) fn place(
+fn place(
     history: &mut History,
     base: Base,
     verdicts: Verdicts,
@@ -164,23 +164,66 @@ pub(super) fn place(
         return Ok(Err("the run's workspace has no commit to review".into()));
     };
     let forks = fork_points(dir, base, &head)?;
+    Ok(place_at(history, (&head, &forks), verdicts, BTreeMap::new())?.map(|placed| (head, placed)))
+}
+
+/// Each verdict on the branch's commits, `named` first. A named or left-out read that
+/// cannot be placed refuses the review, whereas an unusable earlier read is dropped.
+pub(super) fn place_at(
+    history: &mut History,
+    (head, forks): (&str, &[String]),
+    verdicts: Verdicts,
+    mut passes: BTreeMap<String, Placed>,
+) -> Result<Result<Vec<Placed>, String>, ArchonError> {
     let Verdicts { named, .. } = verdicts;
     let mut placed = Vec::with_capacity(named.len() + verdicts.earlier.len());
     for (agent, verdict) in named {
-        match place_one(history, &head, &forks, agent, verdict)? {
+        if let Some(read) = passes.remove(agent) {
+            placed.push(read);
+            continue;
+        }
+        match place_one(history, head, forks, agent, verdict)? {
             Ok(read) => placed.push(read),
             Err(why) => return Ok(Err(format!("reviewer {agent} {why}"))),
         }
     }
+    assert!(
+        passes.is_empty(),
+        "every prepared pass names a selected reviewer"
+    );
     assert_eq!(placed.len(), named.len(), "every named verdict is placed");
-    if let Err(why) = place_unnamed(history, (&head, &forks), verdicts, &mut placed)? {
+    if let Err(why) = place_unnamed(history, (head, forks), verdicts, &mut placed)? {
         return Ok(Err(why));
     }
     assert!(
         placed.iter().all(|read| is_commit_id(&read.head)),
         "every placed head is a full commit id"
     );
-    Ok(Ok((head, placed)))
+    Ok(Ok(placed))
+}
+
+/// Drop unplaceable passes from multi-review settlement. Keep every fail for the gate.
+pub(super) fn place_settled_passes(
+    history: &mut History,
+    (head, forks): (&str, &[String]),
+    verdicts: &mut Vec<super::Read>,
+) -> Result<BTreeMap<String, Placed>, ArchonError> {
+    assert!(
+        verdicts.len() > 1,
+        "settlement is choosing among multiple reads"
+    );
+    let mut passes = BTreeMap::new();
+    for (agent, verdict) in std::mem::take(verdicts) {
+        if verdict.pass {
+            let Ok(read) = place_one(history, head, forks, &agent, &verdict)? else {
+                continue;
+            };
+            let old = passes.insert(agent.clone(), read);
+            assert!(old.is_none(), "each reviewer has one settled verdict");
+        }
+        verdicts.push((agent, verdict));
+    }
+    Ok(passes)
 }
 
 /// Add the `earlier` and `left_out` verdicts to `placed` as unnamed reads, or say why a
@@ -368,6 +411,12 @@ fn place_one(
 ) -> Result<Result<Placed, String>, ArchonError> {
     // Ids are compared as text below, so both must be full.
     assert!(is_commit_id(head), "the branch head is a full commit id");
+    if let Some(why) = &verdict.coverage_error {
+        return Ok(Err(format!(
+            "{} with unverified coverage: {why}",
+            if verdict.pass { "passed" } else { "failed" }
+        )));
+    }
     let dir = history.dir;
     let Some(read) = worktree::commit_id(dir, &verdict.head)? else {
         return Ok(Err(format!(
@@ -791,6 +840,10 @@ fn unnamed_whole(on_record: usize, owed: u32) -> String {
 
 /// What `holds` answers: ancestry, asked of git or of a test's history.
 pub(super) trait Ancestry {
+    fn adaptive(&self) -> bool {
+        false
+    }
+
     fn holds(&mut self, ancestor: &str, of: &str) -> Result<bool, ArchonError>;
 
     fn retains_fix(
@@ -805,6 +858,10 @@ pub(super) trait Ancestry {
 }
 
 impl Ancestry for History<'_> {
+    fn adaptive(&self) -> bool {
+        self.adaptive
+    }
+
     fn holds(&mut self, ancestor: &str, of: &str) -> Result<bool, ArchonError> {
         History::holds(self, ancestor, of)
     }
@@ -1152,7 +1209,8 @@ fn blocker_resolution<'a>(
                 return Ok(Some(Resolution::Stated));
             }
         }
-        if inferred.is_none()
+        if !history.adaptive()
+            && inferred.is_none()
             && *held
             && !fail.superseded
             && reads_past(history, read, fail)?
@@ -1251,7 +1309,7 @@ fn reads_past(
         "a superseded head has no commits after it"
     );
     let later = by.head != earlier.head && history.holds(&earlier.head, &by.head)?;
-    Ok(later && covers(history, by, &earlier.head)?)
+    Ok(later && (history.adaptive() || covers(history, by, &earlier.head)?))
 }
 
 /// Why no named pass read the branch `head`, naming each read that does
@@ -2159,6 +2217,7 @@ mod tests {
         git(&repo, &["merge", "-q", "--no-edit", &upstream]);
         let head = git(&repo, &["rev-parse", "HEAD"]);
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(upstream.clone()),
@@ -2167,6 +2226,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
 
@@ -2224,6 +2284,7 @@ mod tests {
         let head = git(&repo, &["rev-parse", "HEAD"]);
         assert_ne!(fork, upstream, "the base moved");
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(from.clone()),
@@ -2232,6 +2293,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let mut base = Base {
@@ -2258,6 +2320,7 @@ mod tests {
         let first = commit(&repo, "change1.txt");
         let head = commit(&repo, "change2.txt");
         let verdict = |base: &str| Verdict {
+            coverage_error: None,
             pass: true,
             head: head.clone(),
             base: Some(base.to_owned()),
@@ -2266,6 +2329,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let base = Base {
             branch: "main",
@@ -2304,6 +2368,7 @@ mod tests {
     /// The base the placed read of `head` from `from` keeps, for a run on `main`.
     fn kept_base(repo: &Path, onto: Option<&str>, head: &str, from: &str) -> Option<String> {
         let verdict = Verdict {
+            coverage_error: None,
             pass: true,
             head: head.to_owned(),
             base: Some(from.to_owned()),
@@ -2312,6 +2377,7 @@ mod tests {
             blocking_findings: Vec::new(),
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         let named = [("agt_r".to_owned(), verdict)];
         let base = Base {

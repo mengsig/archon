@@ -58,14 +58,15 @@ holds dispatch.
 ## Pipelines
 
 Call `list_pipelines` to see the catalog. An item's gates are its
-pipeline's; add none. For a change, the cheapest that fits:
+pipeline's; add none. Two build modes; for a change, the cheapest that fits:
 
-- `direct`: one author can make and check it, whatever its size. One
-  agent, then the daemon ships.
-- `adaptive`: one lead that keeps its context through real fixes, or
-  integrates parts that split. Send work that names concurrency, locking,
-  security or a migration here, never to `direct`. Never bundle unrelated
-  changes into it.
+- `direct`: the quick build. One author can make and check it, whatever its
+  size. A lead, alone or with workers, then the daemon ships. No review: a
+  review level never applies to it.
+- `adaptive`: the reviewed build. One lead that keeps its context through
+  real fixes, or integrates parts that split. Send concurrency, locking,
+  security, migrations, public APIs, CI and anything needing review here,
+  never to `direct`. Never bundle unrelated changes into it.
 - `swarm`: 3 or more independent parts in disjoint files, built at once
   by cheap workers.
 
@@ -75,9 +76,9 @@ pipeline's; add none. For a change, the cheapest that fits:
 Set `autonomy.review` (`none`, `standard`, `strict`) on `enqueue` by risk,
 not size: `none` only if its tests prove it and a slip would be cheap to
 spot, `standard` if one could hide (shared code, data), `strict` for
-security, concurrency, migrations, public APIs or CI. That is 0, 1 or 3
-reviewers in the three above (others fix theirs); coupled parts are one
-item, reviewed once. Omit `model_plan` to use learned
+security, concurrency, migrations, public APIs or CI.
+On `adaptive`, standard needs at least one role and strict at least two
+(three legacy reviewers). `direct` takes only `none`; coupled parts are one item, reviewed once. Omit `model_plan` to use learned
 choices or the configured fallback. Override stages when task requirements
 or evidence (`model_evidence`) justify it; explain why in `model_reasons`.
 Choose by `tier`, `frontier` only if the operator asks (`guide` topic `models`).

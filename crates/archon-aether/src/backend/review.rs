@@ -275,8 +275,8 @@ fn commit_of(value: &str) -> &str {
     if is_commit { first } else { value }
 }
 
-/// A result with no `findings` array takes the review record its text holds:
-/// an agent that ends its turn in plain text leaves only a summary.
+/// A result with no `findings` array (and not an explicit `unable` outcome) takes
+/// the review record its text holds: an agent ending in plain text leaves only a summary.
 fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
     let StageOutcome::Completed {
         summary,
@@ -285,10 +285,15 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     else {
         return result;
     };
-    if structured
-        .as_ref()
-        .is_some_and(|data| data["findings"].is_array())
-    {
+    let keep_existing = structured.as_ref().is_some_and(|data| {
+        data["findings"].is_array()
+            || ["verdict", "outcome"].iter().any(|key| {
+                data.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|word| word.trim().eq_ignore_ascii_case("unable"))
+            })
+    });
+    if keep_existing {
         return result;
     }
     if let Some(mut record) = record_in_text(summary) {
@@ -297,26 +302,52 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
             record["findings"].is_array(),
             "a review record lists findings"
         );
-        if let Some(existing) = structured.as_ref().and_then(Value::as_object) {
-            for key in ["assigned_role", "assigned_range"] {
-                if let Some(value) = existing.get(key) {
-                    record[key] = value.clone();
-                }
-            }
-        }
+        carry_assignment(structured.as_ref(), &mut record);
         tracing::info!(%agent, "reading the review record from the reviewer's final text");
         *structured = Some(record);
     }
     result
 }
 
-/// The review record `text` holds: a [whole-message object](message_object) or a
-/// two-line `Review result: <JSON>` / `VERDICT:` tail, each with a `findings` array.
-/// Loose or ambiguous JSON among prose is none, so it is asked again.
+/// Preserves any daemon-bound assignment fields from `existing` onto `record`.
+fn carry_assignment(existing: Option<&Value>, record: &mut Value) {
+    let Some(existing) = existing.and_then(Value::as_object) else {
+        return;
+    };
+    for key in ["assigned_role", "assigned_range"] {
+        if let Some(value) = existing.get(key) {
+            record[key] = value.clone();
+        }
+    }
+    for key in ["head", "base"] {
+        let Some(kept) = existing.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if record[key].as_str() != Some(kept) && record["assigned_range"][key].is_null() {
+            if !record["assigned_range"].is_object() {
+                record["assigned_range"] = json!({});
+            }
+            record["assigned_range"][key] = kept.into();
+        }
+    }
+}
+
+/// The review record `text` holds: a two-line `Review result: <JSON>` / `VERDICT:`
+/// tail, or a labelled/fenced [whole-message object](message_object), each with a
+/// `findings` array. Bare unlabelled JSON and loose/ambiguous JSON are refused.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
-    message_object(text)
-        .or_else(|| warm_role_result(text, None).ok())
-        .filter(|record| record["findings"].is_array())
+    let has_header = text
+        .find('{')
+        .is_some_and(|at| !text[..at].trim().is_empty());
+    let mut record = warm_role_result(text, None)
+        .ok()
+        .or_else(|| has_header.then(|| message_object(text)).flatten())
+        .filter(|record| record["findings"].is_array())?;
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("assigned_range");
+        fields.remove("assigned_role");
+    }
+    Some(record)
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
@@ -512,7 +543,11 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
         .and_then(unindented)
         .and_then(|line| line.strip_prefix("Review result: "))
         .map(str::trim);
-    let Some(raw) = raw.filter(|_| verdict.is_some()) else {
+    let ambiguous = lines.any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with(RESULT_LINE) || trimmed.starts_with("VERDICT:")
+    });
+    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
         ));

@@ -397,7 +397,9 @@ async fn clamp_reviewer_effort(
     Ok(())
 }
 
-/// Patch `agent`'s effort down to `cap` in Aether. Returns `false` if the agent already ended.
+/// Patch `agent`'s effort down to `cap` in Aether. If its turn already started
+/// at the higher effort, interrupt that turn and send a keyed note so the next
+/// turn runs at `cap` (ARCHITECTURE §7.1). Returns `false` if the agent ended.
 async fn apply_effort_clamp(
     client: &AetherClient,
     agent: &AetherAgentId,
@@ -405,21 +407,50 @@ async fn apply_effort_clamp(
     cap: Effort,
 ) -> Result<bool, ArchonError> {
     assert!(from > cap, "a clamped effort exceeded the policy cap");
+    assert_ne!(from, cap, "clamping lowers the effort");
+    let ended = |err: &ArchonError| {
+        matches!(
+            err,
+            ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)
+        )
+    };
     let patch = AgentPatch {
         effort: Some(cap),
         ..Default::default()
     };
     match client.update_agent(agent, patch).await {
-        Ok(_) => {
-            tracing::info!(%agent, %from, to = %cap, "clamped over-cap reviewer effort");
-            Ok(true)
-        }
-        Err(ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)) => {
+        Ok(_) => {}
+        Err(err) if ended(&err) => {
             tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp applied");
-            Ok(false)
+            return Ok(false);
         }
-        Err(error) => Err(error),
+        Err(err) => return Err(err),
     }
+    let was_running = match client.interrupt(agent).await {
+        Ok(running) => running,
+        Err(err) if ended(&err) => {
+            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp interrupt");
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if was_running {
+        let note = format!(
+            "Policy effort cap applied: effort clamped from {from} to {cap}. Continue your review."
+        );
+        let key = format!("archon:effort-clamp:{agent}");
+        let payload = serde_json::json!({ "note": note });
+        match client.trigger(agent, payload, &key).await {
+            Ok(()) => {}
+            Err(err) if ended(&err) => {
+                tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp resume note");
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    tracing::info!(%agent, %from, to = %cap, was_running, "clamped over-cap reviewer effort");
+    Ok(true)
 }
 
 /// `named` under the ids the catalog gives them, as the child's model is read:
@@ -979,37 +1010,56 @@ mod reviewer_tests {
     }
 
     #[tokio::test]
-    async fn apply_effort_clamp_sends_update_agent_and_never_cancels() {
+    async fn apply_effort_clamp_sends_update_agent_interrupt_and_resume_note() {
         use archon_aether::fake::{self, FakeAether, Scripted};
         use std::sync::{Arc, Mutex};
 
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeAether::start(&dir.path().join("a.sock")).await.unwrap();
-        let rev = AetherAgentId::parse("agt_rev").unwrap();
-        let mut held = fake::agent(rev.as_str(), None);
-        held["role"] = json!("reviewer");
-        held["config"] = json!({"effort": "x_high"});
-        let agents = Arc::new(Mutex::new(vec![held]));
+        let (running, ready) = (
+            AetherAgentId::parse("agt_run").unwrap(),
+            AetherAgentId::parse("agt_rdy").unwrap(),
+        );
+        let mut a_run = fake::agent(running.as_str(), None);
+        a_run["config"] = json!({"effort": "x_high"});
+        let mut a_rdy = fake::agent(ready.as_str(), None);
+        a_rdy["config"] = json!({"effort": "x_high"});
+        let agents = Arc::new(Mutex::new(vec![a_run, a_rdy]));
         let upd = Arc::clone(&agents);
         fake.set_responder(
             "update_agent",
             Arc::new(move |c| fake::update_agent(&mut upd.lock().unwrap(), c)),
         );
+        fake.set_responder(
+            "interrupt",
+            Arc::new(move |c| {
+                let was_running = c["agent"] == "agt_run";
+                Scripted::reply("interrupted", json!({"was_running": was_running}))
+            }),
+        );
+        fake.set_default("trigger", Scripted::ok());
         fake.set_default("cancel", Scripted::ok());
         let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
         assert!(
-            apply_effort_clamp(&client, &rev, Effort::XHigh, Effort::Medium)
+            apply_effort_clamp(&client, &running, Effort::XHigh, Effort::Medium)
+                .await
+                .unwrap()
+        );
+        assert!(
+            apply_effort_clamp(&client, &ready, Effort::XHigh, Effort::Medium)
                 .await
                 .unwrap()
         );
         assert!(fake.received_named("cancel").is_empty(), "never cancelled");
-        let updates = fake.received_named("update_agent");
-        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(fake.received_named("update_agent").len(), 2);
+        assert_eq!(fake.received_named("interrupt").len(), 2);
+        let triggers = fake.received_named("trigger");
+        assert_eq!(triggers.len(), 1, "only the already-running turn resumes");
+        assert_eq!(triggers[0]["agent"], "agt_run");
         assert_eq!(
-            (&updates[0]["id"], &updates[0]["patch"]["effort"]),
-            (&json!(rev.as_str()), &json!("medium"))
+            triggers[0]["idempotency_key"],
+            "archon:effort-clamp:agt_run"
         );
-        assert_eq!(agents.lock().unwrap()[0]["config"]["effort"], "medium");
         let gone = AetherAgentId::parse("agt_gone").unwrap();
         assert!(
             !apply_effort_clamp(&client, &gone, Effort::XHigh, Effort::Medium)

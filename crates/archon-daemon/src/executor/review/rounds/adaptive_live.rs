@@ -343,39 +343,67 @@ fn forget_verdict(tally: &mut Tally, agent: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archon_pipeline::review::roles::{RoleFinding, VerificationRole};
-    use std::collections::{BTreeMap, BTreeSet};
+    use archon_core::autonomy::ReviewLevel;
+    use archon_pipeline::review::roles::{
+        ReviewBudgetLedger, RoleFinding, RoleOutcome, RoleRecordKind, RoleReviewRecord,
+        SelectionCheck, VerificationRole, evaluate_role_rounds,
+    };
 
     #[test]
-    fn role_instruction_directs_fresh_reviewers_and_names_selection_errors() {
-        let mut open = BTreeMap::new();
-        open.insert(
-            (VerificationRole::Tester, "T1".into()),
-            RoleFinding {
-                id: "T1".into(),
-                role: VerificationRole::Tester,
-                blocking: true,
-                summary: "fails".into(),
-                location: None,
-                evidence: None,
+    fn role_instruction_directs_fresh_reviewers_and_names_missing_code_reviewer_under_strict() {
+        const FORK: &str = "0000000000000000000000000000000000000000";
+        const H1: &str = "1111111111111111111111111111111111111111";
+        let mut ledger = ReviewBudgetLedger::default();
+        ledger.record_outcome(RoleReviewRecord {
+            agent: "agt_cr".into(),
+            stage_run: "stg_1".into(),
+            role: Some(VerificationRole::CodeReviewer),
+            model: "claude-code/model".into(),
+            vendor: "claude-code".into(),
+            head: None,
+            base: None,
+            kind: RoleRecordKind::Infra {
+                reason: "include a findings array".into(),
             },
-        );
-        let eval = RoleEvaluation {
-            reviewed_heads: 1,
-            exhausted: false,
-            role_states: BTreeMap::new(),
-            roles_needing_recheck: BTreeSet::from([VerificationRole::Tester]),
-            open_blockers: open,
-            recommendations: Vec::new(),
-            selection_error: Some(
-                "changes touching code must include the `code_reviewer` verification role".into(),
-            ),
-            has_infra: true,
-            infra_only: false,
-            unanchored: Vec::new(),
-            passed: false,
+        });
+        ledger.record_outcome(RoleReviewRecord {
+            agent: "agt_tester".into(),
+            stage_run: "stg_1".into(),
+            role: Some(VerificationRole::Tester),
+            model: "codex/model".into(),
+            vendor: "codex".into(),
+            head: Some(H1.into()),
+            base: Some(FORK.into()),
+            kind: RoleRecordKind::Verdict {
+                outcome: RoleOutcome::Blocked,
+                findings: vec![RoleFinding {
+                    id: "T1".into(),
+                    role: VerificationRole::Tester,
+                    blocking: true,
+                    summary: "fails".into(),
+                    location: None,
+                    evidence: None,
+                }],
+                resolved_findings: Vec::new(),
+                unresolved_findings: Vec::new(),
+                scope_paths: vec!["src/lib.rs".into()],
+            },
+        });
+        let check = SelectionCheck {
+            level: ReviewLevel::Strict,
+            touches_code: true,
+            multiple_vendors_available: true,
         };
-        let (_, text) = role_instruction("abcdef1", &eval);
+        let eval = evaluate_role_rounds(
+            &ledger,
+            H1,
+            check,
+            &[FORK.into()],
+            |a, b| Ok(a == b || (a == FORK && b == H1)),
+            |_, _| Ok(vec!["src/lib.rs".into()]),
+        )
+        .unwrap();
+        let (_, text) = role_instruction(H1, &eval);
         assert!(text.contains("Delegate a fresh reviewer"), "{text}");
         assert!(!text.contains("via messaging"), "{text}");
         assert!(text.contains("code_reviewer"), "{text}");

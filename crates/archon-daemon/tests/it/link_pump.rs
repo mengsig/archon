@@ -72,6 +72,18 @@ impl Agents {
                 reply
             }),
         );
+        let table = agents.clone();
+        harness.fake.set_responder(
+            "interrupt",
+            Arc::new(move |cmd| {
+                let id = cmd["agent"].as_str().unwrap_or_default();
+                let running = table
+                    .get(id)
+                    .is_some_and(|a| a["status"]["state"] == "running");
+                Scripted::reply("interrupted", json!({"was_running": running}))
+            }),
+        );
+        harness.fake.set_default("trigger", Scripted::ok());
         agents
     }
 
@@ -2142,6 +2154,12 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
     );
     assert_eq!(updates[0]["id"], "agt_0105");
     assert_eq!(updates[0]["patch"]["effort"], "high");
+    let interrupts = harness.fake.received_named("interrupt");
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert_eq!(interrupts[0]["agent"], "agt_0105");
+    let triggers = harness.fake.received_named("trigger");
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(triggers[0]["agent"], "agt_0105");
     let cancels = harness.fake.received_named("cancel");
     assert!(cancels.len() <= 5, "at most every reviewer is cancelled");
     cancels

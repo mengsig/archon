@@ -885,11 +885,17 @@ fn bare_json_without_label_and_loose_json_are_still_refused() {
         "findings": [],
         "resolved_findings": []
     });
-    assert!(
-        warm_role_result(&format!("{record}\nVERDICT: ACCEPTED"), None).is_err(),
-        "bare JSON without the Review result label is refused"
-    );
+    let blocked = json!({
+        "role": "code_reviewer",
+        "outcome": "BLOCKED",
+        "head": "c612b7cb3f23fff0ab1e23e331bb45118f5ae803",
+        "base": "c5467de3552413976a04578ab6a5e8a805838bfe",
+        "findings": [{"id": "CR-1", "blocking": true, "summary": "bug"}],
+        "resolved_findings": []
+    });
     for summary in [
+        format!("{record}\nVERDICT: ACCEPTED"),
+        format!("{record}"),
         format!("Reviewed the change.\n{record}\nVERDICT: ACCEPTED"),
         format!("Reviewed the change.\nVERDICT: ACCEPTED\n\n{record}"),
         format!("Here is an example. Review result: {record}\nVERDICT: ACCEPTED"),
@@ -897,6 +903,7 @@ fn bare_json_without_label_and_loose_json_are_still_refused() {
         format!("Reviewed the change.\nReview result: {record}\nMore prose.\nVERDICT: ACCEPTED"),
         format!("Example:\n    Review result: {record}\n    VERDICT: ACCEPTED"),
         format!("Reviewed the change.\nOutcome JSON: {record}\nVERDICT: ACCEPTED"),
+        format!("Review result: {blocked}\nVERDICT: BLOCKED\n\nReview result: {record}\nVERDICT: ACCEPTED"),
         "Reviewed.\nReview result: {\"role\":\"code_reviewer\",\"outcome\":\"ACCEPTED\",\"head\":\"c612b7cb3f23fff0ab1e23e331bb45118f5ae803\",\"base\":\"c5467de3552413976a04578ab6a5e8a805838bfe\"}\nVERDICT: ACCEPTED".to_owned(),
     ] {
         assert_eq!(record_in_text(&summary), None, "must refuse: {summary}");
@@ -906,4 +913,11 @@ fn bare_json_without_label_and_loose_json_are_still_refused() {
             "must fail parse: {summary}"
         );
     }
+    let unable = StageOutcome::Completed {
+        summary: format!("Review result: {record}\nVERDICT: ACCEPTED"),
+        structured: Some(json!({"verdict": "unable", "reason": "checkout failed"})),
+    };
+    let kept = with_text_record(unable, &agent);
+    let err = parsed(with_assignment(kept, BENCH_OBJECTIVE)).unwrap_err();
+    assert!(err.contains("checkout failed"), "unable stays infra: {err}");
 }

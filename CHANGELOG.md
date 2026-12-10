@@ -2,17 +2,41 @@
 
 ## 1.7.1
 
-Released YYYY-MM-DD.
+Released 2026-12-10.
 
 Archon 1.7.1 makes `direct` a build-only pipeline and `adaptive` the reviewed
-mode, and makes review rounds converge. It is released with **Aether 1.5.2**;
-the code requires Aether 1.5.1 or later. Archon protocol is 28. There is no
-store migration.
+mode, and makes review rounds converge. It is released with **Aether 1.5.3**
+(the Aether 1.5.0 runtime plus its wait fixes, Aether protocol 26), and
+requires Aether 1.5.3 or later. Archon protocol is 28. There is no store
+migration.
+
+### Upgrading
+
+Upgrade Aether first: `aether update --version v1.5.3`, then restart aetherd.
+Then run `archon update --yes --version v1.7.1`. There is no store migration.
 
 ### Benchmark
 
-Results on hard set v3 for Haiku and Luna, Archon against native and Aether,
-are in [bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).
+Hard set v3, paired blocks, pass counts per arm. The runs were stopped at
+109 Haiku and 40 Luna blocks by operator decision.
+
+| Model | Blocks | Archon | Native | Aether 1.5.3 | Corrected Archon / native |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Haiku 5.5 | 109 | 50 | 47 | 46 | 85 / 76 |
+| Luna | 40 | 14 | 18 | 15 | 17 / 18 |
+
+"Corrected" re-grades the same runs with two v3 grader bugs fixed; it is
+not a new run. Per block on Haiku, Archon cost $0.158 and 409 s, native
+$0.040 and 155 s. On Luna, Archon took about 1030 s per block, native 132 s.
+Details are in
+[bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).
+
+### Known issue
+
+17 of the Haiku and 4 of the Luna failures above are one loop: a reviewer
+ends without a structured result, the repair message goes to the reviewer
+that already finished, and Archon delegates the reviewers again. They count
+as failures. 1.7.2 fixes it.
 
 ### Changed
 

@@ -24,10 +24,11 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
-use archon_core::run::{StageOutcome, StageRun};
-use archon_pipeline::review::UNABLE_REFUSAL;
-use archon_pipeline::review::roles::{NO_OUTCOME, VerificationRole};
+use archon_core::run::{StageOutcome, StageRun, Verdict as Said};
+use archon_pipeline::review::roles::{RoleVerdict, VerificationRole};
+use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record};
 
+use self::again::Shape;
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
 use super::{open_before_reviewer, own_children, read_settling, result_of, seen_when_settled};
@@ -73,16 +74,16 @@ pub(in crate::executor) async fn reviewer_unreadable(
         }
         return Ok(());
     }
+    // Before anything reads a recordless result as lost, its reviewer is asked once.
+    if ask_for_record(ctx, &stage, child).await? {
+        return Ok(());
+    }
     // Aether could not show the result: that is no shape a reviewer can fix.
     let Ok(outcome) = result_of(ctx, child).await? else {
         return Ok(());
     };
-    if let super::ReviewResult::Fresh(_, why) = &outcome {
-        // A role reviewer that finished with no record is asked once more for it.
-        if child.state == DescendantState::Completed && why.starts_with(NO_OUTCOME) {
-            let role = assigned_role(ctx, child).await?;
-            again::ask(ctx, &stage, child, why, again::Shape::Role(role)).await?;
-        }
+    // An explicit review's unreadable result was dealt with as it was read.
+    if matches!(outcome, super::ReviewResult::Fresh(..)) {
         return Ok(());
     }
     if let Some(why) = task_failed(outcome.raw()) {
@@ -102,10 +103,65 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    if again::ask(ctx, &stage, child, &why, again::Shape::Verdict).await? {
+    if why.starts_with(NO_RECORD) && again::ask(ctx, &stage, child, &why, Shape::Verdict).await? {
         return Ok(());
     }
-    tell(ctx, &stage, lead, reviewer, &why).await
+    tell(ctx, &stage, lead, reviewer, (&why, Shape::Verdict)).await
+}
+
+/// Ask the completed `child` of an explicit review once more when its result holds
+/// no record, and have its lead replace a role reviewer that cannot give one.
+/// `true` when nothing else is left to do for this result.
+async fn ask_for_record(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+) -> Result<bool, ArchonError> {
+    let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
+    let explicit = issued.is_some_and(|spawn| spawn.explicit_reviews);
+    if !explicit || child.state != DescendantState::Completed {
+        return Ok(false);
+    }
+    let task = child.task.as_ref().expect("a settled reviewer has a task");
+    let reader = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+    let roles = reader.is_some();
+    let reader = reader.as_ref().map(|r| r as _);
+    let read = ctx.backend.review_outcome(&child.agent, task, reader).await;
+    let (summary, structured) = match read {
+        Ok(Some(StageOutcome::Completed {
+            summary,
+            structured,
+        })) => (summary, structured),
+        Err(error) if super::transient(&error) => return Err(error),
+        // The ordinary read reports what Aether could not show.
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let recorded = carries_record(&summary, structured.as_ref());
+    // A reviewer asked while it ran had its one ask.
+    let clarified = super::reask::clarified(ctx, &child.agent).await?;
+    if !roles {
+        // A standalone review may give its verdict as a line alone.
+        if clarified || recorded || Said::stated(&summary, None).is_some() {
+            return Ok(false);
+        }
+        let why = format!("{NO_RECORD}: it states no verdict");
+        return again::ask(ctx, stage, child, &why, Shape::Verdict).await;
+    }
+    let parsed = RoleVerdict::parse(child.agent.as_str(), &summary, structured.as_ref());
+    let why = match parsed.map(|verdict| verdict.coverage_error) {
+        Ok(None) => return Ok(false),
+        Ok(Some(why)) | Err(why) => why,
+    };
+    let shape = Shape::Role(assigned_role(ctx, child).await?);
+    if !recorded && !clarified && again::ask(ctx, stage, child, &why, shape).await? {
+        return Ok(true);
+    }
+    // A record wrong in its content, never asked for again, is left to the gate.
+    if recorded && !again::was_asked(ctx, stage, child).await? {
+        return Ok(false);
+    }
+    tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
+    Ok(true)
 }
 
 /// The verification role `reviewer`'s task assigned it; the code review when
@@ -187,7 +243,7 @@ async fn tell(
     stage: &StageRun,
     lead: &AetherAgentId,
     reviewer: &AetherAgentId,
-    why: &str,
+    (why, shape): (&str, Shape),
 ) -> Result<(), ArchonError> {
     let mut told: Vec<String> = load(ctx, &key(&stage.id)).await?;
     let repeat = told.iter().any(|agent| agent == reviewer.as_str());
@@ -203,7 +259,14 @@ async fn tell(
         told.len() <= MAX_NOTES,
         "the notes of one attempt are bounded"
     );
-    send(ctx, stage, (lead, reviewer), &note(reviewer, why), TOPIC).await
+    send(
+        ctx,
+        stage,
+        (lead, reviewer),
+        &note(reviewer, why, shape),
+        TOPIC,
+    )
+    .await
 }
 
 /// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
@@ -344,15 +407,16 @@ async fn send(
 }
 
 /// The note on `reviewer`: why its result does not count, and what to do instead.
-fn note(reviewer: &AetherAgentId, why: &str) -> String {
+fn note(reviewer: &AetherAgentId, why: &str, shape: Shape) -> String {
+    let shape = shape.text();
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
         "Archon cannot count reviewer {reviewer}: {why}. Before you complete, delegate one \
          new reviewer (role `reviewer`) for the \
          same read, and name it instead of {reviewer} in `review.reviewers`. Paste this into \
-         its instructions: \"{SHAPE}\""
+         its instructions: \"{shape}\""
     );
-    assert!(text.contains(SHAPE), "the note states the shape required");
+    assert!(text.contains(&shape), "the note states the shape required");
     text
 }
 
@@ -426,7 +490,8 @@ mod tests {
     #[test]
     fn the_note_names_the_reviewer_the_reason_and_the_shape_on_one_line() {
         let reviewer = AetherAgentId::parse("agt_01M6E466SN1MYBYNPT02P7CBAA").unwrap();
-        let text = note(&reviewer, "its result carries\nno readable verdict");
+        let why = "its result carries\nno readable verdict";
+        let text = note(&reviewer, why, Shape::Verdict);
         assert!(!text.contains('\n'), "{text}");
         assert!(text.contains(
             "reviewer agt_01M6E466SN1MYBYNPT02P7CBAA: its result carries no readable verdict."

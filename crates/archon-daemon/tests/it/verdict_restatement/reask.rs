@@ -1,0 +1,92 @@
+//! A role reviewer that finished with no record is asked once, with its
+//! assignment, and replaced once if the answer holds none either.
+
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
+use archon_core::config::{Config, ReviewStrategy};
+use serde_json::json;
+
+use super::only_running;
+use crate::common::{Harness, REVIEW_MODEL, completed};
+use crate::executor::adaptive_item;
+
+const PROSE: &str = "I read the change and it looks fine.";
+
+/// A running `adaptive` lead under the role strategy and one reviewer of its.
+async fn role_review() -> (Harness, AetherAgentId, AetherAgentId) {
+    let mut config = Config::default();
+    assert_eq!(config.review.strategy, ReviewStrategy::Roles);
+    config.review.auto_repair = false;
+    let h = Harness::with_config(config).await;
+    adaptive_item(&h).await;
+    let lead = only_running(&h, "build").await;
+    let parent = lead.aether_agent.expect("a running lead has an agent");
+    let reviewer = h.backend.delegate(&parent, REVIEW_MODEL);
+    (h, parent, reviewer)
+}
+
+async fn task_of(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) -> AetherTaskId {
+    let beneath = h.ctx.backend.descendants(lead).await.unwrap();
+    let child = beneath.into_iter().find(|d| d.agent == *reviewer);
+    child.and_then(|d| d.task).expect("the reviewer has a task")
+}
+
+/// `reviewer` finishes its task with `summary` alone, as the daemon then hears.
+async fn ends_with(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId, summary: &str) {
+    h.backend
+        .complete_delegated_with(reviewer, completed(summary));
+    archon_daemon::executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
+}
+
+fn replacements(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) -> usize {
+    let wanted = format!("cannot count reviewer {reviewer}");
+    let notes = h.backend.notes();
+    notes
+        .iter()
+        .filter(|(to, text)| to == lead && text.contains(&wanted))
+        .count()
+}
+
+#[tokio::test]
+async fn a_role_reviewer_returning_prose_twice_is_asked_once_then_replaced_once() {
+    let (h, lead, reviewer) = role_review().await;
+    ends_with(&h, &lead, &reviewer, PROSE).await;
+    assert_eq!(h.backend.reopens().len(), 1, "asked once");
+    assert_eq!(replacements(&h, &lead, &reviewer), 0, "the lead waits");
+
+    ends_with(&h, &lead, &reviewer, PROSE).await;
+    for _replayed in 0..2 {
+        archon_daemon::executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+            .await
+            .unwrap();
+    }
+    assert_eq!(h.backend.reopens().len(), 1, "never asked twice");
+    assert_eq!(replacements(&h, &lead, &reviewer), 1);
+    let notes = h.backend.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|(_, text)| text.contains("\"role\": \"code_reviewer\"")),
+        "the replacement gets the role's shape: {notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_verdict_line_without_a_findings_array_is_asked_again_with_its_assignment() {
+    let (h, lead, reviewer) = role_review().await;
+    let task = task_of(&h, &lead, &reviewer).await;
+    let head = "abcdef1234567";
+    h.backend.set_review_assignment(
+        &task,
+        json!({"role": "QA", "head": head, "base": "1234567"}),
+    );
+    ends_with(&h, &lead, &reviewer, "VERDICT: ACCEPTED").await;
+    let asked = h.backend.reopens();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (agent, text, _) = &asked[0];
+    assert_eq!(agent, &reviewer);
+    let lines = format!("Review role: qa\nReview head: {head}\nReview base: 1234567\n");
+    assert!(text.starts_with(&lines), "{text}");
+    assert!(text.contains("\"role\": \"qa\""), "{text}");
+}

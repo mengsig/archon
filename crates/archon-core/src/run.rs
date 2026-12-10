@@ -13,9 +13,11 @@ use crate::model::ModelChoice;
 use crate::plan_origin::{PlanSource, SlotSizing};
 use crate::verdict_prose::reports_problem;
 
+mod message;
 mod restatement;
 mod verdict_note;
 
+pub use message::message_object;
 pub use restatement::{CheckDecision, Restatement, Submission, VerdictCheck, VerdictReading};
 pub use verdict_note::VerdictNote;
 
@@ -126,12 +128,19 @@ impl Verdict {
         let json = summary_json(summary);
         // A summary written as `{summary, structured}` holds a summary of its own, read one level deep.
         let inner_json = wrapped_summary(summary).as_deref().and_then(summary_json);
+        // A labelled record counts as a verdict, so its blockers dispute a pass too.
+        let record = verdict_json(summary);
         let blocks = |finding: &serde_json::Value| Self::blocks(finding) && !follow_up(finding);
-        [structured, json.as_ref(), inner_json.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|data| data.get("findings")?.as_array())
-            .any(|findings| findings.iter().any(blocks))
+        [
+            structured,
+            json.as_ref(),
+            inner_json.as_ref(),
+            record.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|data| data.get("findings")?.as_array())
+        .any(|findings| findings.iter().any(blocks))
     }
 
     /// Whether the summary's words, or a wrapped summary's, read as anything but pass.
@@ -579,15 +588,28 @@ fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
     })
 }
 
-/// The verdict JSON of `summary`: the whole summary, its one fenced block, or
-/// else an object opening it on lines of its own (`leading_json`), unwrapped
-/// from the `complete_task` arguments `{summary, structured}`.
+/// Any JSON `summary` states that can take a pass back: [`verdict_json`], or
+/// else its one fenced block, wherever it stands.
 pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
-    let data = raw_summary_json(summary)?;
-    Some(match is_wrapper(&data) {
+    raw_summary_json(summary).map(unwrapped)
+}
+
+/// The JSON that counts as `summary`'s verdict: the whole summary, a record that
+/// is the [whole message](message_object), or an object opening it (`leading_json`).
+pub fn verdict_json(summary: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(summary)
+        .ok()
+        .or_else(|| message_object(summary))
+        .or_else(|| leading_json(summary).map(|(data, _)| data))
+        .map(unwrapped)
+}
+
+/// `data`, unwrapped from the `complete_task` arguments `{summary, structured}`.
+fn unwrapped(data: serde_json::Value) -> serde_json::Value {
+    match is_wrapper(&data) {
         true => data["structured"].clone(),
         false => data,
-    })
+    }
 }
 
 /// The inner `summary` of a summary written as `{summary, structured}`.

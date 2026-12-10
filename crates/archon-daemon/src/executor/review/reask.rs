@@ -28,6 +28,19 @@ pub(super) fn precheck_key(reviewer: &AetherAgentId) -> String {
     format!("review_verdict_asked:{reviewer}")
 }
 
+/// Whether `reviewer` was already asked to restate its decision while it ran.
+pub(super) async fn clarified(
+    ctx: &DaemonContext,
+    reviewer: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    let state = ctx.store.lock().await.kv_get(&precheck_key(reviewer))?;
+    assert!(
+        state.as_deref().is_none_or(|s| !s.is_empty()),
+        "a clarification state says something"
+    );
+    Ok(state.is_some_and(|s| s == "asked" || s.starts_with("sent:")))
+}
+
 async fn evidenced_contract(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
     Ok(
         crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?

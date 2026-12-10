@@ -6,8 +6,8 @@ use archon_core::aether_ids::AetherTaskId;
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::StageRun;
-use archon_pipeline::review::NO_RECORD;
-use archon_pipeline::review::roles::{NO_OUTCOME, VerificationRole};
+use archon_pipeline::review::assignment_lines;
+use archon_pipeline::review::roles::VerificationRole;
 
 use super::SHAPE;
 use crate::context::DaemonContext;
@@ -23,7 +23,7 @@ pub(super) enum Shape {
 
 impl Shape {
     /// The exact record to return, as the reviewer is told it.
-    fn text(self) -> String {
+    pub(super) fn text(self) -> String {
         let Self::Role(role) = self else {
             return SHAPE.to_owned();
         };
@@ -40,10 +40,9 @@ impl Shape {
     }
 }
 
-/// Ask `reviewer` once more for its record in `shape`, saying `why` the last
-/// was not read, and tell its lead to wait for the answer. `false` when the result
-/// held a record (unreadable for its content), the reviewer was asked
-/// before, or Aether will not wake it: the lead replaces it instead. The ask
+/// Ask `reviewer`, whose result held no record, once more for it in `shape`, saying
+/// `why`, with its task's assignment, and tell its lead to wait. `false` when it
+/// was asked before or Aether will not wake it: the lead replaces it. The ask
 /// is stored first, so one whose answer was lost is asked again, or its lead
 /// told once the reviewer is seen live.
 pub(super) async fn ask(
@@ -54,9 +53,11 @@ pub(super) async fn ask(
     shape: Shape,
 ) -> Result<bool, ArchonError> {
     assert!(!why.is_empty(), "the reviewer is told why");
-    if !why.starts_with(NO_RECORD) && !why.starts_with(NO_OUTCOME) {
-        return Ok(false);
-    }
+    let task = reviewer
+        .task
+        .as_ref()
+        .expect("a settled reviewer has a task");
+    let assigned = assignment_lines(&ctx.backend.review_assignment(task).await?);
     let key = key(stage, reviewer);
     let retried = {
         let mut store = ctx.store.lock().await;
@@ -69,7 +70,7 @@ pub(super) async fn ask(
     };
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
-        "Archon could not read a review record in your result: {why}. Give it again for \
+        "{assigned}Archon could not read a review record in your result: {why}. Give it again for \
          the same review; do not review anew. {}",
         shape.text()
     );
@@ -100,6 +101,20 @@ pub(super) async fn ask(
         .kv_set(&key, &format!("{ASKED}{}", woken.task))?;
     tell_lead(ctx, stage, reviewer, &woken.task).await?;
     Ok(true)
+}
+
+/// Whether `reviewer` of `stage` was already asked again, or the wake refused.
+pub(super) async fn was_asked(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+) -> Result<bool, ArchonError> {
+    let state = ctx.store.lock().await.kv_get(&key(stage, reviewer))?;
+    assert!(
+        state.as_deref().is_none_or(|s| !s.is_empty()),
+        "a re-ask state says something"
+    );
+    Ok(state.is_some_and(|state| state != ASKING))
 }
 
 /// Tell the lead of the live `reviewer` asked again on its current task, if

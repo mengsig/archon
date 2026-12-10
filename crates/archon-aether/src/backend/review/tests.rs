@@ -1,4 +1,5 @@
 use archon_core::ports::{RoleRead, RoleUnread};
+use archon_pipeline::review::assignment_lines;
 use archon_pipeline::review::roles::{RoleVerdict, VerificationRole};
 use async_trait::async_trait;
 
@@ -797,4 +798,42 @@ fn a_structured_record_is_never_replaced_by_its_text() {
         panic!("expected a completed review")
     };
     assert_eq!(structured, Some(kept));
+}
+
+#[tokio::test]
+async fn a_warm_result_after_introductory_prose_replaces_nothing() {
+    let blocked = recorded("BLOCKED", blocker());
+    let result = result_text("ACCEPTED", "7654321", json!({}));
+    for intro in ["For example:", "A reviewer might submit this."] {
+        let quoted = later(&format!("{intro}\n{result}"));
+        assert_eq!(walk(&blocked, &[quoted]).await, blocked, "{intro}");
+    }
+    let alone = walk(&blocked, &[later(&format!("\n{result}\n"))]).await;
+    assert_ne!(alone, blocked, "the two lines alone replace it");
+}
+
+#[test]
+fn a_re_ask_carries_its_assignment_so_a_contradiction_is_refused() {
+    let assigned = json!({"role": "Quality Assurance", "head": "abcdef1", "base": "1234567"});
+    let asked = format!("{}Give it again.", assignment_lines(&assigned));
+    let bound = assignment(&asked);
+    assert_eq!(bound["role"], "qa", "{asked}");
+    assert_eq!(
+        (&bound["head"], &bound["base"]),
+        (&assigned["head"], &assigned["base"])
+    );
+    let answer = |role: &str, head: &str| StageOutcome::Completed {
+        summary: "VERDICT: ACCEPTED".into(),
+        structured: Some(json!({
+            "role": role, "outcome": "ACCEPTED", "head": head,
+            "base": "1234567", "findings": [],
+        })),
+    };
+    let refused = |outcome| {
+        parsed(with_assignment(outcome, &asked))
+            .map_or_else(|_| true, |verdict| verdict.coverage_error.is_some())
+    };
+    assert!(!refused(answer("qa", "abcdef1")));
+    assert!(refused(answer("code_reviewer", "abcdef1")), "another role");
+    assert!(refused(answer("qa", "fedcba9")), "another range");
 }

@@ -4,7 +4,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::StageOutcome;
+use archon_core::run::{StageOutcome, message_object};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -170,10 +170,9 @@ async fn recheck(
         let why = "the recorded verdict's role labels name no verification role";
         return Ok(Recheck::Rejected(why.into()));
     };
-    if reviewed.anchors.is_empty() && summary.trim().lines().count() != 2 {
+    if summary.lines().filter(|l| !l.trim().is_empty()).count() != 2 {
         return Ok(Recheck::Rejected(
-            "to repair an unreadable review, reply with only the Review result and VERDICT lines"
-                .into(),
+            "reply with only the Review result and VERDICT lines, nothing before them".into(),
         ));
     }
     let data = match warm_role_result(&summary, role) {
@@ -300,45 +299,11 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     result
 }
 
-/// The review record `text` is: one JSON object with a `findings` array and
-/// nothing around it but blank lines, code fences, `VERDICT:` lines and a
-/// result label. A record quoted among prose is none, so it is asked again.
+/// The review record `text` is: a [whole-message object](message_object) with a
+/// `findings` array. A record quoted among prose is none, so it is asked again.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
-    let start = text.find('{')?;
-    let mut parsed = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
-    let record = parsed.next()?.ok()?;
-    let end = start + parsed.byte_offset();
-    assert!(end > start, "a parsed object consumes its text");
-    if !record["findings"].is_array() {
-        return None;
-    }
-    let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-    let label = text[line_start..start].trim().to_ascii_lowercase();
-    let wrapping = |line: &str| {
-        let line = line.trim();
-        line.is_empty() || is_fence(line) || is_verdict_line(line)
-    };
-    let labelled = RECORD_LABELS.contains(&label.as_str());
-    let alone = text[..line_start].lines().all(wrapping) && text[end..].lines().all(wrapping);
-    (labelled && alone).then_some(record)
+    message_object(text).filter(|record| record["findings"].is_array())
 }
-
-/// A bare code fence, with at most a language tag.
-fn is_fence(line: &str) -> bool {
-    line.strip_prefix("```")
-        .is_some_and(|tag| tag.chars().all(|c| c.is_ascii_alphanumeric()))
-}
-
-/// A `VERDICT:` line naming one verdict word and nothing else.
-fn is_verdict_line(line: &str) -> bool {
-    line.strip_prefix("VERDICT:").is_some_and(|word| {
-        let word = word.trim();
-        !word.is_empty() && word.chars().all(|c| c.is_ascii_uppercase() || c == '_')
-    })
-}
-
-/// What may stand before a review record on its line.
-const RECORD_LABELS: [&str; 5] = ["", "review result:", "review record:", "result:", "record:"];
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {

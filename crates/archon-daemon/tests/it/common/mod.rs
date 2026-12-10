@@ -941,6 +941,8 @@ struct FakeState {
     unknown_state: BTreeSet<AetherAgentId>,
     /// Agents `wake` revived, in order; live until cancelled or killed.
     woken: Vec<AetherAgentId>,
+    /// What `review_assignment` reads off a task's objective; Null otherwise.
+    assignments: BTreeMap<AetherTaskId, serde_json::Value>,
     /// Tasks whose agent ended its turn in text (`ended_without_completion`).
     text_ends: BTreeSet<AetherTaskId>,
     /// What `agent_turn` reports of an agent, over what its tasks show.
@@ -1284,6 +1286,12 @@ impl FakeBackend {
     /// Every agent `interrupt` was asked to stop, in order.
     pub fn interrupts(&self) -> Vec<AetherAgentId> {
         self.state().interrupts.clone()
+    }
+
+    /// `task`'s objective assigns `assignment` (`role`, `head`, `base`).
+    pub fn set_review_assignment(&self, task: &AetherTaskId, assignment: serde_json::Value) {
+        assert!(assignment.is_object(), "an assignment maps its labels");
+        self.state().assignments.insert(task.clone(), assignment);
     }
 
     /// `task`'s agent ended its turn in text, without `complete_task`.
@@ -2089,6 +2097,14 @@ impl AgentBackend for FakeBackend {
 
     async fn ended_in_text(&self, task: &AetherTaskId) -> Result<bool, ArchonError> {
         Ok(self.state().text_ends.contains(task))
+    }
+
+    async fn review_assignment(
+        &self,
+        task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        let assigned = self.state().assignments.get(task).cloned();
+        Ok(assigned.unwrap_or_default())
     }
 
     async fn archive(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {

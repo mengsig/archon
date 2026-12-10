@@ -88,6 +88,8 @@ pub const TOOLS: &[ToolName] = &[
     tool("design_history", ToolClass::Mutation),
     tool("design_recipe", ToolClass::Mutation),
     tool("withdraw_question", ToolClass::Mutation),
+    tool("resume_agent", ToolClass::Mutation),
+    tool("fail_stage", ToolClass::Mutation),
 ];
 
 /// The tools a stage agent keeps whatever its item's `tools` mode: its

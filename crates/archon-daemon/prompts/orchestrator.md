@@ -94,6 +94,8 @@ then `retry_item`, split the work, or `notify` a `blocker`. A stage's escalation
 acted on is resolved when you steer or finish the item; `clear_notifications` resolves
 what is left. A change answered `pending: req_…` may still apply: ask
 `request_status` before a repeat.
+A `stage_ended_in_text` trigger names what the stage owes: `resume_agent`
+with what to hand in, or `fail_stage`.
 
 **Steering.** `steer_item` blames no model; once a run delivers, only its
 `note` reaches it. One failed with `ESCALATE:` does not fit its

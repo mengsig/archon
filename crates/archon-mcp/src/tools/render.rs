@@ -106,6 +106,7 @@ pub(super) fn reply(tool: &str, reply: &Reply) -> String {
         Reply::VerdictCheck(check) => check.message(),
         Reply::RequestStatus(status) => tracked::status(status),
         Reply::DesignAgent { message } => message.clone(),
+        Reply::AgentResumed(resumed) => resumed.describe(),
         // Replies without a prose view retain their complete wire representation.
         _ => serde_json::to_string(reply)
             .unwrap_or_else(|e| format!("(reply could not be encoded: {e})")),
@@ -156,6 +157,7 @@ fn ok(tool: &str) -> &'static str {
     match tool {
         "pause" => "Paused. Nothing new starts in that scope until resume.",
         "resume" => "Resumed.",
+        "fail_stage" => "Failed the stage.",
         "notify" => "Posted to the operator's chat.",
         "clear_notifications" => "Cleared.",
         "cancel_item" => "Cancelled.",

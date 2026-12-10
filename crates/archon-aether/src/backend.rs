@@ -12,8 +12,9 @@ use archon_core::model::ModelRef;
 use archon_core::model::{Effort, ModelChoice};
 use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
-    AgentBackend, AgentUpdate, CheckedOn, CostBilling, CreatedNode, Descendant, DescendantState,
-    OpenToolCall, RoleResultReader, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
+    AgentBackend, AgentTurn, AgentTurnState, AgentUpdate, CheckedOn, CostBilling, CreatedNode,
+    Descendant, DescendantState, OpenToolCall, RoleResultReader, RunNodeRequest, SpawnRequest,
+    SpawnedAgent, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -1048,6 +1049,61 @@ impl AgentBackend for AetherBackend {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let task = self.link.client()?.get_task(task).await?;
         Ok(task_outcome(&task))
+    }
+
+    async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
+        let found = self.link.client()?.get_agent(agent).await?;
+        if found.id != *agent {
+            return Err(ArchonError::Protocol(format!(
+                "asked for agent {agent}, Aether answered {}",
+                found.id
+            )));
+        }
+        let turn = match agent_state(&found).as_str() {
+            "running" => AgentTurn::Running,
+            "completed" | "failed" => AgentTurn::Ended,
+            "cancelled" | "imported" => AgentTurn::Gone,
+            _ => AgentTurn::Idle,
+        };
+        Ok(AgentTurnState {
+            turn,
+            session: found.engine_session.is_some(),
+        })
+    }
+
+    async fn reopen(
+        &self,
+        agent: &AetherAgentId,
+        message: &str,
+        key: &str,
+    ) -> Result<archon_core::ports::Reopened, ArchonError> {
+        let woken = self.link.client()?.reopen(agent, message, key).await?;
+        assert_eq!(woken.id, *agent, "Aether woke the agent asked for");
+        let Some(task) = woken.current_task.clone() else {
+            return Err(ArchonError::Protocol(format!(
+                "Aether woke {agent} on no task"
+            )));
+        };
+        // Past its resume window Aether drops the session, as a keyed replay
+        // shows too: the next turn starts from the checkpoint.
+        Ok(archon_core::ports::Reopened {
+            task,
+            session: woken.engine_session.is_some(),
+        })
+    }
+
+    async fn ended_in_text(&self, task: &AetherTaskId) -> Result<bool, ArchonError> {
+        let record = self.link.client()?.get_task(task).await?;
+        if record.id != *task {
+            return Err(ArchonError::Protocol(format!(
+                "asked for task {task}, Aether answered {}",
+                record.id
+            )));
+        }
+        Ok(matches!(
+            &record.status,
+            TaskStatus::Completed { result } if result.ended_without_completion
+        ))
     }
 
     async fn review_outcome(

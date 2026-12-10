@@ -597,6 +597,9 @@ fn answers_earlier(data: &Value, earlier: &BTreeSet<String>) -> bool {
     ids.any(|id| earlier.contains(id))
 }
 
+/// Opens the refusal of a reviewer result that holds no verdict record at all.
+pub const NO_RECORD: &str = "its result carries no readable verdict";
+
 /// The `verdict` of a reviewer whose tools could not run, so it read nothing.
 pub const UNABLE: &str = "unable";
 
@@ -771,7 +774,7 @@ fn no_verdict(summary: &str, structured: Option<&Value>) -> String {
             "its verdict {:?} reads as neither pass nor fail: {VERDICT_HOWTO}",
             one_line(&said)
         ),
-        None => format!("its result carries no readable verdict: {VERDICT_HOWTO}"),
+        None => format!("{NO_RECORD}: {VERDICT_HOWTO}"),
     }
 }
 

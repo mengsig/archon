@@ -800,10 +800,43 @@ impl AetherClient {
             .typed(
                 Command::Wake {
                     agent: agent.clone(),
+                    message: None,
+                    idempotency_key: None,
                 },
                 "agent",
             )
             .await?;
+        ensure_same(agent.as_str(), woken.id.as_str(), "wake")?;
+        Ok(woken)
+    }
+
+    /// Wake `agent` with `message`: a finished agent reopens on a new task in
+    /// its own conversation. A retry under the same `key` opens no second task.
+    pub async fn reopen(
+        &self,
+        agent: &AetherAgentId,
+        message: &str,
+        key: &str,
+    ) -> Result<Agent, ArchonError> {
+        assert!(
+            !message.trim().is_empty(),
+            "a reopening wake carries a message"
+        );
+        assert!(!key.is_empty(), "a reopening wake is keyed");
+        let welcome = self.welcome();
+        if !welcome.supports_wake_message() {
+            // A refusal, not an outage: retrying cannot help until Aether is updated.
+            return Err(ArchonError::Aether(format!(
+                "resuming an agent needs Aether 1.5.4 or later; aetherd {} does not serve a wake with a message",
+                welcome.daemon_version
+            )));
+        }
+        let command = Command::Wake {
+            agent: agent.clone(),
+            message: Some(message.to_owned()),
+            idempotency_key: Some(key.to_owned()),
+        };
+        let woken: Agent = self.typed(command, "agent").await?;
         ensure_same(agent.as_str(), woken.id.as_str(), "wake")?;
         Ok(woken)
     }

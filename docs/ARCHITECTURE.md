@@ -181,6 +181,7 @@ Aether restarted, which triggers reconciliation (§16).
 | Inspect agents | `get_agent {id}`, `list_agents {query}` | Supervisor and reconciliation. |
 | Stop work | `cancel {agent, reason}` | Cancels the agent and its live descendants. |
 | Revive orchestrator | `wake {agent}`, then `restart {agent}` as fallback | §16. |
+| Resume a stage agent | `wake {agent, message, idempotency_key}` (features `wake_message`, `wake_key`, Aether 1.5.4) | `resume_agent`: the agent's `current_task` becomes the stage's task. An `engine_session` lost across the wake means a restart from the checkpoint. The hold and wake state machine is described in `executor/wake.rs`: the wake (`wake:<stage run>`, key `archon:resume:<stage run>:<task>:<n>`) is stored before Aether is asked, so the sweep repeats one whose answer was lost under the same key instead of timing the hold out; applying it moves the stage's task, drops the hold and records `reopened:<stage run>` in one transaction. A kept agent Aether shows `ready` or `waiting` gets the message as a keyed note on its own task; a `running` one is refused. |
 | Tune a live agent | `update_agent {id, patch}` | Deadline extension, cost budget top-up. |
 | GitHub watcher | `get_github_watcher`, `configure_github_watcher {config, expected_revision}` | Dedicated mode only: the operator's `archon github-watcher` edits, and repointing Archon's `fixed` repositories at the orchestrator (`docs/github-watcher.md`). Every write sends back the `operator_users` it read; only `archon github-watcher operators` changes them. |
 | Pause fleet | `pause {agent, subtree}`, `resume` | `archon pause --hard` also pauses running stage agents in Aether. |
@@ -2962,6 +2963,12 @@ item's deadline. A lead that completes first meets the record precheck, which
 refuses the same reviewer. A replayed event resends only the keyed note; a
 stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
 The note reads nothing as a verdict: the gate judges the record unchanged.
+A reviewer whose result holds no verdict record at all (`NO_RECORD`) is first
+reopened once (`restate/again.rs`, Aether 1.5.4 wake keyed
+`archon:review-again:<stage run>:<reviewer>`) with the exact shape, recorded
+under `review_again:<stage run>:<reviewer>` before the wake (a lost answer is
+asked again, or the lead told once the reviewer is seen live), and the lead is
+told to wait for its new task; the note above follows only if that answer is unreadable too.
 
 A reviewer whose tools could not run (a sandbox or mount failure) completes
 with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so

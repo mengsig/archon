@@ -27,7 +27,7 @@ mod settings;
 mod talk;
 pub(crate) mod update;
 
-pub(crate) const REQUIRED_AETHER_VERSION: &str = "1.5.1";
+pub(crate) const REQUIRED_AETHER_VERSION: &str = "1.5.4";
 
 use std::process::ExitCode;
 
@@ -102,6 +102,10 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Remote { command } => remote::run(command, json).await,
         Command::Pause(args) => control::pause(args, true, json).await,
         Command::Resume(args) => control::pause(args, false, json).await,
+        Command::ResumeAgent { agent, message } => {
+            control::resume_agent(&agent, message, json).await
+        }
+        Command::FailStage { agent, reason } => control::fail_stage(&agent, reason, json).await,
         Command::Orchestrator { command } => {
             control::orchestrator(command.unwrap_or(OrchestratorCommand::Status), json).await
         }
@@ -191,6 +195,8 @@ fn json_refusal(command: Option<&Command>) -> Option<&'static str> {
         | Command::Remote { .. }
         | Command::Pause(_)
         | Command::Resume(_)
+        | Command::ResumeAgent { .. }
+        | Command::FailStage { .. }
         | Command::Setup { .. }
         | Command::Doctor
         | Command::Release(_)

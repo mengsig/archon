@@ -132,6 +132,7 @@ mod ship;
 mod ship_coordination;
 mod snapshot;
 mod stability;
+mod stage_agents;
 mod stage_timing;
 mod stages;
 mod stale_questions;

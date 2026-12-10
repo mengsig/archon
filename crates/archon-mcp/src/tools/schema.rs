@@ -69,6 +69,8 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         design_history(),
         design_recipe(),
         withdraw_question(),
+        resume_agent(),
+        fail_stage(),
     ]
 }
 
@@ -885,6 +887,41 @@ fn resume() -> ToolDefinition {
         "Undo a pause (same scope and name).",
         pause_target(),
         false,
+    )
+}
+
+fn resume_agent() -> ToolDefinition {
+    define(
+        "resume_agent",
+        "Resume a stage agent",
+        "Wake a running stage's agent with a message, e.g. after a stage_ended_in_text \
+         trigger: it continues the same stage in its worktree and conversation. Past Aether's \
+         resume window it restarts from its checkpoint, and the reply says so.",
+        object(
+            json!({
+                "agent": {"type": "string", "description": "The stage agent's `agt_…` id."},
+                "message": {"type": "string", "description": "What it should do next."},
+            }),
+            &["agent", "message"],
+        ),
+        false,
+    )
+}
+
+fn fail_stage() -> ToolDefinition {
+    define(
+        "fail_stage",
+        "Fail a stage",
+        "Fail the stage whose agent ended in text while it still owed a record \
+         (stage_ended_in_text).",
+        object(
+            json!({
+                "agent": {"type": "string", "description": "The stage agent's `agt_…` id."},
+                "reason": {"type": "string"},
+            }),
+            &["agent", "reason"],
+        ),
+        true,
     )
 }
 

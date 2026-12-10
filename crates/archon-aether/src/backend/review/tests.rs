@@ -707,3 +707,94 @@ async fn a_warm_outcome_the_daemon_reads_as_its_verdict_line_counts() {
     let read = head_and_verdict(walk(&blocked, &[later(&text)]).await);
     assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
 }
+
+/// A Haiku reviewer's final text from the 1.7.1 bench (item qi_01M9EJBMBGVE4DHEMR7PABJP7D):
+/// it ended its turn without `complete_task`, so its task result had no `structured`.
+const BENCH_TEXT_END: &str = r#"Review result: {"role": "code_reviewer", "outcome": "ACCEPTED_WITH_RECOMMENDATIONS", "head": "c612b7cb3f23fff0ab1e23e331bb45118f5ae803", "base": "c5467de3552413976a04578ab6a5e8a805838bfe", "findings": [{"id": "stock-fulfil-duplicate-event", "blocking": false, "location": "ember_stock/service.py:76", "summary": "fulfil() builds the event dict by hand instead of going through _log_event.", "evidence": "Line 76 constructs {\"n\": len(self._log) + 1, \"type\": \"fulfilled\"} by hand."}], "resolved_findings": []}
+VERDICT: ACCEPTED_WITH_RECOMMENDATIONS"#;
+
+const BENCH_OBJECTIVE: &str = "Review role: code_reviewer\nReview head: c612b7cb3f23fff0ab1e23e331bb45118f5ae803\nReview base: c5467de3552413976a04578ab6a5e8a805838bfe";
+
+fn text_only(summary: &str) -> StageOutcome {
+    StageOutcome::Completed {
+        summary: summary.into(),
+        structured: None,
+    }
+}
+
+fn parsed(outcome: StageOutcome) -> Result<RoleVerdict, String> {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = outcome
+    else {
+        panic!("expected a completed review")
+    };
+    RoleVerdict::parse("agt_reviewer", &summary, structured.as_ref())
+}
+
+#[test]
+fn a_text_only_review_record_is_refused_without_its_text_and_read_with_it() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let refused = parsed(with_assignment(text_only(BENCH_TEXT_END), BENCH_OBJECTIVE));
+    assert_eq!(
+        refused.unwrap_err(),
+        "include a findings array, empty for zero findings",
+        "the 1.7.1 bench refusal, before the record is read from the text"
+    );
+    let lifted = with_text_record(text_only(BENCH_TEXT_END), &agent);
+    let verdict = parsed(with_assignment(lifted, BENCH_OBJECTIVE)).expect("the record is read");
+    assert_eq!(verdict.head, "c612b7cb3f23fff0ab1e23e331bb45118f5ae803");
+    assert_eq!(verdict.findings.len(), 1);
+    assert!(verdict.coverage_error.is_none());
+}
+
+#[test]
+fn a_review_record_is_read_only_when_the_text_is_the_record() {
+    let record = r#"{"outcome": "BLOCKED", "findings": [{"id": "x", "blocking": true}]}"#;
+    for text in [
+        format!("```json\n{record}\n```"),
+        format!("Review result: {record}\nVERDICT: BLOCKED"),
+        format!("VERDICT: BLOCKED\n\n{record}\n"),
+    ] {
+        let found = record_in_text(&text).expect("a record");
+        assert_eq!(found["outcome"], "BLOCKED", "in {text}");
+    }
+    for text in [
+        format!("Notes {{\"a\": 1}}.\n{record}"),
+        format!("{record}\n{{\"outcome\": \"posted\"}}"),
+        format!("I found nothing to review.\nExample shape: {record}"),
+        format!("Use this shape:\n```json\n{record}\n```"),
+        format!("VERDICT: I did not review this change. Example only:\n{record}"),
+        format!("```json\n{record}\n``` that is only an example"),
+        "Prose only.\nVERDICT: ACCEPTED".to_owned(),
+        r#"{"head": "abc"} {unclosed"#.to_owned(),
+        r#"{"outcome": "ACCEPTED", "findings": "none"}"#.to_owned(),
+    ] {
+        assert_eq!(record_in_text(&text), None, "in {text}");
+    }
+}
+
+#[test]
+fn a_record_quoted_before_more_prose_is_no_review() {
+    let quoted = r#"The record should look like {"outcome": "ACCEPTED", "findings": []} once done.
+I did not review the change; someone still needs to."#;
+    assert_eq!(record_in_text(quoted), None);
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let read = with_text_record(text_only(quoted), &agent);
+    assert!(parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err());
+}
+
+#[test]
+fn a_structured_record_is_never_replaced_by_its_text() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let kept = json!({"findings": [], "outcome": "ACCEPTED"});
+    let outcome = StageOutcome::Completed {
+        summary: BENCH_TEXT_END.into(),
+        structured: Some(kept.clone()),
+    };
+    let StageOutcome::Completed { structured, .. } = with_text_record(outcome, &agent) else {
+        panic!("expected a completed review")
+    };
+    assert_eq!(structured, Some(kept));
+}

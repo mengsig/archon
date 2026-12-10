@@ -507,6 +507,43 @@ async fn is_live_reads_the_agent_state_and_treats_unknown_as_dead() {
     assert!(!matches!(error, ArchonError::NotFound(_)), "{error}");
 }
 
+/// Only Aether's `running` is a turn in progress; waiting and ready agents
+/// take a message, and a read that fails is no answer.
+#[tokio::test]
+async fn agent_turn_reads_aethers_state_and_a_failed_read_refuses() {
+    let (_dir, fake) = fake_aether().await;
+    let states = [
+        "running",
+        "waiting",
+        "ready",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    for (at, state) in states.iter().enumerate() {
+        let mut agent = fake::agent(NODE, None);
+        agent["status"] = json!({ "state": state });
+        if at % 2 == 0 {
+            agent["engine_session"] = json!("ses_1");
+        }
+        fake.script("get_agent", Scripted::reply("agent", agent));
+    }
+    fake.script("get_agent", Scripted::refuse("not_found", "no such agent"));
+    let backend = backend(&fake, any_model()).await;
+    let node = AetherAgentId::parse(NODE).unwrap();
+    let mut read = Vec::new();
+    for _ in states {
+        let state = backend.agent_turn(&node).await.unwrap();
+        read.push((state.turn, state.session));
+    }
+    use archon_core::ports::AgentTurn::{Ended, Gone, Idle, Running};
+    let want = [(Running, true), (Idle, false), (Idle, true), (Ended, false)];
+    assert_eq!(read[..4], want);
+    assert_eq!(read[4..], [(Ended, true), (Gone, false)]);
+    let error = backend.agent_turn(&node).await.unwrap_err();
+    assert!(matches!(error, ArchonError::NotFound(_)), "{error}");
+}
+
 #[tokio::test]
 async fn is_stopped_takes_only_a_final_state_or_a_forgotten_agent() {
     let (_dir, fake) = fake_aether().await;

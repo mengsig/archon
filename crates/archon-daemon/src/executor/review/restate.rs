@@ -1,9 +1,9 @@
 //! A reviewer whose result Archon cannot read as a verdict counts for nothing,
 //! and its lead used to learn that only from the refusal of its own record,
-//! after the work was done, so the whole stage was repaired. Aether cannot ask
-//! a finished agent again, so archond tells the live lead the moment such a
-//! reviewer settles: one note says why the result does not count and the
-//! exact shape its replacement must return. The note reaches a running turn
+//! after the work was done, so the whole stage was repaired. Such a reviewer
+//! is asked once more for its record ([`again`]); when that fails too,
+//! archond tells the live lead: one note says why the result does not count
+//! and the exact shape its replacement must return. The note reaches a running turn
 //! at its next model call; the turn is not interrupted, because an engine can
 //! end the interrupted turn with the note read and leave the lead waiting for
 //! mail that never comes. Each reviewer is named once, and at most
@@ -16,6 +16,7 @@
 //! ([`unable`] says which reviewer replaces which), the lead is told to stop
 //! the stage as `REVIEWER INFRASTRUCTURE:`.
 
+mod again;
 mod unable;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -25,6 +26,7 @@ use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::UNABLE_REFUSAL;
+use archon_pipeline::review::roles::{NO_OUTCOME, VerificationRole};
 
 use self::unable::{Told, Unable, record_readable, record_unable};
 use super::record::RecordedIds;
@@ -34,6 +36,9 @@ use crate::executor::resume;
 
 /// Unreadable reviewers one stage attempt's lead is told about; later ones are left to the gate.
 pub(in crate::executor) const MAX_NOTES: usize = 2;
+
+/// The key segment of the notes on a reviewer that does not count.
+const TOPIC: &str = "restate";
 
 /// The role a lead delegates its reviewers with, as its contract asks.
 const REVIEWER_ROLE: &str = "reviewer";
@@ -61,6 +66,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
         return Ok(());
     };
     if child.state == DescendantState::Live {
+        again::told_late(ctx, &stage, child).await?;
         let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
         if issued.is_some_and(|spawn| spawn.explicit_reviews) {
             super::reask::ask_while_live(ctx, &stage, child).await?;
@@ -71,7 +77,12 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Ok(outcome) = result_of(ctx, child).await? else {
         return Ok(());
     };
-    if matches!(outcome, super::ReviewResult::Fresh(..)) {
+    if let super::ReviewResult::Fresh(_, why) = &outcome {
+        // A role reviewer that finished with no record is asked once more for it.
+        if child.state == DescendantState::Completed && why.starts_with(NO_OUTCOME) {
+            let role = assigned_role(ctx, child).await?;
+            again::ask(ctx, &stage, child, why, again::Shape::Role(role)).await?;
+        }
         return Ok(());
     }
     if let Some(why) = task_failed(outcome.raw()) {
@@ -91,7 +102,31 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
+    if again::ask(ctx, &stage, child, &why, again::Shape::Verdict).await? {
+        return Ok(());
+    }
     tell(ctx, &stage, lead, reviewer, &why).await
+}
+
+/// The verification role `reviewer`'s task assigned it; the code review when
+/// it names none, as a role record naming none is read.
+async fn assigned_role(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+) -> Result<VerificationRole, ArchonError> {
+    let task = reviewer
+        .task
+        .as_ref()
+        .expect("a settled reviewer has a task");
+    let assignment = ctx.backend.review_assignment(task).await?;
+    assert!(
+        assignment.is_null() || assignment.is_object(),
+        "an assignment is a map of its labels"
+    );
+    let named = assignment["role"]
+        .as_str()
+        .and_then(VerificationRole::parse);
+    Ok(named.unwrap_or(VerificationRole::CodeReviewer))
 }
 
 /// Why a reviewer whose task failed could not run, from its error; `None` for
@@ -168,7 +203,7 @@ async fn tell(
         told.len() <= MAX_NOTES,
         "the notes of one attempt are bounded"
     );
-    send(ctx, stage, lead, reviewer, &note(reviewer, why)).await
+    send(ctx, stage, (lead, reviewer), &note(reviewer, why), TOPIC).await
 }
 
 /// Tell `lead`, above the children `beneath`, that `reviewer` could not run:
@@ -212,7 +247,7 @@ async fn tell_unable(
         text.push(' ');
         text.push_str(&assignment);
     }
-    send(ctx, stage, lead, &reviewer.agent, &text).await
+    send(ctx, stage, (lead, &reviewer.agent), &text, TOPIC).await
 }
 
 /// Record that `reviewer`, readable, replaced a failure read before it was
@@ -282,16 +317,18 @@ async fn retry_models(
     ))
 }
 
-/// Deliver `text` on `reviewer` to `lead`, keyed so Aether delivers it once.
+/// Deliver `text` on `reviewer` to `lead`, keyed by its `topic` so Aether
+/// delivers it once.
 async fn send(
     ctx: &DaemonContext,
     stage: &StageRun,
-    lead: &AetherAgentId,
-    reviewer: &AetherAgentId,
+    (lead, reviewer): (&AetherAgentId, &AetherAgentId),
     text: &str,
+    topic: &str,
 ) -> Result<(), ArchonError> {
     assert!(!text.is_empty(), "a note says something");
-    let key = format!("archon:restate:{}:{reviewer}", stage.id);
+    assert!(!topic.contains(':'), "a topic is one key segment");
+    let key = format!("archon:{topic}:{}:{reviewer}", stage.id);
     match ctx.backend.send_note(lead, text, &key).await {
         Ok(()) => {
             tracing::info!(stage = %stage.id, %lead, %reviewer, "lead told its reviewer's result is unreadable");
@@ -310,8 +347,8 @@ async fn send(
 fn note(reviewer: &AetherAgentId, why: &str) -> String {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
-        "Archon cannot count reviewer {reviewer}: {why}. A finished agent cannot be asked \
-         again, so before you complete, delegate one new reviewer (role `reviewer`) for the \
+        "Archon cannot count reviewer {reviewer}: {why}. Before you complete, delegate one \
+         new reviewer (role `reviewer`) for the \
          same read, and name it instead of {reviewer} in `review.reviewers`. Paste this into \
          its instructions: \"{SHAPE}\""
     );

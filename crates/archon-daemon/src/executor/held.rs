@@ -65,7 +65,7 @@ pub(super) async fn hold_deadline(
 
 /// Move held `stage`'s deadline, Aether's first, to 30 min past `now` but
 /// never past the item's deadline; `true` when it now lies ahead.
-async fn move_deadline(
+pub(super) async fn move_deadline(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,

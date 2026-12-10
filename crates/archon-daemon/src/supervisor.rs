@@ -2797,9 +2797,10 @@ mod tests {
     /// for routing risky work to `adaptive`, 64 B for the rule against
     /// polling GitHub from a schedule, 64 B for the review-cap exception,
     /// 104 B for the retry-or-report rule, 192 B for chaining items that edit
-    /// the same files and refreshing one, 128 B for stale questions, and
-    /// 192 B for the two build modes (no review on `direct`).
-    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 192;
+    /// the same files and refreshing one, 128 B for stale questions, 192 B
+    /// for the two build modes (no review on `direct`), and 112 B for the
+    /// decision on a stage that ended in text.
+    const BUDGET_BYTES: usize = 14 * 1024 + 768 + 128 + 64 + 64 + 104 + 192 + 128 + 192 + 112;
 
     #[test]
     fn builtin_prompt_stays_within_its_budget() {

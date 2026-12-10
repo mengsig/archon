@@ -266,11 +266,11 @@ mod tests {
         };
         let (ok, line) = verdict("archon 1.6.5", needed.clone(), Some(&aether));
         assert!(
-            !ok && line.contains("1.5.0") && line.contains("1.5.1"),
+            !ok && line.contains("1.5.0") && line.contains("1.5.4"),
             "{line}"
         );
         assert!(line.contains("aether update"));
-        aether.version = "aether 1.5.1".into();
+        aether.version = "aether 1.5.4".into();
         assert!(verdict("archon 1.6.5", needed, Some(&aether)).0);
     }
 

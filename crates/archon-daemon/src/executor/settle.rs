@@ -42,6 +42,29 @@ pub(super) async fn settle(
     id: &StageRunId,
     outcome: StageOutcome,
 ) -> Result<FollowUp, ArchonError> {
+    settle_with(ctx, id, outcome, false).await
+}
+
+/// [`settle`] a held stage with the failure decided for it, or for the lack
+/// of a decision: no failed-stage recovery delivers it.
+pub(super) async fn settle_decided(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: StageOutcome,
+) -> Result<FollowUp, ArchonError> {
+    assert!(
+        matches!(outcome, StageOutcome::Failed { infra: false, .. }),
+        "a decision fails the stage"
+    );
+    settle_with(ctx, id, outcome, true).await
+}
+
+async fn settle_with(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: StageOutcome,
+    decided: bool,
+) -> Result<FollowUp, ArchonError> {
     let _claim = if matches!(outcome, StageOutcome::Completed { .. })
         || handoff::reported(&outcome).is_some()
         || unreviewed::reported(&outcome).is_some()
@@ -61,7 +84,7 @@ pub(super) async fn settle(
         }
         Err(error) => return Err(error),
     };
-    match settle_verified(ctx, id, outcome).await {
+    match settle_verified(ctx, id, outcome, decided).await {
         Err(error) if super::gh::is_failure(&error) => {
             hold_for_retry(
                 ctx,
@@ -176,8 +199,12 @@ async fn settle_verified(
     ctx: &DaemonContext,
     id: &StageRunId,
     outcome: StageOutcome,
+    decided: bool,
 ) -> Result<FollowUp, ArchonError> {
     let outcome = stall::intended(&*ctx.store.lock().await, id, outcome)?;
+    if Box::pin(held_on_text(ctx, id, &outcome)).await? {
+        return Ok(FollowUp::default());
+    }
     if let Some(error) = handoff::reported(&outcome) {
         match handoff::decide(ctx, id).await {
             Ok(handoff::Disposition::AsReported) => {}
@@ -206,7 +233,10 @@ async fn settle_verified(
         }
     }
     let reported_reason = unreviewed::reported(&outcome);
-    if (reported_reason.is_some() || matches!(outcome, StageOutcome::Failed { .. }))
+    let recoverable = reported_reason.is_some() || matches!(outcome, StageOutcome::Failed { .. });
+    // A held stage's failure is a decision, or the lack of one: nothing delivers it.
+    if recoverable
+        && !decided
         && let Some(follow) = settle_unreviewed(ctx, id, &outcome, reported_reason).await?
     {
         return Ok(follow);
@@ -507,6 +537,40 @@ async fn settle_unreviewed(
     settle_as_sent(ctx, &stage, &run, delivery, None, reason)
         .await
         .map(Some)
+}
+
+/// Whether `outcome`, a completion that ended in text while its stage still
+/// owes a record, is held for the orchestrator's decision instead of settling.
+async fn held_on_text(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    outcome: &StageOutcome,
+) -> Result<bool, ArchonError> {
+    if !matches!(outcome, StageOutcome::Completed { .. }) {
+        return Ok(false);
+    }
+    let (stage, run) = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        if stage.state.is_terminal() {
+            return Ok(false);
+        }
+        let run = store.run(&stage.run)?;
+        (stage, run)
+    };
+    let (owed, gated) = {
+        let table = ctx.runs.lock().await;
+        let spec = table.drivers.get(&run.id).map(|d| d.spec());
+        let stage_spec = spec.and_then(|spec| spec.stage(&stage.stage_id));
+        let owed = spec
+            .zip(stage_spec)
+            .map(|(spec, of)| spec.owed(of))
+            .unwrap_or_default();
+        let gated = stage_spec.is_some_and(|of| of.gate != archon_core::catalog::Gate::None);
+        (owed, gated)
+    };
+    assert_eq!(stage.id, *id, "the stage asked for");
+    super::text_end::hold(ctx, (&run, &stage), owed, gated, outcome).await
 }
 
 /// Settle a completion of a stage whose review already failed the round

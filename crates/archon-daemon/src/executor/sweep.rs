@@ -58,6 +58,9 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
     };
     clear_settled_blockers(ctx).await?;
     follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
+    // Pending wakes first: a hold whose wake Aether applied never times out.
+    follow.merge(Box::pin(super::wake::sweep(ctx)).await?);
+    follow.merge(Box::pin(super::text_end::sweep(ctx, now)).await?);
     forewarn::sweep(ctx, &stages.running, now).await?;
     let stalled = settle_stalled(ctx, &stages.running, now, &mut follow).await;
     run_follow_up(ctx, follow).await?;
@@ -160,7 +163,10 @@ fn scan_stages(
             follow.stop.push(stage.run.clone());
             continue;
         }
-        if super::acceptance::pending(store, &stage.id)? {
+        // Waiting on a decision or a wake, a held stage neither times out nor stalls.
+        let decision = super::text_end::held(store, &stage.id)?.is_some()
+            || super::wake::pending(store, &stage.id)?.is_some();
+        if decision || super::acceptance::pending(store, &stage.id)? {
             continue;
         }
         follow.roster.push(stage.run.clone());
@@ -303,15 +309,33 @@ pub(super) async fn check_outcome(
     stage: &StageRunId,
     task: &AetherTaskId,
 ) -> Result<FollowUp, ArchonError> {
-    match ctx.backend.task_outcome(task).await {
-        Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => Ok(FollowUp::default()),
+    let _turn = super::turn_lock(ctx, stage).await;
+    check_outcome_in_turn(ctx, stage, task).await
+}
+
+/// [`check_outcome`] for a caller holding `stage`'s turn lock. The outcome
+/// settles the stage only while it still waits on `task`.
+pub(super) async fn check_outcome_in_turn(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<FollowUp, ArchonError> {
+    let outcome = match ctx.backend.task_outcome(task).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(FollowUp::default()),
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");
-            Ok(FollowUp::default())
+            return Ok(FollowUp::default());
         }
+    };
+    let current = ctx.store.lock().await.stage_run(stage)?;
+    if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+        tracing::debug!(%stage, %task, "checked task is no longer the stage's own");
+        return Ok(FollowUp::default());
     }
+    assert_eq!(&current.id, stage, "the stage asked about");
+    settle::settle(ctx, stage, outcome).await
 }
 
 /// Stop every live stage agent of a finished run, then retire its run node

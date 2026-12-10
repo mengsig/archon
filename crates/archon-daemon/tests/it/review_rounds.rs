@@ -242,6 +242,7 @@ fn report_event(
                 summary: "Reviewed".into(),
                 structured: Some(verdict),
                 artifacts: Vec::new(),
+                ended_without_completion: false,
             },
         },
     }
@@ -1032,6 +1033,7 @@ async fn review_settling_live(h: &Harness, lead: &StageRun, verdict: Value) -> A
             summary: "Reviewed".into(),
             structured: Some(verdict),
             artifacts: Vec::new(),
+            ended_without_completion: false,
         },
     };
     handle(h, &event).await;

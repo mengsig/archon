@@ -986,6 +986,7 @@ fn task_completed(lead: &StageRun, reviewer: &AetherAgentId, verdict: &Value) ->
                 summary: "Reviewed".into(),
                 structured: Some(verdict.clone()),
                 artifacts: Vec::new(),
+                ended_without_completion: false,
             },
         },
     }

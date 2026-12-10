@@ -71,6 +71,8 @@ pub(crate) mod steer;
 pub(crate) mod swarm;
 mod sweep;
 mod team;
+pub(crate) mod text_end;
+pub(crate) mod wake;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -137,6 +139,38 @@ pub struct RunTable {
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.
     pub settle_claims: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    /// Per-stage turn locks: a task's settlement and a resume to a new task
+    /// never interleave. Weak, so an idle stage keeps none.
+    pub turn_locks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+}
+
+/// Wait for stage `id`'s turn lock, held by whoever settles one of its tasks
+/// or moves it to another. Taken before, never under, the store lock.
+pub(crate) async fn turn_lock(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut table = ctx.runs.lock().await;
+        table.turn_locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = match table.turn_locks.get(id).and_then(std::sync::Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                table
+                    .turn_locks
+                    .insert(id.clone(), std::sync::Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let kept = table.turn_locks.get(id).and_then(std::sync::Weak::upgrade);
+        assert!(
+            kept.is_some_and(|kept| std::sync::Arc::ptr_eq(&kept, &lock)),
+            "one turn lock per stage"
+        );
+        lock
+    };
+    lock.lock_owned().await
 }
 
 /// The failed verifications of one completed stage run.
@@ -405,6 +439,65 @@ pub async fn stage_settled(
         return Ok(());
     };
     let follow = settle::settle(ctx, &stage.id, outcome).await?;
+    run_follow_up(ctx, follow).await
+}
+
+/// [`stage_settled`] for the event of `task`, which settles the stage only
+/// while it still waits on that task: a resume may have moved it on since.
+pub async fn stage_task_settled(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    outcome: StageOutcome,
+) -> Result<(), ArchonError> {
+    let Some(stage) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
+        return Ok(());
+    };
+    // Checked under the turn lock: a resume cannot move the stage meanwhile.
+    let turn = turn_lock(ctx, &stage.id).await;
+    let current = ctx.store.lock().await.stage_run(&stage.id)?;
+    if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+        tracing::debug!(%agent, %task, "settled task is no stage's current task");
+        return Ok(());
+    }
+    assert_eq!(
+        current.aether_agent.as_ref(),
+        Some(agent),
+        "the agent's own stage"
+    );
+    let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
+    drop(turn);
+    run_follow_up(ctx, follow).await
+}
+
+/// [`stage_settled`] for `agent`'s end that Aether reported at `at`, naming
+/// `task` when it did: an end from before a resume moved the stage to a new
+/// task is the old task's, and never settles the stage.
+pub async fn stage_agent_ended(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    (task, at): (Option<&AetherTaskId>, archon_core::Timestamp),
+    outcome: StageOutcome,
+) -> Result<(), ArchonError> {
+    let Some(stage) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
+        return Ok(());
+    };
+    let turn = turn_lock(ctx, &stage.id).await;
+    let stale = {
+        let store = ctx.store.lock().await;
+        let current = store.stage_run(&stage.id)?;
+        current.state.is_terminal() || wake::ended_before_reopen(&store, &current, task, at)?
+    };
+    if stale {
+        tracing::info!(%agent, ?task, %at, "an end of a task the stage left for a resume; ignored");
+        return Ok(());
+    }
+    assert!(
+        !matches!(outcome, StageOutcome::Completed { .. }),
+        "an agent's end is no completion"
+    );
+    let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
+    drop(turn);
     run_follow_up(ctx, follow).await
 }
 

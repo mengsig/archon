@@ -23,9 +23,10 @@ pub(super) async fn outcome(
                 )));
             }
             match task_outcome(&record) {
-                Some(done @ StageOutcome::Completed { .. }) => {
-                    Some(with_assignment(done, &record.objective))
-                }
+                Some(done @ StageOutcome::Completed { .. }) => Some(with_assignment(
+                    with_text_record(done, agent),
+                    &record.objective,
+                )),
                 other => return Ok(other),
             }
         }
@@ -43,12 +44,11 @@ pub(super) async fn outcome(
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
     };
-    match completed {
-        Some(completed) => latest_word(&mut messages, completed, message, roles)
-            .await
-            .map(Some),
-        None => select(None, None, &message).map(Some),
-    }
+    let selected = match completed {
+        Some(completed) => latest_word(&mut messages, completed, message, roles).await?,
+        None => select(None, None, &message)?,
+    };
+    Ok(Some(with_text_record(selected, agent)))
 }
 
 fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
@@ -275,6 +275,70 @@ fn commit_of(value: &str) -> &str {
     let is_commit = (7..=40).contains(&first.len()) && first.chars().all(|c| c.is_ascii_hexdigit());
     if is_commit { first } else { value }
 }
+
+/// A result with no `structured` record takes the review record its text
+/// holds: an agent that ends its turn in plain text leaves only a summary.
+fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = &mut result
+    else {
+        return result;
+    };
+    if structured.is_some() {
+        return result;
+    }
+    if let Some(record) = record_in_text(summary) {
+        assert!(
+            record["findings"].is_array(),
+            "a review record lists findings"
+        );
+        tracing::info!(%agent, "reading the review record from the reviewer's final text");
+        *structured = Some(record);
+    }
+    result
+}
+
+/// The review record `text` is: one JSON object with a `findings` array and
+/// nothing around it but blank lines, code fences, `VERDICT:` lines and a
+/// result label. A record quoted among prose is none, so it is asked again.
+pub(super) fn record_in_text(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let mut parsed = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+    let record = parsed.next()?.ok()?;
+    let end = start + parsed.byte_offset();
+    assert!(end > start, "a parsed object consumes its text");
+    if !record["findings"].is_array() {
+        return None;
+    }
+    let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
+    let label = text[line_start..start].trim().to_ascii_lowercase();
+    let wrapping = |line: &str| {
+        let line = line.trim();
+        line.is_empty() || is_fence(line) || is_verdict_line(line)
+    };
+    let labelled = RECORD_LABELS.contains(&label.as_str());
+    let alone = text[..line_start].lines().all(wrapping) && text[end..].lines().all(wrapping);
+    (labelled && alone).then_some(record)
+}
+
+/// A bare code fence, with at most a language tag.
+fn is_fence(line: &str) -> bool {
+    line.strip_prefix("```")
+        .is_some_and(|tag| tag.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// A `VERDICT:` line naming one verdict word and nothing else.
+fn is_verdict_line(line: &str) -> bool {
+    line.strip_prefix("VERDICT:").is_some_and(|word| {
+        let word = word.trim();
+        !word.is_empty() && word.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+    })
+}
+
+/// What may stand before a review record on its line.
+const RECORD_LABELS: [&str; 5] = ["", "review result:", "review record:", "result:", "record:"];
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {

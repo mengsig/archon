@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.7.2
+
+Released YYYY-MM-DD.
+
+Archon 1.7.2 stops a stage agent's text-only end from passing or failing a
+stage silently, and lets the orchestrator resume a stage agent. It requires
+**Aether 1.5.4**. Archon protocol is 29. There is no store migration.
+
+### Added
+
+- **A stage that ends in text waits for a decision.** When a stage agent ends
+  its turn in plain text (Aether's `ended_without_completion`) while its stage
+  still owes a ship record, review record or verdict, the stage stays live.
+  The orchestrator gets an urgent `stage_ended_in_text` trigger with the
+  item, stage, run, agent, last message and what is owed. It resumes the agent
+  or fails the stage; with no decision within 30 minutes the stage fails with
+  `TEXT-ONLY END: … no resume or fail decision came within 30 minutes`.
+- **`resume_agent` and `fail_stage`.** New MCP tools, and `archon
+  resume-agent <agt_…> "<message>"` and `archon fail-stage <agt_…> "<reason>"`.
+  `resume_agent` wakes a running stage's agent with a message (Aether's keyed
+  wake). It continues the same stage attempt on a new task in its worktree and
+  conversation; a kept agent between turns gets the message on its own task.
+  Past Aether's resume window the reply says the agent `restarted from its
+  checkpoint`. An agent Aether shows `running` is refused. An Aether older
+  than 1.5.4 is refused with `resuming an agent needs Aether 1.5.4 or later`.
+  archond stores each resume before it asks Aether, so one whose answer was
+  lost, or that a restart cut short, is asked again under the same key and
+  applied once; the held stage does not time out meanwhile.
+
+### Fixed
+
+- **A reviewer's record written in its final text is read.** A reviewer that
+  ended its turn in text with its JSON review record in the message (bare,
+  fenced, or after `Review result:`) was refused with "include a findings
+  array, empty for zero findings". The last record-shaped JSON object in the
+  text is now read when the result carries no structured record. A structured
+  record always wins. A text with no record is still asked again, never
+  passed.
+
 ## 1.7.1
 
 Released YYYY-MM-DD.

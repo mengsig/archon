@@ -1,4 +1,6 @@
 //! `archond`, the Archon daemon (ARCHITECTURE §2, §5, §16).
+// The daemon's request futures nest deeper than the default limit checks.
+#![recursion_limit = "256"]
 
 mod agent_messages;
 mod artifacts;

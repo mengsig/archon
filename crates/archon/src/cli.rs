@@ -33,7 +33,8 @@ Setup:
 
 Advanced:
   log, cost, timing-report, reports, model-evidence, lessons, learning, clear-notifications,
-  promote, release, orchestrator, daemon, aether, tui, gc, mcp, schema
+  promote, release, orchestrator, resume-agent, fail-stage, daemon, aether, tui, gc, mcp,
+  schema
                   Inspection, release and internals; see `archon <command> --help`
 
 Options:
@@ -293,6 +294,21 @@ pub enum Command {
     Pause(PauseArgs),
     /// Lift a pause.
     Resume(PauseArgs),
+    /// Wake a running stage's agent with a message: it continues the same
+    /// stage attempt in its worktree and conversation.
+    ResumeAgent {
+        /// The stage agent's agt_… id, as `archon status` or the stage shows it.
+        agent: String,
+        /// What it should do next.
+        message: String,
+    },
+    /// Fail a stage whose agent ended in text while it still owed a record.
+    FailStage {
+        /// The stage agent's agt_… id.
+        agent: String,
+        /// Why the stage fails.
+        reason: String,
+    },
     /// Set up Archon's own Aether (dedicated mode), or register Archon's MCP
     /// server in the operator's Aether config (shared mode).
     Setup {
@@ -1956,6 +1972,14 @@ mod tests {
             panic!()
         };
         assert!(args.hard && args.repo.is_none());
+        assert!(matches!(
+            parse(&["resume-agent", "agt_1", "hand in the record"]),
+            Command::ResumeAgent { .. }
+        ));
+        assert!(matches!(
+            parse(&["fail-stage", "agt_1", "gave up"]),
+            Command::FailStage { .. }
+        ));
         assert!(
             Cli::try_parse_from(["archon", "pause", "--repo", "a", "--pipeline", "b"]).is_err()
         );

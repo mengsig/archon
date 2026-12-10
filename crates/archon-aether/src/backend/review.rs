@@ -485,6 +485,12 @@ fn select(
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
 fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
+    // The ordinary reader's whole-message rule: an indented (quoted) example is no result.
+    if message_object(summary).is_none() {
+        return Err(ArchonError::Protocol(
+            "a warm review result is the whole message, its lines unindented".into(),
+        ));
+    }
     let mut lines = summary.trim_end().lines().rev();
     let verdict = lines
         .next()

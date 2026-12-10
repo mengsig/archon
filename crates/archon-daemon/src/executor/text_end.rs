@@ -45,6 +45,10 @@ pub(crate) struct Hold {
     /// then on no resume is accepted, and a crash settles it again.
     #[serde(default)]
     pub failing: Option<String>,
+    /// The held task ended again while a note to its agent was pending:
+    /// applying the note settles that end, which no event repeats.
+    #[serde(default)]
+    pub ended_again: bool,
 }
 
 pub(crate) fn key(stage: &StageRunId) -> String {
@@ -140,7 +144,7 @@ pub(super) async fn hold(
     let (earlier, waking) = {
         let store = ctx.store.lock().await;
         let earlier = held(&store, &stage.id)?.filter(|hold| hold.task == *task);
-        (earlier, wake::pending(&store, &stage.id)?.is_some())
+        (earlier, wake::pending_on(&store, stage)?.is_some())
     };
     if earlier.as_ref().is_some_and(|hold| hold.failing.is_some()) || (earlier.is_some() && waking)
     {
@@ -171,8 +175,25 @@ pub(super) async fn hold(
         at,
         decide_by: at + chrono::Duration::minutes(DECISION_WINDOW_MINUTES),
         failing: None,
+        ended_again: false,
     };
     announce(ctx, &stage.id, &hold, summary).await
+}
+
+/// Record that `stage`'s held `task` ended again while a note was pending.
+pub(super) fn mark_ended_again(
+    store: &mut Store,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<(), ArchonError> {
+    let Some(mut hold) = held(store, stage)? else {
+        return Ok(());
+    };
+    if hold.task != *task || hold.failing.is_some() || hold.ended_again {
+        return Ok(());
+    }
+    hold.ended_again = true;
+    save(store, stage, &hold)
 }
 
 /// Drop `stage`'s hold if it is still the hold of `task`.
@@ -260,6 +281,11 @@ pub(crate) fn failure_error(hold: &Hold, why: &str, unattended: bool) -> String 
     }
 }
 
+/// Why a held stage fails when no decision came within its window.
+fn timeout_why() -> String {
+    format!("no resume or fail decision came within {DECISION_WINDOW_MINUTES} minutes")
+}
+
 /// Who fails a held stage: a decision (the orchestrator's or the operator's)
 /// taken on the stage's task it saw, or the sweep, at `now`, once the window
 /// ran out.
@@ -328,7 +354,7 @@ fn failing_error(
             "stage {stage} moved on from the task this decision saw; ask again"
         )));
     }
-    if let Some(waking) = wake::pending(store, stage)? {
+    if let Some(waking) = wake::pending_on(store, &current)? {
         return Ok(Err(format!(
             "stage {stage} is being resumed (since {}); its new turn decides",
             waking.at.format("%H:%M:%S UTC")
@@ -341,7 +367,17 @@ fn failing_error(
             "stage {stage}'s decision window is still open"
         )));
     }
-    let error = failure_error(&hold, why, matches!(by, FailedBy::Timeout(_)));
+    // A decision after the window closed is too late: the stage fails as unattended.
+    let timed_out = match by {
+        FailedBy::Timeout(_) => true,
+        FailedBy::Decision(_) => archon_core::now() >= hold.decide_by,
+    };
+    let why = if timed_out {
+        timeout_why()
+    } else {
+        why.to_owned()
+    };
+    let error = failure_error(&hold, &why, timed_out);
     hold.failing = Some(error.clone());
     save(store, stage, &hold)?;
     Ok(Ok(error))
@@ -383,6 +419,8 @@ pub(super) fn reopen_window(
             let now = archon_core::now();
             hold.at = now;
             hold.decide_by = now + chrono::Duration::minutes(DECISION_WINDOW_MINUTES);
+            // A refused note revived nothing: an end seen meanwhile was the held one.
+            hold.ended_again = false;
             hold
         });
     let raw = reopened.as_ref().map(serde_json::to_string).transpose()?;
@@ -428,9 +466,7 @@ pub(super) async fn sweep(ctx: &DaemonContext, now: Timestamp) -> Result<FollowU
         if !due {
             continue;
         }
-        let why =
-            format!("no resume or fail decision came within {DECISION_WINDOW_MINUTES} minutes");
-        follow.merge(fail(ctx, &id, &why, FailedBy::Timeout(now)).await?);
+        follow.merge(fail(ctx, &id, &timeout_why(), FailedBy::Timeout(now)).await?);
     }
     Ok(follow)
 }
@@ -523,6 +559,7 @@ mod tests {
             at: archon_core::now(),
             decide_by: archon_core::now() + chrono::Duration::minutes(1),
             failing: None,
+            ended_again: false,
         };
         let decided = failure_error(&hold, "the orchestrator failed it", false);
         assert!(decided.starts_with(TEXT_END_FAILURE), "{decided}");

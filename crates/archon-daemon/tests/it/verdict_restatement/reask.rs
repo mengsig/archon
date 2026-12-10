@@ -13,8 +13,13 @@ const PROSE: &str = "I read the change and it looks fine.";
 
 /// A running `adaptive` lead under the role strategy and one reviewer of its.
 async fn role_review() -> (Harness, AetherAgentId, AetherAgentId) {
+    review_under(ReviewStrategy::Roles).await
+}
+
+/// A running `adaptive` lead under `strategy` and one reviewer of its.
+async fn review_under(strategy: ReviewStrategy) -> (Harness, AetherAgentId, AetherAgentId) {
     let mut config = Config::default();
-    assert_eq!(config.review.strategy, ReviewStrategy::Roles);
+    config.review.strategy = strategy;
     config.review.auto_repair = false;
     let h = Harness::with_config(config).await;
     adaptive_item(&h).await;
@@ -89,4 +94,22 @@ async fn a_verdict_line_without_a_findings_array_is_asked_again_with_its_assignm
     let lines = format!("Review role: qa\nReview head: {head}\nReview base: 1234567\n");
     assert!(text.starts_with(&lines), "{text}");
     assert!(text.contains("\"role\": \"qa\""), "{text}");
+}
+
+/// A standalone reviewer's verdict line with no findings holds no record its
+/// gate reads: it is asked once, for the gate's own shape.
+#[tokio::test]
+async fn a_bare_standalone_verdict_line_is_asked_for_the_gate_s_shape() {
+    let (h, lead, reviewer) = review_under(ReviewStrategy::Legacy).await;
+    let legacy = "I read the change.\nVERDICT: PASS";
+    ends_with(&h, &lead, &reviewer, legacy).await;
+    let asked = h.backend.reopens();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (agent, text, _) = &asked[0];
+    assert_eq!(agent, &reviewer);
+    assert!(text.contains("VERDICT: PASS or VERDICT: FAIL"), "{text}");
+    assert!(!text.contains("\"verdict\": \"pass\" or"), "{text}");
+
+    ends_with(&h, &lead, &reviewer, legacy).await;
+    assert_eq!(h.backend.reopens().len(), 1, "never asked twice");
 }

@@ -93,6 +93,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if child.state != DescendantState::Completed {
         return Ok(());
     }
+    let recordless = holds_no_record(outcome.raw());
     let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
     let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
     let why = match read_settling(outcome, (&child.agent, &recorded), open).await? {
@@ -103,10 +104,25 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if why.starts_with(UNABLE_REFUSAL) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }
-    if why.starts_with(NO_RECORD) && again::ask(ctx, &stage, child, &why, Shape::Verdict).await? {
+    // Asked once when the result holds no record at all, whatever its refusal says.
+    let missing = recordless || why.starts_with(NO_RECORD);
+    if missing && again::ask(ctx, &stage, child, &why, Shape::Verdict).await? {
         return Ok(());
     }
     tell(ctx, &stage, lead, reviewer, (&why, Shape::Verdict)).await
+}
+
+/// Whether a reviewer's completed result states no verdict in any form:
+/// neither a record nor a verdict line.
+fn holds_no_record(outcome: &StageOutcome) -> bool {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = outcome
+    else {
+        return false;
+    };
+    !carries_record(summary, structured.as_ref()) && Said::stated(summary, None).is_none()
 }
 
 /// Ask the completed `child` of an explicit review once more when its result holds
@@ -139,12 +155,15 @@ async fn ask_for_record(
     // A reviewer asked while it ran had its one ask.
     let clarified = super::reask::clarified(ctx, &child.agent).await?;
     let Some(roles) = roles else {
-        // A standalone review may give its verdict as a line alone.
-        if clarified || recorded || Said::stated(&summary, None).is_some() {
+        // A standalone review's verdict line counts only where its gate reads it alone.
+        if clarified || recorded {
             return Ok(false);
         }
-        let why = format!("{NO_RECORD}: it states no verdict");
-        return again::ask(ctx, stage, child, &why, Shape::Verdict).await;
+        let Err(unread) = super::reask::checked(ctx, stage, &summary, None).await? else {
+            return Ok(false);
+        };
+        let why = format!("{NO_RECORD}: {unread}");
+        return again::ask(ctx, stage, child, &why, Shape::Explicit).await;
     };
     // Read as the gate reads it, so a head that does not resolve is unreadable too.
     let why = match roles.read(&summary, structured.as_ref()).await? {
@@ -157,7 +176,7 @@ async fn ask_for_record(
         return Ok(true);
     }
     // A record wrong in its content, never asked for again, is left to the gate.
-    if recorded && !again::was_asked(ctx, stage, child).await? {
+    if recorded && !clarified && !again::was_asked(ctx, stage, child).await? {
         return Ok(false);
     }
     tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
@@ -176,7 +195,14 @@ pub(super) async fn record_owed(
     if reviewer.state != DescendantState::Completed {
         return Ok(false);
     }
-    if carries_record(summary, structured) || Said::stated(summary, None).is_some() {
+    if carries_record(summary, structured) {
+        return Ok(false);
+    }
+    // A verdict line alone is a record only where the gate reads it alone.
+    if super::reask::checked(ctx, stage, summary, None)
+        .await?
+        .is_ok()
+    {
         return Ok(false);
     }
     if super::reask::clarified(ctx, &reviewer.agent).await? {
@@ -519,6 +545,31 @@ mod tests {
         ));
         assert!(text.contains("instead of agt_01M6E466SN1MYBYNPT02P7CBAA in `review.reviewers`"));
         assert!(text.contains("\"verdict\": \"pass\" or \"fail\"") && text.contains("no YAML"));
+    }
+
+    #[test]
+    fn json_without_a_verdict_holds_no_record_but_a_stated_verdict_does() {
+        let done = |summary: &str| StageOutcome::Completed {
+            summary: summary.into(),
+            structured: None,
+        };
+        assert!(holds_no_record(&done(r#"{"summary": "review finished"}"#)));
+        assert!(holds_no_record(&done("I read it and it looks fine.")));
+        assert!(!holds_no_record(&done("Looks fine.\nVERDICT: PASS")));
+        let failed = StageOutcome::Failed {
+            error: "no record".into(),
+            infra: false,
+        };
+        assert!(
+            !holds_no_record(&failed),
+            "a failed task is no result to re-ask"
+        );
+        let text = note(
+            &AetherAgentId::parse("agt_r").unwrap(),
+            "why",
+            Shape::Explicit,
+        );
+        assert!(text.contains("VERDICT: PASS or VERDICT: FAIL") && !text.contains('\n'));
     }
 
     #[test]

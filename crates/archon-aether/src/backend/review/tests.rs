@@ -808,6 +808,12 @@ async fn a_warm_result_after_introductory_prose_replaces_nothing() {
         let quoted = later(&format!("{intro}\n{result}"));
         assert_eq!(walk(&blocked, &[quoted]).await, blocked, "{intro}");
     }
+    let indented: String = result.lines().map(|line| format!("    {line}\n")).collect();
+    assert_eq!(
+        walk(&blocked, &[later(&indented)]).await,
+        blocked,
+        "an indented example replaces nothing"
+    );
     let alone = walk(&blocked, &[later(&format!("\n{result}\n"))]).await;
     assert_ne!(alone, blocked, "the two lines alone replace it");
 }

@@ -513,8 +513,8 @@ enum EndReading {
 /// How an end of `agent`, naming `task` when Aether did, settles stage `id`:
 /// not at all when it ended, a resume moved it from that task, or only a
 /// decision settles it. An end naming no task after a resume may be the old
-/// task's: it settles nothing while Aether shows the agent in a turn, and
-/// otherwise the new task's own outcome comes first. The caller holds the turn lock.
+/// task's: it settles the stage only with the new task's own outcome, once
+/// Aether shows the agent out of its turn. The caller holds the turn lock.
 async fn read_end(
     ctx: &DaemonContext,
     id: &StageRunId,
@@ -549,9 +549,11 @@ async fn read_end(
     }
     let moved_to = current.aether_task.as_ref();
     let moved_to = moved_to.expect("a stage a wake moved is on the new task");
+    // An end naming no task is never taken for the new task's: until Aether
+    // shows that task's outcome, its own event or the sweep's read settles it.
     Ok(match ctx.backend.task_outcome(moved_to).await? {
         Some(outcome) => EndReading::Outcome(outcome),
-        None => EndReading::Event,
+        None => EndReading::Stale,
     })
 }
 

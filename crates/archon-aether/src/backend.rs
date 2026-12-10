@@ -1087,9 +1087,10 @@ impl AgentBackend for AetherBackend {
     ) -> Result<archon_core::ports::Reopened, ArchonError> {
         let woken = self.link.client()?.reopen(agent, message, key).await?;
         assert_eq!(woken.id, *agent, "Aether woke the agent asked for");
+        // A keyed replay repeats this answer: a refusal, never one to ask again.
         let Some(task) = woken.current_task.clone() else {
-            return Err(ArchonError::Protocol(format!(
-                "Aether woke {agent} on no task"
+            return Err(ArchonError::Aether(format!(
+                "Aether woke {agent} on no task; a wake names the task it opened"
             )));
         };
         // Past its resume window Aether drops the session, as a keyed replay

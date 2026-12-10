@@ -3,6 +3,8 @@
 
 use crate::common;
 
+mod notes;
+
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};

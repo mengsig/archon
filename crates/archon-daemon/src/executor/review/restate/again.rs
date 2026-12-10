@@ -13,19 +13,29 @@ use super::SHAPE;
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
-/// The record a reviewer is asked again for: a verdict, or under the role
-/// strategy the record of the role it was given.
+/// The record a reviewer is asked again for: a verdict, a standalone explicit
+/// review's final `VERDICT:` line, or under the role strategy its role's record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape {
     Verdict,
+    Explicit,
     Role(VerificationRole),
 }
+
+/// What a standalone explicit review returns: the gate reads its final line.
+const EXPLICIT_SHAPE: &str = "End by calling `complete_task` with `structured` set to \
+{\"head\": \"<full commit you read>\", \"base\": \"<commit the diff starts at>\", \"findings\": [...]}, \
+each finding marked \"blocking\": true or false, and end your summary with the line VERDICT: PASS \
+or VERDICT: FAIL. If you cannot call it, your final message is exactly two lines: \
+Review result: <that JSON> then VERDICT: PASS or VERDICT: FAIL.";
 
 impl Shape {
     /// The exact record to return, as the reviewer is told it.
     pub(super) fn text(self) -> String {
-        let Self::Role(role) = self else {
-            return SHAPE.to_owned();
+        let role = match self {
+            Self::Verdict => return SHAPE.to_owned(),
+            Self::Explicit => return EXPLICIT_SHAPE.to_owned(),
+            Self::Role(role) => role,
         };
         let text = format!(
             "End by calling `complete_task` with `structured` set to {{\"role\": \"{role}\", \

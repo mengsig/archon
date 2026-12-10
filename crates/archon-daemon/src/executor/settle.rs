@@ -202,12 +202,15 @@ async fn settle_verified(
     decided: bool,
 ) -> Result<FollowUp, ArchonError> {
     let outcome = {
-        let store = ctx.store.lock().await;
+        let mut store = ctx.store.lock().await;
         let outcome = stall::intended(&store, id, outcome)?;
         let stage = store.stage_run(id)?;
         let completion = matches!(outcome, StageOutcome::Completed { .. });
         let waits = super::wake::settled_by_decision(&store, &stage, completion)?;
         if let Some(why) = waits.filter(|_| !decided && !stage.state.is_terminal()) {
+            if completion {
+                super::wake::completion_left(&mut store, &stage)?;
+            }
             tracing::info!(stage = %id, why, "an outcome no decision gave is not settled");
             return Ok(FollowUp::default());
         }

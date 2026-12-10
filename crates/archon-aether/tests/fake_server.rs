@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use archon_aether::fake::{self, Scripted};
-use archon_aether::wire::EventQuery;
+use archon_aether::wire::{self, EventQuery};
 use archon_aether::{AetherBackend, AetherLink};
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
@@ -2057,4 +2057,43 @@ async fn the_children_before_a_settled_task_are_those_created_before_its_event()
         .created_before_settled(&ids[0], &unsettled, &ids)
         .await;
     assert_eq!(unknown.unwrap(), None, "no event settled it");
+}
+
+/// A wake is refused, never retried, when Aether cannot carry its message or
+/// answers naming no task: a keyed replay would only repeat that answer.
+#[tokio::test]
+async fn a_wake_aether_cannot_serve_or_that_names_no_task_is_a_refusal() {
+    let (_dir, fake) = fake_aether().await;
+    let node = AetherAgentId::parse(NODE).unwrap();
+    let old = backend(&fake, any_model()).await;
+    let error = old
+        .reopen(&node, "Hand in the record.", "k:1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ArchonError::Aether(why) if why.contains("1.5.4")),
+        "{error}"
+    );
+
+    let wake = [wire::WAKE_MESSAGE_FEATURE, wire::WAKE_KEY_FEATURE];
+    fake.set_features(wake.map(str::to_owned).to_vec());
+    fake.script("wake", Scripted::reply("agent", fake::agent(NODE, None)));
+    fake.script(
+        "wake",
+        Scripted::reply("agent", fake::agent(NODE, Some(TASK))),
+    );
+    let current = backend(&fake, any_model()).await;
+    let error = current
+        .reopen(&node, "Hand in the record.", "k:2")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ArchonError::Aether(why) if why.contains("on no task")),
+        "{error}"
+    );
+    let woken = current
+        .reopen(&node, "Hand in the record.", "k:3")
+        .await
+        .unwrap();
+    assert_eq!(woken.task.as_str(), TASK);
 }

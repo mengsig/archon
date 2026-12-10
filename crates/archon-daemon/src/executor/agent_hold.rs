@@ -27,9 +27,10 @@
 //!    Aether acknowledged Archon's pause. Aether's subtree pause also takes
 //!    over a member someone else paused, and its answer does not tell the two
 //!    apart. So Archon reads which members are paused, beneath archived
-//!    helpers too, before it first asks a pause and stores them with the
-//!    step: those are *spared*, never resumed by Archon, and while the pause
-//!    holds it is asked anew every minute for what the other let go of.
+//!    helpers too and with those that ended under a subtree pause, before it
+//!    first asks a pause and stores them with the step: those are *spared*,
+//!    never resumed by Archon, and while the pause holds it is asked anew
+//!    every minute for what the other let go of.
 //!
 //!    Archon reads the tree again before any resume. Aether's subtree resume
 //!    unpauses every member, lifts a provider suspension from one that is not
@@ -38,9 +39,12 @@
 //!    is resumed whole only when every pause in it is Archon's and every
 //!    member that can still act is paused, also when none can act any more.
 //!    Otherwise each member Aether shows paused, the spared left out, is
-//!    resumed alone. A lead that ended under Archon's pause then keeps the
-//!    release pending, read again every sweep, until the tree can be resumed
-//!    whole.
+//!    resumed alone, and the tree is read again when Aether refuses one
+//!    that ended meanwhile. A lead that ended under Archon's pause then keeps
+//!    the release pending, read again every sweep, until the tree can be
+//!    resumed whole. A spared member that ended stands in its way only if
+//!    another's subtree pause held it: Aether drops a pause of one agent
+//!    alone when that agent ends, so the stamp such a one keeps is Archon's.
 //!
 //!    The hard pause an archond before 1.7.2 left has no record of what it
 //!    paused. Archon takes as that pause the members the lead's own subtree
@@ -146,6 +150,10 @@ struct Step {
     /// The members another's pause holds, never resumed. A pause reads them
     /// before it is first asked (`None` until then); a release has its entry's.
     spared: Option<Vec<AetherAgentId>>,
+    /// Those of `spared` another paused alone: Aether drops such a pause when
+    /// its agent ends, so a stamp one keeps past its end is Archon's pause's.
+    #[serde(default)]
+    alone: Vec<AetherAgentId>,
     /// A pause of a tree an archond before 1.7.2 paused with no record of it.
     adopted: bool,
 }
@@ -172,6 +180,9 @@ struct Entry {
     paused: bool,
     /// The members another's pause held before Archon's: never resumed by Archon.
     spared: Vec<AetherAgentId>,
+    /// Those of `spared` another paused alone (see [`Step::alone`]).
+    #[serde(default)]
+    alone: Vec<AetherAgentId>,
     /// When Archon last found such members: the pause is asked anew a minute on.
     foreign: Option<Timestamp>,
     /// The pause was taken over from an archond before 1.7.2.
@@ -196,6 +207,7 @@ impl Entry {
             scopes: Vec::new(),
             paused: false,
             spared: Vec::new(),
+            alone: Vec::new(),
             foreign: None,
             adopted: false,
             pending: None,

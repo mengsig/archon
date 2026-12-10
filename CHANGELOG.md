@@ -79,11 +79,13 @@ and pipeline pauses hold running agents with their context. It requires
   the tree lifts that too. Where it cannot send that resume yet, because
   another agent of the tree is not paused or is paused by someone else,
   `archon resume` says so, status shows the agent as `being resumed`, and
-  archond finishes the resume once the tree's other agents have ended.
+  archond finishes the resume once the tree's other agents have ended and
+  no pause of someone else is left in it.
   Aether's pause of a tree also takes over an agent someone else paused and
   names it in its answer like the rest, so archond reads which agents are
-  paused before it pauses a tree, beneath archived helpers too, and never
-  resumes those: it resumes the other agents one by one, shows `a pause in
+  paused before it pauses a tree, beneath archived helpers too and with
+  those that ended under someone's pause of a tree, and never resumes
+  those: it resumes the other agents one by one, shows `a pause in
   Aether that is not Archon's` in status, and asks for its own pause again
   every minute. An agent someone else pauses between that read and archond's
   pause, or in a tree archond already holds, counts as archond's.

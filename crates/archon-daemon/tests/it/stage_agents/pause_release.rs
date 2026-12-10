@@ -1,6 +1,7 @@
 //! How a pause is lifted from a tree that is no longer all paused by Archon:
 //! a pause asked anew is settled first, a member not paused keeps its
-//! provider suspension, and a lead that ended under the pause wakes unpaused.
+//! provider suspension, a lead that ended under the pause wakes unpaused, and
+//! a member that ended under another's subtree pause keeps that pause.
 
 use super::pause::{GLOBAL, entry, held, item_of, lift, pause, running_item};
 use super::{
@@ -173,6 +174,104 @@ async fn an_ended_lead_s_stamp_waits_for_a_member_that_is_not_paused() {
     assert!(h.backend.paused().is_empty(), "the stamp is cleared");
     assert!(h.backend.suspensions_lifted().is_empty());
     assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// The lead's turn ends between Archon's read of a tree with one member not
+/// paused and the resume of the lead alone, which Aether refuses: the lead
+/// keeps the stamp. The release reads the tree again instead of settling.
+#[tokio::test]
+async fn a_lead_that_ends_as_it_is_resumed_alone_keeps_the_release_open() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "the lead ends mid-release").await;
+    let spent = helper(&h, &lead, "spent");
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside(&spent, false);
+    h.backend.suspend(&spent);
+    h.backend.end_at_resume(&lead);
+
+    let waits = lift(&h, item_of(&item.id))
+        .await
+        .expect_err("the lead's stamp is left");
+    assert!(
+        matches!(&waits, ArchonError::Unavailable(why) if why.contains("its lead ended under")),
+        "{waits:?}"
+    );
+    assert_eq!(h.backend.paused(), vec![lead.clone()], "the stamp is kept");
+    assert!(h.backend.suspensions_lifted().is_empty(), "left suspended");
+    let (state, _) = held(&h, &lead).await.expect("still Archon's to lift");
+    assert_eq!(state, AgentHoldState::Resuming);
+
+    h.backend.set_turn(&spent, AgentTurn::Ended);
+    h.dispatch().await;
+    let whole = format!("archon:release:{lead}:2");
+    let asked = vec![format!("{whole}:{lead}"), whole];
+    assert_eq!(
+        h.backend.resume_keys(&lead),
+        asked,
+        "refused alone, then whole"
+    );
+    assert!(h.backend.paused().is_empty(), "the stamp is cleared");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// A helper ended under a subtree pause someone else made at it, before
+/// Archon paused the tree: Aether keeps that stamp, and Archon's pause writes
+/// over it. It is spared like a live one, so when the lead ends too, no
+/// resume of the tree clears it; the release waits for whoever paused it.
+#[tokio::test]
+async fn a_helper_that_ended_under_another_s_pause_keeps_its_stamp() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "an ended helper is another's").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, Some(&theirs));
+    h.backend.set_turn(&theirs, AgentTurn::Ended);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    let stored = entry(&h, &lead).await.expect("on record");
+    assert_eq!(stored["spared"], json!([theirs]), "{stored}");
+    h.backend.set_turn(&lead, AgentTurn::Ended);
+
+    let waits = lift(&h, item_of(&item.id))
+        .await
+        .expect_err("another's stamp is in the way");
+    assert!(
+        matches!(&waits, ArchonError::Unavailable(why) if why.contains("its lead ended under")),
+        "{waits:?}"
+    );
+    assert!(
+        h.backend.resume_keys(&lead).is_empty(),
+        "no resume of the tree"
+    );
+    let kept = vec![lead.clone(), theirs.clone()];
+    assert_eq!(h.backend.paused(), kept, "both stamps are kept");
+
+    // Whoever paused the helper resumes it: the tree is all Archon's now.
+    h.backend.pause_outside(&theirs, false);
+    h.dispatch().await;
+    assert_eq!(h.backend.resume_keys(&lead).len(), 1, "the tree's resume");
+    assert!(h.backend.paused().is_empty(), "the lead's stamp is cleared");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// A helper another paused alone is spared, and Archon's pause stamps it.
+/// Aether drops a pause of one agent alone when the agent ends, so once the
+/// helper and the lead have both ended that stamp is Archon's to clear: the
+/// release resumes the tree instead of waiting on a pause no one holds.
+#[tokio::test]
+async fn a_spared_helper_whose_own_pause_ended_with_it_does_not_hold_the_release() {
+    let h = Harness::new().await;
+    let (tree, theirs) = held_beside_another(&h, "a spared helper ends").await;
+    let lead = &tree.lead;
+    let stored = entry(&h, lead).await.expect("on record");
+    assert_eq!(stored["alone"], json!([theirs]), "paused alone: {stored}");
+    h.backend.set_turn(lead, AgentTurn::Ended);
+    h.backend.set_turn(&theirs, AgentTurn::Ended);
+    let ended = h.backend.tree_pause(lead).await.expect("the tree is read");
+    assert_eq!(ended.stamped.len(), 2, "both keep the stamp: {ended:?}");
+
+    lift(&h, tree.target).await.expect("item resume");
+    assert_eq!(h.backend.resume_keys(lead).len(), 1, "the tree's resume");
+    assert!(h.backend.paused().is_empty(), "no stamp is left");
+    assert_eq!(entry(&h, lead).await, None);
 }
 
 /// The turn in flight when the pause came ends under it, so no member is

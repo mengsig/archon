@@ -1039,6 +1039,8 @@ struct FakeState {
     /// Agents a spent provider suspends: a resume of one not paused lifts it.
     suspended: BTreeSet<AetherAgentId>,
     suspensions_lifted: Vec<AetherAgentId>,
+    /// Agents whose turn ends just before their next `resume_paused` arrives.
+    ends_at_resume: BTreeSet<AetherAgentId>,
     /// Each failure, and whether another client resumed the agent just before.
     inspection_failures: VecDeque<(ArchonError, bool)>,
     /// Runs once, after the next `update_agent` is recorded: what else
@@ -1977,6 +1979,12 @@ impl FakeBackend {
         self.state().suspended.insert(agent.clone());
     }
 
+    /// `agent`'s turn ends between Archon's read of its tree and the resume
+    /// of it alone that follows.
+    pub fn end_at_resume(&self, agent: &AetherAgentId) {
+        self.state().ends_at_resume.insert(agent.clone());
+    }
+
     /// The agents whose provider suspension a resume lifted.
     pub fn suspensions_lifted(&self) -> Vec<AetherAgentId> {
         self.state().suspensions_lifted.clone()
@@ -2681,6 +2689,9 @@ impl AgentBackend for FakeBackend {
             .push((false, agent.clone(), key.to_owned()));
         if state.pause_receipts.contains_key(key) {
             return Ok(());
+        }
+        if state.ends_at_resume.remove(agent) {
+            state.turn_status.insert(agent.clone(), AgentTurn::Ended);
         }
         if !state.can_act(agent) {
             return Err(ArchonError::Invalid(format!(

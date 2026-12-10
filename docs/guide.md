@@ -1160,7 +1160,10 @@ replaced. `archon resume --repo R` and a plain `archon resume` also lift the
   too. It cannot while another agent of the tree is not paused or is paused
   by someone else: `archon resume` then says the lead's resume waits, status
   shows it as `being resumed`, and archond finishes once the tree's other
-  agents have ended.
+  agents have ended and no pause of someone else is left in it. Aether keeps
+  a pause someone made of a whole tree on an agent that ended under it,
+  until they resume that tree; a pause of one agent alone ends with the
+  agent's turn and holds nothing up.
 - An agent that someone else paused in Aether, for example with Aether's own
   CLI, is not archond's to resume. archond reads which agents of a tree are
   paused before it pauses the tree, beneath archived helpers too, and spares

@@ -266,10 +266,12 @@ pub enum AgentTurn {
 }
 
 /// [`AgentTurn`] with whether the agent holds an engine session now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentTurnState {
     pub turn: AgentTurn,
     pub session: bool,
+    /// The task Aether holds the agent on, if any.
+    pub task: Option<crate::aether_ids::AetherTaskId>,
 }
 
 /// An agent beneath another in Aether's tree, as Aether holds it now.

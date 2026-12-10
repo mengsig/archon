@@ -384,37 +384,53 @@ async fn an_ended_agent_with_no_hold_is_not_resumed() {
     assert!(h.backend.reopens().is_empty());
 }
 
-/// A kept agent's attempt that has no Aether task yet is not woken.
+/// A kept agent's attempt that recorded no task is woken between turns on
+/// the task Aether holds it on, as a note.
 #[tokio::test]
-async fn a_stage_attempt_with_no_task_is_not_resumed() {
+async fn a_kept_agent_with_no_recorded_task_is_messaged_on_aethers_task() {
     let h = Harness::new().await;
-    h.enqueue("no task yet").await;
+    h.enqueue("kept").await;
     h.dispatch().await;
     let running = h.running().await.remove(0);
+    let (lead, aethers) = (agent(&running), task(&running));
+    // The kept agent passes to a later attempt, which records no task of its own.
     let mut kept = running.clone();
     kept.id = archon_core::id::StageRunId::new();
+    kept.attempt = running.attempt + 1;
     kept.state = StageState::Spawning;
     (kept.aether_agent, kept.aether_task) = (None, None);
-    let lead = AetherAgentId::parse("agt_kept0001").expect("agent id");
     {
         let mut store = h.ctx.store.lock().await;
+        let mut ended = running.clone();
+        ended.state = StageState::Failed {
+            error: "its attempt ended; the agent is kept".into(),
+        };
+        ended.finished_at = Some(archon_core::now());
+        store.upsert_stage_run(&ended).unwrap();
         store.upsert_stage_run(&kept).unwrap();
         kept.state = StageState::Running;
         kept.aether_agent = Some(lead.clone());
         store.upsert_stage_run(&kept).unwrap();
     }
-    let refused = h
+    h.backend.set_turn(&lead, AgentTurn::Idle);
+    let messaged = match h
         .orchestrator(Request::ResumeAgent {
-            agent: lead,
+            agent: lead.clone(),
             message: "Carry on.".into(),
         })
         .await
-        .expect_err("no task to resume from");
-    assert!(
-        matches!(&refused, ArchonError::Invalid(why) if why.contains("no Aether task")),
-        "{refused:?}"
+    {
+        Ok(Reply::AgentResumed(resumed)) => resumed,
+        other => panic!("resume_agent: {other:?}"),
+    };
+    assert_eq!(messaged.how, ResumedHow::Messaged);
+    assert_eq!(messaged.task, aethers, "Aether's task names the turn");
+    assert!(h.backend.reopens().is_empty(), "no new task");
+    assert_eq!(
+        stage_now(&h, &kept).await.aether_task,
+        None,
+        "still recorded as kept"
     );
-    assert!(h.backend.reopens().is_empty(), "nothing woke it");
 }
 
 /// A late result and a late `agent.failed` of the task a resume left behind
@@ -429,12 +445,15 @@ async fn the_task_a_resume_left_behind_settles_nothing() {
     executor::stage_task_settled(&h.ctx, &lead, &old, late_failure())
         .await
         .expect("a stale result is no error");
-    let before = archon_core::now() - chrono::Duration::seconds(30);
-    for (task, at) in [(Some(&old), archon_core::now()), (None, before)] {
-        executor::stage_agent_ended(&h.ctx, &lead, (task, at), late_failure())
+    // An end naming no task while Aether shows the agent in its new turn is the old one's.
+    for task in [Some(&old), None] {
+        executor::stage_agent_ended(&h.ctx, &lead, task, late_failure())
             .await
             .expect("a stale agent end is no error");
     }
+    executor::stage_deadline_stopped(&h.ctx, &lead, Some(&old))
+        .await
+        .expect("a stale deadline stop is no error");
     let now = stage_now(&h, &stage).await;
     assert_eq!(now.state, StageState::Running, "the stage goes on");
     assert_eq!(now.aether_task.as_ref(), Some(&resumed.task));
@@ -443,14 +462,14 @@ async fn the_task_a_resume_left_behind_settles_nothing() {
         .expect_err("the resume released the hold");
     assert!(matches!(again, ArchonError::Invalid(_)), "{again:?}");
 
-    let current = (Some(&resumed.task), archon_core::now());
-    executor::stage_agent_ended(&h.ctx, &lead, current, late_failure())
+    h.backend.set_turn(&lead, AgentTurn::Ended);
+    executor::stage_agent_ended(&h.ctx, &lead, None, late_failure())
         .await
         .expect("the reopened task's end");
     let state = stage_now(&h, &stage).await.state;
     assert!(
         matches!(state, StageState::Failed { .. }),
-        "its own end settles it: {state:?}"
+        "an end Aether shows as the agent's own settles it: {state:?}"
     );
 }
 
@@ -462,13 +481,22 @@ async fn a_wake_whose_answer_was_lost_is_asked_again_not_timed_out() {
     let h = Harness::new().await;
     let (_, stage) = ended_in_text(&h).await;
     let old = task(&stage);
-    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
     h.backend.lose_next_reopen_reply();
     let lost = h
         .orchestrator(resume(&stage, RECORD_PLEASE))
         .await
         .expect_err("the answer was lost");
     assert!(matches!(lost, ArchonError::Unavailable(_)), "{lost:?}");
+    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
+    let lead = agent(&stage);
+    executor::stage_agent_ended(&h.ctx, &lead, Some(&old), late_failure())
+        .await
+        .expect("an end while a wake is pending");
+    assert_eq!(
+        stage_now(&h, &stage).await.state,
+        StageState::Running,
+        "the wake decides"
+    );
     assert_eq!(stage_now(&h, &stage).await.aether_task, Some(old.clone()));
     let refused = fail_stage(&h, &stage, "too slow").await;
     assert!(
@@ -564,9 +592,21 @@ async fn a_wake_aether_refuses_still_times_out() {
     let h = Harness::new().await;
     let (_, stage) = ended_in_text(&h).await;
     h.backend.reopen_as(false, true);
+    shift_hold(&h, &stage, chrono::Duration::minutes(1)).await;
     h.orchestrator(resume(&stage, RECORD_PLEASE))
         .await
         .expect_err("Aether refused the wake");
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+    let hold = kv(&h, &format!("text_end:{}", stage.id))
+        .await
+        .expect("still held");
+    let hold: serde_json::Value = serde_json::from_str(&hold).unwrap();
+    let decide_by: archon_core::Timestamp =
+        serde_json::from_value(hold["decide_by"].clone()).unwrap();
+    assert!(
+        decide_by > archon_core::now() + chrono::Duration::minutes(29),
+        "a full window again: {decide_by}"
+    );
     shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
     h.dispatch().await;
     assert!(h.backend.reopens().is_empty(), "nothing woke it");
@@ -594,12 +634,12 @@ async fn an_old_task_neither_times_out_nor_settles_a_stage_a_resume_moves_on() {
     let h = Harness::new().await;
     let (_, stage) = ended_in_text(&h).await;
     let old = task(&stage);
-    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
     let gate = h.backend.hold_next_reopen();
     let resume = h.orchestrator(resume(&stage, RECORD_PLEASE));
     let lead = agent(&stage);
     let racing = async {
         until_held(&h, 1).await;
+        shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
         let late = executor::stage_task_settled(&h.ctx, &lead, &old, late_failure());
         let opened = async {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -616,4 +656,176 @@ async fn an_old_task_neither_times_out_nor_settles_a_stage_a_resume_moves_on() {
     let now = stage_now(&h, &stage).await;
     assert_eq!(now.state, StageState::Running, "the stage goes on");
     assert_eq!(now.aether_task.as_ref(), Some(&resumed.task));
+}
+
+/// A decision past the hold's window is refused: the sweep fails the stage.
+#[tokio::test]
+async fn a_resume_after_the_decision_window_is_refused() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
+    let late = h.orchestrator(resume(&stage, RECORD_PLEASE)).await;
+    assert!(
+        matches!(&late, Err(ArchonError::Invalid(why)) if why.contains("decision window")),
+        "{late:?}"
+    );
+    assert!(h.backend.reopens().is_empty(), "nothing woke it");
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+}
+
+/// Two resumes of the same stage at once wake it once: the second saw the
+/// task the first moved the stage from, and is refused.
+#[tokio::test]
+async fn concurrent_resumes_wake_the_agent_once() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    let gate = h.backend.hold_next_reopen();
+    let first = h.orchestrator(resume(&stage, RECORD_PLEASE));
+    let second = async {
+        until_held(&h, 1).await;
+        let second = h.orchestrator(resume(&stage, RECORD_PLEASE));
+        let opened = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            gate.add_permits(1);
+        };
+        tokio::join!(second, opened).0
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert!(matches!(first, Ok(Reply::AgentResumed(_))), "{first:?}");
+    assert!(
+        matches!(&second, Err(ArchonError::Invalid(why)) if why.contains("moved on")),
+        "{second:?}"
+    );
+    assert_eq!(h.backend.reopen_keys().len(), 1, "one wake reached Aether");
+}
+
+/// A held stage settles on its decision only: a failure or a deadline stop of
+/// its ended task delivers nothing, and a timed-out item deadline waits too.
+#[tokio::test]
+async fn a_held_stage_is_settled_by_no_event() {
+    let h = Harness::new().await;
+    let (item, stage) = ended_in_text(&h).await;
+    let (lead, old) = (agent(&stage), task(&stage));
+    executor::stage_agent_ended(&h.ctx, &lead, Some(&old), late_failure())
+        .await
+        .expect("a held stage's failure event");
+    executor::stage_deadline_stopped(&h.ctx, &lead, Some(&old))
+        .await
+        .expect("a held stage's deadline stop");
+    executor::stage_task_settled(&h.ctx, &lead, &old, late_failure())
+        .await
+        .expect("a held stage's task failure");
+    h.dispatch().await;
+    assert_eq!(
+        stage_now(&h, &stage).await.state,
+        StageState::Running,
+        "still held"
+    );
+    assert!(kv(&h, &format!("text_end:{}", stage.id)).await.is_some());
+    assert!(
+        matches!(h.state(&item.id).await, QueueState::Running { .. }),
+        "nothing delivered"
+    );
+    resumed(&h, &stage, RECORD_PLEASE).await;
+}
+
+/// Aether's live state is read, never guessed: an answer Archon cannot read
+/// refuses the resume and stores nothing.
+#[tokio::test]
+async fn an_unreadable_agent_state_refuses_the_resume() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    let unknown = ArchonError::Protocol("Aether shows agent in state \"hibernating\"".into());
+    h.backend.fail_next_turn_read(unknown);
+    let refused = h.orchestrator(resume(&stage, RECORD_PLEASE)).await;
+    assert!(
+        matches!(refused, Err(ArchonError::Protocol(_))),
+        "{refused:?}"
+    );
+    assert!(h.backend.reopens().is_empty(), "nothing woke it");
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+}
+
+/// An agent Aether woke with no engine session restarted from its
+/// checkpoint, and the resume says so.
+#[tokio::test]
+async fn a_wake_with_no_engine_session_is_reported_as_a_restart() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    h.backend.sessionless();
+    let resumed = resumed(&h, &stage, RECORD_PLEASE).await;
+    assert_eq!(resumed.how, ResumedHow::FromCheckpoint);
+}
+
+/// A wake whose run finished while Aether had it applies to nothing: the
+/// woken agent is stopped and the stage settles with its run.
+#[tokio::test]
+async fn a_wake_of_a_cancelled_run_stops_the_woken_agent() {
+    let h = Harness::new().await;
+    let (item, stage) = ended_in_text(&h).await;
+    let gate = h.backend.hold_next_reopen();
+    let resume = h.orchestrator(resume(&stage, RECORD_PLEASE));
+    let cancel = async {
+        until_held(&h, 1).await;
+        let cancel = Request::CancelItem {
+            item: item.id.clone(),
+            reason: Some("not needed".into()),
+        };
+        h.cli(cancel).await.expect("cancel");
+        gate.add_permits(1);
+    };
+    let (resumed, ()) = tokio::join!(resume, cancel);
+    assert!(
+        matches!(&resumed, Err(ArchonError::Invalid(why)) if why.contains("moved on")),
+        "{resumed:?}"
+    );
+    h.dispatch().await;
+    assert!(
+        h.backend.cancelled().contains(&agent(&stage)),
+        "the woken agent is stopped"
+    );
+    assert!(
+        stage_now(&h, &stage).await.state.is_terminal(),
+        "the stage settled"
+    );
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+    assert_eq!(kv(&h, &format!("reopened:{}", stage.id)).await, None);
+}
+
+/// A new task whose outcome could not be read when the wake applied is read
+/// again by the sweep, until a read succeeds.
+#[tokio::test]
+async fn an_unread_new_task_is_read_again_by_the_sweep() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    h.backend.fail_next_outcome(unavailable());
+    resumed(&h, &stage, RECORD_PLEASE).await;
+    let key = format!("reopened:{}", stage.id);
+    let unread = kv(&h, &key).await.expect("the move is recorded");
+    assert!(unread.contains("\"checked\":false"), "{unread}");
+    h.dispatch().await;
+    let read = kv(&h, &key)
+        .await
+        .expect("the move is kept while the stage runs");
+    assert!(read.contains("\"checked\":true"), "{read}");
+}
+
+/// A hold of a stage the store no longer holds is dropped, and the sweep
+/// still fails the expired holds beside it.
+#[tokio::test]
+async fn an_orphan_hold_blocks_no_other_timeout() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    let hold = kv(&h, &format!("text_end:{}", stage.id))
+        .await
+        .expect("held");
+    let orphan = format!("text_end:{}", archon_core::id::StageRunId::new());
+    h.ctx.store.lock().await.kv_set(&orphan, &hold).unwrap();
+    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
+    h.dispatch().await;
+    assert!(matches!(
+        stage_now(&h, &stage).await.state,
+        StageState::Failed { .. }
+    ));
+    assert_eq!(kv(&h, &orphan).await, None, "the orphan is dropped");
 }

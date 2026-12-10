@@ -11,6 +11,7 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::{AgentUpdate, DescendantState};
 use archon_core::run::{StageRun, StageState};
+use archon_queue::Store;
 
 use super::{resume, spawn, stall};
 use crate::context::DaemonContext;
@@ -23,6 +24,24 @@ const EXTENSION_MINUTES: i64 = 30;
 /// Whether `deadline` is near enough at `now` for a held stage to move it.
 pub(super) fn near(deadline: Timestamp, now: Timestamp) -> bool {
     deadline < now + chrono::Duration::minutes(MARGIN_MINUTES)
+}
+
+/// Whether stage `id`'s stored deadline passed at `now`; a stage whose
+/// request is gone or has no deadline has nothing to move it on.
+pub(super) fn deadline_passed(
+    store: &Store,
+    id: &StageRunId,
+    now: Timestamp,
+) -> Result<bool, ArchonError> {
+    let stored = match spawn::load_spawn(store, id) {
+        Ok(stored) => stored,
+        Err(ArchonError::NotFound(_)) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    Ok(stored
+        .request
+        .deadline
+        .is_none_or(|deadline| deadline <= now))
 }
 
 /// Move the deadline of `stage` if Aether holds its tree; `Some(true)` when it

@@ -39,7 +39,12 @@ pub(super) async fn fail_stage(
         "the agent's stage"
     );
     let why = format!("the orchestrator failed it: {reason}");
-    let decided = text_end::fail(ctx, &stage.id, &why, text_end::FailedBy::Decision);
+    let decided = text_end::fail(
+        ctx,
+        &stage.id,
+        &why,
+        text_end::FailedBy::Decision(stage.aether_task.clone()),
+    );
     let follow = Box::pin(decided).await?;
     Box::pin(executor::run_follow_up(ctx, follow)).await?;
     Ok(Reply::Ok)

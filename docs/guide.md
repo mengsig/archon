@@ -413,7 +413,8 @@ that tool, and Aether then classes it as `external`. Run
 `record_chat_answer = "mutation"` to the shared registration's `classes`
 table. The `/answer` chat command does not depend on it. The same applies to
 `withdraw_question = "mutation"`, the orchestrator's tool for closing its own
-stale questions.
+stale questions, and to `resume_agent = "mutation"` and
+`fail_stage = "mutation"`, its decisions on a stage that ended in text.
 
 ## Pipelines
 
@@ -1125,9 +1126,13 @@ the usual record repair still runs. The window does not run out while a
 resume is being applied.
 
 `resume_agent` wakes a held stage's agent, or messages a kept agent Aether
-shows between turns (`ready` or `waiting`) on its own task. An agent still in
-its turn (`running`), an attempt with no Aether task yet, or a status Aether
-cannot show is refused, and nothing about its stage changes. archond stores
+shows between turns (`ready` or `waiting`) on its own task, the task Aether
+holds it on when its attempt recorded none. An agent still in its turn
+(`running`), an agent state Archon does not know, a decision after the
+30-minute window, and a second decision on a task an earlier one already
+moved the stage from are refused, and nothing about its stage changes. While
+a stage is held, or its resume is being applied, no late event of the old
+task, deadline, stall or timeout settles it: only the decision does. archond stores
 the resume before it asks Aether, under a key of its own, so one whose answer
 was lost, or that a restart cut short, is asked again and applied once.
 Within Aether's resume window (`[retention] resume_window_days`, 30 days by

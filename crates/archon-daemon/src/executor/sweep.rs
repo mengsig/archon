@@ -329,12 +329,19 @@ pub(super) async fn check_outcome_in_turn(
             return Ok(FollowUp::default());
         }
     };
-    let current = ctx.store.lock().await.stage_run(stage)?;
-    if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
-        tracing::debug!(%stage, %task, "checked task is no longer the stage's own");
-        return Ok(FollowUp::default());
+    {
+        let store = ctx.store.lock().await;
+        let current = store.stage_run(stage)?;
+        if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+            tracing::debug!(%stage, %task, "checked task is no longer the stage's own");
+            return Ok(FollowUp::default());
+        }
+        let completion = matches!(outcome, StageOutcome::Completed { .. });
+        if super::wake::settled_by_decision(&store, &current, completion)?.is_some() {
+            return Ok(FollowUp::default());
+        }
+        assert_eq!(&current.id, stage, "the stage asked about");
     }
-    assert_eq!(&current.id, stage, "the stage asked about");
     settle::settle(ctx, stage, outcome).await
 }
 
@@ -392,17 +399,30 @@ async fn live_stages_of_finished(
 }
 
 /// Cancel a `running` stage agent that outlived its deadline and settle it
-/// `timed_out`.
+/// `timed_out`, unless a decision settles it or a resume moved its deadline.
 pub(super) async fn time_out(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    let stage = ctx.store.lock().await.stage_run(id)?;
-    if stage.state != StageState::Running {
-        return Ok(FollowUp::default());
-    }
+    let _turn = super::turn_lock(ctx, id).await;
+    let stage = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        if stage.state != StageState::Running || waits_on_decision(&store, &stage)? {
+            return Ok(FollowUp::default());
+        }
+        if !held::deadline_passed(&store, id, archon_core::now())? {
+            tracing::info!(stage = %id, "deadline moved since the sweep read it; not timed out");
+            return Ok(FollowUp::default());
+        }
+        stage
+    };
     if let Some(capped) = review::capped_on_failure(ctx, id).await? {
-        return stop_review_loop(ctx, id, &capped.reason).await;
+        assert!(
+            StageOutcome::ends_run(&capped.reason),
+            "a capped review escalates"
+        );
+        return stop_marked_in_turn(ctx, id, &capped.reason).await;
     }
     let reason = "stage deadline passed";
     match (&stage.aether_agent, &stage.aether_task) {
@@ -412,6 +432,17 @@ pub(super) async fn time_out(
         (Some(agent), None) => resume::stop(ctx, id, agent, reason, StageOutcome::TimedOut).await,
         (None, _) => Ok(FollowUp::default()),
     }
+}
+
+/// Whether only a resume or fail decision may settle `stage` now; told to
+/// the log when so.
+fn waits_on_decision(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let Some(why) = super::wake::settled_by_decision(store, stage, false)? else {
+        return Ok(false);
+    };
+    assert!(!why.is_empty(), "a wait says why");
+    tracing::info!(stage = %stage.id, why, "left to a decision");
+    Ok(true)
 }
 
 /// Fail a `running` stage whose agents the watchdog found stalled: an
@@ -440,12 +471,23 @@ pub(super) async fn stop_review_loop(
     stop_marked(ctx, id, reason).await
 }
 
+/// [`stop_marked_in_turn`] under `id`'s turn lock.
+async fn stop_marked(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    reason: &str,
+) -> Result<FollowUp, ArchonError> {
+    let _turn = super::turn_lock(ctx, id).await;
+    stop_marked_in_turn(ctx, id, reason).await
+}
+
 /// Cancel a `running` stage's agent and settle it failed with `reason`, or
 /// with the escalation it is already marked with, which outlasts a stall.
 /// Marked first so the cancel's own events cannot settle it as cancelled,
 /// and under the run table, so a settle in flight sees the mark or the
-/// stage is already settled.
-async fn stop_marked(
+/// stage is already settled. A stage only a decision settles is left to it.
+/// The caller holds `id`'s turn lock.
+async fn stop_marked_in_turn(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
@@ -455,7 +497,7 @@ async fn stop_marked(
         let _table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let stage = store.stage_run(id)?;
-        if stage.state != StageState::Running {
+        if stage.state != StageState::Running || waits_on_decision(&store, &stage)? {
             return Ok(FollowUp::default());
         }
         let reason = stall::prevailing(&store, id, reason)?;

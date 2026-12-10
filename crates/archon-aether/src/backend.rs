@@ -1059,15 +1059,23 @@ impl AgentBackend for AetherBackend {
                 found.id
             )));
         }
-        let turn = match agent_state(&found).as_str() {
+        let state = agent_state(&found);
+        let turn = match state.as_str() {
             "running" => AgentTurn::Running,
+            "ready" | "waiting" => AgentTurn::Idle,
             "completed" | "failed" => AgentTurn::Ended,
             "cancelled" | "imported" => AgentTurn::Gone,
-            _ => AgentTurn::Idle,
+            // Never guessed: a turn Archon cannot read is no turn it may act on.
+            _ => {
+                return Err(ArchonError::Protocol(format!(
+                    "Aether shows agent {agent} in state {state:?}, which says nothing of its turn"
+                )));
+            }
         };
         Ok(AgentTurnState {
             turn,
             session: found.engine_session.is_some(),
+            task: found.current_task.clone(),
         })
     }
 

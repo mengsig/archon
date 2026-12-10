@@ -181,7 +181,7 @@ Aether restarted, which triggers reconciliation (§16).
 | Inspect agents | `get_agent {id}`, `list_agents {query}` | Supervisor and reconciliation. |
 | Stop work | `cancel {agent, reason}` | Cancels the agent and its live descendants. |
 | Revive orchestrator | `wake {agent}`, then `restart {agent}` as fallback | §16. |
-| Resume a stage agent | `wake {agent, message, idempotency_key}` (features `wake_message`, `wake_key`, Aether 1.5.4) | `resume_agent`: the agent's `current_task` becomes the stage's task. An `engine_session` lost across the wake means a restart from the checkpoint. The hold and wake state machine is described in `executor/wake.rs`: the wake (`wake:<stage run>`, key `archon:resume:<stage run>:<task>:<n>`) is stored before Aether is asked, so the sweep repeats one whose answer was lost under the same key instead of timing the hold out; applying it moves the stage's task, drops the hold and records `reopened:<stage run>` in one transaction. A kept agent Aether shows `ready` or `waiting` gets the message as a keyed note on its own task; a `running` one is refused. |
+| Resume a stage agent | `wake {agent, message, idempotency_key}` (features `wake_message`, `wake_key`, Aether 1.5.4) | `resume_agent`: the agent's `current_task` becomes the stage's task. An `engine_session` lost across the wake means a restart from the checkpoint. The hold and wake state machine is described in `executor/wake.rs`: the wake (`wake:<stage run>`, key `archon:resume:<stage run>:<task>:<n>`) is stored before Aether is asked, so the sweep repeats one whose answer was lost under the same key instead of timing the hold out; applying it moves the stage's task, drops the hold and records `reopened:<stage run>` in one transaction, and the sweep reads the new task's outcome until one read succeeds (`checked`). A decision is bound to the task its caller saw; one whose stage or run ended or moved on meanwhile is dropped, and a reopened agent is stopped. While a wake is pending or the stage is held, no event, deadline, stall or timeout settles it (`wake::settled_by_decision`). A kept agent Aether shows `ready` or `waiting` gets the message as a keyed note on its own task, Aether's `current_task` when the attempt recorded none; a `running` one, or a state Archon does not know, is refused. |
 | Tune a live agent | `update_agent {id, patch}` | Deadline extension, cost budget top-up. |
 | GitHub watcher | `get_github_watcher`, `configure_github_watcher {config, expected_revision}` | Dedicated mode only: the operator's `archon github-watcher` edits, and repointing Archon's `fixed` repositories at the orchestrator (`docs/github-watcher.md`). Every write sends back the `operator_users` it read; only `archon github-watcher operators` changes them. |
 | Pause fleet | `pause {agent, subtree}`, `resume` | `archon pause --hard` also pauses running stage agents in Aether. |
@@ -790,6 +790,8 @@ notify = "mutation"
 ask_operator = "mutation"
 record_chat_answer = "mutation"
 withdraw_question = "mutation"
+resume_agent = "mutation"
+fail_stage = "mutation"
 publish_report = "mutation"
 set_directive = "mutation"
 clear_directive = "mutation"

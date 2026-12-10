@@ -27,17 +27,26 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   than 1.5.4 is refused with `resuming an agent needs Aether 1.5.4 or later`.
   archond stores each resume before it asks Aether, so one whose answer was
   lost, or that a restart cut short, is asked again under the same key and
-  applied once; the held stage does not time out meanwhile.
+  applied once; the held stage does not time out meanwhile. A decision is
+  bound to the task its caller saw: a second resume of the same end, or one
+  after the 30-minute window, is refused. While a stage is held or its resume
+  is pending, no late event, deadline, stall or timeout settles it; only the
+  decision does. An agent state Aether reports that Archon does not know is
+  refused, never guessed. A kept agent whose attempt recorded no task gets
+  the message on the task Aether holds it on.
 
 ### Fixed
 
 - **A reviewer's record written in its final text is read.** A reviewer that
   ended its turn in text with its JSON review record in the message (bare,
   fenced, or after `Review result:`) was refused with "include a findings
-  array, empty for zero findings". The last record-shaped JSON object in the
-  text is now read when the result carries no structured record. A structured
-  record always wins. A text with no record is still asked again, never
-  passed.
+  array, empty for zero findings". When the result carries no structured
+  record, the text is read as one only when the record is the whole message:
+  one JSON object, bare or fenced, labelled at most `Review result:` and
+  followed at most by a `VERDICT:` line. A record quoted among prose, such as
+  an example, is never read. A structured record always wins. A reviewer
+  with no record is asked once more, with its role, head and base, and its
+  lead is told to replace it only if that answer has none either.
 
 ## 1.7.1
 

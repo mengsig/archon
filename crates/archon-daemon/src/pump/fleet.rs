@@ -244,11 +244,11 @@ async fn agent_died(
         tracing::info!(stage = %stage.id, %agent, at = %event.at, "an earlier run's end replayed; ignored");
         return Ok(());
     }
-    let before_reopen = {
+    let left = {
         let store = ctx.store.lock().await;
-        executor::wake::ended_before_reopen(&store, &stage, event.task.as_ref(), event.at)?
+        executor::wake::left_task(&store, &stage, event.task.as_ref())?
     };
-    if before_reopen {
+    if left {
         tracing::info!(stage = %stage.id, %agent, at = %event.at, "an end of the task a resume left; ignored");
         return Ok(());
     }
@@ -259,7 +259,7 @@ async fn agent_died(
         }
         EventKind::AgentFailed { .. } if failed_past_deadline(ctx, &stage, event.at).await? => {
             tracing::info!(stage = %stage.id, at = %event.at, "agent failed at its deadline; timed out");
-            return executor::stage_deadline_stopped(ctx, agent).await;
+            return executor::stage_deadline_stopped(ctx, agent, event.task.as_ref()).await;
         }
         EventKind::AgentFailed { error } => agent_failed(error, None),
         EventKind::AgentCancelled { reason } => StageOutcome::Cancelled {
@@ -270,8 +270,7 @@ async fn agent_died(
             return Ok(());
         }
     };
-    let end = (event.task.as_ref(), event.at);
-    executor::stage_agent_ended(ctx, agent, end, outcome).await
+    executor::stage_agent_ended(ctx, agent, event.task.as_ref(), outcome).await
 }
 
 /// Whether an agent's end at `at` came before resumed or woken `stage` took it

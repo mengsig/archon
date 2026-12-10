@@ -83,8 +83,8 @@ fn save(store: &mut Store, stage: &StageRunId, hold: &Hold) -> Result<(), Archon
     store.kv_set(&key(stage), &serde_json::to_string(hold)?)
 }
 
-/// What a result still owes: the records the gate would refuse, and a gated
-/// stage's verdict when its text states none.
+/// What a result still owes: every record the gate would refuse, and a
+/// `gated` stage's verdict when its text states none it can read.
 pub(super) fn owed_by(owed: Owed, gated: bool, outcome: &StageOutcome) -> Vec<String> {
     let StageOutcome::Completed {
         summary,
@@ -94,13 +94,30 @@ pub(super) fn owed_by(owed: Owed, gated: bool, outcome: &StageOutcome) -> Vec<St
         return Vec::new();
     };
     let mut missing = Vec::new();
-    if let Err(refusal) = archon_pipeline::check_records(owed, structured.as_ref()) {
-        assert!(!refusal.why.is_empty(), "a refusal says why");
-        missing.push(refusal.why);
+    // The gate stops at its first refusal; the agent is told every record owed.
+    let alone = Owed {
+        ship_record: false,
+        ..owed
+    };
+    let checks = [
+        Some(owed),
+        (owed.ship_record && owed.review.is_some()).then_some(alone),
+    ];
+    for check in checks.into_iter().flatten() {
+        if let Err(refusal) = archon_pipeline::check_records(check, structured.as_ref()) {
+            assert!(!refusal.why.is_empty(), "a refusal says why");
+            if !missing.contains(&refusal.why) {
+                missing.push(refusal.why);
+            }
+        }
     }
-    let (_, note) = Verdict::read(summary, structured.as_ref());
-    if gated && note == Some(VerdictNote::MissingVerdictLine) {
-        missing.push("a verdict (a final VERDICT: line)".to_owned());
+    let (verdict, note) = Verdict::read(summary, structured.as_ref());
+    if gated && verdict == Verdict::Unknown {
+        let why = match note {
+            Some(VerdictNote::HedgedVerdict) => "a verdict stated plainly (its text hedges)",
+            _ => "a verdict (a final VERDICT: line)",
+        };
+        missing.push(why.to_owned());
     }
     missing
 }
@@ -244,10 +261,11 @@ pub(crate) fn failure_error(hold: &Hold, why: &str, unattended: bool) -> String 
 }
 
 /// Who fails a held stage: a decision (the orchestrator's or the operator's)
-/// or the sweep, at `now`, once the window ran out.
-#[derive(Debug, Clone, Copy)]
+/// taken on the stage's task it saw, or the sweep, at `now`, once the window
+/// ran out.
+#[derive(Debug, Clone)]
 pub(crate) enum FailedBy {
-    Decision,
+    Decision(Option<AetherTaskId>),
     Timeout(Timestamp),
 }
 
@@ -266,10 +284,10 @@ pub(crate) async fn fail(
     let error = {
         let mut store = ctx.store.lock().await;
         let refuse = |why: String| match by {
-            FailedBy::Decision => Err(ArchonError::Invalid(why)),
+            FailedBy::Decision(_) => Err(ArchonError::Invalid(why)),
             FailedBy::Timeout(_) => Ok(None),
         };
-        match failing_error(&mut store, stage, why, by)? {
+        match failing_error(&mut store, stage, why, &by)? {
             Ok(error) => Some(error),
             Err(refusal) => refuse(refusal)?,
         }
@@ -286,7 +304,7 @@ fn failing_error(
     store: &mut Store,
     stage: &StageRunId,
     why: &str,
-    by: FailedBy,
+    by: &FailedBy,
 ) -> Result<Result<String, String>, ArchonError> {
     let Some(mut hold) = held(store, stage)? else {
         return Ok(Err(format!(
@@ -303,6 +321,13 @@ fn failing_error(
             hold.task
         )));
     }
+    if let FailedBy::Decision(observed) = by
+        && observed.as_ref() != Some(&hold.task)
+    {
+        return Ok(Err(format!(
+            "stage {stage} moved on from the task this decision saw; ask again"
+        )));
+    }
     if let Some(waking) = wake::pending(store, stage)? {
         return Ok(Err(format!(
             "stage {stage} is being resumed (since {}); its new turn decides",
@@ -310,7 +335,7 @@ fn failing_error(
         )));
     }
     if let FailedBy::Timeout(now) = by
-        && now < hold.decide_by
+        && *now < hold.decide_by
     {
         return Ok(Err(format!(
             "stage {stage}'s decision window is still open"
@@ -345,19 +370,33 @@ async fn settle_failure(
 }
 
 /// Give held `stage` a full decision window from now, unless it is being
-/// failed: a resume Aether refused leaves the decision open again.
+/// failed, deleting `delete` in the same write: a resume Aether refused
+/// leaves the decision open again.
 pub(super) fn reopen_window(
     store: &mut Store,
     stage: &StageRunId,
+    delete: &[&str],
 ) -> Result<Option<Hold>, ArchonError> {
-    let Some(mut hold) = held(store, stage)?.filter(|hold| hold.failing.is_none()) else {
-        return Ok(None);
-    };
-    let now = archon_core::now();
-    hold.at = now;
-    hold.decide_by = now + chrono::Duration::minutes(DECISION_WINDOW_MINUTES);
-    save(store, stage, &hold)?;
-    Ok(Some(hold))
+    let reopened = held(store, stage)?
+        .filter(|hold| hold.failing.is_none())
+        .map(|mut hold| {
+            let now = archon_core::now();
+            hold.at = now;
+            hold.decide_by = now + chrono::Duration::minutes(DECISION_WINDOW_MINUTES);
+            hold
+        });
+    let raw = reopened.as_ref().map(serde_json::to_string).transpose()?;
+    let hold_at = key(stage);
+    let set: Vec<(&str, &str)> = raw
+        .iter()
+        .map(|raw| (hold_at.as_str(), raw.as_str()))
+        .collect();
+    assert!(
+        !delete.contains(&hold_at.as_str()),
+        "the hold is kept, with a new window"
+    );
+    store.kv_update(&set, delete)?;
+    Ok(reopened)
 }
 
 /// Settle every held stage being failed, fail each whose decision window
@@ -372,7 +411,14 @@ pub(super) async fn sweep(ctx: &DaemonContext, now: Timestamp) -> Result<FollowU
             let Some(hold) = held(&store, &id)? else {
                 continue;
             };
-            let stage = store.stage_run(&id)?;
+            let stage = match store.stage_run(&id) {
+                Err(ArchonError::NotFound(_)) => {
+                    tracing::warn!(stage = %id, "a hold of a stage the store no longer holds; dropped");
+                    store.kv_delete(&key(&id))?;
+                    continue;
+                }
+                stage => stage?,
+            };
             if stage.state.is_terminal() || stage.aether_task.as_ref() != Some(&hold.task) {
                 store.kv_delete(&key(&id))?;
                 continue;
@@ -414,6 +460,34 @@ mod tests {
         assert_eq!(gated, vec!["a verdict (a final VERDICT: line)".to_owned()]);
         assert!(owed_by(Owed::default(), true, &text("All good.\nVERDICT: PASS")).is_empty());
         assert!(owed_by(Owed::default(), false, &text("Done.")).is_empty());
+    }
+
+    /// The gate stops at its first refusal; a text end names every record
+    /// owed, and a hedged verdict is owed as plainly as a missing one.
+    #[test]
+    fn a_text_end_owes_every_record_and_a_hedged_verdict() {
+        let duty = ReviewDuty {
+            explicit_verdict: true,
+            role_based: false,
+            reviewers: 1,
+            may_skip: false,
+            records_verdict: false,
+        };
+        let both = Owed {
+            review: Some(duty),
+            ship_record: true,
+            ..Owed::default()
+        };
+        let owed = owed_by(both, false, &text("I committed it and it was reviewed."));
+        assert_eq!(owed.len(), 2, "{owed:?}");
+        assert!(
+            owed.iter().any(|why| why.contains("ship record")),
+            "{owed:?}"
+        );
+        assert!(owed.iter().any(|why| why.contains("review")), "{owed:?}");
+        let hedged = owed_by(Owed::default(), true, &text("VERDICT: PASS or FAIL"));
+        assert_eq!(hedged.len(), 1, "{hedged:?}");
+        assert!(hedged[0].contains("hedges"), "{hedged:?}");
     }
 
     #[test]

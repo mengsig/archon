@@ -956,6 +956,8 @@ struct FakeState {
     reopened_by_key: BTreeMap<String, AetherTaskId>,
     /// `reopen` reports a restart from the checkpoint.
     reopen_from_checkpoint: bool,
+    /// Whether Aether shows every agent with no engine session.
+    sessionless: bool,
     /// `reopen` refuses as an Aether older than 1.5.4 does.
     reopen_unsupported: bool,
     /// The next `reopen` is applied but its answer is lost.
@@ -1022,6 +1024,19 @@ struct FakeState {
 impl FakeState {
     /// Where `agent`'s turn stands: as a test set it, else running while
     /// its latest task, reopened or first, is open and did not end in text.
+    /// The task Aether holds `agent` on: the latest a wake opened, else its first.
+    fn current_task(&self, agent: &AetherAgentId) -> Option<AetherTaskId> {
+        let reopened = self.reopens.iter().rev().find(|(a, _, _)| a == agent);
+        match reopened {
+            Some((_, _, key)) => self.reopened_by_key.get(key).cloned(),
+            None => self
+                .by_key
+                .values()
+                .find(|s| s.agent == *agent)
+                .map(|s| s.task.clone()),
+        }
+    }
+
     fn agent_turn(&self, agent: &AetherAgentId) -> AgentTurn {
         if let Some(turn) = self.turn_status.get(agent) {
             return *turn;
@@ -1032,15 +1047,7 @@ impl FakeState {
         if self.in_turn.contains(agent) {
             return AgentTurn::Running;
         }
-        let reopened = self.reopens.iter().rev().find(|(a, _, _)| a == agent);
-        let task = match reopened {
-            Some((_, _, key)) => self.reopened_by_key.get(key).cloned(),
-            None => self
-                .by_key
-                .values()
-                .find(|s| s.agent == *agent)
-                .map(|s| s.task.clone()),
-        };
+        let task = self.current_task(agent);
         let open = |task: &AetherTaskId| {
             !self.outcomes.contains_key(task) && !self.text_ends.contains(task)
         };
@@ -1315,6 +1322,11 @@ impl FakeBackend {
         let mut state = self.state();
         state.reopen_from_checkpoint = from_checkpoint;
         state.reopen_unsupported = unsupported;
+    }
+
+    /// Aether shows every agent with no engine session, as past its resume window.
+    pub fn sessionless(&self) {
+        self.state().sessionless = true;
     }
 
     /// The next `reopen` wakes the agent, but the caller hears only an error.
@@ -2071,7 +2083,7 @@ impl AgentBackend for FakeBackend {
         }
         Ok(archon_core::ports::Reopened {
             task,
-            session: !state.reopen_from_checkpoint,
+            session: !state.reopen_from_checkpoint && !state.sessionless,
         })
     }
 
@@ -2347,7 +2359,8 @@ impl AgentBackend for FakeBackend {
         let turn = state.agent_turn(agent);
         Ok(AgentTurnState {
             turn,
-            session: true,
+            session: !state.sessionless,
+            task: state.current_task(agent),
         })
     }
 

@@ -460,6 +460,7 @@ pub async fn stage_task_settled(
         tracing::debug!(%agent, %task, "settled task is no stage's current task");
         return Ok(());
     }
+    // A held or resuming stage settles on its decision; settle checks that.
     assert_eq!(
         current.aether_agent.as_ref(),
         Some(agent),
@@ -470,42 +471,74 @@ pub async fn stage_task_settled(
     run_follow_up(ctx, follow).await
 }
 
-/// [`stage_settled`] for `agent`'s end that Aether reported at `at`, naming
-/// `task` when it did: an end from before a resume moved the stage to a new
-/// task is the old task's, and never settles the stage.
+/// [`stage_settled`] for `agent`'s end, naming `task` when Aether did: an
+/// end of a task a resume moved the stage away from never settles it.
 pub async fn stage_agent_ended(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
-    (task, at): (Option<&AetherTaskId>, archon_core::Timestamp),
+    task: Option<&AetherTaskId>,
     outcome: StageOutcome,
 ) -> Result<(), ArchonError> {
     let Some(stage) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
         return Ok(());
     };
-    let turn = turn_lock(ctx, &stage.id).await;
-    let stale = {
-        let store = ctx.store.lock().await;
-        let current = store.stage_run(&stage.id)?;
-        current.state.is_terminal() || wake::ended_before_reopen(&store, &current, task, at)?
-    };
-    if stale {
-        tracing::info!(%agent, ?task, %at, "an end of a task the stage left for a resume; ignored");
-        return Ok(());
-    }
     assert!(
         !matches!(outcome, StageOutcome::Completed { .. }),
         "an agent's end is no completion"
     );
+    let turn = turn_lock(ctx, &stage.id).await;
+    if end_is_stale(ctx, &stage.id, agent, task).await? {
+        tracing::info!(%agent, ?task, "an end the stage does not settle on; ignored");
+        return Ok(());
+    }
     let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
     drop(turn);
     run_follow_up(ctx, follow).await
 }
 
-/// Called by the event pump when Aether stopped `agent`, a stage agent, at its
-/// stage deadline: it is woken once to commit and report, or its stage times out.
+/// Whether an end of `agent`, naming `task` when Aether did, settles nothing
+/// of stage `id`: it ended, a resume moved it from that task, or only a
+/// decision settles it. An end naming no task after a resume is the old
+/// task's while Aether shows the agent in a turn. The caller holds the turn lock.
+async fn end_is_stale(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    agent: &AetherAgentId,
+    task: Option<&AetherTaskId>,
+) -> Result<bool, ArchonError> {
+    let unscoped = {
+        let store = ctx.store.lock().await;
+        let current = store.stage_run(id)?;
+        assert_eq!(
+            current.aether_agent.as_ref(),
+            Some(agent),
+            "the agent's own stage"
+        );
+        if current.state.is_terminal()
+            || wake::left_task(&store, &current, task)?
+            || wake::settled_by_decision(&store, &current, false)?.is_some()
+        {
+            return Ok(true);
+        }
+        wake::unscoped_after_wake(&store, &current, task)?
+    };
+    if !unscoped {
+        return Ok(false);
+    }
+    let state = ctx.backend.agent_turn(agent).await?;
+    Ok(matches!(
+        state.turn,
+        archon_core::ports::AgentTurn::Running | archon_core::ports::AgentTurn::Idle
+    ))
+}
+
+/// Called by the event pump when Aether stopped `agent`, a stage agent, on
+/// `task` when it named one, at its stage deadline: it is woken once to
+/// commit and report, or its stage times out.
 pub async fn stage_deadline_stopped(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
+    task: Option<&AetherTaskId>,
 ) -> Result<(), ArchonError> {
     let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
     let Some(stage) = stage else {
@@ -517,7 +550,13 @@ pub async fn stage_deadline_stopped(
         Some(agent),
         "the stage the agent holds"
     );
+    let turn = turn_lock(ctx, &stage.id).await;
+    if end_is_stale(ctx, &stage.id, agent, task).await? {
+        tracing::info!(%agent, ?task, "a deadline stop the stage does not settle on; ignored");
+        return Ok(());
+    }
     let follow = settle::deadline_stopped(ctx, &stage.id).await?;
+    drop(turn);
     run_follow_up(ctx, follow).await
 }
 

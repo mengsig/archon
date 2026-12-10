@@ -201,7 +201,18 @@ async fn settle_verified(
     outcome: StageOutcome,
     decided: bool,
 ) -> Result<FollowUp, ArchonError> {
-    let outcome = stall::intended(&*ctx.store.lock().await, id, outcome)?;
+    let outcome = {
+        let store = ctx.store.lock().await;
+        let outcome = stall::intended(&store, id, outcome)?;
+        let stage = store.stage_run(id)?;
+        let completion = matches!(outcome, StageOutcome::Completed { .. });
+        let waits = super::wake::settled_by_decision(&store, &stage, completion)?;
+        if let Some(why) = waits.filter(|_| !decided && !stage.state.is_terminal()) {
+            tracing::info!(stage = %id, why, "an outcome no decision gave is not settled");
+            return Ok(FollowUp::default());
+        }
+        outcome
+    };
     if Box::pin(held_on_text(ctx, id, &outcome)).await? {
         return Ok(FollowUp::default());
     }
@@ -569,6 +580,8 @@ async fn held_on_text(
         let gated = stage_spec.is_some_and(|of| of.gate != archon_core::catalog::Gate::None);
         (owed, gated)
     };
+    // A final restated verdict stands whatever the text says.
+    let gated = gated && !super::restatement::restated(&*ctx.store.lock().await, &stage)?;
     assert_eq!(stage.id, *id, "the stage asked for");
     super::text_end::hold(ctx, (&run, &stage), owed, gated, outcome).await
 }

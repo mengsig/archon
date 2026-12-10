@@ -330,6 +330,14 @@ pub(super) fn bound(store: &Store, mut settled: StageRun) -> Result<StageRun, Ar
     Ok(settled)
 }
 
+/// Whether `stage`'s attempt holds a final restated verdict: what its next
+/// text says can no longer change the verdict.
+pub(super) fn restated(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let key = Attempt::of(stage).key(KEY_PREFIX);
+    assert!(key.ends_with(&stage.stage_id), "the key names the stage");
+    Ok(load(store, &key)?.is_some_and(|restatement| restatement.restated.is_some()))
+}
+
 /// The store key prefixes of what a live stage attempt keeps.
 const KEY_PREFIXES: [&str; 2] = [KEY_PREFIX, corrections::KEY_PREFIX];
 

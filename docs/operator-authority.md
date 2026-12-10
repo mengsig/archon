@@ -90,6 +90,22 @@ loosening from GitHub, explicit or not, asks for confirmation first.
 | One-command update | `archon update` or the offer at launch | `/upgrade both latest` restarts the daemons | no | no | explicit confirmation, `--yes` or `[update] auto_update` |
 | Shutdown, setup, destructive GC | CLI only | no | no | no | — |
 
+### Decisions on a stage agent
+
+`resume_agent` and `fail_stage` are not operator-only: they decide a stage
+whose agent ended its turn in text, which is the orchestrator's work. You
+reach them as `archon resume-agent agt_… "…"` and `archon fail-stage agt_…
+"…"`, and the orchestrator calls them over its MCP server, where both are
+`Change` requests like `retry_item`. A shared-mode Aether registration must
+class both as `mutation`, as the
+[guide](guide.md#agents-talking-to-the-orchestrator) describes. Neither changes
+authority, so neither is in the Authority feed or undoable.
+
+| Control | CLI | Orchestrator MCP | GitHub | `request_authority` |
+| --- | --- | --- | --- | --- |
+| Resume a stage agent (`resume_agent`) | `archon resume-agent` | `resume_agent` | no | not needed |
+| Fail a held stage (`fail_stage`) | `archon fail-stage` | `fail_stage` | no | not needed |
+
 The confirmation column applies to plain-language requests relayed through
 `request_authority`. Explicit whole-message commands apply directly, since
 the operator has named the exact action. Tightening (lower ceiling, hard pause, lower caps) applies

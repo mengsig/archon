@@ -2941,6 +2941,31 @@ open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
 delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.
+
+**Carried review scope.** That rule also holds across items on one change
+(`executor/review/carried.rs`, `review/roles/carried.rs`). A run carries the
+heads earlier reviews of its change read: the verified head (`run_review`)
+and each role verdict's head of its item's earlier runs on the same branch,
+and, for an `onto` item that is no fresh retry, those of every item that
+delivered to the `onto` pull request (`Store::items_delivered_to`) and of an
+`onto` item target. When a role verdict lists a blocker, archond takes the
+newest carried head that is the reviewed head or its ancestor as the
+baseline and the paths changed since it (`git diff --name-only`). A blocking
+finding whose path lies outside that delta becomes a follow-up, its summary
+marked `[outside the carried review scope]`, unless its `category` is
+`crash`, `panic`, `data-loss`, `corruption` or `security`, or its ID is a
+carried open blocker; a pathless finding keeps its flag. A BLOCKED verdict
+left with no blocker and no unresolved ID reads as accepted with
+recommendations. This happens when the ledger records the verdict and when
+the lead's round is read, so wording cannot reopen the scope. Blockers the
+earlier items left open (raised, never named in `resolved_findings`) are
+handed over: the gate holds each open, on its role, until a review of this
+item names it resolved, fixed or rejected with a reason. A fresh retry's
+line has no carried head among its ancestors, so it is reviewed in full. The
+lead's objective gets a `Carried review scope` section naming the newest
+carried head, the rule and the carried IDs. Items on the `legacy` review
+strategy keep the prompt rule above alone.
+
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer

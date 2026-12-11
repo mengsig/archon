@@ -56,6 +56,19 @@ and pipeline pauses hold running agents with their context. It requires
 
 ### Changed
 
+- **Review scope is frozen across items on one change.** An `onto` item, a
+  plain retry or a fix item queued onto the same pull request no longer
+  re-opens code an earlier review already read: its role reviewers are judged
+  on the delta from the newest head an earlier review of the change read. A new
+  blocking finding outside that delta is recorded as a follow-up unless its
+  category is crash, panic, data loss, corruption or security. Blockers the
+  earlier item left open carry over by ID and hold the gate until a review
+  resolves them. A fresh retry is reviewed in full. Before, such items could
+  restart on findings in old code (PR #621).
+- **A role finding's `path:line` location gives its path.** A location
+  without a `./` prefix kept its line number in the path, so scope and
+  `Review-Fix` path checks never matched it.
+
 - **A pipeline pause also holds the pipeline's running agents.** Until now it
   only kept new items from starting. Item and pipeline pauses, and the
   `--hard` ones, use Aether's keyed subtree pause: the stage's lead and every

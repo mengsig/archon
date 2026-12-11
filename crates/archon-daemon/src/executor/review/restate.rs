@@ -26,7 +26,7 @@ use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState, RoleResultReader};
 use archon_core::run::{StageOutcome, StageRun, Verdict as Said};
 use archon_pipeline::review::roles::VerificationRole;
-use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record};
+use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record, unable_to_run};
 
 use self::again::Shape;
 use self::unable::{Told, Unable, record_readable, record_unable};
@@ -152,12 +152,16 @@ async fn ask_for_record(
         // The ordinary read reports what Aether could not show.
         Ok(_) | Err(_) => return Ok(false),
     };
-    let recorded = carries_record(&summary, structured.as_ref());
+    // A reviewer that could not run is replaced, never asked to restate.
+    if unable_to_run(&summary, structured.as_ref()).is_some() {
+        return Ok(false);
+    }
     // A reviewer asked while it ran had its one ask.
     let clarified = super::reask::clarified(ctx, &child.agent).await?;
     let Some(roles) = roles else {
-        // A standalone review's verdict line counts only where its gate reads it alone.
-        if clarified || recorded {
+        // A standalone review's verdict line counts only where its gate reads it alone;
+        // a record it cannot read is asked for again, as it would fail the stage.
+        if clarified {
             return Ok(false);
         }
         let read = super::reask::checked(ctx, stage, &summary, structured.as_ref()).await?;

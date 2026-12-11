@@ -153,7 +153,12 @@ async fn failed_tasks_and_malformed_results_share_one_replacement() {
             }
         }
         let notes = h.backend.notes();
-        let notes: Vec<_> = notes.iter().filter(|(to, _)| to == &parent).collect();
+        // A malformed result is asked for once more first; that notice is no replacement.
+        let (asked, notes): (Vec<_>, Vec<_>) = notes
+            .iter()
+            .filter(|(to, _)| to == &parent)
+            .partition(|(_, text)| text.contains("once more for its review record"));
+        assert!(asked.len() <= 1, "{asked:?}");
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].1.contains("one fresh reviewer"));
         assert!(notes[1].1.contains("REVIEWER INFRASTRUCTURE"));

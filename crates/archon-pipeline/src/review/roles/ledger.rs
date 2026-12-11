@@ -35,6 +35,18 @@ pub enum RoleRecordKind {
     },
 }
 
+impl RoleRecordKind {
+    /// A reviewer result Archon received but could not read as a verdict.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Infra { unreadable, .. } if *unreadable)
+    }
+
+    /// No verdict for an infrastructure reason: the reviewer gave no result to read.
+    pub fn is_outage(&self) -> bool {
+        matches!(self, Self::Infra { unreadable, .. } if !*unreadable)
+    }
+}
+
 /// An accepted head whose later re-checks ended only in infrastructure outcomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedThenInfra<'a> {
@@ -148,9 +160,15 @@ impl ReviewBudgetLedger {
             self.reviewed_heads.push(head.to_owned());
             self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
         }
-        if self.records.iter().any(|r| {
+        let same = self.records.iter_mut().find(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
-        }) {
+        });
+        if let Some(existing) = same {
+            // An unreadable result outranks an outage recorded for it, even before the flag existed.
+            if existing.kind.is_outage() && record.kind.is_unreadable() {
+                *existing = record;
+                return true;
+            }
             return spawned || released;
         }
         self.records.push(record);

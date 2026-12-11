@@ -496,3 +496,43 @@ async fn an_unreadable_verdict_line_never_ships_unreviewed() {
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
     assert_eq!(gh.count("pr create"), 0);
 }
+
+/// A reviewer that says it could not run had an outage, not an unreadable record:
+/// it is never asked to restate, and the outage keeps its delivery with a note.
+#[tokio::test]
+async fn an_unable_report_stays_an_outage() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let unable = StageOutcome::Completed {
+        summary: "My sandbox cannot run cargo.".into(),
+        structured: Some(json!({"verdict": "unable", "reason": "bwrap: cannot mount proc"})),
+    };
+    reviewer_ends(&h, &lead, &reviewer, unable).await;
+    assert!(h.backend.reopens().is_empty(), "an outage is not restated");
+
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "bailing out because my reviewer could not run".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!(
+            "an outage keeps its delivery: {:?}",
+            h.state(&item.id).await
+        )
+    };
+    assert!(summary.contains("delivered unreviewed"), "{summary}");
+    assert!(summary.contains("bwrap: cannot mount proc"), "{summary}");
+    assert_eq!(
+        pushed(&origin_of(&h), &run.branch).as_deref(),
+        built["commit"].as_str()
+    );
+    assert_eq!(gh.count("pr create"), 1);
+}

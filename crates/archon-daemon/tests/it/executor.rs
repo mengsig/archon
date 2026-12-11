@@ -2773,6 +2773,25 @@ async fn shipped_unreviewed(
     note.to_owned()
 }
 
+/// The item's failure once a reviewer's result stayed unreadable: it names that
+/// reviewer, and nothing is delivered unreviewed.
+async fn failed_unreadable(
+    h: &Harness,
+    item: &archon_core::queue::QueueItem,
+    reviewer: &AetherAgentId,
+) -> String {
+    h.dispatch().await;
+    let branch = h.run(&item.id).await.branch;
+    assert_eq!(pushed(&origin_of(h), &branch), None, "nothing is delivered");
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!("the item fails: {:?}", h.state(&item.id).await);
+    };
+    let named = format!("Review record unreadable: reviewer {reviewer}: ");
+    assert!(error.contains(&named), "{error}");
+    assert!(!error.contains("; delivered unreviewed"), "{error}");
+    error
+}
+
 /// Why the lead's review was refused, owing one final read: the stage gets its
 /// repair turn and nothing is delivered.
 async fn owed_review(h: &Harness, item: &archon_core::queue::QueueItem) -> String {
@@ -2944,11 +2963,8 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
                 assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
             }
             "missing" => {
-                let note = shipped_unreviewed(&h, &item, &built).await;
-                assert!(
-                    note.contains(reviewer.as_str()) && note.contains("no `verdict`"),
-                    "{note}"
-                );
+                let error = failed_unreadable(&h, &item, &reviewer).await;
+                assert!(error.contains("no `verdict`"), "{error}");
             }
             "fail" | "stale" => {
                 let error = refused_review(&h, &item).await;
@@ -2965,7 +2981,7 @@ async fn a_luna_summary_json_verdict_still_needs_to_pass_the_current_commit() {
 }
 
 /// A reviewer whose structured pass its summary states as `Verdict: pass.`
-/// with prose after it passes the gate. A conditional pass gets an outage note.
+/// with prose after it passes the gate. A conditional pass is unreadable: it fails.
 #[tokio::test]
 async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
     let held = "Verdict: pass. Do not merge until CI is green.";
@@ -2994,11 +3010,10 @@ async fn a_pass_stated_with_prose_after_it_satisfies_the_review_record() {
             assert_eq!(review.unwrap().head, verdict_on(&built, "pass")["head"]);
             continue;
         }
-        let note = shipped_unreviewed(&h, &item, &built).await;
-        assert!(note.contains(reviewer.as_str()), "{note}");
+        let error = failed_unreadable(&h, &item, &reviewer).await;
         assert!(
-            note.contains("its summary's final `VERDICT:` line"),
-            "{note}"
+            error.contains("its summary's final `VERDICT:` line"),
+            "{error}"
         );
     }
 }
@@ -3520,8 +3535,7 @@ async fn an_absent_reviewer_id_and_unreadable_result_leave_work_unverified() {
     let prose = h.backend.delegate(&lead, REVIEW_MODEL);
     let built = build_naming(&h, "agt_unrelatedname", &[(&prose, None)]).await;
     h.settle_running(|_| built.clone()).await;
-    let note = shipped_unreviewed(&h, &item, &built).await;
-    assert!(note.contains(prose.as_str()), "{note}");
+    failed_unreadable(&h, &item, &prose).await;
 }
 
 /// A corrected id changes nothing about coverage: a reviewer that read some
@@ -4484,9 +4498,9 @@ async fn a_reviewer_asked_again_with_the_answer_lost_still_holds_its_lead() {
 }
 
 /// The replacement request still goes out. Finishing without a replacement
-/// delivers the committed work with the unreadable review recorded.
+/// fails the stage on the unreadable review: nothing ships unreviewed.
 #[tokio::test]
-async fn a_lead_that_names_the_unreadable_reviewer_delivers_without_a_pass() {
+async fn a_lead_that_names_the_unreadable_reviewer_fails_without_a_pass() {
     let h = Harness::new().await;
     let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
@@ -4500,11 +4514,8 @@ async fn a_lead_that_names_the_unreadable_reviewer_delivers_without_a_pass() {
     let named = pass_by(std::slice::from_ref(&unreadable));
     let built = shipped_by(&h, &lead, "Reviewed", named).await;
     h.settle_running(|_| built.clone()).await;
-    let note = shipped_unreviewed(&h, &item, &built).await;
-    assert!(
-        note.contains(unreadable.as_str()) && note.contains("no readable verdict"),
-        "{note}"
-    );
+    let error = failed_unreadable(&h, &item, &unreadable).await;
+    assert!(error.contains("no readable verdict"), "{error}");
 }
 
 /// The notes are bounded: a third unreadable reviewer of one attempt is left

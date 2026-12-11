@@ -304,7 +304,9 @@ async fn parse_role_verdict(
     summary: &str,
     structured: Option<&serde_json::Value>,
 ) -> Result<RoleReviewRecord, ArchonError> {
-    // The reviewer answered, but not as a verdict: its record is at fault, not infrastructure.
+    // A reviewer that says it could not run had an outage; any other answer that is
+    // no verdict is a fault in its record.
+    let could_not_run = archon_pipeline::review::unable_to_run(summary, structured).is_some();
     let unreadable = |role, reason| {
         make_record(
             child,
@@ -314,7 +316,7 @@ async fn parse_role_verdict(
             None,
             RoleRecordKind::Infra {
                 reason,
-                unreadable: true,
+                unreadable: !could_not_run,
             },
         )
     };

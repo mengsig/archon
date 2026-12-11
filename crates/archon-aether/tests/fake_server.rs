@@ -1067,6 +1067,31 @@ async fn a_tree_s_pause_is_read_through_an_archived_helper() {
     assert_eq!(fake.received_named("list_agents").len(), 1, "one read");
 }
 
+/// A tree whose lead is found but whose helpers cannot be listed is no tree
+/// Aether forgot: the read fails as a refusal, never as `NotFound`.
+#[tokio::test]
+async fn a_tree_whose_helpers_cannot_be_listed_is_not_taken_for_gone() {
+    let (_dir, fake) = fake_aether().await;
+    fake.set_default(
+        "get_agent",
+        Scripted::reply("agent", fake::agent(AGENT, None)),
+    );
+    fake.script("list_agents", Scripted::refuse("not_found", "no such run"));
+    let backend = backend(&fake, any_model()).await;
+    let lead = AetherAgentId::parse(AGENT).unwrap();
+
+    let read = backend.tree_pause(&lead).await;
+    assert!(
+        matches!(&read, Err(ArchonError::Aether(why)) if why.contains("could not be listed")),
+        "{read:?}"
+    );
+    assert_eq!(
+        fake.received_named("list_agents").len(),
+        1,
+        "the listing was asked"
+    );
+}
+
 /// A delegated agent's effort is its config's; an agent Aether forgot, or
 /// one whose config states none, has none.
 #[tokio::test]

@@ -91,7 +91,11 @@ pub async fn pause(
 async fn is_paused(client: &ArchonClient, target: &PauseTarget) -> anyhow::Result<bool> {
     let status = crate::views::fetch_status(client).await?;
     let state = &status.pause;
-    let holds = |scope: String| status.agent_pauses.contains(&scope);
+    // A lift whose resume Aether has not answered yet still holds its agents.
+    let holds = |scope: String| {
+        status.agent_pauses.contains(&scope)
+            || (status.paused_agents.iter()).any(|agent| agent.held_by(&scope))
+    };
     match target {
         PauseTarget::Global { hard } => Ok(*hard || state.global || holds("hard global".into())),
         PauseTarget::Pipeline { name } => {

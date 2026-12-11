@@ -343,6 +343,7 @@ impl Canned {
                 delegations: Default::default(),
                 switched_to: None,
                 merges: Vec::new(),
+                follow_up_issue_error: None,
                 stage_warnings: Vec::new(),
                 message_caps: Vec::new(),
                 clarifications: Vec::new(),

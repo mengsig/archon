@@ -17,6 +17,7 @@ pub const FAKE_LOGIN: &str = "devfake";
 
 /// A `gh` keeping a file per head branch's pull request and logging calls
 /// and the `GH_TOKEN` and `GH_HOST` each had; it knows [`FAKE_LOGIN`]'s token;
+/// Follow-up issues are `follow-<n>.json`.
 /// `fail-<command>` fails it once, `lose-create-reply` loses a create's reply,
 /// `checks` and `annotations` are what `pr checks` and the annotations API say.
 /// `pr view` shows the `view-*` files; a merge at that head marks it merged.
@@ -96,7 +97,8 @@ for file in s.glob("pr-*"):
                 "--format=%(objectname)", f"refs/heads/{head}"], text=True).strip()
         print(json.dumps(dict(url=f"https://github.com/o/r/pull/{n}",number=n,baseRefName=base,headRefOid=oid or None,
             headRefName=head,state="OPEN",body=(s/f"body-{n}").read_text(),
-            isDraft=(s/f"draft-{n}").exists(),isCrossRepository=False)))
+            isDraft=(s/f"draft-{n}").exists(),isCrossRepository=False,id=f"PR_node{n}",
+            headRepository={"name":"r"},headRepositoryOwner={"login":"o"})))
         break
 else:
     sys.exit("GraphQL: Could not resolve to a PullRequest")
@@ -196,6 +198,7 @@ case "$1 $2" in
     done
     ;;
 "repo view")
+    if [ "$5" = viewerPermission ]; then printf '{"viewerPermission":"WRITE"}'; exit 0; fi
     [ -f "$state/checks-after-repo-view" ] && mv "$state/checks-after-repo-view" "$state/view-checks"
     printf '{"squashMergeAllowed":true,"mergeCommitAllowed":true,"rebaseMergeAllowed":false}'
     ;;
@@ -238,6 +241,17 @@ case "$1 $2" in
         echo "HTTP 403: Issues permission denied" >&2
         exit 1
     fi
+    if [ "$4 $5 $6" = "--method POST repos/o/r/labels" ]; then
+        [ -f "$state/follow-label" ] && { echo '{"errors":[{"code":"already_exists"}]}'; echo "gh: Validation Failed (HTTP 422)" >&2; exit 1; }
+        cat > "$state/follow-label"
+        exit 0
+    fi
+    case "$4" in
+    repos/o/r/issues/*)
+        python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$state/follow-${4##*/}.json"
+        exit $?
+        ;;
+    esac
     case "$4 $5" in
     '--paginate repos/'*'/issues'*|'--method POST')
         python3 -c '
@@ -245,15 +259,28 @@ import json,pathlib,sys
 s=pathlib.Path(sys.argv[1])
 mode=sys.argv[2]
 files=sorted(s.glob("review-issue-*.json"))
-if mode=="--paginate":
+if mode=="--paginate" and "startswith(" in sys.argv[3]:
+    marker=json.loads(sys.argv[3].split("startswith(")[1].rsplit("))) |",1)[0])
+    for path in sorted(s.glob("follow-*.json")):
+        entry=json.loads(path.read_text())
+        if entry["state"]=="open" and entry["body"].startswith(marker):
+            print(entry["url"])
+elif mode=="--paginate":
     marker=json.loads(sys.argv[3].split(" == ")[-1].split(") | ")[0])
     for path in files:
         entry=json.loads(path.read_text())
         if entry["body"].splitlines()[0]==marker:
             print(entry["url"])
 else:
-    body=json.load(sys.stdin)["body"]
+    payload=json.load(sys.stdin)
+    body=payload["body"]
     assert len(body)<=65536
+    if "labels" in payload:
+        n=101+len(list(s.glob("follow-*.json")))
+        url=f"https://github.com/o/r/issues/{n}"
+        (s/f"follow-{n}.json").write_text(json.dumps(dict(payload, url=url, state="open")))
+        print(url)
+        sys.exit(0)
     url="https://github.com/o/r/issues/2"
     (s/f"review-issue-{len(files)+1}.json").write_text(json.dumps(dict(body=body,url=url)))
     if (s/"lose-review-reply").exists():
@@ -350,6 +377,22 @@ impl FakeGh {
 
     pub fn lose_next_review_reply(&self) {
         std::fs::write(self.state.join("lose-review-reply"), "").unwrap();
+    }
+
+    /// The follow-up issues opened so far, oldest first.
+    pub fn follow_up_issues(&self) -> Vec<Value> {
+        let read = |n: u64| std::fs::read_to_string(self.state.join(format!("follow-{n}.json")));
+        let parsed = |raw: String| serde_json::from_str(&raw).expect("an issue");
+        (101..).map_while(|n| read(n).ok()).map(parsed).collect()
+    }
+
+    /// Follow-up issue `number` is closed on GitHub from now on.
+    pub fn close_follow_up(&self, number: u64) {
+        let file = self.state.join(format!("follow-{number}.json"));
+        let mut issue: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("an issue")).expect("json");
+        issue["state"] = json!("closed");
+        std::fs::write(file, issue.to_string()).expect("closed");
     }
 
     pub fn deny_issue_creation(&self) {

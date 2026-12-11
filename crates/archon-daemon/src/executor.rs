@@ -99,6 +99,7 @@ pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
 pub(crate) use run_node::{is_node_agent, node_run, prune_retired_node_agents};
+pub(crate) use ship::follow_up_issue_error;
 pub(crate) use ship::{prune_finished_ships, shipped_commit, withdraw_owed_merge};
 pub(crate) use spawn::reserved_models;
 pub(crate) use spawn::{

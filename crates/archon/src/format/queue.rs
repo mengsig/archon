@@ -212,6 +212,9 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
     if let Some(check) = &item.model_plan.catalog_check {
         let _ = writeln!(out, "{}", sanitize_line(&check.to_string()));
     }
+    if let Some(why) = &detail.follow_up_issue_error {
+        let _ = writeln!(out, "follow-up issues: {}", sanitize_line(why));
+    }
     plan_lines(&mut out, item);
     origin_lines(&mut out, &detail.plan_origins);
     sizing_lines(&mut out, item);
@@ -942,6 +945,7 @@ mod tests {
             delegations: Default::default(),
             switched_to: None,
             merges: Vec::new(),
+            follow_up_issue_error: None,
             stage_warnings: Vec::new(),
             message_caps: Vec::new(),
             clarifications: Vec::new(),
@@ -1309,6 +1313,7 @@ mod tests {
             delegations: Default::default(),
             switched_to: None,
             merges: Vec::new(),
+            follow_up_issue_error: None,
             stage_warnings: Vec::new(),
             message_caps: Vec::new(),
             clarifications: Vec::new(),

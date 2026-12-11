@@ -2839,6 +2839,9 @@ pub struct ItemDetail {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Stage clarifications: open only in status, complete history in item detail.
     pub clarifications: Vec<crate::agent_message::Clarification>,
+    /// Why a review follow-up of its pull request got no GitHub issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_issue_error: Option<String>,
 }
 
 /// An agent a stage agent delegated to, itself or through another.

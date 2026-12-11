@@ -53,6 +53,12 @@ and pipeline pauses hold running agents with their context. It requires
   `queue_status` list the pauses that hold agents and each held agent with
   its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
   running` when Aether refused the pause) and what holds it.
+- **Follow-up issues.** `[review] follow_up_issues = "on"` (operator-only,
+  default off, per repository or global): shipping a pull request files one
+  deduplicated `archon-follow-up` GitHub issue per non-blocking review
+  follow-up and links them in its body. Issue text is redacted and never
+  carries briefs or operator text. A filing failure is shown on the item by
+  `archon queue show`, notified once, and never fails it.
 
 ### Changed
 

@@ -2966,6 +2966,22 @@ lead's objective gets a `Carried review scope` section naming the newest
 carried head, the rule and the carried IDs. Items on the `legacy` review
 strategy keep the prompt rule above alone.
 
+**Follow-up issues.** With `[review] follow_up_issues = "on"` (operator-only,
+default off; `executor/ship/follow_up_issues.rs`), delivery files one GitHub
+issue per non-blocking review follow-up after publishing the review note,
+through the same `gh` account as ship. Each issue carries the finding, its
+location when known, the PR, the item and the verdict class, labelled
+`archon-follow-up` (created when missing); the PR body links them. Issue text
+is built only from review findings, never from briefs or operator text, and
+is redacted of the `gh` token, credential-shaped words and local paths.
+Dedupe is a SHA-256 of repository, category, path and normalized summary,
+kept in `kv` and marked in the issue body; an open issue is reused, and
+re-shipping the same PR files nothing new. Filing is serialized per daemon.
+A GitHub failure is recorded on the item, shown by `archon queue show` and
+notified once, and never fails the delivery; only a store failure does.
+While the setting is on, a review note that fits stays in the PR body
+instead of a collected follow-up issue.
+
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer

@@ -31,7 +31,8 @@
 //!    apart. So Archon reads which members are paused, beneath archived
 //!    helpers too, before it first asks a pause and stores them with the
 //!    step: those are *spared*, never resumed by Archon, and while the pause
-//!    holds it is asked anew every minute for what the other let go of.
+//!    holds it is asked anew every minute for what the other let go of. Each
+//!    such ask, retried too, reads the tree first and keeps what it spared.
 //!
 //!    A member that ended keeps the stamp of a subtree pause, never a pause
 //!    of it alone. Its stamp is another's, and it is spared, only when that
@@ -41,7 +42,8 @@
 //!    Archon's that resumed the members one by one could not clear. And a
 //!    spared member not so rooted that a later read finds ended is spared no
 //!    longer: the pause another made of it ended with it. A member a later
-//!    read finds paused alone or rooted elsewhere is another's from then on.
+//!    read finds paused alone or rooted elsewhere is another's from then on,
+//!    rooted as that read shows it.
 //!
 //!    Archon reads the tree again before any resume. Aether's subtree resume
 //!    unpauses every member, lifts a provider suspension from one that is not

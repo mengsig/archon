@@ -8,6 +8,7 @@ use super::{ended_in_text, fail_stage, shift_hold, stage_now, unavailable};
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
+use archon_core::ports::AgentTurn;
 use archon_core::run::StageState;
 use common::Harness;
 use serde_json::json;
@@ -322,4 +323,84 @@ async fn an_owed_lift_shows_beside_a_scope_in_force() {
     );
     let shown = status(&h).await.paused_agents;
     assert!(shown.iter().any(|agent| agent.held_by(&label)), "{shown:?}");
+}
+
+/// Archon's pause asked again a minute later gets no answer; the operator
+/// then pauses the lead alone. The retry reads the tree again and spares the
+/// lead, so the lift leaves the operator's pause.
+#[tokio::test]
+async fn an_unanswered_pause_asked_again_keeps_a_later_operator_pause() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its second pause is lost").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.fail_next_pause(unavailable());
+    h.dispatch().await;
+    h.backend.pause_outside_via(&lead, None);
+    h.dispatch().await;
+    let stored = entry(&h, &lead).await.expect("held");
+    assert!(stored["pending"].is_null(), "answered: {stored}");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    let mut paused = h.backend.paused();
+    paused.sort();
+    assert_eq!(paused, vec![lead.clone(), theirs], "neither is Archon's");
+    assert!(h.backend.resume_keys(&lead).is_empty(), "never resumed");
+}
+
+/// A helper another's subtree pause took is later paused alone instead: the
+/// pause asked again sees that, so once the tree ended no stale root of
+/// another's keeps Archon's stamp on the lead.
+#[tokio::test]
+async fn a_helper_paused_alone_after_another_s_tree_pause_is_not_rooted() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its helper changes hands").await;
+    let theirs = helper(&h, &lead, "theirs");
+    let moved = helper(&h, &lead, "moved");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    let above = AetherAgentId::parse("agt_above").expect("an agent id");
+    h.backend.pause_outside_via(&moved, Some(&above));
+    age_foreign(&h, &lead).await;
+    h.dispatch().await;
+    let stored = entry(&h, &lead).await.expect("held");
+    assert_eq!(stored["rooted"], json!([moved.to_string()]), "{stored}");
+
+    h.backend.pause_outside_via(&moved, None);
+    age_foreign(&h, &lead).await;
+    h.dispatch().await;
+    let stored = entry(&h, &lead).await.expect("held");
+    assert_eq!(stored["rooted"], json!([]), "paused alone now: {stored}");
+    h.backend.set_turn(&theirs, AgentTurn::Ended);
+    h.backend.set_turn(&moved, AgentTurn::Ended);
+    h.backend.kill(&lead);
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("the tree is resumed whole");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// An item pause left unanswered, its lift unable to confirm it, and a
+/// pipeline pause that then does: the pause stands under the pipeline, and
+/// status owes the item no lift.
+#[tokio::test]
+async fn a_pause_confirmed_under_a_new_scope_owes_no_earlier_lift() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "paused, lifted, paused by pipeline").await;
+    h.backend.fail_next_pause(unavailable());
+    pause(&h, item_of(&item.id)).await.expect_err("no answer");
+    h.backend.fail_next_pause(unavailable());
+    lift(&h, item_of(&item.id))
+        .await
+        .expect_err("the pause is not confirmed");
+    pause(&h, pipeline()).await.expect("pipeline pause");
+
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("nothing owed for the item");
+    let (_, holds) = held(&h, &lead).await.expect("held by the pipeline");
+    assert_eq!(holds, vec![format!("pipeline {}", common::PIPELINE)]);
+    assert_eq!(h.backend.paused(), vec![lead.clone()]);
 }

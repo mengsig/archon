@@ -203,43 +203,117 @@ fn nested_records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), Stri
     Ok(())
 }
 
-/// `Err` naming a blocker a review record in `summary` lists at any depth that freezing
-/// left unaccounted for: an open ID, or a blocking finding `accounted` does not hold.
+/// The keys of a review record or finding: each one a summary states must sit in an object
+/// [`text_blockers_accounted`] read, or a record it cannot read may hide a blocker.
+const RECORD_KEYS: [&str; 5] = [
+    "findings",
+    "blocking",
+    "unresolved_findings",
+    "resolutions",
+    "resolved_findings",
+];
+
+/// `Err` naming a blocker the summary states anywhere that freezing left unaccounted for: an
+/// open or unreadable resolution, or a blocking finding `accounted` does not hold. Fails
+/// closed: a record key outside every readable object is unaccounted for too.
 pub(super) fn text_blockers_accounted(
     summary: &str,
     role: VerificationRole,
     mut accounted: impl FnMut(&RoleFinding) -> bool,
 ) -> Result<(), String> {
-    for record in nested_records(summary) {
-        assert!(record.is_object(), "a nested record is an object");
-        if let Some(id) = open_ids(&record).first() {
-            return Err(format!("a review record in its summary leaves {id} open"));
+    let text: Vec<&str> = summary.lines().map(strip_nesting).collect();
+    let text = text.join("\n");
+    let objects = every_object(&text);
+    for key in RECORD_KEYS {
+        let read = objects.iter().filter(|o| o.get(key).is_some()).count();
+        if key_mentions(&text, key) > read {
+            return Err(format!(
+                "its summary holds an unreadable record naming `{key}`"
+            ));
         }
-        // As in a structured result, an unflagged finding of a blocking record blocks.
-        let unflagged_blocks = stated_blocks(&record);
-        let listed = record["findings"].as_array().into_iter().flatten();
-        for (idx, item) in listed.enumerate() {
-            let flag = &item["blocking"];
-            let flagged = flag == &Value::Bool(true) || flag == "true";
-            if !flagged && !(flag.is_null() && unflagged_blocks) {
-                continue;
+    }
+    for object in &objects {
+        assert!(object.is_object(), "only objects are read");
+        let resolves = ["unresolved_findings", "resolutions", "resolved_findings"];
+        if resolves.iter().any(|key| object.get(key).is_some()) {
+            super::parse_resolutions(Some(object))
+                .map_err(|why| format!("its summary states unreadable resolutions: {why}"))?;
+            if let Some(id) = open_ids(object).first() {
+                return Err(format!("a review record in its summary leaves {id} open"));
             }
-            // An unreadable or unnamed blocker is accounted for by nothing.
-            let read = super::parse_one_finding("text", role, RoleOutcome::Blocked, idx, item);
-            let freed = read.is_ok_and(|finding| {
-                assert!(finding.blocking, "a flagged finding reads as blocking");
-                item["id"].is_string() && accounted(&finding)
-            });
-            if !freed {
-                return Err(format!(
-                    "a review record in its summary lists blocking finding {} its result \
-                     does not make a follow-up",
-                    item["id"]
-                ));
+        }
+        if object.get("blocking").is_some_and(|flag| flag != false) {
+            finding_accounted(object, role, 0, &mut accounted)?;
+        }
+        // As in a structured result, an unflagged finding blocks unless its record accepts.
+        let accepts = ["outcome", "verdict"]
+            .iter()
+            .any(|key| object.get(*key).is_some())
+            && !stated_blocks(object);
+        let listed = object["findings"].as_array().into_iter().flatten();
+        for (idx, item) in listed
+            .enumerate()
+            .filter(|(_, f)| f.get("blocking").is_none())
+        {
+            if !accepts {
+                finding_accounted(item, role, idx, &mut accounted)?;
             }
         }
     }
     Ok(())
+}
+
+/// `Ok` when `item` reads as a named blocking finding that `accounted` holds.
+fn finding_accounted(
+    item: &Value,
+    role: VerificationRole,
+    idx: usize,
+    accounted: &mut impl FnMut(&RoleFinding) -> bool,
+) -> Result<(), String> {
+    // An unreadable or unnamed blocker is accounted for by nothing.
+    let read = super::parse_one_finding("text", role, RoleOutcome::Blocked, idx, item);
+    let freed = read.is_ok_and(|finding| {
+        assert!(
+            finding.blocking,
+            "an unflagged finding of a blocked result blocks"
+        );
+        item["id"].is_string() && accounted(&finding)
+    });
+    if freed {
+        return Ok(());
+    }
+    Err(format!(
+        "its summary lists blocking finding {} its result does not make a follow-up",
+        item["id"]
+    ))
+}
+
+/// Every JSON object in `text` at any position, objects within objects included.
+fn every_object(text: &str) -> Vec<Value> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('{') {
+        let mut stream = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && value.is_object()
+        {
+            found.push(value);
+        }
+    }
+    assert!(
+        found.len() <= text.matches('{').count(),
+        "each object opens with a brace"
+    );
+    found
+}
+
+/// How often `text` names `key` as a JSON key: quoted and followed by a colon, escaped
+/// quotes counted too, so a record encoded inside a string is never read as none.
+fn key_mentions(text: &str, key: &str) -> usize {
+    let text = text.replace("\\\"", "\"");
+    let quoted = format!("\"{key}\"");
+    text.match_indices(&quoted)
+        .filter(|(at, _)| text[at + quoted.len()..].trim_start().starts_with(':'))
+        .count()
 }
 
 /// Whether every verdict line agrees with `outcome` on accepting or blocking.

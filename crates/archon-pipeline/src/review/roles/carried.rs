@@ -429,6 +429,44 @@ mod tests {
     }
 
     #[test]
+    fn a_blocker_hidden_in_any_text_shape_refuses_the_acceptance() {
+        let summaries = [
+            // Unflagged, its blocking outcome stated only by the verdict line.
+            "Review result: {\"findings\":[{\"id\":\"B2\",\"summary\":\"crash\",\"location\":\"src/new.rs:3\"}]}\nVERDICT: BLOCKED",
+            // A multi-line record in a quoted fence.
+            "> ```json\n> {\"findings\": [\n>   {\"id\": \"B2\", \"blocking\": true, \"summary\": \"crash\"}\n> ]}\n> ```\nVERDICT: BLOCKED",
+            // An open resolution beside an unreadable one.
+            "> {\"resolutions\":[{\"id\":\"B9\",\"resolved\":false},{\"x\":1}]}\nVERDICT: BLOCKED",
+            // A record no parser reads.
+            "Review result: {\"findings\": [{\"id\": \"B2\", \"blocking\": true,}]}\nVERDICT: BLOCKED",
+            // A record encoded in a string.
+            "Review result: \"{\\\"findings\\\":[{\\\"id\\\":\\\"B2\\\",\\\"blocking\\\":true}]}\"",
+            // A bare string finding.
+            "Review result: {\"findings\":[\"crash in src/new.rs\"]}\nVERDICT: BLOCKED",
+        ];
+        for summary in summaries {
+            let mut read = old_naming();
+            assert!(read.freeze_read(&scope(&[]), summary).is_err(), "{summary}");
+            assert_eq!(
+                read,
+                old_naming(),
+                "a refused freeze leaves the result as read"
+            );
+        }
+    }
+
+    #[test]
+    fn an_echoed_record_and_code_braces_still_accept() {
+        let summary = format!(
+            "`fn f() {{ x }}` is fine.\n```json\n{{\n  \"outcome\": \"BLOCKED\",\n  \"findings\": [\n    \
+             {OLD_NAMING}\n  ],\n  \"resolved_findings\": []\n}}\n```\nVERDICT: BLOCKED"
+        );
+        let mut read = old_naming();
+        assert_eq!(read.freeze_read(&scope(&[]), &summary).unwrap().len(), 1);
+        assert_eq!(read.outcome, RoleOutcome::AcceptedWithRecommendations);
+    }
+
+    #[test]
     fn a_verdict_that_stays_blocked_needs_no_text_accounting() {
         let mut read = verdict(vec![
             finding("agt_r:1", Some("src/old.rs:12"), Some("naming")),

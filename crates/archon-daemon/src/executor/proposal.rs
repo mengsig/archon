@@ -228,6 +228,7 @@ mod tests {
                     risk: None,
                     risk_accepted: false,
                     risk_acceptance: None,
+                    imported_from: None,
                     supersedes: None,
                     state: QueueState::Queued,
                     created_at: now,

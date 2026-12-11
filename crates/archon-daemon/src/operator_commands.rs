@@ -40,22 +40,25 @@ pub(crate) async fn handle(
     let Some(agent) = &event.agent else {
         return Ok(());
     };
+    // One normalized text is both the evidence and what is parsed, so a
+    // command always quotes the words it was parsed from.
+    let text = message.text.trim();
     let evidence = OperatorMessage {
         agent: Some(agent.clone()),
         seq,
         channel: channel.clone(),
-        text: message
-            .text
-            .chars()
-            .take(evidence::MAX_MESSAGE_CHARS)
-            .collect(),
+        text: text.chars().take(evidence::MAX_MESSAGE_CHARS).collect(),
         at: event.at,
     };
+    assert!(
+        text.is_empty() || !evidence.text.trim().is_empty(),
+        "the evidence keeps the start of the words parsed"
+    );
     evidence::record(ctx, &evidence).await?;
     if let Some(device) = &message.device {
         tracing::info!(device, role = "operator", %agent, seq, "a line from an Aether operator device carries operator authority");
     }
-    execute(ctx, evidence, &message.text).await
+    execute(ctx, evidence, text).await
 }
 
 /// The operator socket is already authenticated, including in shared mode.

@@ -91,6 +91,22 @@ async fn confirmed(h: &Harness, request: Request, seq: u64) {
     deliver(h, seq + 1, user("yes")).await;
 }
 
+/// The `escalate=off` entries of the Authority feed: the item each names, and its result.
+async fn escalate_off_audits(h: &Harness) -> Vec<(String, String)> {
+    let feed = h.ctx.store.lock().await.feed_after(0, 1000).unwrap();
+    feed.into_iter()
+        .filter_map(|row| match row.entry {
+            FeedEntry::Authority {
+                action,
+                result,
+                after,
+                ..
+            } if action == "escalate=off" => Some((after["item"].as_str()?.to_owned(), result)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The operator actions the Authority feed says were applied.
 async fn authority_feed(h: &Harness) -> Vec<String> {
     let feed = h.ctx.store.lock().await.feed_after(0, 1000).unwrap();
@@ -161,10 +177,19 @@ async fn escalate_off_needs_a_fresh_verbatim_operator_citation() {
     confirmed(&h, update(&queued, "escalate=off"), 13).await;
     assert!(h.item(&queued.id).await.risk_accepted);
     assert_eq!(
-        authority_feed(&h).await.len(),
-        2,
-        "the feed records both sets"
+        authority_feed(&h).await,
+        ["escalate=off", "enqueue", "escalate=off", "update_item"],
+        "the feed records both requests and both stored sets"
     );
+    // Each stored set names its item, the new enqueued one included.
+    let audits = escalate_off_audits(&h).await;
+    let items: Vec<_> = audits.iter().map(|(item, _)| item.as_str()).collect();
+    assert_eq!(items, [stored.id.as_str(), queued.id.as_str()]);
+    let applied = format!(
+        "applied to {}: risk accepted by operator (inbox 11)",
+        stored.id
+    );
+    assert_eq!(audits[0].1, applied);
 }
 
 #[tokio::test]
@@ -180,7 +205,27 @@ async fn a_whole_message_operator_command_turns_it_off() {
     let stored = h.item(&queued.id).await;
     assert!(stored.risk_accepted, "{:?}", stored.risk_acceptance);
     assert_eq!(stored.risk_acceptance.unwrap().inbox, Some(1));
-    assert_eq!(authority_feed(&h).await.len(), 1);
+    assert_eq!(authority_feed(&h).await, ["escalate=off", "update_item"]);
+    let [(audited, result)] = escalate_off_audits(&h).await.try_into().unwrap();
+    assert_eq!(audited, queued.id.as_str());
+    assert!(result.contains("(inbox 1)"), "{result}");
+}
+
+/// A command after enough leading whitespace to fill the evidence window
+/// once panicked on a blank quote; now the words parsed are the words quoted.
+#[tokio::test]
+async fn a_command_after_leading_whitespace_quotes_its_own_words() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", queued.id);
+    let padded = format!("{}\n\t{command}", " ".repeat(4_000));
+    deliver(&h, 1, user(&padded)).await;
+    let stored = h.item(&queued.id).await;
+    let citation = stored.risk_acceptance.expect("the command applied");
+    assert_eq!(
+        (citation.inbox, citation.quote.as_str()),
+        (Some(1), command.as_str())
+    );
 }
 
 #[tokio::test]
@@ -579,6 +624,109 @@ async fn a_steer_with_a_note_and_escalate_off_lands_both_on_a_queued_item() {
     assert!(stored.risk_accepted, "the risk change is stored");
     assert!(stored.brief.contains(NOTE), "the note is stored");
     assert_eq!(authority_feed(&h).await, vec!["escalate=off".to_owned()]);
+}
+
+#[tokio::test]
+async fn an_initiative_member_never_gets_escalate_off() {
+    use archon_core::initiative::{EnqueueInitiative, InitiativeMember};
+    let h = harness(AetherMode::Dedicated).await;
+    let planned = InitiativeMember {
+        intent: None,
+        onto: None,
+        repo: RepoRef(REPO_NAME.into()),
+        brief: "open the socket to the group".into(),
+        title: None,
+        pipeline: Some("direct".into()),
+        model_plan: None,
+        model_reasons: None,
+        autonomy: Default::default(),
+        after: Vec::new(),
+    };
+    let request = EnqueueInitiative {
+        title: "Open the sockets".into(),
+        contract: "Both sockets open to the group.".into(),
+        atomic: false,
+        idempotency_key: None,
+        members: vec![planned.clone(), planned],
+    };
+    let Ok(Reply::Initiative(detail)) = h.cli(Request::EnqueueInitiative(request)).await else {
+        panic!("the initiative is queued");
+    };
+    let member = detail.members[0].clone();
+    assert!(member.initiative.is_some() && member.pipeline == "direct");
+    let refused = h.cli(update(&member, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    deliver(&h, 1, user(SAID)).await;
+    let asked = h.orchestrator(cited(update(&member, "escalate=off"), 1, SAID));
+    let refused = asked.await.expect_err("refused before asking");
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    let cancelled = QueueState::Cancelled { reason: None };
+    let now = archon_core::now();
+    let store = &h.ctx.store;
+    store
+        .lock()
+        .await
+        .transition_item(&member.id, cancelled, now)
+        .unwrap();
+    let retry = Request::RetryItem {
+        item: member.id.clone(),
+        autonomy: Some(knobs("escalate=off")),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    };
+    let refused = h.cli(retry).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    assert!(accepted_items(&h).await.is_empty());
+}
+
+/// The post of a failed build keeps the acceptance, however long its title.
+#[tokio::test]
+async fn a_failed_builds_post_says_the_operator_accepted_the_risk() {
+    let h = harness(AetherMode::Dedicated).await;
+    let mut request = enqueue("direct", "escalate=off");
+    let Request::Enqueue(enqueue_request) = &mut request else {
+        unreachable!("built as an enqueue")
+    };
+    enqueue_request.title = format!("a risky change {}", "with a long title ".repeat(9));
+    let accepted = item(h.cli(request).await);
+    assert!(accepted.risk_accepted);
+    h.dispatch().await;
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "the socket would not open".into(),
+        infra: false,
+    })
+    .await;
+    assert!(matches!(
+        h.item(&accepted.id).await.state,
+        QueueState::Failed { .. }
+    ));
+    let kinds = [
+        archon_core::notify::NotificationKind::Outcome,
+        archon_core::notify::NotificationKind::Blocker,
+    ];
+    let mut posts = Vec::new();
+    for kind in kinds {
+        posts.extend(h.notices(kind).await);
+    }
+    let [post] = posts.try_into().expect("one failure post");
+    assert!(post.starts_with("Failed: a risky change"), "{post}");
+    assert!(
+        post.contains("… [risk accepted by operator (operator CLI)] — "),
+        "{post}"
+    );
 }
 
 #[tokio::test]

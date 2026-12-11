@@ -1,15 +1,17 @@
 //! `autonomy.escalate` of an item: `off` records the operator's acceptance
 //! of risk on a direct item, whose build then goes ahead on risky work
 //! instead of escalating; `on`, a tightening anyone may ask for, clears it.
-//! Only operator provenance turns it off, and never for an external request.
+//! Only operator provenance turns it off, and never for an external request,
+//! an imported issue or an initiative member.
 
-use archon_core::authority::{OperatorChannel, OperatorMessage};
+use archon_core::authority::OperatorMessage;
 use archon_core::autonomy::EscalateMode;
 use archon_core::error::ArchonError;
 use archon_core::github::GithubThread;
-use archon_core::id::QueueItemId;
+use archon_core::id::{InitiativeId, QueueItemId};
 use archon_core::notify::FeedEntry;
 use archon_core::plan_origin::Authority;
+use archon_core::protocol::github_links::{GithubRef, LinkRelation};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::risk_acceptance::RiskAcceptance;
 use archon_pipeline::builtin::DEFAULT_PIPELINE;
@@ -51,6 +53,10 @@ pub(crate) struct Target<'a> {
     pub pipeline: &'a str,
     /// The GitHub thread that asked for it.
     pub origin: Option<&'a GithubThread>,
+    /// The GitHub issue it was imported from, whose words are its brief.
+    pub imported: Option<&'a GithubRef>,
+    /// The initiative it is a member of, whose plan the operator never approved item by item.
+    pub initiative: Option<&'a InitiativeId>,
     pub current: Option<&'a RiskAcceptance>,
     /// A steer gave it a stage list of its own, whose build prompt is not direct's.
     pub reshaped: bool,
@@ -94,18 +100,38 @@ fn grant(target: Target<'_>, provenance: &Provenance) -> Result<RiskChange, Arch
     let Provenance::Operator(cited) = provenance else {
         return Err(ArchonError::Forbidden(OPERATOR_ONLY.into()));
     };
-    if let Some(thread) = target.origin {
-        return Err(ArchonError::Forbidden(format!(
-            "this item was queued for the GitHub request {}: an item queued for an external \
-             request never gets escalate=off; enqueue the work afresh, without that origin, \
-             to accept its risk",
-            thread.url()
-        )));
-    }
+    refuse_external(target)?;
     if target.current.is_some() {
         return Ok(RiskChange::Keep);
     }
     Ok(RiskChange::Set(cited.clone()))
+}
+
+/// Refuse escalate=off for an item whose work an outsider or a plan wrote:
+/// queued for a GitHub request, imported from an issue, or an initiative member.
+fn refuse_external(target: Target<'_>) -> Result<(), ArchonError> {
+    let afresh = "enqueue the work afresh, as a standalone item of your own, to accept its risk";
+    if let Some(thread) = target.origin {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was queued for the GitHub request {}: an item queued for an external \
+             request never gets escalate=off; {afresh}",
+            thread.url()
+        )));
+    }
+    if let Some(issue) = target.imported {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was imported from the GitHub issue https://{}/{}/issues/{}, whose \
+             words are its brief: like an external request it never gets escalate=off; {afresh}",
+            issue.host, issue.repo, issue.number
+        )));
+    }
+    if let Some(initiative) = target.initiative {
+        return Err(ArchonError::Forbidden(format!(
+            "this item is a member of initiative {initiative}: escalate=off is an operator \
+             grant for one standalone item, never for an initiative's planned work; {afresh}"
+        )));
+    }
+    Ok(())
 }
 
 /// [`decide`] for `item` as it stands, on the pipeline a steer switched it to.
@@ -118,18 +144,41 @@ pub(crate) async fn decide_for(
     if asked.is_none() {
         return Ok(RiskChange::Keep);
     }
-    let (switched, reshaped) = {
+    let (switched, reshaped, linked) = {
         let store = ctx.store.lock().await;
         let switched = crate::executor::steer::switched_to(&store, item)?;
-        (switched, crate::executor::steer::reshaped(&store, item)?)
+        let reshaped = crate::executor::steer::reshaped(&store, item)?;
+        (switched, reshaped, imported_link(&store, item)?)
     };
     let target = Target {
         pipeline: switched.as_deref().unwrap_or(&item.pipeline),
         origin: item.origin.as_ref(),
+        imported: item.imported_from.as_deref().or(linked.as_ref()),
+        initiative: item.initiative.as_ref(),
         current: item.risk_acceptance.as_deref(),
         reshaped,
     };
     decide(asked, target, provenance)
+}
+
+/// The issue `item` was imported from by its `imported` link: an item
+/// imported before `imported_from` was recorded has only that.
+fn imported_link(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+) -> Result<Option<GithubRef>, ArchonError> {
+    if item.imported_from.is_some() {
+        return Ok(None);
+    }
+    let links = store.item_links(&item.id)?;
+    let imported = links
+        .into_iter()
+        .find(|link| link.relation == LinkRelation::Imported);
+    assert!(
+        imported.as_ref().is_none_or(|link| link.item == item.id),
+        "a link of this item"
+    );
+    Ok(imported.map(|link| link.reference))
 }
 
 /// Refuse `change` of an item whose build has started or succeeded: that
@@ -189,7 +238,7 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
                 item.id,
                 cited.line()
             );
-            (text, audit_cli_set(&item.id, cited))
+            (text, Some(audit_set(&item.id, cited)))
         }
     };
     assert_eq!(
@@ -241,19 +290,20 @@ fn evidence(accepted: &RiskAcceptance) -> OperatorMessage {
     }
 }
 
-/// The feed entry for a set from the operator's own CLI, which no audited
-/// authority request records; a cited set has its entry already.
-fn audit_cli_set(id: &QueueItemId, set: &RiskAcceptance) -> Option<FeedEntry> {
-    if set.channel != OperatorChannel::Cli {
-        return None;
-    }
-    Some(FeedEntry::Authority {
+/// The feed entry for a set as stored on item `id`, whichever way the
+/// operator asked: the authority request's own entry names no new item.
+fn audit_set(id: &QueueItemId, set: &RiskAcceptance) -> FeedEntry {
+    assert!(
+        !set.quote.trim().is_empty(),
+        "a set cites the operator's words"
+    );
+    FeedEntry::Authority {
         evidence: evidence(set),
         action: "escalate=off".into(),
-        result: format!("applied: {}", set.line()),
+        result: format!("applied to {id}: {}", set.line()),
         before: json!({"item": id, "risk_acceptance": null}),
         after: json!({"item": id, "risk_acceptance": set}),
-    })
+    }
 }
 
 /// The feed entry for clearing `cleared`, citing the acceptance it ends.
@@ -262,7 +312,7 @@ fn audit_clear(id: &QueueItemId, cleared: &RiskAcceptance, why: &str) -> FeedEnt
     FeedEntry::Authority {
         evidence: evidence(cleared),
         action: "escalate=on".into(),
-        result: format!("applied: {} cleared ({why})", cleared.line()),
+        result: format!("applied to {id}: {} cleared ({why})", cleared.line()),
         before: json!({"item": id, "risk_acceptance": cleared}),
         after: json!({"item": id, "risk_acceptance": null}),
     }
@@ -271,6 +321,7 @@ fn audit_clear(id: &QueueItemId, cleared: &RiskAcceptance, why: &str) -> FeedEnt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archon_core::authority::OperatorChannel;
 
     fn cited(channel: OperatorChannel) -> RiskAcceptance {
         let message = OperatorMessage {
@@ -285,12 +336,15 @@ mod tests {
             "build it on direct and accept the risk",
             message.at,
         )
+        .expect("a quote")
     }
 
     fn direct() -> Target<'static> {
         Target {
             pipeline: DEFAULT_PIPELINE,
             origin: None,
+            imported: None,
+            initiative: None,
             current: None,
             reshaped: false,
         }
@@ -410,6 +464,41 @@ mod tests {
     }
 
     #[test]
+    fn an_imported_issue_or_an_initiative_member_never_gets_escalate_off() {
+        let issue = GithubRef {
+            host: "github.com".into(),
+            repo: "o/r".into(),
+            number: 9,
+            kind: archon_core::protocol::github_links::GithubKind::Issue,
+        };
+        let imported = Target {
+            imported: Some(&issue),
+            ..direct()
+        };
+        let initiative = InitiativeId::new();
+        let member = Target {
+            initiative: Some(&initiative),
+            ..direct()
+        };
+        let operator = Provenance::Operator(cited(OperatorChannel::Cli));
+        for (target, said) in [
+            (
+                imported,
+                "imported from the GitHub issue https://github.com/o/r/issues/9",
+            ),
+            (member, "member of initiative"),
+        ] {
+            let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();
+            assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+            assert!(refused.to_string().contains(said), "{refused}");
+            assert_eq!(
+                decide(Some(EscalateMode::On), target, &Provenance::Agent).unwrap(),
+                RiskChange::Keep
+            );
+        }
+    }
+
+    #[test]
     fn a_reshape_clears_the_acceptance_with_a_note() {
         let mut item =
             crate::knobs::tests::queued_on("direct", archon_core::autonomy::ReviewLevel::None);
@@ -420,7 +509,14 @@ mod tests {
         )
         .unwrap();
         assert!(note.text.contains("risk accepted by operator (inbox 14)"));
-        assert_eq!(note.audit, None, "the cited request writes the feed entry");
+        let Some(FeedEntry::Authority { action, result, .. }) = &note.audit else {
+            panic!("a cited set is in the Authority feed with its item: {note:?}");
+        };
+        assert_eq!(action, "escalate=off");
+        assert!(
+            result.contains(&format!("applied to {}", item.id)),
+            "{result}"
+        );
         assert_eq!(item.escalate(), EscalateMode::Off);
         let note = clear_on_reshape(&mut item, "it was switched to adaptive").unwrap();
         assert!(note.text.contains("no longer applies"), "{note:?}");

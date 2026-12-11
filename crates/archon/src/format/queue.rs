@@ -594,6 +594,7 @@ mod tests {
             risk: None,
             risk_accepted: false,
             risk_acceptance: None,
+            imported_from: None,
             state: QueueState::Queued,
             autonomy: Autonomy::default(),
             origin: None,

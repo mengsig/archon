@@ -701,6 +701,11 @@ fn failure_notice(item: &QueueItem, run: Option<&PipelineRun>, stages: &[StageRu
         .or(fallback)
         .unwrap_or(error.as_str());
     let title = item.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    // After the clip, as `outcome_text` has it, so a long title never drops it.
+    let title = match &item.risk_acceptance {
+        Some(accepted) => format!("{} [{}]", clip(&title, 120), accepted.line()),
+        None => clip(&title, 120),
+    };
     let cause = notice_sentence(cause);
     let punctuation = if cause.ends_with(['.', '!', '?', '…']) {
         ""
@@ -708,8 +713,7 @@ fn failure_notice(item: &QueueItem, run: Option<&PipelineRun>, stages: &[StageRu
         "."
     };
     format!(
-        "Failed: {} — {stage}: {cause}{punctuation} Full detail: archon queue show {} --full",
-        clip(&title, 120),
+        "Failed: {title} — {stage}: {cause}{punctuation} Full detail: archon queue show {} --full",
         item.id
     )
 }

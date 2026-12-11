@@ -160,8 +160,7 @@ pub(super) async fn import_issue(
         autonomy: Default::default(),
         origin: None,
     };
-    let by = archon_core::plan_origin::Authority::Daemon;
-    let item = match super::items::enqueue_item(ctx, request, by).await {
+    let item = match super::items::enqueue_imported(ctx, request, &reference).await {
         Ok(item) => item,
         // A concurrent import of the same issue won the key: return its item.
         Err(error) => match ctx.read_store().await?.imported_item(&key)? {

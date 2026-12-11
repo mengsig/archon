@@ -53,6 +53,22 @@ and pipeline pauses hold running agents with their context. It requires
   `queue_status` list the pauses that hold agents and each held agent with
   its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
   running` when Aether refused the pause) and what holds it.
+- **The operator can accept the risk of one direct item.**
+  `autonomy.escalate = off` (`archon queue add --escalate off`, `/archon item
+  qi_… escalate=off`, or `request_authority` citing the operator) has the
+  direct build go ahead on risky work and list each risk under "Risks
+  accepted by the operator" instead of escalating. Only the operator turns it
+  off, for exactly that item: an item queued for an external GitHub request,
+  an item imported from a GitHub issue (now recorded as `imported_from`; an
+  earlier import is known by its `imported` link) and an initiative member
+  refuse it, and restack fixes and refreshes made from the item never inherit
+  it. The build prompt names only where the operator said it, never the
+  quoted words, which stay in the item's citation and the Authority feed. Each
+  stored set has an `escalate=off` Authority entry naming its item, a cited
+  enqueue's new item included. A whole-message command is trimmed once before
+  its evidence is kept, so leading whitespace no longer leaves a blank quote
+  that stopped archond; a blank quote is refused. Failed outcome posts carry
+  the acceptance like the others, however long the title.
 
 ### Changed
 

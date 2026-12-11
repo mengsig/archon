@@ -64,6 +64,7 @@ fn item(id: &str, title: &str) -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: now,
         updated_at: now,

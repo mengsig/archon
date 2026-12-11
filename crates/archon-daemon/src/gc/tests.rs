@@ -655,6 +655,7 @@ fn item_in(state: QueueState, updated_secs_ago: i64) -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state,
         created_at: at,
         updated_at: at,

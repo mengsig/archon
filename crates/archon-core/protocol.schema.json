@@ -9923,6 +9923,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -14021,6 +14032,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -14999,6 +15021,17 @@
                 },
                 "id": {
                   "$ref": "#/$defs/QueueItemId"
+                },
+                "imported_from": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/GithubRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
                 },
                 "initiative": {
                   "anyOf": [

@@ -899,6 +899,7 @@ pub(super) fn item(state: QueueState) -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state,
         created_at: archon_core::now(),
         updated_at: archon_core::now(),

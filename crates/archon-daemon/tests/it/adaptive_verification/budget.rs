@@ -1,3 +1,4 @@
+use archon_core::model::Effort;
 use archon_pipeline::review::roles::{
     ReviewBudgetLedger, RoleOutcome, RoleRecordKind, VerificationRole,
 };
@@ -227,9 +228,10 @@ async fn unlabelled_and_contradictory_role_verdicts_are_recorded_as_verdicts() {
 }
 
 /// A reviewer the watchdog found ineligible (over the effort cap, clamp unfinished, or
-/// cancelled by policy) is never a verdict, even one the ledger recorded before the mark.
+/// cancelled by policy) is never a verdict, even one the ledger recorded before the mark,
+/// nor an outage: it is recorded voided.
 #[tokio::test]
-async fn an_ineligible_reviewer_s_acceptance_is_infra_not_a_verdict() {
+async fn an_ineligible_reviewer_s_acceptance_is_voided_not_a_verdict() {
     let h = roles_harness().await;
     let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
     let run = h.run(&item.id).await;
@@ -295,8 +297,8 @@ async fn an_ineligible_reviewer_s_acceptance_is_infra_not_a_verdict() {
             .collect();
         assert!(!kinds.is_empty(), "{agent} is recorded: {ledger:?}");
         for record in kinds {
-            let RoleRecordKind::Infra { reason } = &record.kind else {
-                panic!("an ineligible review is infra: {ledger:?}");
+            let RoleRecordKind::Ineligible { reason } = &record.kind else {
+                panic!("an ineligible review is voided: {ledger:?}");
             };
             assert!(reason.contains(why), "{reason}");
         }
@@ -311,6 +313,65 @@ async fn an_ineligible_reviewer_s_acceptance_is_infra_not_a_verdict() {
         "a fresh reviewer at the cap counts"
     );
     assert_eq!(ledger.reviewed_heads, [head.to_owned()]);
+    assert!(!ledger.has_any_infra(), "a voided review is no outage");
+}
+
+/// The #622 merge-review probe: before the watchdog ever sees a reviewer (its
+/// `agent.created` not yet replayed after a reconnect), a review Aether still holds
+/// above the policy's effort cap is read as voided, durably, never as a verdict.
+#[tokio::test]
+async fn an_over_cap_review_read_before_the_watchdog_counts_for_nothing() {
+    let mut config = roles_config();
+    config.models.max_effort = Some(Effort::High);
+    let h = roles_harness_with(config).await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn v() {}", "change");
+    let head = built["commit"].as_str().unwrap();
+    let accepted = || {
+        labelled(
+            head,
+            "ACCEPTED",
+            json!([]),
+            json!({"role": "code_reviewer"}),
+        )
+    };
+    let over_cap = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&over_cap, Effort::XHigh);
+    h.backend.complete_delegated_with(&over_cap, accepted());
+    let marker = format!("link_over_cap_{over_cap}");
+    assert_eq!(h.kv(&marker).await, None, "the watchdog never checked it");
+    executor::reviewer_settled(&h.ctx, &lead, &over_cap)
+        .await
+        .unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    let own: Vec<_> = ledger
+        .records
+        .iter()
+        .filter(|r| r.agent == over_cap.as_str())
+        .collect();
+    assert!(
+        own.iter()
+            .all(|r| !matches!(r.kind, RoleRecordKind::Verdict { .. })),
+        "an over-cap acceptance counted: {ledger:?}"
+    );
+    assert!(ledger.reviewed_heads.is_empty(), "{ledger:?}");
+    assert_eq!(h.kv(&marker).await.as_deref(), Some("x_high:high"));
+    let capped = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&capped, Effort::High);
+    h.backend.complete_delegated_with(&capped, accepted());
+    executor::reviewer_settled(&h.ctx, &lead, &capped)
+        .await
+        .unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        recorded(&ledger, &capped).1,
+        RoleOutcome::Accepted,
+        "a reviewer at the cap counts"
+    );
 }
 
 /// A readable role result on `head` whose role labels are exactly `labels`.

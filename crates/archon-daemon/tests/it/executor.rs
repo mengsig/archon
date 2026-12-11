@@ -2882,6 +2882,39 @@ async fn adaptive_delivers_unreviewed_when_its_reviewer_stops_without_a_result()
     assert!(note.contains("stopped before giving a result"), "{note}");
 }
 
+/// A review Archon's policy voided (here one run above the effort cap) is no outage:
+/// the gate owes an eligible reviewer, so the lead's claimed pass delivers nothing.
+#[tokio::test]
+async fn adaptive_never_delivers_unreviewed_when_policy_voided_its_only_review() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h.backend.delegate(&lead_agent(&lead), REVIEW_MODEL);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&format!("link_over_cap_{reviewer}"), "x_high:high")
+        .unwrap();
+    let named = pass_by(std::slice::from_ref(&reviewer));
+    let built = shipped_by(&h, &lead, "Verified; one reviewer passed it", named).await;
+    h.backend
+        .complete_delegated(&reviewer, verdict_on(&built, "pass"));
+    h.settle_running(|_| built.clone()).await;
+    h.dispatch().await;
+    assert!(
+        !delivered(&h, &item).await,
+        "a voided review delivered the change unreviewed: {:?}",
+        h.state(&item.id).await
+    );
+    let branch = h.run(&item.id).await.branch;
+    assert_eq!(
+        pushed(&origin_of(&h), &branch),
+        None,
+        "nothing is delivered"
+    );
+}
+
 /// A completed child is not a reviewer by completing: the builder the lead
 /// names returned no verdict, even on the model the 1.0 record named.
 #[tokio::test]

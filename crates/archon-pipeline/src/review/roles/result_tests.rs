@@ -138,8 +138,8 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
             "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
             edited("head", json!(&HEAD[..12]))
         ),
-        format!("A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED"),
-        format!("> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED"),
+        "A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED".to_owned(),
+        "> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED".to_owned(),
     ] {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
         assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");

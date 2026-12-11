@@ -20,6 +20,7 @@ use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::model::{Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::notify::NotificationKind;
 use archon_core::policy::ModelPolicy;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::protocol::RepoRef;
 use archon_queue::Store;
 use serde_json::Value;
@@ -99,6 +100,52 @@ pub(crate) fn ineligible_review(
         "reviewer ran at effort {from}, above the policy cap {cap}, before its clamp took \
          hold; its review does not count. Delegate a fresh reviewer at effort {cap} or lower"
     )))
+}
+
+/// Marks an ended `reviewer` over cap when Aether still holds it above the policy effort cap
+/// and no clamp is on record, so a review read before its `agent.created` (as when a
+/// reconnect settles stages before the fleet replay) never counts. A clamp that took hold
+/// lowered Aether's effort to the cap, so an ended reviewer above it ran there.
+pub(crate) async fn mark_unclamped_over_cap(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+) -> Result<(), ArchonError> {
+    assert_ne!(
+        reviewer.agent, reviewer.parent,
+        "an agent is not its own parent"
+    );
+    let Some(effort) = reviewer.effort else {
+        return Ok(());
+    };
+    // A live reviewer may still be clamped; its result is not read until it ends.
+    if reviewer.state == DescendantState::Live || !reviewer.role.eq_ignore_ascii_case("reviewer") {
+        return Ok(());
+    }
+    let agent = &reviewer.agent;
+    {
+        let store = ctx.store.lock().await;
+        let settled = store.kv_get(&over_cap_key(agent))?.is_some()
+            || store.kv_get(&cancelled_key(agent))?.is_some()
+            || pending_clamp(&store, agent)?.is_some();
+        if settled {
+            return Ok(());
+        }
+    }
+    let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
+        return Ok(());
+    };
+    // The effort cap names no model, so no catalog aliases are needed to read it.
+    let policy = item_policy(ctx, &item, &Aliases::new()).await?;
+    let Some((from, cap)) = effort_over_cap(&policy, &reviewer.role, effort) else {
+        return Ok(());
+    };
+    mark_over_cap(ctx, agent, from, cap).await?;
+    let store = ctx.store.lock().await;
+    assert!(
+        ineligible_review(&store, agent)?.is_some(),
+        "a reviewer marked over cap is ineligible"
+    );
+    Ok(())
 }
 
 fn parse_over_cap(raw: &str) -> Result<(Effort, Effort), ArchonError> {
@@ -429,14 +476,19 @@ async fn stage_child_violation(
 /// returns `(configured, cap)` so the watchdog clamps it instead of cancelling.
 fn reviewer_over_cap(policy: &ModelPolicy, held: &Value) -> Option<(Effort, Effort)> {
     let role = held.get("role").and_then(Value::as_str).unwrap_or_default();
+    match child_effort(held) {
+        ChildEffort::Known(effort) => effort_over_cap(policy, role, effort),
+        _ => None,
+    }
+}
+
+/// `(effort, cap)` when a `role` agent at `effort` is a reviewer above `policy`'s effort cap.
+fn effort_over_cap(policy: &ModelPolicy, role: &str, effort: Effort) -> Option<(Effort, Effort)> {
     if !role.eq_ignore_ascii_case("reviewer") {
         return None;
     }
     let cap = policy.max_effort?;
-    match child_effort(held) {
-        ChildEffort::Known(effort) if effort > cap => Some((effort, cap)),
-        _ => None,
-    }
+    (effort > cap).then_some((effort, cap))
 }
 
 /// Progress of a durable effort clamp across `agent.created` replays.

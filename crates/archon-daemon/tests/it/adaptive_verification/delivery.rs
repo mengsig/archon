@@ -47,6 +47,51 @@ async fn infra_only_history_with_committed_head_delivers_with_note() {
     assert!(!gh.is_draft(1));
 }
 
+/// The #622 merge-review probe: a review Archon's policy voided (here one run above the
+/// effort cap) is no outage. Its only reviewer voided, a failed lead delivers nothing.
+#[tokio::test]
+async fn a_policy_voided_review_never_delivers_unreviewed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap();
+    let over_cap = h.backend.delegate(&lead, REVIEW_MODEL);
+    let marker = format!("link_over_cap_{over_cap}");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&marker, "x_high:high")
+        .unwrap();
+    let accepted = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([]),
+        json!(["src/lib.rs"]),
+    );
+    h.backend.complete_delegated_with(&over_cap, accepted);
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "bailing out because my subagent died unexpectedly".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "a voided review delivered the change unreviewed: {state:?}"
+    );
+    assert_eq!(gh.count("pr create"), 0, "nothing is delivered");
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+}
+
 /// An accepted head whose fix touched the accepted scope, with a re-check that ended
 /// only in an outage, delivers with a note naming the accepted and final heads.
 #[tokio::test]

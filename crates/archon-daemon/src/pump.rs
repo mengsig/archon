@@ -28,7 +28,9 @@ use crate::{executor, github, supervisor};
 
 pub use aetherd::AetherStarter;
 use aetherd::OwnAetherd;
-pub(crate) use watchdog::{ineligible_review, prune_children, prune_stage_agents};
+pub(crate) use watchdog::{
+    ineligible_review, mark_unclamped_over_cap, prune_children, prune_stage_agents,
+};
 
 pub const BACKOFF_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(30);

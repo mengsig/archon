@@ -31,8 +31,12 @@
 //!    apart. So Archon reads which members are paused, beneath archived
 //!    helpers too, before it first asks a pause and stores them with the
 //!    step: those are *spared*, never resumed by Archon, and while the pause
-//!    holds it is asked anew every minute for what the other let go of. Each
-//!    such ask, retried too, reads the tree first and keeps what it spared.
+//!    holds it is asked anew every minute for what the other let go of. Such
+//!    an ask retried may have applied over what its own read spared: the
+//!    retry reads the tree again against that read, not the entry's. Only
+//!    once such an ask is answered does the tree show what it took, so it is
+//!    read again: a member then running has the pause asked anew at once.
+//!    A tree the retry cannot read keeps the step pending.
 //!
 //!    A member that ended keeps the stamp of a subtree pause, never a pause
 //!    of it alone. Its stamp is another's, and it is spared, only when that
@@ -180,6 +184,11 @@ struct Step {
     /// tree that then shows none of Archon's pause has had it applied.
     #[serde(default)]
     sent_tree: bool,
+    /// A pause under a hold in place read again on a retry, whose earlier ask
+    /// may have applied: once answered, the tree is read again, and a member
+    /// it shows running has the pause asked anew at once.
+    #[serde(default)]
+    recheck: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +220,8 @@ struct Entry {
     /// Those of `spared` under another's subtree pause (see [`Step::rooted`]).
     #[serde(default)]
     rooted: Vec<AetherAgentId>,
-    /// When Archon last found such members: the pause is asked anew a minute on.
+    /// When Archon last found such members: the pause is asked anew a minute
+    /// on, or at once when a pause in doubt left a member running.
     foreign: Option<Timestamp>,
     /// The pause was taken over from an archond before 1.7.2.
     adopted: bool,
@@ -571,7 +581,8 @@ pub(crate) fn status(store: &Store) -> Result<(Vec<PausedAgent>, Vec<String>), A
         let mut holds = entry.scopes.clone();
         holds.extend(entry.inspection.as_ref().map(|_| INSPECTION.to_owned()));
         holds.extend(entry.quota.then(|| QUOTA.to_owned()));
-        holds.extend(entry.foreign.map(|_| FOREIGN.to_owned()));
+        let foreign = entry.foreign.is_some() && !entry.spared.is_empty();
+        holds.extend(foreign.then(|| FOREIGN.to_owned()));
         let adopting = entry.pending.as_ref().is_some_and(|step| step.adopted);
         holds.extend((entry.adopted || adopting).then(|| LEGACY.to_owned()));
         // A lift still owed is named beside any scope in force now.

@@ -1322,7 +1322,10 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("operator CLI, operator at"), "{prompt}");
+        // A switch to direct keeps adaptive's name and takes direct's stages.
         let mut switched = builtin("adaptive");
+        switched.file.stages = builtin("direct").file.stages;
+        switched.file.pipeline.ship = builtin("direct").file.pipeline.ship;
         switched.prompts = builtin("direct").prompts;
         let rewritten = risk_accepted(&item, "direct", switched).unwrap();
         assert!(!rewritten.prompts[DIRECT_PROMPT].contains(RISK_ESCALATION));

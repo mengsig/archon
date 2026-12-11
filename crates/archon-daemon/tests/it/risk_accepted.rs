@@ -449,3 +449,114 @@ async fn a_cited_request_that_would_be_refused_is_refused_before_asking() {
     );
     assert!(accepted_items(&h).await.is_empty());
 }
+
+/// Copy `dir` into `to`, files only, as a run's pipeline snapshot is.
+fn copy_snapshot(dir: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.file_type().unwrap().is_file(), "{entry:?}");
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// Start `item` as the dispatcher does, under the run table the caller holds:
+/// it becomes dispatching, then runs a run of direct like `twin`'s live one.
+async fn start_like(h: &Harness, item: &QueueItem, twin: &archon_core::run::PipelineRun) {
+    let id = archon_core::id::PipelineRunId::new();
+    let runs = h.ctx.paths.data_dir.join("pipeline-runs");
+    copy_snapshot(
+        &runs.join(twin.id.as_str()).join("direct"),
+        &runs.join(id.as_str()).join("direct"),
+    );
+    let vars = h.kv(&format!("run_vars:{}", twin.id)).await;
+    let now = archon_core::now();
+    let mut store = h.ctx.store.lock().await;
+    store
+        .kv_set(
+            &format!("run_vars:{id}"),
+            &vars.expect("the twin's variables"),
+        )
+        .unwrap();
+    let dispatching = store.transition_item(&item.id, QueueState::Dispatching, now);
+    assert_eq!(dispatching.unwrap().state, QueueState::Dispatching);
+    let run = archon_core::run::PipelineRun {
+        id,
+        item: item.id.clone(),
+        branch: "archon/started-meanwhile".into(),
+        started_at: now,
+        ..twin.clone()
+    };
+    store.insert_run(&run).unwrap();
+    let running = QueueState::Running { run: run.id };
+    let started = store.transition_item(&item.id, running.clone(), now);
+    assert_eq!(started.unwrap().state, running);
+}
+
+#[tokio::test]
+async fn a_steer_whose_risk_change_is_refused_once_the_build_started_delivers_nothing() {
+    const NOTE: &str = "This note must not reach a build whose steer was refused";
+    let h = harness(AetherMode::Dedicated).await;
+    let twin = queued(&h).await;
+    h.dispatch().await;
+    let twin = h.run(&twin.id).await;
+    let queued = queued(&h).await;
+    let steer = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            note: Some(NOTE.into()),
+            autonomy: Some(knobs("escalate=off")),
+            ..Steer::default()
+        },
+    };
+    tokio::time::pause();
+    // The steer is checked with the item queued, then waits for the run table
+    // the dispatcher holds while it starts the item.
+    let table = h.ctx.runs.lock().await;
+    let mut steering = std::pin::pin!(h.cli(steer));
+    tokio::select! {
+        biased;
+        ended = steering.as_mut() => panic!("the steer ended before the table was free: {ended:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+    }
+    assert_eq!(h.state(&queued.id).await, QueueState::Queued);
+    start_like(&h, &queued, &twin).await;
+    drop(table);
+    let steered = tokio::time::timeout(std::time::Duration::from_secs(60), steering).await;
+    tokio::time::resume();
+    let refused = steered
+        .expect("the steer ends")
+        .expect_err("its risk change is refused");
+    assert!(
+        matches!(refused, ArchonError::InvalidTransition(_)),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("is running"), "{refused}");
+    let after = h.item(&queued.id).await;
+    assert!(!after.risk_accepted, "the risk change was refused");
+    assert!(!after.brief.contains(NOTE), "the note was delivered");
+    assert_eq!(after.brief, queued.brief, "nothing of the steer is stored");
+    assert_eq!(h.kv(&format!("steers:{}", queued.id)).await, None);
+}
+
+#[tokio::test]
+async fn a_steer_with_a_note_and_escalate_off_lands_both_on_a_queued_item() {
+    const NOTE: &str = "Keep the socket behind the group check";
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let steer = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            note: Some(NOTE.into()),
+            autonomy: Some(knobs("escalate=off")),
+            ..Steer::default()
+        },
+    };
+    let steered = item(h.cli(steer).await);
+    assert!(steered.risk_accepted && steered.brief.contains(NOTE));
+    let stored = h.item(&queued.id).await;
+    assert_eq!(stored.state, QueueState::Queued);
+    assert!(stored.risk_accepted, "the risk change is stored");
+    assert!(stored.brief.contains(NOTE), "the note is stored");
+    assert_eq!(authority_feed(&h).await, vec!["escalate=off".to_owned()]);
+}

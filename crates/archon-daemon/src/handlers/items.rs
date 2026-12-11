@@ -734,6 +734,27 @@ pub(super) async fn update_steered(
     Ok(SteeredUpdate::Stored(Box::new(stored)))
 }
 
+/// [`update`] of a waiting item the caller just steered, with the run table
+/// it still holds: the dispatcher starts nothing between the two.
+pub(super) async fn update_held(
+    ctx: &DaemonContext,
+    table: &mut executor::RunTable,
+    id: &QueueItemId,
+    (patch, by): (ItemPatch, Authority),
+) -> Result<Stored, ArchonError> {
+    check_patch_values(&patch)?;
+    let current = ctx.store.lock().await.item(id)?;
+    assert_eq!(&current.id, id, "the store returns the item asked for");
+    assert!(
+        !current.state.is_active(),
+        "the held run table keeps a waiting item from starting"
+    );
+    let provenance = risk_accept::Provenance::of(by);
+    let prepared =
+        prepare_update(ctx, current, patch, (Ceiling::Enforced, by), &provenance).await?;
+    Box::pin(store_prepared(ctx, table, id, prepared)).await
+}
+
 fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
     check_item_budget(patch.budget_usd)?;
     check_item_deadline(patch.deadline, archon_core::now())?;

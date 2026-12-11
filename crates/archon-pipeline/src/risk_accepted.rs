@@ -3,11 +3,12 @@
 //! work for an instruction to build it and list every risk it takes. Every
 //! other reason to escalate stays, and an item without it is untouched.
 
+use archon_core::catalog::StageKind;
 use archon_core::error::ArchonError;
 
 use crate::spec::PipelineSpec;
 
-/// The direct pipeline's build prompt.
+/// The built-in direct pipeline's build prompt.
 pub const DIRECT_PROMPT: &str = "implement.md";
 
 /// How the direct build prompt tells its lead to escalate risky work.
@@ -38,15 +39,55 @@ fn accepted(citation: &str) -> String {
     )
 }
 
+/// The prompt file of `spec`'s build: the work stage archond ships
+/// (`[pipeline.ship]`), bound to no other stage, whatever its file is named.
+fn build_prompt(spec: &PipelineSpec) -> Result<&str, ArchonError> {
+    let refuse = |why: String| {
+        Err(ArchonError::Pipeline(format!(
+            "pipeline {:?} {why}, so no build prompt can accept the risk",
+            spec.name()
+        )))
+    };
+    let Some(ship) = &spec.file.pipeline.ship else {
+        return refuse("names no build stage in [pipeline.ship]".into());
+    };
+    let Some(build) = spec.stage(&ship.stage) else {
+        return refuse(format!(
+            "ships stage {:?}, which it does not have",
+            ship.stage
+        ));
+    };
+    if build.kind != StageKind::Work {
+        return refuse(format!(
+            "ships stage {:?}, which is no work stage",
+            build.id
+        ));
+    }
+    let sharing = spec
+        .file
+        .stages
+        .iter()
+        .find(|stage| stage.id != build.id && stage.prompt == build.prompt);
+    if let Some(other) = sharing {
+        return refuse(format!(
+            "binds {:?} to its build {:?} and to stage {:?} too",
+            build.prompt, build.id, other.id
+        ));
+    }
+    assert!(!build.prompt.is_empty(), "a stage names its prompt");
+    Ok(&build.prompt)
+}
+
 /// `spec`, the direct pipeline, with its build prompt accepting the risk
 /// the operator accepted in `citation`. A customised prompt that words its
 /// escalation otherwise gets the instruction as a closing section instead.
+/// The build is chosen by its stage, never by its prompt's file name.
 pub fn accept_risk(spec: &PipelineSpec, citation: &str) -> Result<PipelineSpec, ArchonError> {
     assert!(!citation.trim().is_empty(), "the operator is cited");
-    // A steer that switched an item to direct keeps the spec's old name.
-    let prompt = spec.prompts.get(DIRECT_PROMPT).ok_or_else(|| {
+    let name = build_prompt(spec)?;
+    let prompt = spec.prompts.get(name).ok_or_else(|| {
         ArchonError::Pipeline(format!(
-            "pipeline {:?} has no {DIRECT_PROMPT} prompt to accept risk in",
+            "pipeline {:?} has no {name} prompt to accept risk in",
             spec.name()
         ))
     })?;
@@ -64,9 +105,7 @@ pub fn accept_risk(spec: &PipelineSpec, citation: &str) -> Result<PipelineSpec, 
     };
     assert_ne!(&rewritten, prompt, "accepting the risk changes the prompt");
     let mut accepted_spec = spec.clone();
-    accepted_spec
-        .prompts
-        .insert(DIRECT_PROMPT.to_owned(), rewritten);
+    accepted_spec.prompts.insert(name.to_owned(), rewritten);
     Ok(accepted_spec)
 }
 
@@ -119,6 +158,66 @@ mod tests {
         let before = template::render(&direct().prompts[DIRECT_PROMPT], &vars()).unwrap();
         let unchanged: Vec<_> = before.split(RISK_ESCALATION).collect();
         assert!(rendered.starts_with(unchanged[0]) && rendered.ends_with(unchanged[1]));
+    }
+
+    /// A repository override of `direct` whose build reads `build.md` and
+    /// whose report stage, before it, reads `report_prompt`.
+    fn overridden(report_prompt: &str) -> (tempfile::TempDir, PipelineSpec) {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = archon_core::paths::repo_archon_dir(repo.path())
+            .join("pipelines")
+            .join(DEFAULT_PIPELINE);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(
+            "[pipeline]\nname = \"direct\"\ndescription = \"override\"\nversion = 1\n\
+             workspace = \"worktree\"\nrequires_repo = true\n\n[pipeline.ship]\n\
+             stage = \"build\"\n\n[[stage]]\nid = \"report\"\nkind = \"work\"\n\
+             prompt = \"{report_prompt}\"\n\n[[stage]]\nid = \"build\"\nkind = \"work\"\n\
+             prompt = \"build.md\"\n"
+        );
+        std::fs::write(dir.join(crate::catalog::PIPELINE_FILE), manifest).unwrap();
+        let builtin = &direct().prompts[DIRECT_PROMPT];
+        for name in ["build.md", "implement.md"] {
+            std::fs::write(dir.join(name), builtin).unwrap();
+        }
+        let sources = crate::catalog::CatalogSources {
+            user_dir: None,
+            repo_root: Some(repo.path().to_path_buf()),
+            disabled: Vec::new(),
+        };
+        let catalog = crate::Catalog::discover(&sources).unwrap();
+        assert!(catalog.problems().is_empty(), "{:?}", catalog.problems());
+        let spec = catalog.get(DEFAULT_PIPELINE).unwrap().clone();
+        assert_eq!(spec.source, archon_core::catalog::PipelineSource::Repo);
+        (repo, spec)
+    }
+
+    #[test]
+    fn an_override_has_the_risk_accepted_in_its_build_prompt_not_by_file_name() {
+        let (_repo, spec) = overridden("implement.md");
+        let accepted = accept_risk(&spec, "inbox 9").unwrap();
+        assert!(!accepted.prompts["build.md"].contains(RISK_ESCALATION));
+        assert!(accepted.prompts["build.md"].contains("The operator accepted the risk"));
+        assert_eq!(
+            accepted.prompts[DIRECT_PROMPT], spec.prompts[DIRECT_PROMPT],
+            "the report's prompt stays as written"
+        );
+        assert_eq!(accepted.file, spec.file);
+    }
+
+    #[test]
+    fn a_build_prompt_another_stage_shares_or_no_ship_stage_is_refused() {
+        let (_repo, shared) = overridden("build.md");
+        let refused = accept_risk(&shared, "inbox 9").unwrap_err();
+        assert!(
+            refused.to_string().contains("stage \"report\" too"),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("\"build.md\""), "{refused}");
+        let mut unshipped = direct();
+        unshipped.file.pipeline.ship = None;
+        let refused = accept_risk(&unshipped, "inbox 9").unwrap_err();
+        assert!(refused.to_string().contains("no build stage"), "{refused}");
     }
 
     #[test]

@@ -1103,7 +1103,15 @@ impl AgentBackend for AetherBackend {
         let client = self.link.client()?;
         // An archived helper still links what it delegated: Aether's subtree
         // pause and resume reach through it, so this read does too.
-        let Some((lead, beneath)) = tree_of(&client, root, true).await? else {
+        let read = match tree_of(&client, root, true).await {
+            // Only the lead's own read says it is gone; the listing of its
+            // helpers failing says nothing of what is paused beneath it.
+            Err(ArchonError::NotFound(what)) => Err(ArchonError::Aether(format!(
+                "the agents beneath {root} could not be listed: {what} not found"
+            ))),
+            read => read,
+        };
+        let Some((lead, beneath)) = read? else {
             return Err(ArchonError::NotFound(format!("aether agent {root}")));
         };
         assert_eq!(lead.id, *root, "the tree read is of the agent asked about");

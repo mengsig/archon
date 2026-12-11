@@ -89,10 +89,12 @@ and pipeline pauses hold running agents with their context. It requires
   Aether that is not Archon's` in status, and asks for its own pause again
   every minute. An agent someone else pauses between that read and archond's
   pause counts as archond's. One paused later, alone or by a pause of a tree
-  made above the lead, is left paused by archond's resume.
+  made above the lead, is left paused by archond's resume, also when
+  archond's pause is asked again over it or its resume never reached Aether.
 - **A resume asked again finishes what the first left.** When Aether did not
   answer a resume, status shows the agent as held by `a lifted pause (item
-  …)`, and a second `archon resume` of the same item, pipeline or repository
+  …)`, also beside a pause put in force since, and a second `archon resume`
+  of the same item, pipeline (one removed since included) or repository
   asks Aether again and says which agents still did not follow, rather than
   reporting success with the agent paused.
 - **A paused stage waits.** While a pause holds a stage it is not counted as

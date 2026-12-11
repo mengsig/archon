@@ -255,7 +255,7 @@ fn spare(
     assert_eq!(pending.op, Op::Pause, "only a pause spares");
     let theirs = match &known {
         // Archon's earlier pause holds whatever else is paused.
-        Some((spared, rooted)) if !pending.adopted => theirs_still(spared, rooted, tree),
+        Some((spared, rooted)) if !pending.adopted => theirs_still(agent, spared, rooted, tree),
         _ => theirs_at_first(agent, pending.adopted, tree),
     };
     pending.rooted = theirs.rooted;
@@ -299,21 +299,32 @@ fn theirs_at_first(lead: &AetherAgentId, adopted: bool, tree: &TreePause) -> The
     }
 }
 
-/// Sort `tree` under Archon's pause, which stamped over how each of `spared`
-/// was paused: only those can still be another's. One not among `rooted`
+/// Sort `tree` under Archon's pause of `lead`, which stamped over how each of
+/// `spared` was paused: those, and any paused since by another (one rooted
+/// elsewhere or alone), are another's. One of `spared` not among `rooted`
 /// that ended is not: the pause of it alone ended with it.
-fn theirs_still(spared: &[AetherAgentId], rooted: &[AetherAgentId], tree: &TreePause) -> Theirs {
+fn theirs_still(
+    lead: &AetherAgentId,
+    spared: &[AetherAgentId],
+    rooted: &[AetherAgentId],
+    tree: &TreePause,
+) -> Theirs {
     assert!(
         rooted.iter().all(|member| spared.contains(member)),
         "only a spared member is rooted in another's pause"
     );
-    let was = |member: &&PausedMember| spared.contains(&member.agent);
-    let is_rooted = |member: &&PausedMember| rooted.contains(&member.agent);
+    let later = |member: &&PausedMember| member.via.as_ref() != Some(lead);
+    let was = |member: &&PausedMember| spared.contains(&member.agent) || later(member);
+    let is_rooted = |member: &&PausedMember| {
+        rooted.contains(&member.agent) || member.via.is_some() && later(member)
+    };
     let ended = (tree.stamped.iter()).filter(|member| was(member) && is_rooted(member));
     let still: Vec<&PausedMember> = tree.paused.iter().filter(was).chain(ended).collect();
     assert!(
-        still.len() <= spared.len(),
-        "a later read spares no one new"
+        still
+            .iter()
+            .all(|member| spared.contains(&member.agent) || later(member)),
+        "a later read spares only the earlier spared and later pauses"
     );
     Theirs {
         rooted: named(still.iter().copied().filter(is_rooted)),
@@ -395,16 +406,16 @@ async fn release(
 ) -> Result<Released, ArchonError> {
     assert_eq!(step.op, Op::Release, "only a release resumes");
     let tree = ctx.backend.tree_pause(agent).await?;
-    if step.sent_tree {
-        // Asked again as sent, under its key, while any of Archon's pause shows.
-        if still_owned(agent, step, &tree) {
-            ctx.backend.resume_tree(agent, &step.key).await?;
-        }
+    // A subtree resume sent applied unless Archon's pause still shows; one
+    // that never applied is planned anew from the tree as it is now.
+    if step.sent_tree && !still_owned(agent, step, &tree) {
         return Ok(Released::Done);
     }
     let (own, lead_stamped) = match lift_of(agent, step, &tree) {
         Lift::Tree => {
-            sending_tree(&mut *ctx.store.lock().await, agent, step)?;
+            if !step.sent_tree {
+                sending_tree(&mut *ctx.store.lock().await, agent, step)?;
+            }
             ctx.backend.resume_tree(agent, &step.key).await?;
             return Ok(Released::Done);
         }
@@ -436,7 +447,11 @@ async fn resume_members(
     own: &[AetherAgentId],
 ) -> Result<bool, ArchonError> {
     assert_eq!(step.op, Op::Release, "only a release resumes");
-    assert!(!step.sent_tree, "a subtree resume sent is never split");
+    let spared = step.spared.as_deref().unwrap_or_default();
+    assert!(
+        own.iter().all(|m| !spared.contains(m)),
+        "a spared member is never resumed"
+    );
     let mut changed = false;
     for member in own {
         let key = format!("{}:{member}", step.key);

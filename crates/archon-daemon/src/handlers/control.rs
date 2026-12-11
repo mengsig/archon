@@ -566,15 +566,14 @@ async fn check_pause_target(
     paused: bool,
 ) -> Result<(), ArchonError> {
     if let PauseTarget::Pipeline { name } = target {
-        // A pipeline removed since it was paused must still be resumable.
-        let paused_now = ctx
-            .store
-            .lock()
-            .await
-            .pause_state()?
-            .pipelines
-            .contains(name);
-        if paused || !paused_now {
+        // A pipeline removed since it was paused, or whose lift is still owed,
+        // must still be resumable.
+        let resumable = {
+            let store = ctx.store.lock().await;
+            let scope = Scope::Pipeline(name.clone());
+            store.pause_state()?.pipelines.contains(name) || agent_hold::lifting(&store, &scope)?
+        };
+        if paused || !resumable {
             check_pipeline_known(ctx, name).await?;
         }
     }

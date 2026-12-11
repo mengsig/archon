@@ -673,7 +673,9 @@ async fn apply(
         (Mode::Message, Some(task)) if led.aether_task.as_ref() == Some(task) => {
             match read_after_note(ctx, &led.id, task).await? {
                 Ok(outcome) => outcome,
-                Err(unread) => return unanswered_again(ctx, &led.id, intent, unread).await,
+                // The note reached the agent: what the task holds is kept until it is
+                // read, so no unanswered try is counted against the wake.
+                Err(unread) => return Ok(Driven::Pending(unread)),
             }
         }
         _ => None,
@@ -917,8 +919,8 @@ async fn mark_read(
 }
 
 /// The outcome Aether shows for `task`, whose agent a note just reached;
-/// `Err` with why when the task could not be read, so the wake stays pending.
-/// A failed read is no refusal of the note: the task may hold its answer.
+/// `Err` with why when the task could not be read, so the wake stays pending,
+/// however often: a failed read is no refusal, and the task may hold its answer.
 async fn read_after_note(
     ctx: &DaemonContext,
     stage: &StageRunId,

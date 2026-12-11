@@ -39,7 +39,7 @@ fn helper_of(lead: &AetherAgentId) -> AetherAgentId {
 
 /// Back-date when Aether last said `lead` was paused by another: past the
 /// wait before its pause is asked again.
-async fn age_foreign(h: &Harness, lead: &AetherAgentId) {
+pub(super) async fn age_foreign(h: &Harness, lead: &AetherAgentId) {
     let key = format!("agent_hold:{lead}");
     let mut store = h.ctx.store.lock().await;
     let raw = store.kv_get(&key).unwrap().expect("the entry is stored");

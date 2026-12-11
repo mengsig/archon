@@ -1195,8 +1195,9 @@ resume under a key of its own. When Aether does not answer for an agent, the
 command says which agents did not follow, status shows them as `being paused`
 or `being resumed`, and archond asks again under the same key every sweep,
 across a restart too, so nothing is paused or resumed twice. An agent whose
-resume is still owed is shown as held by `a lifted pause (item …)`; running
-`archon resume` for the same target again asks Aether again and reports the
+resume is still owed is shown as held by `a lifted pause (item …)`, beside
+any pause put in force since; running `archon resume` for the same target
+again, a pipeline removed since included, asks Aether again and reports the
 agents that still did not follow. An agent is
 resumed only if archond's own pause of it was acknowledged, and archond
 reads the tree again before it resumes: it sends no resume when none of its

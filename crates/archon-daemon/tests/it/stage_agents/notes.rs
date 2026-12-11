@@ -76,6 +76,35 @@ async fn a_malformed_task_read_after_a_lost_note_keeps_the_record() {
     assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
 }
 
+/// As above, with the wake's unanswered tries all spent and its time gone:
+/// a read that fails after the note reached the agent spends no try, so the
+/// wake is never given up with the record unread.
+#[tokio::test]
+async fn a_malformed_task_read_with_the_tries_spent_keeps_the_record() {
+    let h = Harness::new().await;
+    let stage = noted_unanswered(&h).await;
+    let key = format!("wake:{}", stage.id);
+    let mut intent: serde_json::Value = serde_json::from_str(&kv(&h, &key).await.unwrap()).unwrap();
+    intent["unanswered"] = serde_json::json!(2);
+    intent["at"] = serde_json::json!(archon_core::now() - chrono::Duration::hours(2));
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &intent.to_string())
+        .unwrap();
+    let record = shipped_by(&h, &stage, "Recorded.", serde_json::json!({})).await;
+    ends_again(&h, &stage, record).await;
+    h.backend
+        .fail_next_outcome(ArchonError::Protocol("get_task: malformed reply".into()));
+    h.dispatch().await;
+    assert_eq!(stage_now(&h, &stage).await.state, StageState::Running);
+    assert!(kv(&h, &key).await.is_some(), "the wake stays pending");
+    h.dispatch().await;
+    assert_eq!(stage_now(&h, &stage).await.state, StageState::Completed);
+    assert_eq!(kv(&h, &key).await, None);
+}
+
 /// A failed end while the note waits, whose outcome cannot be read at once,
 /// keeps the note pending, then fails the stage once read.
 #[tokio::test]

@@ -40,7 +40,8 @@
 //!    the lead left a stamp no one keeps, such as one an earlier release of
 //!    Archon's that resumed the members one by one could not clear. And a
 //!    spared member not so rooted that a later read finds ended is spared no
-//!    longer: the pause another made of it ended with it.
+//!    longer: the pause another made of it ended with it. A member a later
+//!    read finds paused alone or rooted elsewhere is another's from then on.
 //!
 //!    Archon reads the tree again before any resume. Aether's subtree resume
 //!    unpauses every member, lifts a provider suspension from one that is not
@@ -67,8 +68,9 @@
 //! 3. A release that finds its pause unanswered asks that pause again under
 //!    its key first, one asked anew beside another's pause included.
 //!    Acknowledged, it is resumed; refused (the agent ended), it is dropped
-//!    with no resume. A subtree resume is stored as sent before it is sent,
-//!    and a lost answer asks that again under its key, never another command.
+//!    with no resume. A subtree resume is stored as sent before it is sent.
+//!    A tree that shows none of Archon's pause after it settles it; one that
+//!    still does never had it applied, and is lifted anew as the tree is now.
 //!    A refused release lets go only of a lead that stopped and whose whole
 //!    tree, read anew, shows nothing of Archon's pause.
 //! 4. A pause and a wake of one stage hold its turn lock in turn. While a
@@ -172,8 +174,8 @@ struct Step {
     rooted: Vec<AetherAgentId>,
     /// A pause of a tree an archond before 1.7.2 paused with no record of it.
     adopted: bool,
-    /// A release sent as one subtree resume, stored before it was sent: its
-    /// lost answer is asked for again as it was, never as another command.
+    /// A release sent as one subtree resume, stored before it was sent: a
+    /// tree that then shows none of Archon's pause has had it applied.
     #[serde(default)]
     sent_tree: bool,
 }
@@ -570,7 +572,8 @@ pub(crate) fn status(store: &Store) -> Result<(Vec<PausedAgent>, Vec<String>), A
         holds.extend(entry.foreign.map(|_| FOREIGN.to_owned()));
         let adopting = entry.pending.as_ref().is_some_and(|step| step.adopted);
         holds.extend((entry.adopted || adopting).then(|| LEGACY.to_owned()));
-        if entry.scopes.is_empty() {
+        // A lift still owed is named beside any scope in force now.
+        if entry.scopes.is_empty() || !entry.lifted.is_empty() {
             holds.insert(0, archon_core::protocol::lifted_pause(&entry.lifted));
         }
         agents.push(PausedAgent {

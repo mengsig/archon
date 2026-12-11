@@ -2,7 +2,8 @@
 //! a scope put back over an unanswered release, helpers born or left under
 //! the pause, a retried resume and a decision taken under a pause.
 
-use super::pause::{entry, held, item_of, lift, pause, running_item};
+use super::pause::{entry, held, item_of, lift, pause, pipeline, running_item, status};
+use super::pause_owned::age_foreign;
 use super::{ended_in_text, fail_stage, shift_hold, stage_now, unavailable};
 
 use archon_core::aether_ids::AetherAgentId;
@@ -58,6 +59,63 @@ async fn a_lost_release_answer_never_lifts_a_later_operator_pause() {
     );
     let whole = format!("archon:release:{lead}:2");
     assert_eq!(h.backend.resume_keys(&lead), vec![whole], "sent once");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// The subtree resume never reached Aether; the operator then paused the lead
+/// alone while its helper stays under Archon's pause. The retry resumes the
+/// helper alone: the whole-tree resume would lift the operator's pause.
+#[tokio::test]
+async fn an_undelivered_release_never_lifts_a_later_operator_pause() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its release never arrives").await;
+    let helper = helper(&h, &lead, "busy");
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.fail_next_tree_resume(unavailable());
+    lift(&h, item_of(&item.id)).await.expect_err("no answer");
+    assert_eq!(h.backend.paused().len(), 2, "nothing was applied");
+
+    h.backend.pause_outside_via(&lead, None);
+    h.dispatch().await;
+    assert_eq!(
+        h.backend.paused(),
+        vec![lead.clone()],
+        "the operator's pause"
+    );
+    let whole = format!("archon:release:{lead}:2");
+    assert_eq!(
+        h.backend.resume_keys(&lead),
+        vec![whole.clone()],
+        "never sent again"
+    );
+    assert_eq!(
+        h.backend.resume_keys(&helper),
+        vec![format!("{whole}:{helper}")]
+    );
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// Another paused a helper; Archon paused the tree; the operator then paused
+/// the lead alone. Archon's pause asked again a minute later spares the lead
+/// too, so the lift leaves both pauses that are not Archon's.
+#[tokio::test]
+async fn a_pause_asked_again_keeps_a_later_operator_pause() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "paused by three hands").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside_via(&lead, None);
+    age_foreign(&h, &lead).await;
+    h.dispatch().await;
+    assert_eq!(h.backend.pause_keys(&lead).len(), 2, "asked again");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    h.dispatch().await;
+    let mut paused = h.backend.paused();
+    paused.sort();
+    assert_eq!(paused, vec![lead.clone(), theirs], "neither is Archon's");
+    assert!(h.backend.resume_keys(&lead).is_empty(), "never resumed");
     assert_eq!(entry(&h, &lead).await, None);
 }
 
@@ -145,7 +203,11 @@ async fn a_refused_release_of_a_stopped_lead_keeps_its_paused_helper_owned() {
 #[tokio::test]
 async fn a_refused_tree_read_of_a_stopped_lead_keeps_the_release() {
     let h = Harness::new().await;
-    let refuse = |h: &Harness| h.backend.fail_next_tree_read(refused());
+    // Both the release's read and the stopped lead's reread of its tree fail.
+    let refuse = |h: &Harness| {
+        h.backend.fail_next_tree_read(refused());
+        h.backend.fail_next_tree_read(refused());
+    };
     let (lead, helper) = stopped_lead_with_a_paused_helper(&h, refuse).await;
     assert!(h.backend.paused().contains(&helper), "still paused");
     let stored = entry(&h, &lead).await.expect("the release is kept");
@@ -213,4 +275,51 @@ async fn a_fail_decision_under_a_pause_keeps_its_reason() {
         error.contains(reason) && !error.contains("no resume or fail decision came"),
         "{error}"
     );
+}
+
+/// A pipeline removed while paused, whose resume Aether left unanswered: the
+/// retry still names it and asks the owed release again.
+#[tokio::test]
+async fn a_removed_pipeline_s_owed_release_is_retried() {
+    let h = Harness::new().await;
+    let (_, _, lead) = running_item(&h, "its pipeline is removed").await;
+    pause(&h, pipeline()).await.expect("pipeline pause");
+    std::fs::remove_dir_all(h.repo.join(".archon/pipelines").join(common::PIPELINE)).unwrap();
+    h.backend.fail_next_tree_resume(unavailable());
+    lift(&h, pipeline()).await.expect_err("no answer");
+
+    lift(&h, pipeline())
+        .await
+        .expect("the owed release is asked again");
+    assert!(h.backend.paused().is_empty(), "{:?}", h.backend.paused());
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// A lift still owed is named beside a scope put in force since: the CLI's
+/// retry of the first lift sees what it lifts.
+#[tokio::test]
+async fn an_owed_lift_shows_beside_a_scope_in_force() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "lifted, then paused by pipeline").await;
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.fail_next_tree_resume(unavailable());
+    lift(&h, item_of(&item.id)).await.expect_err("no answer");
+    h.backend.fail_next_tree_resume(unavailable());
+    let paused = pause(&h, pipeline()).await;
+    assert!(
+        matches!(&paused, Err(ArchonError::Unavailable(why)) if why.contains("same key")),
+        "the owed release is unanswered again: {paused:?}"
+    );
+
+    let (_, holds) = held(&h, &lead).await.expect("still held");
+    let label = format!("item {}", item.id);
+    assert_eq!(
+        holds,
+        vec![
+            format!("a lifted pause ({label})"),
+            format!("pipeline {}", common::PIPELINE)
+        ]
+    );
+    let shown = status(&h).await.paused_agents;
+    assert!(shown.iter().any(|agent| agent.held_by(&label)), "{shown:?}");
 }

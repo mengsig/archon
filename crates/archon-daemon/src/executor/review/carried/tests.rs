@@ -450,7 +450,11 @@ mod gathered {
         );
         assert_eq!(
             found.handed.keys().cloned().collect::<Vec<_>>(),
-            [handed_id(&earlier, &finding("agt_a:2", "src/b.rs", None))]
+            [handed_id(
+                &earlier,
+                VerificationRole::CodeReviewer,
+                "agt_a:2"
+            )]
         );
         assert!(found.own_open.is_empty(), "the item has no earlier run");
 
@@ -584,24 +588,20 @@ mod gathered {
         run
     }
 
+    fn delivered_crash(store: &mut Store, head: &str, location: &str) -> PipelineRun {
+        let source = enqueue(store, Some(onto_pr(head)));
+        let blocker = finding("CR-1", location, Some("crash"));
+        delivered(store, &source, vec![record(head, vec![blocker], &[])])
+    }
+
     #[test]
     fn resolving_one_handed_id_keeps_the_other_items_reused_id_open() {
         let mut store = Store::open_in_memory().unwrap();
         let head = "1".repeat(40);
         let older = "src/old.rs:2";
         let newer = "src/new.rs:8";
-        for location in [older, newer] {
-            let source = enqueue(&mut store, Some(onto_pr(&head)));
-            delivered(
-                &mut store,
-                &source,
-                vec![record(
-                    &head,
-                    vec![finding("CR-1", location, Some("crash"))],
-                    &[],
-                )],
-            );
-        }
+        delivered_crash(&mut store, &head, older);
+        delivered_crash(&mut store, &head, newer);
 
         let resolver = enqueue(&mut store, Some(onto_pr(&head)));
         let run = delivered(&mut store, &resolver, vec![]);
@@ -627,13 +627,53 @@ mod gathered {
         );
         let (older_id, still_open) = next.handed.first_key_value().unwrap();
         assert_eq!(still_open.location.as_deref(), Some(older));
-        assert_eq!(
-            eval.open_blockers.into_values().collect::<Vec<_>>(),
-            [still_open.clone()]
-        );
+        assert!(eval.open_blockers.values().eq([still_open]));
         assert!(!eval.passed, "the older blocker still holds the gate");
         assert_eq!(found.handed.len(), 2, "both blockers were handed over");
         assert_ne!(older_id, id, "each item supplies a different ID");
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_resolution_never_rebinds_to_the_only_open_source() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = "1".repeat(40);
+        delivered_crash(&mut store, &head, "src/old.rs:2");
+        let mut newer = delivered_crash(&mut store, &head, "src/new.rs:8");
+        let resolver = enqueue(&mut store, Some(onto_pr(&head)));
+        let resolved = delivered(
+            &mut store,
+            &resolver,
+            vec![record(&head, vec![], &["CR-1"])],
+        );
+        let verified = RunReview {
+            head: head.clone(),
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&resolved.id, &verified).unwrap();
+        let next = enqueue(&mut store, Some(onto_pr(&head)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let initial = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(initial.handed.len(), 2, "the bare ID was ambiguous");
+
+        store.record_run_review(&newer.id, &verified).unwrap();
+        let passed = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(
+            passed.handed.len(),
+            1,
+            "the pass cannot make the older blocker resolve"
+        );
+        assert_eq!(
+            passed.handed.values().next().unwrap().location.as_deref(),
+            Some("src/old.rs:2")
+        );
+
+        finish(&mut store, &mut newer);
+        delivered(&mut store, &newer.item, vec![]);
+        let reordered = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(
+            reordered.handed, initial.handed,
+            "a later delivery cannot rebind the resolution"
+        );
     }
 
     #[test]
@@ -734,7 +774,7 @@ mod gathered {
         let (read, fixed) = ("1".repeat(40), "2".repeat(40));
         let first = enqueue(&mut store, None);
         let blocker = finding("CR-1", "src/a.rs:3", None);
-        let id = handed_id(&first, &blocker);
+        let id = handed_id(&first, blocker.role, &blocker.id);
         delivered(&mut store, &first, vec![record(&read, vec![blocker], &[])]);
         let second = enqueue(&mut store, Some(onto_pr(&read)));
         delivered(

@@ -120,6 +120,8 @@ struct Source {
     passed: bool,
 }
 
+type LegacyHandoffs<'a> = BTreeMap<&'a str, Option<(&'a QueueItemId, VerificationRole)>>;
+
 impl Source {
     fn read(store: &Store, id: &QueueItemId) -> Result<Self, ArchonError> {
         let ledger: ReviewBudgetLedger = budget::load(store, id)?;
@@ -150,10 +152,8 @@ impl Source {
     }
 
     /// Replay this item's verdicts over the inherited blockers and its own findings.
-    fn settle(&self, open: &mut BTreeMap<String, RoleFinding>) {
-        // Only a verified legacy pass is evidence that a bare resolution cleared the gate.
-        let legacy = self.passed.then(|| legacy_handoffs(open));
-        let own_ids = self.finding_ids();
+    fn settle(&self, open: &mut BTreeMap<String, RoleFinding>, legacy: &LegacyHandoffs<'_>) {
+        let own_ids: BTreeSet<_> = self.findings().map(|f| (f.role, f.id.as_str())).collect();
         let mut raised = BTreeMap::new();
         let mut settled = BTreeSet::new();
         for record in &self.ledger.records {
@@ -170,10 +170,12 @@ impl Source {
                 let local = (role, id.as_str());
                 raised.remove(&local);
                 let inherited = open.get_key_value(id).or_else(|| {
-                    if own_ids.contains(&local) {
+                    // Only a verified legacy pass is evidence that a bare ID cleared the gate.
+                    if !self.passed || own_ids.contains(&local) {
                         return None;
                     }
-                    open.get_key_value(*legacy.as_ref()?.get(id.as_str())?.as_ref()?)
+                    let (source, role) = *legacy.get(id.as_str())?.as_ref()?;
+                    open.get_key_value(&handed_id(source, role, id))
                 });
                 if let Some((key, finding)) = inherited.filter(|(_, f)| f.role == role) {
                     assert!(finding.blocking, "the handoff holds blockers");
@@ -188,19 +190,22 @@ impl Source {
                 }
             }
         }
-        open.retain(|id, _| !settled.contains(id));
+        for id in settled {
+            let removed = open.remove(&id);
+            assert!(removed.is_some(), "a settlement names an inherited blocker");
+        }
         assert!(
             !self.passed || raised.is_empty(),
             "a verified pass raises no blockers"
         );
-        open.extend(
-            raised
-                .into_values()
-                .map(|f| (handed_id(&self.item, f), f.clone())),
-        );
+        for finding in raised.into_values() {
+            let id = handed_id(&self.item, finding.role, &finding.id);
+            let prior = open.insert(id, finding.clone());
+            assert!(prior.is_none(), "each source raises its own handed IDs");
+        }
     }
 
-    fn finding_ids(&self) -> BTreeSet<(VerificationRole, &str)> {
+    fn findings(&self) -> impl Iterator<Item = &RoleFinding> {
         self.ledger
             .records
             .iter()
@@ -208,15 +213,14 @@ impl Source {
                 RoleRecordKind::Verdict { findings, .. } => findings.as_slice(),
                 RoleRecordKind::Infra { .. } => &[],
             })
-            .map(|f| (f.role, f.id.as_str()))
-            .collect()
     }
 }
 
 fn handed_from(sources: &[Source]) -> BTreeMap<String, RoleFinding> {
+    let legacy = legacy_handoffs(sources);
     let mut open = BTreeMap::new();
     for source in sources {
-        source.settle(&mut open);
+        source.settle(&mut open, &legacy);
     }
     for (id, finding) in &mut open {
         assert_ne!(id, &finding.id, "a handed blocker has a source-scoped ID");
@@ -225,24 +229,26 @@ fn handed_from(sources: &[Source]) -> BTreeMap<String, RoleFinding> {
     open
 }
 
-/// Only unambiguous bare IDs can resolve a blocker in an older ledger.
-fn legacy_handoffs(open: &BTreeMap<String, RoleFinding>) -> BTreeMap<&str, Option<&str>> {
+/// Judge a bare ID across all source histories so later passes and deliveries
+/// cannot change which blocker a historical resolution names.
+fn legacy_handoffs(sources: &[Source]) -> LegacyHandoffs<'_> {
     let mut legacy = BTreeMap::new();
-    for (id, finding) in open {
-        assert!(finding.blocking, "the handoff holds blockers");
-        legacy
-            .entry(finding.id.as_str())
-            .and_modify(|key| *key = None)
-            .or_insert(Some(id.as_str()));
+    for source in sources {
+        for finding in source.findings().filter(|f| f.blocking) {
+            let origin = (&source.item, finding.role);
+            let unique = legacy.entry(finding.id.as_str()).or_insert(Some(origin));
+            if unique.is_some_and(|known| known != origin) {
+                *unique = None;
+            }
+        }
     }
-    assert!(legacy.len() <= open.len(), "one alias per original ID");
     legacy
 }
 
-fn handed_id(source: &QueueItemId, finding: &RoleFinding) -> String {
-    assert!(!finding.id.is_empty(), "the source finding has an ID");
+fn handed_id(source: &QueueItemId, role: VerificationRole, finding_id: &str) -> String {
+    assert!(!finding_id.is_empty(), "the source finding has an ID");
     // Keep the full source ID and fit any original ID within the verdict's 80-character limit.
-    let key = format!("{}:{}", finding.role, finding.id);
+    let key = format!("{role}:{finding_id}");
     let digest = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()));
     let id = format!("{source}:{digest}");
     assert!(id.len() <= 80, "a reviewer can report the handed ID");

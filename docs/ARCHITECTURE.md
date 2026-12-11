@@ -2950,17 +2950,21 @@ and, for an `onto` item that is no fresh retry, those of every item that
 delivered to the `onto` pull request (`Store::items_delivered_to`) and of an
 `onto` item target. When a role verdict lists a blocker, archond takes the
 newest carried head that is the reviewed head or its ancestor as the
-baseline and the paths changed since it (`git diff --name-only`). A blocking
-finding whose path lies outside that delta becomes a follow-up, its summary
-marked `[outside the carried review scope]`, unless its `category` is
-`crash`, `panic`, `data-loss`, `corruption` or `security`, or its ID is a
-carried open blocker; a pathless finding keeps its flag. A BLOCKED verdict
+baseline and the files changed since it (`git diff -z --name-only`; the delta
+is per file, so old code in a changed file still blocks). A blocking finding
+whose location names a file tracked at the reviewed head outside that delta
+becomes a follow-up, its summary marked `[outside the carried review scope]`,
+unless its `category` or summary names a crash, panic, data loss, corruption
+or a security defect, or its ID is a carried open blocker; any other location
+keeps its flag. A BLOCKED verdict
 left with no blocker and no unresolved ID reads as accepted with
 recommendations. This happens when the ledger records the verdict and when
 the lead's round is read, so wording cannot reopen the scope. Blockers the
 earlier items left open (raised, never named in `resolved_findings`) are
-handed over: the gate holds each open, on its role, until a review of this
-item names it resolved, fixed or rejected with a reason. A fresh retry's
+handed over, less those any item on the pull request resolved: the gate
+holds each open, on its role, until a review of this item by that role, at the
+reviewed head or an ancestor, names it resolved, fixed or rejected with a
+reason. The handoff describes each one. A fresh retry's
 line has no carried head among its ancestors, so it is reviewed in full. The
 lead's objective gets a `Carried review scope` section naming the newest
 carried head, the rule and the carried IDs. Items on the `legacy` review

@@ -191,9 +191,10 @@ is stopped, `archon update --yes --version <release>` replaces the pending
 update with another release. The updater's own output is appended to
 `update.log` in the data directory.
 
-Off a terminal, `archon update` runs the whole upgrade without a prompt.
-Use `--yes` to skip the prompt at a terminal or `--no-restart` to install
-only the Archon binary. The whole upgrade passes `--yes` to Aether, which
+With noninteractive input, `archon update` runs the whole upgrade without
+a prompt. Terminal input asks on stderr, including with `--json` or when
+stdout is redirected. Use `--yes` to skip the prompt or `--no-restart` to
+install only the Archon binary. The whole upgrade passes `--yes` to Aether, which
 accepts the release's one-way migration if it has one. Aether can also
 restart older unmanaged daemons under the same user. For the first upgrade
 from a CLI that predates the detached updater, install the new release

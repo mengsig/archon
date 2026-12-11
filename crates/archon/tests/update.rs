@@ -674,6 +674,67 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
 }
 
 #[test]
+fn an_invalid_worker_pin_leaves_nothing_to_resume() {
+    let installed = shared_handover_fixture();
+    std::fs::create_dir(installed.path("data")).unwrap();
+    let rejected = installed
+        .command(
+            &installed.archon(),
+            &["_update-worker", "--yes", "--version", "v1.2"],
+        )
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let error = text(&rejected.stderr);
+    assert!(error.contains("is not a version like v1.2.3"), "{error}");
+    assert!(
+        update_progress::read(&installed.path("data"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(installed.server.requests().is_empty());
+    let next = installed.update(&["--yes", "--json"]);
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(installed.version(), "archon 9.9.9");
+}
+
+#[test]
+fn terminal_input_can_decline_an_update_with_json_or_redirected_stdout() {
+    for json in [true, false] {
+        let installed = Installed::new();
+        let archon = installed.archon();
+        let mut run = if json {
+            installed.command(&archon, &["update", "--json"])
+        } else {
+            installed.command(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "exec \"$1\" update >/dev/null",
+                    "sh",
+                    archon.to_str().unwrap(),
+                ],
+            )
+        };
+        let terminal = Terminal::open();
+        let mut session = terminal.start(&mut run);
+        session.type_line("n");
+        let out = session.finish();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            text(&out.stderr).contains("hand over the running daemons? [Y/n]"),
+            "{out:?}"
+        );
+        assert!(installed.server.requests().is_empty());
+        assert!(
+            update_progress::read(&installed.path("data"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn unattended_upgrade_commands_complete_the_release_handover() {
     for args in [
         &["update", "--wait", "1", "--requeue"][..],

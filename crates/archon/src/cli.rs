@@ -367,8 +367,8 @@ pub enum Command {
     },
     /// Update archon and Aether, then restart what runs them.
     ///
-    /// After terminal confirmation, or automatically off a terminal or with
-    /// --yes, a detached updater verifies and
+    /// After confirmation on terminal input, or automatically with
+    /// --yes or noninteractive input, a detached updater verifies and
     /// installs the release, runs `aether update`, and hands over archond,
     /// Archon's own aetherd, the orchestrator and remote access. Running
     /// stages recover in Aether. Follow with `archon status` and resume with
@@ -1505,13 +1505,27 @@ mod tests {
         assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
         assert!(!drain.requeue && !keep_aether);
         for args in [
-            vec!["daemon", "upgrade"],
             vec!["daemon", "upgrade", "--archon"],
             vec!["daemon", "restart", "--wait", "later"],
             vec!["daemon", "restart", "--archon", "latest"],
         ] {
             assert!(Cli::try_parse_from([vec!["archon"], args].concat()).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_upgrade_without_targets_requests_the_full_release() {
+        let Command::Daemon(DaemonCommand::Upgrade {
+            archon,
+            aether,
+            drain,
+        }) = parse(&["daemon", "upgrade"])
+        else {
+            panic!("daemon upgrade");
+        };
+        assert_eq!((archon, aether), (None, None));
+        assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
+        assert!(!drain.requeue);
     }
 
     #[test]

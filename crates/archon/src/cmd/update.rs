@@ -98,7 +98,7 @@ pub async fn run(args: UpdateArgs, json: bool) -> anyhow::Result<ExitCode> {
         let confirmed = tokio::select! {
             biased;
             signal = interrupts.next() => return interrupted(signal, None),
-            choice = confirmation(&args, json) => choice?,
+            choice = confirmation(&args) => choice?,
         };
         if confirmed {
             return pipeline::launch(&args, json, &mut interrupts).await;
@@ -138,23 +138,18 @@ async fn install_only(
     }
 }
 
-async fn confirmation(args: &UpdateArgs, json: bool) -> anyhow::Result<bool> {
+async fn confirmation(args: &UpdateArgs) -> anyhow::Result<bool> {
     use std::io::{IsTerminal as _, Write as _};
     assert!(!args.check && !args.no_restart, "only the full update asks");
     assert!(!args.requirements, "reporting requirements changes nothing");
-    if args.yes
-        || json
-        || !std::io::stdin().is_terminal()
-        || !std::io::stdout().is_terminal()
-        || Config::load_default()?.update.auto_update
-    {
+    let input = std::io::stdin();
+    if args.yes || !input.is_terminal() || Config::load_default()?.update.auto_update {
         return Ok(true);
     }
-    print!("Update Archon and Aether and hand over the running daemons? [Y/n] ");
-    std::io::stdout()
-        .flush()
+    std::io::stderr()
+        .write_all(b"Update Archon and Aether and hand over the running daemons? [Y/n] ")
         .context("writing the update question")?;
-    let answer = read_answer(std::io::stdin()).await?;
+    let answer = read_answer(input).await?;
     Ok(is_yes(&answer))
 }
 

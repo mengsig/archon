@@ -8,6 +8,7 @@ use archon_core::update_progress::{self, Phase, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::Version;
 use crate::cli::UpdateArgs;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,12 +68,17 @@ impl State {
         installed: &str,
     ) -> anyhow::Result<Self> {
         assert!(!installed.is_empty(), "the installed release is known");
+        let requested = args
+            .version
+            .as_deref()
+            .map(str::parse::<Version>)
+            .transpose()?;
         let config = std::path::absolute(archon_core::paths::config_dir())?;
         let socket = std::path::absolute(archon_client::default_socket())?;
         let switched = match Self::load(data)? {
             Some(mut pending) if pending.progress.phase != Phase::Done => {
                 pending.check_owner(&archon, &config, &socket, dedicated)?;
-                match pending.switch_from(args)? {
+                match pending.switch_from(requested.as_ref())? {
                     None => {
                         pending.resume(args);
                         return Ok(pending);
@@ -88,7 +94,7 @@ impl State {
             config,
             socket,
             dedicated,
-            requested: args.version.clone(),
+            requested: requested.map(|version| version.tag()),
             previous: installed.to_owned(),
             release: None,
             target: None,
@@ -128,14 +134,13 @@ impl State {
 
     /// `Some` with the line that records the switch when `args` names another
     /// release, which is allowed only before archond is stopped.
-    fn switch_from(&self, args: &UpdateArgs) -> anyhow::Result<Option<String>> {
-        let Some(requested) = &args.version else {
+    fn switch_from(&self, requested: Option<&Version>) -> anyhow::Result<Option<String>> {
+        let Some(version) = requested else {
             return Ok(None);
         };
-        let version: super::super::Version = requested.parse()?;
         let saved = self.release.as_deref().or(self.requested.as_deref());
-        let pending = saved.and_then(|saved| saved.parse::<super::super::Version>().ok());
-        if pending.as_ref() == Some(&version) {
+        let pending = saved.and_then(|saved| saved.parse::<Version>().ok());
+        if pending.as_ref() == Some(version) {
             return Ok(None);
         }
         let shown = pending.map_or_else(|| "the latest release".to_owned(), |v| v.to_string());

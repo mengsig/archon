@@ -4,7 +4,7 @@ mod handover;
 mod state;
 
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -13,7 +13,9 @@ use anyhow::Context as _;
 use archon_client::Principal;
 use archon_core::config::{AetherMode, Config};
 use archon_core::update_progress::{self, Phase};
-use archon_daemon::ops::system::{UPDATE_ATTACH, open_update_log, update_worker_command};
+use archon_daemon::ops::system::{
+    UPDATE_ATTACH, UPDATE_READY, open_update_log, update_worker_command,
+};
 use tokio::process::Child;
 use tokio::sync::watch;
 
@@ -210,7 +212,14 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
         &installed,
     )?;
     state.save(&data)?;
-    if let Err(error) = drive(&mut state, &data, &config).await {
+    let result = async {
+        std::io::stdout()
+            .write_all(UPDATE_READY)
+            .context("acknowledging the release worker's start")?;
+        drive(&mut state, &data, &config).await
+    }
+    .await;
+    if let Err(error) = result {
         let running = handover::inventory(&state, &config).await;
         state.progress.error = Some(format!("{error:#}. {running}"));
         state.note(state.progress.describe());

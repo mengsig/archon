@@ -1615,8 +1615,14 @@ or `/archon item qi_… escalate=off`). The lead then builds risky work
 (security, concurrency, migration, public API) and lists each such risk under
 "Risks accepted by the operator" in the PR body and its summary; it still
 escalates for scope beyond the task, missing access, blocked dependencies or
-a contract it cannot meet. Only the operator can turn it off: their CLI, an
-`/archon` command, or `request_authority` with their citation; anyone can turn
+a contract it cannot meet. The prompt rewritten is the build's, whatever its
+file is named: the one stage that can commit, a `work` stage. A repository
+override of `direct` with no `[pipeline.ship]`, a workspace other than
+`worktree`, more than one `work` or `team` stage, a `team` build, or a build
+sharing its prompt file with another stage refuses to start an item holding
+it. Only the operator
+can turn it off: their CLI, an `/archon` command, or `request_authority` with
+their citation; anyone can turn
 it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),
 and `archon queue show`, the outcome post and the PR body say so. An item
 queued for an external GitHub request refuses it from every caller: enqueue the
@@ -1625,7 +1631,9 @@ to `direct` only: any switch (to `direct` too) or inserted stage clears it in
 the steer's own write, and such a steer sets no `escalate` of its own; an item
 a steer reshaped refuses it. A build keeps the prompt it started with, so
 `escalate` changes only while the item is queued or with `retry_item`; a
-running item that holds it is not reshaped. Retries
+steer that changes it lands whole or not at all, so a build that started
+meanwhile gets none of it (no note, no model or effort); a running item that
+holds it is not reshaped. Retries
 keep it; new, dependent and `onto` items never inherit it.
 
 ### `adaptive`

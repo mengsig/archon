@@ -23,6 +23,8 @@ use crate::knobs;
 use crate::resolve::RepoEnv;
 use crate::sizing;
 
+mod unstarted;
+
 /// An item can start or end between reading its state and taking the run
 /// table; a steer follows it this often before it gives up.
 const STATE_CHANGES: usize = 3;
@@ -123,8 +125,25 @@ async fn steer_knobs(
     } else {
         revise::prepare(ctx, &item, &knobs, Ceiling::Enforced).await?;
     }
+    let mut running = matches!(item.state, QueueState::Running { .. });
+    // An escalate change can be refused by what lands before the run table
+    // is held, so it is checked again there, before the steer is stored.
+    if knobs.escalate.is_some() {
+        // Boxed: the handlers' dispatch future holds this one inline.
+        let held = Box::pin(unstarted::steer_then_update(
+            ctx,
+            (by, id),
+            &steer,
+            patch.clone(),
+        ));
+        match held.await? {
+            Some(reply) => return Ok(reply),
+            // It was running by then, whatever it was when read above.
+            None => running = true,
+        }
+    }
     // With sizing off, the steer is delivered before the update is stored, as in 1.6.3.
-    if ctx.config.models.effort_sizing() && matches!(item.state, QueueState::Running { .. }) {
+    if ctx.config.models.effort_sizing() && running {
         // Boxed: the handlers' dispatch future holds this one inline.
         let both = Box::pin(steer_running_then_update(
             ctx,
@@ -390,13 +409,36 @@ async fn steer_waiting(
     if matches!(loaded.state, QueueState::Running { .. }) {
         return Ok(None);
     }
-    check_steerable(&loaded, asked.steer)?;
-    let (_, spec) = knobs::item_specs(asked.env, &loaded)?;
-    let spec = live::shaped(ctx, &loaded, spec).await?;
-    let changed = changed_item(ctx, asked, &loaded, &spec).await?;
-    let stored = store_steer(ctx, asked, &loaded, changed).await?;
+    steer_loaded(ctx, asked, &loaded).await.map(Some)
+}
+
+/// Steer `loaded`, an item with no live run as read under the run table the
+/// caller holds; the item as stored.
+async fn steer_loaded(
+    ctx: &DaemonContext,
+    asked: &Asked<'_>,
+    loaded: &QueueItem,
+) -> Result<QueueItem, ArchonError> {
+    let changed = changed_loaded(ctx, asked, loaded).await?;
+    let stored = store_steer(ctx, asked, loaded, changed).await?;
     assert_eq!(stored.id, loaded.id, "the item that was steered");
-    Ok(Some(stored))
+    Ok(stored)
+}
+
+/// What steering `loaded`, an item with no live run, would make of it;
+/// nothing is stored.
+async fn changed_loaded(
+    ctx: &DaemonContext,
+    asked: &Asked<'_>,
+    loaded: &QueueItem,
+) -> Result<Changed, ArchonError> {
+    assert!(asked.plan.is_none(), "only a live run is replanned whole");
+    check_steerable(loaded, asked.steer)?;
+    let (_, spec) = knobs::item_specs(asked.env, loaded)?;
+    let spec = live::shaped(ctx, loaded, spec).await?;
+    let changed = changed_item(ctx, asked, loaded, &spec).await?;
+    assert_eq!(changed.item.id, loaded.id, "the item that was steered");
+    Ok(changed)
 }
 
 /// Refuse what an item with no live run cannot take.

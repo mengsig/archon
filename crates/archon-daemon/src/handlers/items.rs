@@ -736,6 +736,33 @@ pub(super) async fn update_steered(
     Ok(SteeredUpdate::Stored(Box::new(stored)))
 }
 
+/// Check `patch` of `current`, a waiting item read under the run table the
+/// caller holds, so a steer stored after it is not left behind by a refusal.
+pub(super) async fn prepare_held(
+    ctx: &DaemonContext,
+    current: &QueueItem,
+    (patch, by): (ItemPatch, Authority),
+) -> Result<Prepared, ArchonError> {
+    check_patch_values(&patch)?;
+    assert!(
+        !current.state.is_active(),
+        "the held run table keeps a waiting item from starting"
+    );
+    assert!(
+        !matches!(current.state, QueueState::Succeeded { .. }),
+        "a succeeded item takes its autonomy through after_success"
+    );
+    let provenance = risk_accept::Provenance::of(by);
+    prepare_update(
+        ctx,
+        current.clone(),
+        patch,
+        (Ceiling::Enforced, by),
+        &provenance,
+    )
+    .await
+}
+
 fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
     check_item_budget(patch.budget_usd)?;
     check_item_deadline(patch.deadline, archon_core::now())?;
@@ -749,7 +776,7 @@ fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
 }
 
 /// A checked update of an item, owning what it was checked with.
-struct Prepared {
+pub(super) struct Prepared {
     patch: ItemPatch,
     plan: Option<PlannedPlan>,
     revision: Option<revise::Revision>,
@@ -852,7 +879,7 @@ pub(super) struct Stored {
     risk_note: Option<risk_accept::RiskNote>,
 }
 
-async fn store_prepared(
+pub(super) async fn store_prepared(
     ctx: &DaemonContext,
     table: &mut executor::RunTable,
     id: &QueueItemId,

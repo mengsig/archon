@@ -618,3 +618,58 @@ async fn a_pause_asked_anew_for_a_running_helper_shows_as_being_paused() {
     h.dispatch().await;
     assert_eq!(h.backend.paused().len(), 2, "the helper is paused again");
 }
+
+/// Archon holds nothing of a tree another paused whole; once that pause is
+/// lifted, Archon's pause asked again never reaches Aether, and the operator
+/// then pauses the helper alone. The retry reads the tree again and spares
+/// the helper, so the lift leaves the operator's pause.
+#[tokio::test]
+async fn an_undelivered_refresh_of_another_s_tree_keeps_a_later_operator_pause() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its refresh retry is fresh").await;
+    let busy = helper(&h, &lead, "busy");
+    h.backend.pause_outside(&lead, true);
+    h.backend.pause_outside(&busy, true);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside(&lead, false);
+    h.backend.pause_outside(&busy, false);
+    age_foreign(&h, &lead).await;
+    h.backend.fail_next_pause(unavailable());
+    h.dispatch().await;
+    h.backend.pause_outside_via(&busy, None);
+    h.dispatch().await;
+    assert_eq!(h.backend.paused().len(), 2, "the retry was applied");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    assert_eq!(h.backend.paused(), vec![busy], "the operator's pause");
+}
+
+/// An item lift leaves Archon's lost refresh unanswered; a pipeline pause
+/// then confirms it and asks anew for the helper the operator resumed, with
+/// no answer. The item owes no lift any more: status drops it, and a
+/// retried item resume succeeds once the pipeline's pause is answered.
+#[tokio::test]
+async fn a_settled_item_lift_is_not_owed_beside_a_pipeline_pause_asked_anew() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its lift is settled by a pipeline").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    h.backend.pause_outside(&theirs, false);
+    h.backend.fail_next_pause(unavailable());
+    lift(&h, item_of(&item.id)).await.expect_err("no answer");
+
+    h.backend.lose_next_pause_reply();
+    pause(&h, pipeline())
+        .await
+        .expect_err("the pause asked anew is unanswered");
+    let (_, holds) = held(&h, &lead).await.expect("held");
+    assert_eq!(holds, vec![format!("pipeline {}", common::PIPELINE)]);
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("nothing owed for the item");
+    assert_eq!(h.backend.paused().len(), 2, "held by the pipeline");
+}

@@ -34,9 +34,9 @@
 //!    holds it is asked anew every minute for what the other let go of. Such
 //!    an ask retried may have applied over what its own read spared: the
 //!    retry reads the tree again against that read, not the entry's. Only
-//!    once such an ask is answered does the tree show what it took: a member
-//!    then running has the pause asked anew at once. A tree the retry cannot
-//!    read keeps the step pending.
+//!    once such an ask is answered does the tree show what it took, so it is
+//!    read again: a member then running has the pause asked anew at once.
+//!    A tree the retry cannot read keeps the step pending.
 //!
 //!    A member that ended keeps the stamp of a subtree pause, never a pause
 //!    of it alone. Its stamp is another's, and it is spared, only when that
@@ -184,9 +184,9 @@ struct Step {
     /// tree that then shows none of Archon's pause has had it applied.
     #[serde(default)]
     sent_tree: bool,
-    /// A pause asked anew under one already held whose answer was lost, or
-    /// read again on a retry: once answered, a member the tree then shows
-    /// running has the pause asked anew at once.
+    /// A pause under a hold in place read again on a retry, whose earlier ask
+    /// may have applied: once answered, the tree is read again, and a member
+    /// it shows running has the pause asked anew at once.
     #[serde(default)]
     recheck: bool,
 }
@@ -220,8 +220,8 @@ struct Entry {
     /// Those of `spared` under another's subtree pause (see [`Step::rooted`]).
     #[serde(default)]
     rooted: Vec<AetherAgentId>,
-    /// When Archon last found such members, or a retry left in doubt what its
-    /// pause holds: the pause is asked anew a minute on.
+    /// When Archon last found such members: the pause is asked anew a minute
+    /// on, or at once when a pause in doubt left a member running.
     foreign: Option<Timestamp>,
     /// The pause was taken over from an archond before 1.7.2.
     adopted: bool,

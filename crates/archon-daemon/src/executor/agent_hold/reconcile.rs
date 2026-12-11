@@ -226,7 +226,7 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
 
 /// Ask the pause `step`. Before its first ask, and again after a refusal,
 /// which applied nothing, what another's pause holds is read and stored; a
-/// retry under Archon's own earlier pause reads what another paused since.
+/// retry under a hold in place reads what another paused since.
 async fn pause(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -236,8 +236,8 @@ async fn pause(
     assert!(!step.key.is_empty(), "a step is keyed before it is asked");
     let first = step.spared.is_none() || step.refused.is_some();
     let entry = load(&*ctx.store.lock().await, agent)?;
-    let under_own = entry.is_some_and(|entry| entry.paused && !step.adopted);
-    if first || under_own {
+    let refresh = !step.adopted && entry.is_some_and(|e| e.paused || e.foreign.is_some());
+    if first || refresh {
         let tree = match ctx.backend.tree_pause(agent).await {
             Ok(tree) => tree,
             // An earlier ask may have applied: a read that failed refuses nothing.
@@ -256,8 +256,8 @@ async fn pause(
 }
 
 /// A pause in doubt (see [`Step::recheck`]) was answered: read the tree once.
-/// With no member left running nothing is asked anew, so no other pause made
-/// meanwhile is written over.
+/// With no member left running this read says what is another's, and
+/// nothing is asked anew that could write over a pause made meanwhile.
 async fn settle_doubt(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -270,8 +270,13 @@ async fn settle_doubt(
     }
     let tree = match ctx.backend.tree_pause(agent).await {
         Ok(tree) => tree,
-        // Unread, the doubt stands: the pause is asked anew, which reads again.
-        Err(error) if !error.is_store() => return Ok(()),
+        // Unread, the step stays pending: its retry replays and reads again,
+        // and no fresh pause is asked that could write over another's.
+        Err(error) if !error.is_store() => {
+            return Err(ArchonError::Unavailable(format!(
+                "the tree of {agent} could not be read after its pause was answered: {error}"
+            )));
+        }
         Err(error) => return Err(error),
     };
     if !tree.unpaused.is_empty() {
@@ -283,6 +288,10 @@ async fn settle_doubt(
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     assert_eq!(pending.op, Op::Pause, "only a pause is in doubt");
+    let spared = (pending.spared.clone()).expect("read before it was asked");
+    let theirs = theirs_still(agent, &spared, &pending.rooted, &tree);
+    pending.rooted = theirs.rooted;
+    pending.spared = Some(theirs.spared);
     pending.recheck = false;
     save(&mut store, &entry, None)
 }
@@ -305,9 +314,10 @@ fn spare(
     // that read, not the entry's, says what is another's.
     let retry = pending.spared.clone().filter(|_| pending.refused.is_none());
     assert!(
-        retry.is_none() || (known.is_some() && !pending.adopted),
-        "only a pause under Archon's own is read again on a retry"
+        retry.is_none() || !pending.adopted,
+        "an adopted pause is never read again on a retry"
     );
+    // Stored before the ask: a replay's answer may hide a member left running.
     pending.recheck |= retry.is_some();
     let theirs = match (&retry, &known) {
         (Some(spared), _) => theirs_still(agent, spared, &pending.rooted, tree),
@@ -553,7 +563,8 @@ fn took(entry: &mut Entry, step: &Step, moved: &[AetherAgentId]) {
     entry.foreign = (!spared.is_empty()).then(archon_core::now);
     if step.recheck {
         // A member it may not have taken runs: the pause is asked anew at once.
-        entry.foreign = Some(archon_core::now());
+        let due = archon_core::now() - chrono::Duration::seconds(REFUSED_RETRY_SECS);
+        entry.foreign = Some(due);
     }
     entry.rooted = (step.rooted.iter().filter(|member| spared.contains(member)))
         .cloned()
@@ -776,9 +787,6 @@ fn answered(
 ) -> Result<Answer, ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
-    // A pause asked anew under one already held: a lost answer leaves unknown what it took.
-    let refresh =
-        step.op == Op::Pause && !step.adopted && (entry.paused || entry.foreign.is_some());
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     pending.asked = archon_core::now();
@@ -793,12 +801,9 @@ fn answered(
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(error) if unclear(&error) => {
-            pending.recheck |= refresh;
-            Answer::Unanswered(format!(
-                "Aether gave no answer it could read ({error}); archond asks again under the same key"
-            ))
-        }
+        Err(error) if unclear(&error) => Answer::Unanswered(format!(
+            "Aether gave no answer it could read ({error}); archond asks again under the same key"
+        )),
         // Nothing is left to resume of an agent Aether no longer knows.
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
             entry.pending = None;
@@ -822,7 +827,7 @@ fn answered(
         }
     };
     // A pause that stands under a scope in force owes no earlier lift.
-    if entry.pending.is_none() && !entry.scopes.is_empty() {
+    if matches!(said, Answer::Settled) && !entry.scopes.is_empty() {
         entry.lifted.clear();
     }
     if !entry.pause_held() {
@@ -847,7 +852,15 @@ fn confirmed(
         return Ok(None);
     }
     took(entry, step, moved);
-    if !step.recheck || entry.scopes.is_empty() {
+    if !step.recheck {
+        return Ok(None);
+    }
+    // The scopes in force now, not as last planned: one put back meanwhile holds it.
+    let wanted = match store.stage_run_by_agent(&entry.agent)? {
+        Some(stage) => covering(store, &scopes(store)?, &stage)?,
+        None => Vec::new(),
+    };
+    if wanted.is_empty() {
         return Ok(None);
     }
     assert!(entry.foreign.is_some(), "a pause asked anew is a refresh");

@@ -114,6 +114,9 @@ async fn steer_knobs(
     }
     let item = ctx.store.lock().await.item(id)?;
     check_risk_first(ctx, &item, &knobs, by).await?;
+    if item.state.is_active() {
+        check_live_reshape(&item, &steer)?;
+    }
     // The update runs after the switch, so its knobs are read on the target.
     if let Some(target) = &steer.switch_pipeline {
         revise::check_switch(ctx, &item, &knobs, target).await?;

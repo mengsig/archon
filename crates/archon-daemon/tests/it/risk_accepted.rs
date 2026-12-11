@@ -303,6 +303,20 @@ async fn a_started_build_keeps_the_escalate_it_started_with() {
     );
     assert!(!h.item(&queued.id).await.risk_accepted);
     assert!(h.item(&accepted.id).await.risk_accepted);
+    let with_knobs = Request::SteerItem {
+        item: accepted.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("adaptive".into()),
+            autonomy: Some(knobs("merge=manual")),
+            ..Steer::default()
+        },
+    };
+    let refused = h.cli(with_knobs).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("cannot be reshaped"),
+        "{refused}"
+    );
+    assert!(h.item(&accepted.id).await.risk_accepted);
     let missing = Request::SteerItem {
         item: queued.id.clone(),
         steer: Steer {

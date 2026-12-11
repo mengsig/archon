@@ -165,9 +165,14 @@ async fn refuse_new_before_asking(
             ),
             _ => Ok(()),
         },
+        // A retry starts a new run, so the item's own state is no refusal.
         Request::RetryItem { item, .. } => {
+            use crate::handlers::risk_accept::{Provenance, decide_for};
             let item = ctx.store.lock().await.item(item)?;
-            refuse_before_asking(ctx, &item).await
+            let operator = Provenance::Operator(RiskAcceptance::from_cli(archon_core::now()));
+            decide_for(ctx, &item, Some(EscalateMode::Off), &operator)
+                .await
+                .map(|_| ())
         }
         other => unreachable!("not an enqueue or retry: {}", handlers::command_name(other)),
     }

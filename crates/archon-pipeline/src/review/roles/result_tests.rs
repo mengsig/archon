@@ -83,3 +83,83 @@ fn a_resolution_names_its_id_alone_or_before_its_evidence() {
         assert!(read.is_err(), "{vague}");
     }
 }
+
+/// The #622 merge-review probes: a complete structured acceptance must not stand when
+/// its summary states another verdict or another role or range anywhere at top level.
+#[test]
+fn a_structured_acceptance_never_outvotes_its_own_summary() {
+    const OTHER: &str = "1111111111111111111111111111111111111111";
+    let data = accepted();
+    let edited = |key: &str, value: Value| {
+        let mut record = accepted();
+        record[key] = value;
+        record
+    };
+    let mut blocking = edited("outcome", json!("BLOCKED"));
+    blocking["findings"] = json!([{"id": "B1", "blocking": true, "summary": "a bug"}]);
+    let mut listed_blocker = accepted();
+    listed_blocker["findings"] = json!([{"id": "B2", "blocking": true, "summary": "a bug"}]);
+    for summary in [
+        "VERDICT: BLOCKED\nFound a bug.\nVERDICT: ACCEPTED".to_owned(),
+        "VERDICT: BLOCKED\n\nOn reflection the rest reads fine.".to_owned(),
+        "**Verdict:** BLOCKED — a bug\n\nVERDICT: ACCEPTED".to_owned(),
+        "Verdict: the change looks fine\nVERDICT: ACCEPTED".to_owned(),
+        "VERDICT: ACCEPTED, pending CI\n\nVERDICT: ACCEPTED".to_owned(),
+        format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            edited("head", json!(OTHER))
+        ),
+        format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            edited("base", json!(OTHER))
+        ),
+        format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            edited("role", json!("qa"))
+        ),
+        format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            edited("head", json!("HEAD"))
+        ),
+        format!("Reviewed.\nReview result: {blocking}\nVERDICT: ACCEPTED"),
+        format!("Reviewed.\nReview result: {listed_blocker}\nVERDICT: ACCEPTED"),
+        "Review result: see the structured record\nVERDICT: ACCEPTED".to_owned(),
+        format!("VERDICT: BLOCKED\n```json\n{data}\n```"),
+        format!("VERDICT: BLOCKED\n\n{data}\n"),
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+        assert!(read.is_err(), "must be unreadable: {summary}\n{read:?}");
+    }
+    for summary in [
+        "VERDICT: ACCEPTED".to_owned(),
+        "**Verdict:** Accepted.\n\nVERDICT: ACCEPTED".to_owned(),
+        format!("Reviewed.\nReview result: {data}\nVERDICT: ACCEPTED"),
+        format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            edited("head", json!(&HEAD[..12]))
+        ),
+        format!("A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED"),
+        format!("> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED"),
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+        assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
+    }
+}
+
+/// A verdict line counts only as top-level prose: one closing an unclosed fence or
+/// lazily continuing a block quote is an example, never the reviewer's outcome.
+#[test]
+fn a_quoted_final_verdict_line_states_no_outcome() {
+    let mut data = accepted();
+    data.as_object_mut().unwrap().remove("outcome");
+    for summary in [
+        "Example of the format:\n```\nVERDICT: ACCEPTED",
+        "> The format is\nVERDICT: ACCEPTED",
+        "Notes:\n    VERDICT: ACCEPTED",
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
+        assert!(read.is_err(), "no outcome stated: {summary}\n{read:?}");
+    }
+    let read = RoleVerdict::parse("agt_reviewer", "Fine.\nVERDICT: ACCEPTED", Some(&data));
+    assert!(read.is_ok_and(|v| v.outcome.is_accepted()));
+}

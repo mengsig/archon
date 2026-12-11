@@ -9,6 +9,7 @@ mod result_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod text;
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
 pub use refusal::refusal_reason;
@@ -252,6 +253,14 @@ impl RoleVerdict {
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
         let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
+        let settled = text::Settled {
+            role,
+            stated,
+            outcome,
+            head: coverage_error.is_none().then_some(head.as_str()),
+            base: base.as_deref(),
+        };
+        text::records_agree(summary, &settled)?;
         Ok(Self {
             role,
             outcome,
@@ -335,17 +344,10 @@ fn parse_role(structured: Option<&Value>) -> Result<VerificationRole, String> {
     Ok(named.or(assigned).unwrap_or(VerificationRole::CodeReviewer))
 }
 
+/// The outcome a result states: its final top-level `VERDICT:` line and its structured
+/// `outcome`/`verdict`, which must agree, as must every other verdict line its summary states.
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
-    let from_line = RoleOutcome::from_final_line(summary);
-    if summary
-        .trim_end()
-        .lines()
-        .next_back()
-        .is_some_and(|line| line.trim().starts_with("VERDICT:"))
-        && from_line.is_none()
-    {
-        return Err("unreadable verdict line".into());
-    }
+    let said = text::verdicts(summary)?;
     let from_data = RoleOutcome::from_structured(structured);
     for key in ["outcome", "verdict"] {
         if let Some(raw) = structured.and_then(|s| s.get(key)) {
@@ -355,15 +357,21 @@ fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcom
             }
         }
     }
-    match (from_line, from_data) {
-        (Some(a), Some(b)) if a != b => Err(format!(
-            "verdict line `{a}` disagrees with structured outcome `{b}`"
-        )),
-        (Some(outcome), _) | (_, Some(outcome)) => Ok(outcome),
-        (None, None) => Err(format!(
-            "{NO_OUTCOME}: expected ACCEPTED, ACCEPTED_WITH_RECOMMENDATIONS, or BLOCKED"
-        )),
-    }
+    let outcome = match (said.last, from_data) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!(
+                "verdict line `{a}` disagrees with structured outcome `{b}`"
+            ));
+        }
+        (Some(outcome), _) | (_, Some(outcome)) => outcome,
+        (None, None) => {
+            return Err(format!(
+                "{NO_OUTCOME}: expected ACCEPTED, ACCEPTED_WITH_RECOMMENDATIONS, or BLOCKED"
+            ));
+        }
+    };
+    text::lines_agree(&said.lines, outcome)?;
+    Ok(outcome)
 }
 
 fn parse_coordinates(structured: Option<&Value>) -> (String, Option<String>, Option<String>) {

@@ -4,7 +4,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::{StageOutcome, message_object};
+use archon_core::run::{LineKind, StageOutcome, markdown_lines, message_object};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -624,18 +624,22 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
+// Only top-level prose ends a result: a tail in a fence, a quote or a list item is an example.
 fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value, ArchonError> {
-    let mut lines = summary.lines().rev().filter(|line| !line.trim().is_empty());
-    fn unindented(line: &str) -> Option<&str> {
-        (!line.starts_with(char::is_whitespace)).then_some(line.trim())
-    }
+    let tail: Vec<(LineKind, &str)> = markdown_lines(summary)
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    let mut lines = tail
+        .iter()
+        .rev()
+        .map(|&(kind, line)| (kind == LineKind::Prose).then_some(line.trim()));
     let verdict = lines
         .next()
-        .and_then(unindented)
+        .flatten()
         .filter(|line| line.starts_with("VERDICT:"));
     let raw = lines
         .next()
-        .and_then(unindented)
+        .flatten()
         .and_then(|line| line.strip_prefix("Review result: "))
         .map(str::trim);
     let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous_verdict(summary)) else {

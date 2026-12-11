@@ -2338,6 +2338,72 @@ async fn effort_clamp_recovers_interrupt_and_resume_across_disconnect_replays() 
     );
 }
 
+/// A reviewer that ends before its effort clamp holds (gone at the patch, ended
+/// between patch and interrupt, or idle and stopped) ran above the cap: the
+/// watchdog marks its review ineligible instead of treating the clamp as done.
+#[tokio::test]
+async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
+    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
+    harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    let (agents, pump) = running_pump(&harness).await;
+    let table = agents.clone();
+    harness.fake.set_responder(
+        "update_agent",
+        Arc::new(move |cmd| {
+            if cmd["id"] == "agt_0121" {
+                return Scripted::refuse("not_found", "agent is gone");
+            }
+            let mut map = table.0.lock().unwrap();
+            let mut list: Vec<Value> = map.values().cloned().collect();
+            let reply = fake::update_agent(&mut list, cmd);
+            for agent in list {
+                if let Some(id) = agent["id"].as_str() {
+                    map.insert(id.to_owned(), agent);
+                }
+            }
+            reply
+        }),
+    );
+    harness.fake.set_responder(
+        "interrupt",
+        Arc::new(move |cmd| match cmd["agent"].as_str() {
+            Some("agt_0122") => Scripted::refuse("invalid_transition", "agent completed"),
+            Some("agt_0124") => Scripted::reply("interrupted", json!({"was_running": true})),
+            _ => Scripted::reply("interrupted", json!({"was_running": false})),
+        }),
+    );
+    for (id, state) in [
+        ("agt_0121", "running"),
+        ("agt_0122", "running"),
+        ("agt_0123", "completed"),
+        ("agt_0124", "running"),
+    ] {
+        let mut a = agents.set(id, state);
+        a["role"] = json!("reviewer");
+        a["config"] = json!({"effort": "xhigh"});
+        agents.0.lock().unwrap().insert(id.to_owned(), a);
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    }
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    for id in ["agt_0121", "agt_0122", "agt_0123"] {
+        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
+        assert_eq!(
+            harness.kv(&format!("link_over_cap_{id}")).await.as_deref(),
+            Some("x_high:high"),
+            "{id} ended above the cap"
+        );
+    }
+    assert_eq!(harness.kv("link_clamp_agt_0124").await, None);
+    assert_eq!(
+        harness.kv("link_over_cap_agt_0124").await,
+        None,
+        "a running reviewer interrupted and resumed at the cap counts"
+    );
+}
+
 /// With no reviewer plan on the item, a lead's reviewers are held to the
 /// models its contract named, as its sent policy lists them: a clone of the
 /// lead passed off as a reviewer is cancelled, and a worker is Aether's.

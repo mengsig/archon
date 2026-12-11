@@ -226,6 +226,61 @@ async fn unlabelled_and_contradictory_role_verdicts_are_recorded_as_verdicts() {
     );
 }
 
+/// A reviewer the watchdog marked as having run above the effort cap is never a
+/// verdict: its acceptance is recorded as infra, so the role still needs a fresh reviewer.
+#[tokio::test]
+async fn an_over_cap_reviewer_s_acceptance_is_infra_not_a_verdict() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn v() {}", "change");
+    let head = built["commit"].as_str().unwrap();
+    let accepted = || {
+        labelled(
+            head,
+            "ACCEPTED",
+            json!([]),
+            json!({"role": "code_reviewer"}),
+        )
+    };
+    let over_cap = h.backend.delegate(&lead, REVIEW_MODEL);
+    let marker = format!("link_over_cap_{over_cap}");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&marker, "x_high:high")
+        .unwrap();
+    h.backend.complete_delegated_with(&over_cap, accepted());
+    executor::reviewer_settled(&h.ctx, &lead, &over_cap)
+        .await
+        .unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    let record = ledger.records.iter().find(|r| r.agent == over_cap.as_str());
+    let Some(RoleRecordKind::Infra { reason }) = record.map(|r| &r.kind) else {
+        panic!("an over-cap review is infra: {ledger:?}");
+    };
+    assert!(reason.contains("above the policy cap high"), "{reason}");
+    let capped = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.complete_delegated_with(&capped, accepted());
+    executor::reviewer_settled(&h.ctx, &lead, &capped)
+        .await
+        .unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        recorded(&ledger, &capped),
+        (
+            Some(VerificationRole::CodeReviewer),
+            RoleOutcome::Accepted,
+            0
+        ),
+        "a fresh reviewer at the cap counts"
+    );
+}
+
 /// A readable role result on `head` whose role labels are exactly `labels`.
 fn labelled(head: &str, outcome: &str, findings: Value, labels: Value) -> StageOutcome {
     let mut result = role_outcome("qa", outcome, head, None, findings, json!([]), json!([]));

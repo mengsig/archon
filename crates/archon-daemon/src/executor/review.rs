@@ -29,10 +29,10 @@ mod trivial;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
-use archon_core::ports::{Descendant, DescendantState};
+use archon_core::ports::{Descendant, DescendantState, RoleResultReader};
 use archon_core::protocol::Reply;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
@@ -1683,6 +1683,22 @@ fn earlier_reviewers<'a>(
 }
 
 /// An Aether failure the pump retries, not a verdict on the review.
+/// A settled reviewer's result as the gate reads it. One that ran above the policy effort
+/// cap before its clamp took hold reads as an infrastructure failure, never as a verdict.
+async fn review_outcome(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    let over_cap = crate::pump::over_cap_review(&*ctx.store.lock().await, agent)?;
+    if let Some(error) = over_cap {
+        assert!(!error.is_empty(), "an ineligible review says why");
+        return Ok(Some(StageOutcome::Failed { error, infra: true }));
+    }
+    ctx.backend.review_outcome(agent, task, roles).await
+}
+
 fn transient(error: &ArchonError) -> bool {
     matches!(
         error,

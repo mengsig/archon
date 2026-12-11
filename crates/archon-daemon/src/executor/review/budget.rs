@@ -288,7 +288,7 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
+    let read = super::review_outcome(ctx, &child.agent, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {

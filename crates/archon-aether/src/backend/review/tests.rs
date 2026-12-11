@@ -947,7 +947,10 @@ fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
         };
         let read = with_text_record(initial, &agent);
         let verdict = parsed(with_assignment(read, BENCH_OBJECTIVE));
-        assert!(verdict.is_err(), "{structured} must stay unreadable: {verdict:?}");
+        assert!(
+            verdict.is_err(),
+            "{structured} must stay unreadable: {verdict:?}"
+        );
     }
     let agreeing = StageOutcome::Completed {
         summary: text,
@@ -960,7 +963,10 @@ fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
     else {
         panic!("a completed review")
     };
-    assert_eq!(data["risk"]["level"], "low", "statements the text omits carry");
+    assert_eq!(
+        data["risk"]["level"], "low",
+        "statements the text omits carry"
+    );
     let verdict = parsed(with_assignment(
         StageOutcome::Completed {
             summary: "VERDICT: ACCEPTED".into(),

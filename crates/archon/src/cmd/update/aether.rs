@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::doctor::find_program;
 use super::tools;
+use super::version::Version;
 use crate::instance::AETHER_PROGRAM;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -130,6 +131,26 @@ pub(super) async fn version_line(aether: &Path, timeout: Duration) -> anyhow::Re
         aether.display()
     );
     Ok(line)
+}
+
+/// The latest version published for this installation's Aether update source.
+pub(super) async fn latest(aether: &Path, timeout: Duration) -> anyhow::Result<Version> {
+    assert!(aether.is_absolute(), "the Aether binary is resolved");
+    assert!(!timeout.is_zero(), "the release check has a time budget");
+    let args = ["update", "--check", "--json"].map(OsStr::new);
+    let output = tools::output(aether, &args, timeout).await?;
+    anyhow::ensure!(
+        matches!(output.status.code(), Some(0 | 10)),
+        "`aether update --check` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("reading `aether update --check --json`")?;
+    value["latest"]
+        .as_str()
+        .context("no `latest` release named")?
+        .parse()
 }
 
 pub(super) fn release_from_version_line(output: &str) -> anyhow::Result<super::version::Version> {

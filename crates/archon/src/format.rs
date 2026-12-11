@@ -161,10 +161,6 @@ fn version_lines(
     for line in versions.lines() {
         let _ = writeln!(out, "versions: {line}");
     }
-    if installed.is_some() {
-        // Release updates depend on the binary. The link line advises restarts.
-        versions.aether.running = None;
-    }
     if let Some(hint) = versions.update_hint() {
         let _ = writeln!(out, "{hint}");
     }

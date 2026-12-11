@@ -1,16 +1,19 @@
 //! The real [`OpsPort`]: the programs on this machine, run without a shell
 //! under a time limit, and the detached `archon daemon relaunch` helper.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use archon_core::error::ArchonError;
-use tokio::process::Command;
+use archon_core::{error::ArchonError, paths, update_progress};
+use tokio::process::{Child, Command};
 
 use super::install::{InstallStep, Program};
 use super::{OpsPort, RestartPlan};
+use crate::context::DaemonPaths;
 use crate::executor::clip;
 
 /// Most one install may take: `cargo install` builds Archon from source.
@@ -21,6 +24,47 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DETAIL_CHARS: usize = 1_500;
 /// `<program> update --check` exits with this when a newer release exists.
 const UPDATE_AVAILABLE: i32 = 10;
+/// The worker found an updater that already owns the changes.
+pub const UPDATE_ATTACH: u8 = 75;
+const UPDATE_START_WAIT: Duration = Duration::from_secs(5);
+const UPDATE_START_POLL: Duration = Duration::from_millis(25);
+
+pub fn open_update_log(data: &Path) -> io::Result<File> {
+    assert!(data.is_absolute(), "the update data directory is resolved");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .open(update_progress::log_path(data))
+}
+
+/// Both the terminal and the chat start the same worker with resolved instance paths.
+pub fn update_worker_command(
+    archon: &Path,
+    data: &Path,
+    socket: &Path,
+    args: &[&str],
+    log: &File,
+) -> io::Result<Command> {
+    assert!(archon.is_absolute(), "the installed binary is named whole");
+    assert!(
+        data.is_absolute() && socket.is_absolute(),
+        "the worker uses resolved instance paths"
+    );
+    let config = std::path::absolute(paths::config_dir())?;
+    let mut command = archon_core::daemon_env::detached_command(archon)?;
+    command
+        .args(["_update-worker", "--yes"])
+        .args(args)
+        .env("ARCHON_DATA_DIR", data)
+        .env("ARCHON_CONFIG_DIR", config)
+        .env("ARCHON_SOCKET", socket)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?);
+    Ok(Command::from(command))
+}
 
 #[derive(Debug, Clone)]
 pub struct SystemOps {
@@ -184,6 +228,58 @@ impl OpsPort for SystemOps {
         latest_in(&ran.stdout).map(Some)
     }
 
+    async fn start_release_worker(
+        &self,
+        paths: &DaemonPaths,
+        version: Option<&str>,
+        wait: u64,
+        requeue: bool,
+    ) -> Result<(), ArchonError> {
+        let data = &paths.data_dir;
+        assert_eq!(
+            self.archon_bin, paths.archon_bin,
+            "upgrade the running installation"
+        );
+        assert!(
+            (1..=archon_core::ops::MAX_DRAIN_SECS).contains(&wait),
+            "the drain wait is validated"
+        );
+        let before = update_progress::read(data)
+            .map_err(|error| ArchonError::io("reading the previous update checkpoint", error))?;
+        let log = open_update_log(data).map_err(|error| {
+            ArchonError::io(
+                format!("opening {}", update_progress::log_path(data).display()),
+                error,
+            )
+        })?;
+        let wait = wait.to_string();
+        let version = version.map(|v| format!("v{v}"));
+        let mut args = vec!["--wait", &wait];
+        if requeue {
+            args.push("--requeue");
+        }
+        if let Some(version) = &version {
+            args.extend(["--version", version]);
+        }
+        let mut child = update_worker_command(&self.archon_bin, data, &paths.socket, &args, &log)
+            .and_then(|mut command| command.current_dir(&self.workdir).spawn())
+            .map_err(|error| ArchonError::io("starting the release updater", error))?;
+        let result = tokio::time::timeout(
+            UPDATE_START_WAIT,
+            wait_for_checkpoint(&mut child, data, before),
+        )
+        .await;
+        match result {
+            Ok(result) => result?,
+            Err(_) => tracing::warn!(
+                path = %update_progress::log_path(data).display(),
+                "the release updater is still opening its checkpoint"
+            ),
+        }
+        reap_update_worker(child, update_progress::log_path(data));
+        Ok(())
+    }
+
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError> {
         let mut child = self
             .restart_command(plan, std::process::id())?
@@ -200,8 +296,52 @@ impl OpsPort for SystemOps {
     }
 }
 
+async fn wait_for_checkpoint(
+    child: &mut Child,
+    data: &Path,
+    before: Option<update_progress::Snapshot>,
+) -> Result<(), ArchonError> {
+    assert!(
+        UPDATE_START_POLL < UPDATE_START_WAIT,
+        "there is time to observe the worker"
+    );
+    assert!(data.is_absolute(), "the update checkpoint is resolved");
+    loop {
+        let status = child
+            .try_wait()
+            .map_err(|error| ArchonError::io("checking the release updater", error))?;
+        let checkpoint = update_progress::read(data)
+            .map_err(|error| ArchonError::io("reading the update checkpoint", error))?;
+        if checkpoint != before {
+            return Ok(());
+        }
+        if let Some(status) = status {
+            if status.code() == Some(i32::from(UPDATE_ATTACH)) {
+                return Ok(());
+            }
+            return Err(ArchonError::Unavailable(format!(
+                "the release updater exited with {status}; see {} and retry with `archon update --yes`",
+                update_progress::log_path(data).display()
+            )));
+        }
+        tokio::time::sleep(UPDATE_START_POLL).await;
+    }
+}
+
+fn reap_update_worker(mut child: Child, log: PathBuf) {
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) if status.success() || status.code() == Some(i32::from(UPDATE_ATTACH)) => {}
+            Ok(status) => tracing::error!(%status, path = %log.display(), "release updater failed"),
+            Err(error) => {
+                tracing::error!(%error, path = %log.display(), "waiting for the release updater")
+            }
+        }
+    });
+}
+
 /// Aether prints these sections between the release summary and the download URL.
-fn aether_update_notes(stdout: &str) -> Option<&str> {
+pub fn aether_update_notes(stdout: &str) -> Option<&str> {
     let (release, _) = stdout.split_once("\nDownloading ")?;
     let start = release.find("\nBefore updating to ")?;
     Some(release[start..].trim())
@@ -360,6 +500,37 @@ exit 1
             "{error}"
         );
         assert!(PROBE_TIMEOUT < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn a_chat_worker_gets_resolved_paths_and_reports_an_exit_before_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+printf '%s\n' "$*" "$ARCHON_DATA_DIR" "$ARCHON_CONFIG_DIR" "$ARCHON_SOCKET"
+test -z "${AETHER_BACKGROUND_JOB:-}" || exit 62
+exit 23
+"#;
+        let archon = script(dir.path(), "archon", body);
+        let ops = ops(dir.path(), archon.clone());
+        let mut paths = DaemonPaths::resolve(&archon_core::config::Config::default(), archon);
+        paths.data_dir = dir.path().to_owned();
+        paths.socket = dir.path().join("archond.sock");
+        let error = ops
+            .start_release_worker(&paths, Some("1.7.1"), 30, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exit status: 23") && error.contains("archon update --yes"),
+            "{error}"
+        );
+        let log = std::fs::read_to_string(update_progress::log_path(dir.path())).unwrap();
+        assert_eq!(
+            log.lines().next(),
+            Some("_update-worker --yes --wait 30 --requeue --version v1.7.1")
+        );
+        assert_eq!(log.lines().nth(1), paths.data_dir.to_str());
+        assert_eq!(log.lines().nth(3), paths.socket.to_str());
     }
 
     #[tokio::test]

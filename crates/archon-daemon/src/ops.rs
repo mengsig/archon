@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
 pub use self::install::{InstallStep, Program};
-use crate::context::DaemonContext;
+use crate::context::{DaemonContext, DaemonPaths};
 use crate::feed;
 
 /// How often a drain counts what still runs.
@@ -50,6 +50,14 @@ pub trait OpsPort: Send + Sync + 'static {
     async fn installed_version(&self, program: Program) -> Result<Option<String>, ArchonError>;
     /// The latest published release, asked of the network.
     async fn latest_release(&self, program: Program) -> Result<Option<String>, ArchonError>;
+    /// Start the release worker independently of archond.
+    async fn start_release_worker(
+        &self,
+        paths: &DaemonPaths,
+        version: Option<&str>,
+        wait: u64,
+        requeue: bool,
+    ) -> Result<(), ArchonError>;
     /// Start the detached helper that waits for this archond to exit and
     /// then starts the next one; it must outlive archond.
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError>;
@@ -165,9 +173,58 @@ impl OpsState {
     }
 }
 
-/// Accept `request` for the ops worker; one upgrade at a time.
+/// Start the full release updater or queue a targeted upgrade or restart.
 pub async fn start(ctx: &DaemonContext, request: UpgradeRequest) -> Result<String, ArchonError> {
+    if ctx.config.aether.mode == AetherMode::Dedicated
+        && request.archon == Some(UpgradeTarget::Latest)
+        && request.aether == Some(UpgradeTarget::Latest)
+        && installer_binaries(ctx.ops.port.as_ref())
+    {
+        request.check()?;
+        return start_release_update(ctx, None, request.drain_secs, request.requeue).await;
+    }
     start_job(ctx, request, None).await
+}
+
+fn installer_binaries(port: &dyn OpsPort) -> bool {
+    let cargo_bin = port.cargo_bin();
+    [Program::Archon, Program::Aether]
+        .into_iter()
+        .all(|program| {
+            port.locate(program)
+                .is_some_and(|binary| !install::by_cargo(&binary, cargo_bin.as_deref()))
+        })
+}
+
+pub(crate) async fn start_release_update(
+    ctx: &DaemonContext,
+    version: Option<&str>,
+    wait: u64,
+    requeue: bool,
+) -> Result<String, ArchonError> {
+    assert!(
+        (1..=archon_core::ops::MAX_DRAIN_SECS).contains(&wait),
+        "the drain wait is validated"
+    );
+    assert!(
+        version.is_none_or(|version| matches!(
+            UpgradeTarget::parse(version),
+            Ok(UpgradeTarget::Version(_))
+        )),
+        "a pinned release has a version"
+    );
+    let job = ctx.ops.job.lock().await;
+    if let Some(phase) = &job.phase {
+        return Err(ArchonError::Unavailable(format!(
+            "an upgrade is already under way: {phase}"
+        )));
+    }
+    ctx.ops
+        .port
+        .start_release_worker(&ctx.paths, version, wait, requeue)
+        .await?;
+    drop(job);
+    Ok("Release update requested. Follow it with `archon status` and in the feed.".into())
 }
 
 pub(crate) async fn prepare_update(

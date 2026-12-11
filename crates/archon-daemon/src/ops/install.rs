@@ -92,9 +92,13 @@ pub fn plan(
     let command = match by_cargo(binary, cargo_bin) {
         true => PathBuf::from("cargo"),
         false => {
-            if program == Program::Aether {
-                args.push("--yes".into());
-            }
+            args.push(
+                match program {
+                    Program::Aether => "--yes",
+                    Program::Archon => "--no-restart",
+                }
+                .into(),
+            );
             binary.to_path_buf()
         }
     };
@@ -162,9 +166,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(release.command, Path::new("/home/op/.local/bin/archon"));
-        assert_eq!(release.args, ["update", "--version", "v1.2.3"]);
+        assert_eq!(
+            release.args,
+            ["update", "--version", "v1.2.3", "--no-restart"]
+        );
         let latest = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Latest).unwrap();
-        assert_eq!(latest.args, ["update"]);
+        assert_eq!(latest.args, ["update", "--no-restart"]);
         let main = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Main);
         assert!(main.unwrap_err().to_string().contains("built by cargo"));
     }

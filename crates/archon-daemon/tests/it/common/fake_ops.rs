@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use archon_core::error::ArchonError;
+use archon_daemon::context::DaemonPaths;
 use archon_daemon::ops::{InstallStep, OpsPort, OpsState, Program, RestartPlan};
 
 /// How often a test's drain counts what still runs.
@@ -31,6 +32,7 @@ pub struct FakeOpsState {
     pub restart_fails: bool,
     pub installs: Vec<InstallStep>,
     pub restarts: Vec<RestartPlan>,
+    pub release_updates: Vec<(Option<String>, u64, bool)>,
     pub latest_checks: u32,
     pub probe_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -95,6 +97,20 @@ impl OpsPort for FakeOps {
             barrier.wait().await;
         }
         Ok(snapshot.latest.get(&program).cloned())
+    }
+
+    async fn start_release_worker(
+        &self,
+        _paths: &DaemonPaths,
+        version: Option<&str>,
+        wait: u64,
+        requeue: bool,
+    ) -> Result<(), ArchonError> {
+        let mut state = self.state.lock().expect("fake ops");
+        state
+            .release_updates
+            .push((version.map(str::to_owned), wait, requeue));
+        Ok(())
     }
 
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError> {

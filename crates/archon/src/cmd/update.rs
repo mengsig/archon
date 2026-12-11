@@ -95,16 +95,15 @@ pub async fn run(args: UpdateArgs, json: bool) -> anyhow::Result<ExitCode> {
     }
     let mut interrupts = Interrupts::listen()?;
     if !args.check && !args.no_restart {
-        let confirmation = tokio::select! {
+        let confirmed = tokio::select! {
             biased;
             signal = interrupts.next() => return interrupted(signal, None),
             choice = confirmation(&args, json) => choice?,
         };
-        match confirmation {
-            Confirmation::Full => return pipeline::launch(&args, json, &mut interrupts).await,
-            Confirmation::InstallOnly => {}
-            Confirmation::Declined => return Ok(ExitCode::SUCCESS),
+        if confirmed {
+            return pipeline::launch(&args, json, &mut interrupts).await;
         }
+        return Ok(ExitCode::SUCCESS);
     }
     install_only(&args, json, &mut interrupts).await
 }
@@ -139,30 +138,24 @@ async fn install_only(
     }
 }
 
-enum Confirmation {
-    Full,
-    InstallOnly,
-    Declined,
-}
-
-async fn confirmation(args: &UpdateArgs, json: bool) -> anyhow::Result<Confirmation> {
+async fn confirmation(args: &UpdateArgs, json: bool) -> anyhow::Result<bool> {
     use std::io::{IsTerminal as _, Write as _};
-    if args.yes || Config::load_default()?.update.auto_update {
-        return Ok(Confirmation::Full);
-    }
-    if json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Ok(Confirmation::InstallOnly);
+    assert!(!args.check && !args.no_restart, "only the full update asks");
+    assert!(!args.requirements, "reporting requirements changes nothing");
+    if args.yes
+        || json
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || Config::load_default()?.update.auto_update
+    {
+        return Ok(true);
     }
     print!("Update Archon and Aether and hand over the running daemons? [Y/n] ");
     std::io::stdout()
         .flush()
         .context("writing the update question")?;
     let answer = read_answer(std::io::stdin()).await?;
-    Ok(if is_yes(&answer) {
-        Confirmation::Full
-    } else {
-        Confirmation::Declined
-    })
+    Ok(is_yes(&answer))
 }
 
 fn is_yes(answer: &str) -> bool {

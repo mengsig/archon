@@ -84,13 +84,12 @@ Update an Aether that is too old with `aether update`.
 Archon 1.7.2 requires **Aether 1.5.4**, including its wake with a message
 (`resume_agent`), its record of a turn that ended without `complete_task`, its
 worker policy, reference attachment support and the Antigravity engine. The
-installer selects Aether `v1.5.4` when no `aether` is installed; it preserves
-an existing installation. Upgrade an older existing Aether with
-`aether update --version v1.5.4` and restart aetherd before using Archon 1.7.2.
-A confirmed `archon update` reads the target Archon release's Aether
-requirement. It pins `aether update` to that release if the installed Aether
-is older. At or above the requirement it runs `aether update --yes` to look
-for a newer release. Check the installed release with `aether --version`.
+installer selects Aether `v1.5.4` when no `aether` is installed and preserves
+an existing installation. The whole `archon update` reads the chosen release's Aether
+requirement. It updates Aether to the latest release in the same run. If the
+installed Aether is below the requirement and the latest release is older
+or cannot be checked, it installs the required release by tag. Check the
+installed release with `aether --version`.
 The protocol compatibility probe is separate from the release requirement:
 Archon asks for protocol 24 and accepts down to 17.
 Since Aether 1.2.7,
@@ -148,17 +147,20 @@ archive holds `LICENSE` and `THIRD-PARTY-NOTICES`; the installer and
 ## Updating
 
 ```sh
-archon update                     # ask to run the whole update on a terminal
+archon update                     # run the whole upgrade, asking at a terminal
 archon update --yes               # run or resume the update without asking
+archon daemon upgrade             # run the same release upgrade without asking
 archon update --version v1.7.1    # select a specific release
 archon update --check            # exit 10 if a newer release exists, 0 otherwise
 archon update --no-restart        # install the Archon binary only
 ```
 
-Once confirmed, the updater runs in its own session. It verifies and installs
+The updater runs in its own session. It verifies and installs
 the Archon release, runs `aether update`, stops archond, and brings Archon's
-own aetherd up on the installed build. It waits through Aether's migrations
-before starting archond, replacing and briefing the orchestrator, and
+own aetherd up on the installed build. The first start after a schema
+bump can take minutes for Aether to back up and migrate the store. Archon
+shows progress while Aether starts and proceeds once it is listening.
+It then starts archond, replaces and briefs the orchestrator, and
 restoring the configured remote listener and mount. Archon checks the
 archive's SHA-256 before replacing the installed binary.
 
@@ -189,9 +191,11 @@ is stopped, `archon update --yes --version <release>` replaces the pending
 update with another release. The updater's own output is appended to
 `update.log` in the data directory.
 
-Off a terminal, use `--yes` or set `[update] auto_update = true` to update
-Aether and hand over the daemons. Without either, `archon update` installs
-the Archon binary and reports the running versions. For the first upgrade
+Off a terminal, `archon update` runs the whole upgrade without a prompt.
+Use `--yes` to skip the prompt at a terminal or `--no-restart` to install
+only the Archon binary. The whole upgrade passes `--yes` to Aether, which
+accepts the release's one-way migration if it has one. Aether can also
+restart older unmanaged daemons under the same user. For the first upgrade
 from a CLI that predates the detached updater, install the new release
 binary first. Older protocol handover uses the guarded socket peer and
 data lock check on Linux with pidfds. Some historical releases require
@@ -218,7 +222,8 @@ on launch without a prompt. Set `[update] check_on_launch = false` or
 when the running orchestrator is behind: for example `generation 7, created
 by 1.2.3; prompt outdated; 3 new lessons`. A restart catches it up.
 
-Or let archond do all of it without interrupting work:
+Use explicit targets to install selected programs, or restart the daemons
+that are already installed:
 
 ```sh
 archon daemon upgrade --archon latest              # --aether too, in dedicated mode

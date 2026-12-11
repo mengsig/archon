@@ -826,30 +826,27 @@ the terminal UI, which does not list them, they reach archond as a message
 to the orchestrator.
 
 ```text
+/upgrade [latest|version] [requeue]
 /upgrade archon|aether|both <version|latest|main> [requeue]
 /upgrade restart [requeue] [keep-aether]
 /watch <registered repository>
 /update
 ```
 
-`/update` is `/upgrade both latest` with no options: it waits for running
-agents to finish, then restarts archond and Aether. It is listed in the
-terminal UI's `/` menu. `archon status --check-updates` ends with the same
-advice (`run archon update`) when a newer release exists.
+`/update`, `/upgrade` and `/upgrade latest` start the whole release update
+from your own message in dedicated mode. When both binaries came from
+their installers, `/upgrade both latest` does the same. Use `/upgrade v1.7.1`
+to select an Archon release and let the updater handle its Aether requirement.
+These release upgrades use the same resumable updater as
+`archon update --yes`. It hands over both daemons and replaces and briefs the
+orchestrator. Follow progress with `archon status` and in the feed.
+The first Aether start after a schema bump can take minutes as it backs up
+and migrates the store, with progress while the updater waits.
+[Updating](install.md#updating)
 
-`/upgrade both latest` is also what to say when the orchestrator tells you a
-newer Archon or Aether exists: only your own message, typed here, starts it,
-never a GitHub request or an agent. (`archon update --yes` from a shell
-does the same, and also restarts the orchestrator: with archond running it
-exits 0 only once the orchestrator, if one runs, is in a generation the new
-version created, names the step that did not finish otherwise, and Ctrl-C ends it at any step with exit 130; see
-[Updating](install.md#updating).) A restart Archon asked for itself is
-reported in the feed as `Archon's own aetherd restarted, as planned`, not
-as an aetherd that had stopped.
-
-`/upgrade` runs the same upgrade as `archon daemon upgrade` (or
-`archon daemon restart`). Archond installs what you named with dispatch
-open, then holds dispatch for its own spawns, merges and deliveries.
+For a targeted install or `/upgrade restart`, archond installs what you
+named with dispatch open, then holds dispatch for its own spawns, merges
+and deliveries.
 The wait defaults to 30 seconds. A detached helper restarts archond and
 Archon's own aetherd, which recovers stage agents on startup. The next
 archond reports the old and new versions in the feed. An expired drain
@@ -857,7 +854,7 @@ posts a blocker and releases dispatch, unless you specified `requeue`.
 Use `archon daemon restart --cancel` or `archon daemon restart --now` to
 steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
-installer's binary runs its own `<program> update`. `archon status` shows
+installer's binary runs its own updater. `archon status` shows
 the upgrade's progress, and running against installed versions when they
 differ; `archon status --check-updates` also asks for the latest releases.
 

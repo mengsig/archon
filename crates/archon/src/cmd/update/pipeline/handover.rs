@@ -38,21 +38,17 @@ pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> any
         .as_deref()
         .context("the Archon release has no Aether requirement")?
         .parse()?;
-    let pin = minimum.tag();
-    let mut args = vec!["update", "--yes"];
-    if installed < minimum {
-        args.extend(["--version", &pin]);
-    }
-    let mut command = if state.dedicated {
-        instance.aether_command(&program, args)
+    let pin = if installed < minimum {
+        Some(aether_target(state, &program, &minimum).await)
     } else {
-        let mut command = std::process::Command::new(&program);
-        command.args(args);
-        command
+        None
     };
-    command.env_remove("AETHER_REMOTE");
-    let output = tools::run_command(command.into(), Duration::from_secs(600)).await?;
-    tracing::debug!(output = %String::from_utf8_lossy(&output.stdout), "aether update");
+    let output = run_aether_update(&program, state.dedicated, instance, pin.as_deref()).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    tracing::debug!(output = %stdout, "aether update");
+    if let Some(notes) = archon_daemon::ops::system::aether_update_notes(&stdout) {
+        state.note(notes);
+    }
     let after = aether::version_line(&program, RPC).await?;
     let version = aether::release_from_version_line(&after)?;
     anyhow::ensure!(
@@ -69,6 +65,48 @@ pub(super) async fn update_aether(state: &mut State, instance: &Instance) -> any
         format!("Updated Aether from {before} to {after}.")
     });
     Ok(())
+}
+
+async fn aether_target(
+    state: &mut State,
+    program: &Path,
+    minimum: &super::super::Version,
+) -> String {
+    match aether::latest(program, RPC).await {
+        Ok(latest) => latest.max(minimum.clone()).tag(),
+        Err(error) => {
+            state.note(format!(
+                "Could not check the latest Aether release ({error:#}). Installing required Aether {minimum}."
+            ));
+            minimum.tag()
+        }
+    }
+}
+
+async fn run_aether_update(
+    program: &Path,
+    dedicated: bool,
+    instance: &Instance,
+    pin: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
+    assert!(program.is_absolute(), "the installer binary is resolved");
+    assert!(
+        pin.is_none_or(|tag| tag.starts_with('v')),
+        "a pinned release has a tag"
+    );
+    let mut args = vec!["update", "--yes"];
+    if let Some(tag) = pin {
+        args.extend(["--version", tag]);
+    }
+    let mut command = if dedicated {
+        instance.aether_command(program, args)
+    } else {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        command
+    };
+    command.env_remove("AETHER_REMOTE");
+    tools::run_command(command.into(), Duration::from_secs(600)).await
 }
 
 pub(super) async fn stop_archond(

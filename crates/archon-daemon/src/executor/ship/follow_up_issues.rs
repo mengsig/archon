@@ -167,7 +167,7 @@ fn role_finding(
         let raised = findings
             .iter()
             .find(|f| format!("{}: {}", f.id, f.display_line()) == line)?;
-        let (path, at) = raised.location.as_deref().map_or((None, None), place);
+        let (path, at) = raised.path_and_line();
         let role = raised.role.as_str();
         // A finding the carried review scope freed dedupes with the same one unfreed.
         let summary = raised
@@ -176,7 +176,7 @@ fn role_finding(
             .unwrap_or(&raised.summary);
         Some(Finding {
             category: raised.category.clone().unwrap_or_else(|| role.to_owned()),
-            path: path.map(|path| clean(&path)),
+            path: path.map(clean),
             line: at,
             summary: clean(summary.trim()),
             verdict: format!("non-blocking; {role} verdict {outcome}"),
@@ -193,32 +193,6 @@ fn plain_finding(line: &str, clean: &impl Fn(&str) -> String) -> Finding {
         summary: clean(summary),
         verdict: "non-blocking review follow-up".into(),
     }
-}
-
-/// The path and first line of `path[:line[-end]][:column]`.
-fn place(location: &str) -> (Option<String>, Option<u32>) {
-    let location = location.trim();
-    let mut path = location;
-    let mut line = None;
-    for _ in 0..2 {
-        let Some((head, tail)) = path.rsplit_once(':').filter(|(_, tail)| {
-            !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
-        }) else {
-            break;
-        };
-        path = head;
-        line = tail.split('-').next().and_then(|n| n.parse().ok()).or(line);
-    }
-    let path = path.strip_prefix("./").unwrap_or(path);
-    assert!(
-        path.len() <= location.len(),
-        "a path is part of its location"
-    );
-    assert!(
-        line.is_none() || path.len() < location.len(),
-        "a line was cut off"
-    );
-    ((!path.is_empty()).then(|| path.to_owned()), line)
 }
 
 /// Repository, category, path and the summary's words; not the line, which
@@ -494,6 +468,7 @@ async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archon_pipeline::review::roles::{RoleFinding, VerificationRole};
 
     fn finding(path: &str, line: u32, summary: &str) -> Finding {
         Finding {
@@ -520,13 +495,28 @@ mod tests {
     }
 
     #[test]
-    fn a_location_parts_into_path_and_line() {
-        assert_eq!(place("./src/a.rs:12"), (Some("src/a.rs".into()), Some(12)));
-        assert_eq!(place("src/a.rs"), (Some("src/a.rs".into()), None));
-        assert_eq!(place(" "), (None, None));
-        let a = |line| (Some("src/a.rs".into()), Some(line));
-        assert_eq!(place("src/a.rs:12:5"), a(12));
-        assert_eq!(place("src/a.rs:12-14"), a(12));
-        assert_eq!(place("src/a.rs:12-14:3"), a(12));
+    fn a_location_parts_into_path_and_first_line() {
+        let mut finding = RoleFinding {
+            id: "REC-1".into(),
+            role: VerificationRole::CodeReviewer,
+            blocking: false,
+            summary: "Add a doc comment".into(),
+            location: None,
+            evidence: None,
+            category: None,
+        };
+        for location in [
+            "./src/a.rs:12",
+            "src/a.rs:12:5",
+            "src/a.rs:12-14",
+            "src/a.rs:12-14:3",
+        ] {
+            finding.location = Some(location.into());
+            assert_eq!(finding.path_and_line(), (Some("src/a.rs"), Some(12)));
+        }
+        finding.location = Some("src/a.rs".into());
+        assert_eq!(finding.path_and_line(), (Some("src/a.rs"), None));
+        finding.location = Some(" ".into());
+        assert_eq!(finding.path_and_line(), (None, None));
     }
 }

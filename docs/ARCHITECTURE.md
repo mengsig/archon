@@ -2961,11 +2961,11 @@ left with no blocker and no unresolved ID reads as accepted with
 recommendations. This happens when the ledger records the verdict and when
 the lead's round is read, so wording cannot reopen the scope. Blockers the
 earlier items left open (raised, never named in `resolved_findings`) are
-handed over, less those any item on the pull request resolved: the gate
-holds each open, on its role, until a review of this item by that role, at the
-reviewed head or an ancestor, names it resolved, fixed or rejected with a
-reason. The handoff describes each one. A fresh retry's
-line has no carried head among its ancestors, so it is reviewed in full. The
+handed over with IDs scoped to the source item and role. The gate holds each
+open until a review by that role, at the reviewed head or an ancestor, names
+the handed ID resolved, fixed or rejected with a reason. The handoff describes
+each one. A fresh retry's line has no carried head among its ancestors, so it
+is reviewed in full. The
 lead's objective gets a `Carried review scope` section naming the newest
 carried head, the rule and the carried IDs. Items on the `legacy` review
 strategy keep the prompt rule above alone.

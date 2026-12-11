@@ -135,9 +135,19 @@ async fn each_follow_up_gets_a_redacted_labelled_issue_the_body_links() {
 #[tokio::test]
 async fn another_item_reuses_the_open_issue_and_refiles_a_closed_one() {
     let (h, gh) = filing_harness(FollowUpIssues::On).await;
-    ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
-    ship_with(&h, json!([finding("REC-9", "Add a doc comment.")])).await;
+    let mut with_column = finding("REC-1", "add a doc comment");
+    with_column["location"] = json!("./src/lib.rs:12:5");
+    ship_with(&h, json!([with_column])).await;
+    let mut with_range = finding("REC-9", "Add a doc comment.");
+    with_range["location"] = json!("src/lib.rs:32-34");
+    ship_with(&h, json!([with_range.clone()])).await;
     assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
+    assert!(
+        gh.follow_up_issues()[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("`src/lib.rs:12`")
+    );
     assert!(
         gh.pr_labels(2)
             .1
@@ -145,8 +155,14 @@ async fn another_item_reuses_the_open_issue_and_refiles_a_closed_one() {
     );
 
     gh.close_follow_up(101);
-    ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
-    assert_eq!(gh.follow_up_issues().len(), 2, "{:?}", gh.calls());
+    ship_with(&h, json!([with_range])).await;
+    let issues = gh.follow_up_issues();
+    assert_eq!(issues.len(), 2, "{:?}", gh.calls());
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["body"].as_str().unwrap().contains("`src/lib.rs:32`"))
+    );
 }
 
 #[tokio::test]

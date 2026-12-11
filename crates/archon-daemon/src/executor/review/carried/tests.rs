@@ -331,14 +331,15 @@ fn the_reviewer_rule_describes_each_handed_blocker() {
 
 mod gathered {
     use archon_core::id::{PipelineRunId, QueueItemId};
+    use archon_core::model::Effort;
     use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
     use archon_core::queue::{QueueItem, QueueState};
-    use archon_core::run::{PipelineRun, RunState};
+    use archon_core::run::{PipelineRun, RunState, StageState};
     use archon_queue::{RunReview, Store};
 
     use archon_pipeline::review::roles::VerificationRole;
 
-    use super::super::{budget, carried};
+    use super::super::{budget, carried, handed_id, scope_in};
     use super::{finding, record};
 
     fn pr() -> PullRequestRef {
@@ -447,7 +448,10 @@ mod gathered {
             [fixed.clone(), read.clone()],
             "newest read first"
         );
-        assert_eq!(found.handed.keys().collect::<Vec<_>>(), ["agt_a:2"]);
+        assert_eq!(
+            found.handed.keys().cloned().collect::<Vec<_>>(),
+            [handed_id(&earlier, &finding("agt_a:2", "src/b.rs", None))]
+        );
         assert!(found.own_open.is_empty(), "the item has no earlier run");
 
         let verified = RunReview {
@@ -506,6 +510,52 @@ mod gathered {
         );
     }
 
+    #[test]
+    fn a_newer_runs_role_head_is_carried_before_an_older_verified_head() {
+        let repo = super::repo();
+        let mut store = Store::open_in_memory().unwrap();
+        let source = enqueue(&mut store, None);
+        let mut first = start(&mut store, &source, "archon/part-1");
+        let verified = RunReview {
+            head: repo.reviewed.clone(),
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&first.id, &verified).unwrap();
+        finish(&mut store, &mut first);
+
+        let second = start(&mut store, &source, "archon/part-1");
+        store
+            .record_run_pull_request(&second.id, &pr(), None)
+            .unwrap();
+        let failed = StageState::Failed {
+            error: "review blocked".into(),
+        };
+        let mut stage = archon_core::run::StageRun {
+            run: second.id,
+            stage_id: "build".into(),
+            ..crate::executor::failure_class::tests::stage(failed, Effort::Medium)
+        };
+        stage.finished_at = Some(archon_core::now());
+        store.upsert_stage_run(&stage).unwrap();
+        let mut ledger = budget::load(&store, &source).unwrap();
+        ledger.record_outcome(super::RoleReviewRecord {
+            stage_run: stage.id.to_string(),
+            ..record(&repo.head, vec![finding("CR-1", "src/new.rs:1", None)], &[])
+        });
+        budget::save(&mut store, &source, &ledger).unwrap();
+
+        let next = enqueue(&mut store, Some(onto_pr(&repo.head)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        let scope = scope_in(repo.path(), &found, &repo.head).unwrap().unwrap();
+        assert_eq!(found.heads, [repo.head.clone(), repo.reviewed]);
+        assert_eq!(scope.baseline, repo.head);
+        assert!(
+            scope.delta_paths.is_empty(),
+            "the newer run already read this head"
+        );
+    }
+
     fn onto_pr(head_sha: &str) -> OntoPullRequest {
         OntoPullRequest {
             target: OntoTarget::Pr(621),
@@ -523,7 +573,7 @@ mod gathered {
         store: &mut Store,
         item: &QueueItemId,
         ledger_records: Vec<super::RoleReviewRecord>,
-    ) {
+    ) -> PipelineRun {
         let run = start(store, item, "archon/part-1");
         store.record_run_pull_request(&run.id, &pr(), None).unwrap();
         let mut ledger = budget::load(store, item).unwrap();
@@ -531,10 +581,63 @@ mod gathered {
             ledger.record_outcome(record);
         }
         budget::save(store, item, &ledger).unwrap();
+        run
     }
 
     #[test]
-    fn a_blocker_one_item_settled_is_not_handed_to_the_next() {
+    fn resolving_one_handed_id_keeps_the_other_items_reused_id_open() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = "1".repeat(40);
+        let older = "src/old.rs:2";
+        let newer = "src/new.rs:8";
+        for location in [older, newer] {
+            let source = enqueue(&mut store, Some(onto_pr(&head)));
+            delivered(
+                &mut store,
+                &source,
+                vec![record(
+                    &head,
+                    vec![finding("CR-1", location, Some("crash"))],
+                    &[],
+                )],
+            );
+        }
+
+        let resolver = enqueue(&mut store, Some(onto_pr(&head)));
+        let run = delivered(&mut store, &resolver, vec![]);
+        let found = carried(&store, &run).unwrap().unwrap();
+        let (id, _) = found
+            .handed
+            .iter()
+            .find(|(_, f)| f.location.as_deref() == Some(newer))
+            .expect("the newer blocker was handed over");
+        let mut ledger = budget::load(&store, &resolver).unwrap();
+        ledger.record_outcome(record(&head, vec![], &[id]));
+        budget::save(&mut store, &resolver, &ledger).unwrap();
+        let mut eval = super::evaluation(true);
+        super::hold_handed(&found.handed, &ledger, &head, |_, _| Ok(true), &mut eval).unwrap();
+
+        let next = enqueue(&mut store, Some(onto_pr(&head)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let next = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(
+            next.handed.len(),
+            1,
+            "only the newer source's blocker was resolved"
+        );
+        let (older_id, still_open) = next.handed.first_key_value().unwrap();
+        assert_eq!(still_open.location.as_deref(), Some(older));
+        assert_eq!(
+            eval.open_blockers.into_values().collect::<Vec<_>>(),
+            [still_open.clone()]
+        );
+        assert!(!eval.passed, "the older blocker still holds the gate");
+        assert_eq!(found.handed.len(), 2, "both blockers were handed over");
+        assert_ne!(older_id, id, "each item supplies a different ID");
+    }
+
+    #[test]
+    fn a_verified_legacy_pass_can_settle_an_unambiguous_handed_id() {
         let mut store = Store::open_in_memory().unwrap();
         let (read, fixed) = ("1".repeat(40), "2".repeat(40));
         let first = enqueue(&mut store, None);
@@ -548,7 +651,7 @@ mod gathered {
             )],
         );
         let second = enqueue(&mut store, Some(onto_pr(&read)));
-        delivered(
+        let second_run = delivered(
             &mut store,
             &second,
             vec![super::RoleReviewRecord {
@@ -558,6 +661,16 @@ mod gathered {
         );
         let third = enqueue(&mut store, Some(onto_pr(&fixed)));
         let run = start(&mut store, &third, "archon/part-1");
+        assert_eq!(carried(&store, &run).unwrap().unwrap().handed.len(), 1);
+        store
+            .record_run_review(
+                &second_run.id,
+                &RunReview {
+                    head: fixed.clone(),
+                    tree: "3".repeat(40),
+                },
+            )
+            .unwrap();
         let found = carried(&store, &run)
             .unwrap()
             .expect("a reviewed change carries");
@@ -583,7 +696,7 @@ mod gathered {
             )],
         );
         let second = enqueue(&mut store, Some(onto_pr(&read)));
-        delivered(
+        let second_run = delivered(
             &mut store,
             &second,
             vec![
@@ -596,14 +709,23 @@ mod gathered {
         );
         let third = enqueue(&mut store, Some(onto_pr(&fixed)));
         let run = start(&mut store, &third, "archon/part-1");
-        let found = carried(&store, &run)
+        let before_pass = carried(&store, &run)
             .unwrap()
             .expect("a reviewed change carries");
-        let open = found
-            .handed
-            .get("CR-1")
-            .expect("the first item's CR-1 stays open");
+        assert_eq!(before_pass.handed.len(), 1);
+        let open = before_pass.handed.values().next().unwrap();
         assert_eq!(open.location.as_deref(), Some("src/a.rs:3"));
+
+        let verified = RunReview {
+            head: fixed,
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&second_run.id, &verified).unwrap();
+        let after_pass = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(
+            after_pass.handed, before_pass.handed,
+            "a verified pass cannot change which source a resolution belongs to"
+        );
     }
 
     #[test]
@@ -611,15 +733,9 @@ mod gathered {
         let mut store = Store::open_in_memory().unwrap();
         let (read, fixed) = ("1".repeat(40), "2".repeat(40));
         let first = enqueue(&mut store, None);
-        delivered(
-            &mut store,
-            &first,
-            vec![record(
-                &read,
-                vec![finding("CR-1", "src/a.rs:3", None)],
-                &[],
-            )],
-        );
+        let blocker = finding("CR-1", "src/a.rs:3", None);
+        let id = handed_id(&first, &blocker);
+        delivered(&mut store, &first, vec![record(&read, vec![blocker], &[])]);
         let second = enqueue(&mut store, Some(onto_pr(&read)));
         delivered(
             &mut store,
@@ -627,14 +743,14 @@ mod gathered {
             vec![super::RoleReviewRecord {
                 agent: "agt_b".into(),
                 role: Some(VerificationRole::Qa),
-                ..record(&fixed, Vec::new(), &["CR-1"])
+                ..record(&fixed, Vec::new(), &[&id])
             }],
         );
         let third = enqueue(&mut store, Some(onto_pr(&fixed)));
         let run = start(&mut store, &third, "archon/part-1");
         let found = carried(&store, &run).unwrap().unwrap();
         assert!(
-            found.handed.contains_key("CR-1"),
+            found.handed.contains_key(&id),
             "only code_reviewer settles CR-1"
         );
     }

@@ -127,14 +127,12 @@ async fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_blocks() {
     assert!(flag("CR-3").1, "the delta's defect blocks");
 }
 
-#[tokio::test]
-async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
-    let h = delivering_harness().await;
-    let (first, workspace, lead) = start(&h, None).await;
+async fn deliver_draft_with_a_crash(h: &Harness) -> QueueItem {
+    let (first, workspace, lead) = start(h, None).await;
     let built = commit_file(&workspace, "src/lib.rs", "pub fn old() {}\n", "feat");
     let head = built["commit"].as_str().unwrap().to_owned();
     let blocker = json!([{"id": "CR-9", "blocking": true, "location": "src/lib.rs:1", "category": "crash", "summary": "panics on empty input"}]);
-    review(&h, &lead, &head, "BLOCKED", blocker).await;
+    review(h, &lead, &head, "BLOCKED", blocker).await;
     let tester = h.backend.delegate(&lead, MODEL);
     h.backend.stop_delegated(
         &tester,
@@ -154,13 +152,15 @@ async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
         matches!(state, QueueState::Succeeded { .. }),
         "draft delivered: {state:?}"
     );
+    first
+}
 
+#[tokio::test]
+async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
+    let h = delivering_harness().await;
+    let first = deliver_draft_with_a_crash(&h).await;
     let (later, workspace, lead) = start(&h, Some(OntoTarget::Item(first.id.clone()))).await;
     let objective = h.backend.requests().last().unwrap().objective.clone();
-    assert!(
-        objective.contains("`CR-9`: code_reviewer at src/lib.rs:1: panics on empty input"),
-        "{objective}"
-    );
     let built = commit_file(&workspace, "src/new.rs", "pub fn new() {}\n", "feat");
     let later_head = built["commit"].as_str().unwrap().to_owned();
     review(&h, &lead, &later_head, "ACCEPTED", json!([])).await;
@@ -168,7 +168,13 @@ async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
     let open = executor::open_role_blockers(&h.ctx, &run, &later_head)
         .await
         .unwrap();
-    assert_eq!(open, ["CR-9"], "CR-9 holds until a review resolves it");
+    let [handed_id] = open.as_slice() else {
+        panic!("expected one handed blocker, got {open:?}");
+    };
+    assert!(handed_id.starts_with(first.id.as_str()));
+    assert!(objective.contains(&format!(
+        "`{handed_id}`: code_reviewer at src/lib.rs:1: panics on empty input"
+    )));
 
     let resolved = role_outcome(
         "code_reviewer",
@@ -176,7 +182,7 @@ async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
         &later_head,
         None,
         json!([]),
-        json!(["CR-9"]),
+        json!([handed_id]),
         json!([]),
     );
     let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
@@ -187,5 +193,5 @@ async fn a_carried_blocker_holds_the_onto_items_gate_until_resolved() {
     let open = executor::open_role_blockers(&h.ctx, &run, &later_head)
         .await
         .unwrap();
-    assert!(open.is_empty(), "a resolution settles CR-9: {open:?}");
+    assert!(open.is_empty(), "the handed ID was resolved: {open:?}");
 }

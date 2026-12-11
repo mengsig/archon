@@ -13,9 +13,11 @@ use archon_core::pull_request::OntoTarget;
 use archon_core::run::PipelineRun;
 use archon_pipeline::review::roles::{
     CarriedScope, ReviewBudgetLedger, RoleEvaluation, RoleFinding, RoleRecordKind,
-    RoleReviewRecord, RoleVerdict,
+    RoleReviewRecord, RoleVerdict, VerificationRole,
 };
 use archon_queue::{RunReview, Store};
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
+use sha2::{Digest, Sha256};
 
 use super::budget;
 use crate::context::DaemonContext;
@@ -56,7 +58,8 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     let same_branch = earlier.filter(|r| r.branch == run.branch && r.workspace == run.workspace);
     let mut own_records = Vec::new();
     for earlier in same_branch.collect::<Vec<_>>().into_iter().rev() {
-        let (heads, records) = run_heads(store, earlier, &ledger)?;
+        let review = store.run_review(&earlier.id)?;
+        let (heads, records) = run_heads(store, earlier, &ledger, review)?;
         found.heads.extend(heads);
         own_records.extend(records);
     }
@@ -72,15 +75,7 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
         let read = (dedupe(sources).iter())
             .map(|id| Source::read(store, id))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut open = BTreeMap::new();
-        for (at, source) in read.iter().enumerate() {
-            source.settle(at, &mut open);
-        }
-        found.handed = (open.into_iter())
-            .filter_map(|(id, raised): (String, Vec<(usize, RoleFinding)>)| {
-                Some((id, raised.last()?.1.clone()))
-            })
-            .collect();
+        found.handed = handed_from(&read);
         for source in read.into_iter().rev() {
             found.heads.extend(source.heads);
         }
@@ -88,8 +83,8 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     found.heads = dedupe(found.heads);
     found.heads.truncate(MAX_BASELINES);
     assert!(
-        found.handed.values().all(|f| f.blocking),
-        "only blockers are handed over"
+        found.handed.iter().all(|(id, f)| f.blocking && *id == f.id),
+        "each handed blocker is keyed by its displayed ID"
     );
     Ok((!found.heads.is_empty()).then_some(found))
 }
@@ -99,6 +94,7 @@ fn run_heads<'a>(
     store: &Store,
     run: &PipelineRun,
     ledger: &'a ReviewBudgetLedger,
+    review: Option<RunReview>,
 ) -> Result<(Vec<String>, Vec<&'a RoleReviewRecord>), ArchonError> {
     let stages: BTreeSet<String> = (store.stage_runs(&run.id)?.into_iter())
         .map(|s| s.id.to_string())
@@ -106,7 +102,7 @@ fn run_heads<'a>(
     let records: Vec<_> = (ledger.records.iter())
         .filter(|r| stages.contains(&r.stage_run))
         .collect();
-    let heads = reviewed_heads(store.run_review(&run.id)?, &records);
+    let heads = reviewed_heads(review, &records);
     assert!(
         records.len() <= ledger.records.len(),
         "a run's records are its item's"
@@ -116,6 +112,7 @@ fn run_heads<'a>(
 
 /// What one item's reviews left a change that continues it.
 struct Source {
+    item: QueueItemId,
     /// The heads they read, run by run from the newest.
     heads: Vec<String>,
     ledger: ReviewBudgetLedger,
@@ -130,10 +127,12 @@ impl Source {
         let mut heads = Vec::new();
         let mut passed = None;
         for run in runs.iter().rev() {
-            let (read, _) = run_heads(store, run, &ledger)?;
-            passed.get_or_insert(store.run_review(&run.id)?.is_some());
+            let review = store.run_review(&run.id)?;
+            passed.get_or_insert(review.is_some());
+            let (read, _) = run_heads(store, run, &ledger, review)?;
             heads.extend(read);
         }
+        // Records without a surviving stage still supply fallback baselines.
         let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
         heads.extend(reviewed_heads(None, &all));
         let passed = passed == Some(true);
@@ -143,16 +142,20 @@ impl Source {
         );
         assert!(heads.iter().all(|h| !h.is_empty()), "a head names a commit");
         Ok(Self {
+            item: id.clone(),
             heads,
             ledger,
             passed,
         })
     }
 
-    /// Replay this item's (source `at`'s) verdicts in order over `open`, each ID's
-    /// blockers by source: a resolution by the blocker's role settles this item's
-    /// own, else those older items handed it. A verified pass raises nothing.
-    fn settle(&self, at: usize, open: &mut BTreeMap<String, Vec<(usize, RoleFinding)>>) {
+    /// Replay this item's verdicts over the inherited blockers and its own findings.
+    fn settle(&self, open: &mut BTreeMap<String, RoleFinding>) {
+        // Only a verified legacy pass is evidence that a bare resolution cleared the gate.
+        let legacy = self.passed.then(|| legacy_handoffs(open));
+        let own_ids = self.finding_ids();
+        let mut raised = BTreeMap::new();
+        let mut settled = BTreeSet::new();
         for record in &self.ledger.records {
             let RoleRecordKind::Verdict {
                 findings,
@@ -162,27 +165,88 @@ impl Source {
             else {
                 continue;
             };
-            let by_role = |f: &RoleFinding| record.role.is_none_or(|role| role == f.role);
+            let role = record.role.expect("a validated verdict has a role");
             for id in resolved_findings {
-                let Some(raised) = open.get_mut(id) else {
-                    continue;
-                };
-                let own = raised.iter().any(|(from, f)| *from == at && by_role(f));
-                raised.retain(|(from, f)| !by_role(f) || (own && *from != at));
+                let local = (role, id.as_str());
+                raised.remove(&local);
+                let inherited = open.get_key_value(id).or_else(|| {
+                    if own_ids.contains(&local) {
+                        return None;
+                    }
+                    open.get_key_value(*legacy.as_ref()?.get(id.as_str())?.as_ref()?)
+                });
+                if let Some((key, finding)) = inherited.filter(|(_, f)| f.role == role) {
+                    assert!(finding.blocking, "the handoff holds blockers");
+                    settled.insert(key.clone());
+                }
             }
-            for finding in findings.iter().filter(|f| f.blocking && !self.passed) {
-                let raised = open.entry(finding.id.clone()).or_default();
-                raised.retain(|(from, _)| *from != at);
-                raised.push((at, finding.clone()));
+            for finding in findings.iter().filter(|f| f.blocking) {
+                if open.get(&finding.id).is_some_and(|f| f.role == role) {
+                    settled.remove(&finding.id);
+                } else if !self.passed {
+                    raised.insert((role, finding.id.as_str()), finding);
+                }
             }
         }
+        open.retain(|id, _| !settled.contains(id));
         assert!(
-            open.values()
-                .flatten()
-                .all(|(from, f)| *from <= at && f.blocking),
-            "only blockers raised so far are open"
+            !self.passed || raised.is_empty(),
+            "a verified pass raises no blockers"
+        );
+        open.extend(
+            raised
+                .into_values()
+                .map(|f| (handed_id(&self.item, f), f.clone())),
         );
     }
+
+    fn finding_ids(&self) -> BTreeSet<(VerificationRole, &str)> {
+        self.ledger
+            .records
+            .iter()
+            .flat_map(|record| match &record.kind {
+                RoleRecordKind::Verdict { findings, .. } => findings.as_slice(),
+                RoleRecordKind::Infra { .. } => &[],
+            })
+            .map(|f| (f.role, f.id.as_str()))
+            .collect()
+    }
+}
+
+fn handed_from(sources: &[Source]) -> BTreeMap<String, RoleFinding> {
+    let mut open = BTreeMap::new();
+    for source in sources {
+        source.settle(&mut open);
+    }
+    for (id, finding) in &mut open {
+        assert_ne!(id, &finding.id, "a handed blocker has a source-scoped ID");
+        finding.id.clone_from(id);
+    }
+    open
+}
+
+/// Only unambiguous bare IDs can resolve a blocker in an older ledger.
+fn legacy_handoffs(open: &BTreeMap<String, RoleFinding>) -> BTreeMap<&str, Option<&str>> {
+    let mut legacy = BTreeMap::new();
+    for (id, finding) in open {
+        assert!(finding.blocking, "the handoff holds blockers");
+        legacy
+            .entry(finding.id.as_str())
+            .and_modify(|key| *key = None)
+            .or_insert(Some(id.as_str()));
+    }
+    assert!(legacy.len() <= open.len(), "one alias per original ID");
+    legacy
+}
+
+fn handed_id(source: &QueueItemId, finding: &RoleFinding) -> String {
+    assert!(!finding.id.is_empty(), "the source finding has an ID");
+    // Keep the full source ID and fit any original ID within the verdict's 80-character limit.
+    let key = format!("{}:{}", finding.role, finding.id);
+    let digest = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()));
+    let id = format!("{source}:{digest}");
+    assert!(id.len() <= 80, "a reviewer can report the handed ID");
+    id
 }
 
 /// The heads a run's reviews read, newest first: the one archond verified, then

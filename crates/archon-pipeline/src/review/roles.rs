@@ -212,19 +212,36 @@ impl RoleFinding {
     /// Repository-relative path portion of `location` (`path:line` -> `path`), if any.
     /// A `path:line:column` or `path:start-end` location gives its path.
     pub fn path(&self) -> Option<&str> {
-        let loc = self.location.as_deref()?.trim();
+        self.path_and_line().0
+    }
+
+    /// Repository-relative path and first line of `path[:line[-end]][:column]`.
+    pub fn path_and_line(&self) -> (Option<&str>, Option<u32>) {
+        let Some(loc) = self.location.as_deref().map(str::trim) else {
+            return (None, None);
+        };
         let mut path = loc;
+        let mut line = None;
         for _ in 0..2 {
-            path = path
-                .rsplit_once(':')
-                .filter(|(_, tail)| {
-                    !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
-                })
-                .map_or(path, |(p, _)| p);
+            let Some((prefix, suffix)) = path.rsplit_once(':').filter(|(_, suffix)| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            }) else {
+                break;
+            };
+            path = prefix;
+            line = Some(suffix);
         }
-        let path = path.strip_prefix("./").unwrap_or(path);
         assert!(path.len() <= loc.len(), "a path is part of its location");
-        (!path.is_empty()).then_some(path)
+        assert!(
+            line.is_none() || path.len() < loc.len(),
+            "a line was cut off"
+        );
+        let path = path.strip_prefix("./").unwrap_or(path);
+        if path.is_empty() {
+            return (None, None);
+        }
+        let line = line.and_then(|suffix| suffix.split('-').next()?.parse().ok());
+        (Some(path), line)
     }
 }
 

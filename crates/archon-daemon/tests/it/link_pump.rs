@@ -2404,6 +2404,77 @@ async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
     );
 }
 
+/// The #622 merge-review probe: an agent reply that is no object is a protocol error the
+/// pump retries, never a panic, and the retried check then holds the child as usual.
+#[tokio::test]
+async fn a_malformed_agent_reply_is_retried_not_a_panic() {
+    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
+    harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    let (agents, pump) = running_pump(&harness).await;
+    let mut held = agents.set("agt_0131", "running");
+    held["role"] = json!("reviewer");
+    held["config"] = json!({"effort": "high"});
+    agents.0.lock().unwrap().insert("agt_0131".into(), held);
+    let panics = Arc::new(AtomicUsize::new(0));
+    let counted = panics.clone();
+    let previous = std::panic::take_hook();
+    // The hook is process-wide: count only the watchdog's panics, not another test's.
+    std::panic::set_hook(Box::new(move |info| {
+        if info
+            .location()
+            .is_some_and(|at| at.file().ends_with("pump/watchdog.rs"))
+        {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        previous(info);
+    }));
+    let malformed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let nulls = Arc::new(AtomicUsize::new(0));
+    let (serving, served, table) = (malformed.clone(), nulls.clone(), agents.clone());
+    harness.fake.set_responder(
+        "get_agent",
+        Arc::new(move |cmd| {
+            let id = cmd["id"].as_str().unwrap_or_default();
+            if id == "agt_0131" && serving.load(Ordering::SeqCst) {
+                served.fetch_add(1, Ordering::SeqCst);
+                return Scripted::reply("agent", Value::Null);
+            }
+            match table.get(id) {
+                Some(agent) => Scripted::reply("agent", agent),
+                None => Scripted::refuse("not_found", "no such agent"),
+            }
+        }),
+    );
+    let seq = harness.fake.push_event(created("agt_0131", STAGE, ALLOWED));
+    // Every check of the child reads the reply, so a retry is a second null read.
+    harness
+        .eventually("the malformed reply was read and retried", || async {
+            nulls.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+    malformed.store(false, Ordering::SeqCst);
+    harness
+        .eventually("the pump handled the event", || async {
+            let saved = harness.kv(keys::CURSOR_FLEET).await;
+            saved
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|s| s >= seq)
+        })
+        .await;
+    drop(std::panic::take_hook());
+    assert_eq!(
+        panics.load(Ordering::SeqCst),
+        0,
+        "a malformed reply is no panic"
+    );
+    assert!(!pump.is_finished(), "the pump survives a malformed reply");
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    assert_eq!(harness.kv("link_unchecked_agt_0131").await, None);
+}
+
 /// With no reviewer plan on the item, a lead's reviewers are held to the
 /// models its contract named, as its sent policy lists them: a clone of the
 /// lead passed off as a reviewer is cancelled, and a worker is Aether's.

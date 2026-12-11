@@ -4,7 +4,9 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::{StageOutcome, message_object};
+use archon_core::run::{
+    LineKind, StageOutcome, markdown_lines, message_object, strip_nested_label,
+};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -436,13 +438,57 @@ pub(super) fn record_in_text(text: &str) -> Option<Value> {
         .is_some_and(|at| !text[..at].trim().is_empty());
     let mut record = warm_role_result(text, None)
         .ok()
-        .or_else(|| has_header.then(|| message_object(text)).flatten())
+        .or_else(|| {
+            (has_header && fences_closed(text))
+                .then(|| message_object(text))
+                .flatten()
+                .filter(|record| verdict_lines_agree(text, record))
+        })
         .filter(|record| record["findings"].is_array())?;
     if let Some(fields) = record.as_object_mut() {
         fields.remove("assigned_range");
         fields.remove("assigned_role");
     }
     Some(record)
+}
+
+/// Whether every `Verdict:` line beside a whole-message `record`, at any depth (fenced,
+/// quoted, indented or listed), names one verdict and agrees with the record's.
+fn verdict_lines_agree(text: &str, record: &Value) -> bool {
+    let stated = ["outcome", "verdict"]
+        .iter()
+        .filter_map(|key| record[*key].as_str())
+        .find_map(accepts);
+    text.lines()
+        .filter_map(|line| strip_nested_label(line, "verdict"))
+        .all(|value| {
+            let value = value.trim().trim_matches(['*', '_', '`']);
+            accepts(value.trim_end_matches(['.', '!']))
+                .is_some_and(|said| stated.is_none_or(|stated| said == stated))
+        })
+}
+
+/// Whether a role verdict word accepts (`Some(true)`) or blocks; `None` for any other word.
+fn accepts(word: &str) -> Option<bool> {
+    let word = word.trim().to_ascii_uppercase().replace(['-', ' '], "_");
+    match word.as_str() {
+        "ACCEPTED" | "PASS" | "ACCEPTED_WITH_RECOMMENDATIONS" => Some(true),
+        "BLOCKED" | "FAIL" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether every fence `text` opens is closed: a record in an open block may be an example.
+fn fences_closed(text: &str) -> bool {
+    let open = |kind: LineKind| {
+        matches!(
+            kind,
+            LineKind::FenceOpen | LineKind::NestedFenceOpen | LineKind::Fenced
+        )
+    };
+    !markdown_lines(text)
+        .last()
+        .is_some_and(|(kind, _)| open(kind))
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
@@ -624,18 +670,22 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
+// Only top-level prose ends a result: a tail in a fence, a quote or a list item is an example.
 fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value, ArchonError> {
-    let mut lines = summary.lines().rev().filter(|line| !line.trim().is_empty());
-    fn unindented(line: &str) -> Option<&str> {
-        (!line.starts_with(char::is_whitespace)).then_some(line.trim())
-    }
+    let tail: Vec<(LineKind, &str)> = markdown_lines(summary)
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    let mut lines = tail
+        .iter()
+        .rev()
+        .map(|&(kind, line)| (kind == LineKind::Prose).then_some(line.trim()));
     let verdict = lines
         .next()
-        .and_then(unindented)
+        .flatten()
         .filter(|line| line.starts_with("VERDICT:"));
     let raw = lines
         .next()
-        .and_then(unindented)
+        .flatten()
         .and_then(|line| line.strip_prefix("Review result: "))
         .map(str::trim);
     let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous_verdict(summary)) else {

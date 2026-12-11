@@ -1695,16 +1695,32 @@ fn earlier_reviewers<'a>(
 /// above the policy effort cap, or cancelled by policy) reads as an infrastructure failure.
 async fn review_outcome(
     ctx: &DaemonContext,
-    agent: &AetherAgentId,
+    reviewer: &Descendant,
     task: &AetherTaskId,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
-    let ineligible = crate::pump::ineligible_review(&*ctx.store.lock().await, agent)?;
-    if let Some(error) = ineligible {
+    assert_eq!(
+        reviewer.task.as_ref(),
+        Some(task),
+        "the reviewer's own task"
+    );
+    if let Some(error) = ineligible(ctx, reviewer).await? {
         assert!(!error.is_empty(), "an ineligible review says why");
         return Ok(Some(StageOutcome::Failed { error, infra: true }));
     }
-    ctx.backend.review_outcome(agent, task, roles).await
+    ctx.backend
+        .review_outcome(&reviewer.agent, task, roles)
+        .await
+}
+
+/// Why Archon's policy voids `reviewer`'s review, read only after its effort was held
+/// to the cap: a reconnect may settle a stage before the watchdog sees the reviewer.
+async fn ineligible(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+) -> Result<Option<String>, ArchonError> {
+    crate::pump::mark_unclamped_over_cap(ctx, reviewer).await?;
+    crate::pump::ineligible_review(&*ctx.store.lock().await, &reviewer.agent)
 }
 
 fn transient(error: &ArchonError) -> bool {
@@ -1817,8 +1833,7 @@ impl ReviewResult {
 
 /// Whether Archon's policy voided `reviewer`'s review, so it counts for nothing.
 async fn voided(ctx: &DaemonContext, reviewer: &Descendant) -> Result<bool, ArchonError> {
-    let store = ctx.store.lock().await;
-    Ok(crate::pump::ineligible_review(&store, &reviewer.agent)?.is_some())
+    Ok(ineligible(ctx, reviewer).await?.is_some())
 }
 
 async fn result_of(
@@ -1826,7 +1841,7 @@ async fn result_of(
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
     let task = reviewer.task.as_ref().expect("picked with a task");
-    if let Some(why) = crate::pump::ineligible_review(&*ctx.store.lock().await, &reviewer.agent)? {
+    if let Some(why) = ineligible(ctx, reviewer).await? {
         return Ok(Err(why));
     }
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {

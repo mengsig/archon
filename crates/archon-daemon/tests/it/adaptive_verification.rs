@@ -29,7 +29,11 @@ fn roles_config() -> Config {
 }
 
 async fn roles_harness() -> Harness {
-    let h = Harness::with_config(roles_config()).await;
+    roles_harness_with(roles_config()).await
+}
+
+async fn roles_harness_with(config: Config) -> Harness {
+    let h = Harness::with_config(config).await;
     let catalog = ModelCatalog::new(vec![
         CatalogModel {
             model: MODEL.parse().unwrap(),

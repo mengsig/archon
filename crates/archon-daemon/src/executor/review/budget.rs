@@ -94,12 +94,16 @@ async fn sync_role_ledger_except(
         .filter(|c| skip.is_none_or(|id| c.agent != *id))
         .filter(|c| c.state != DescendantState::Live)
     {
-        observations.push(read_role_child(ctx, run, stage, child).await?);
+        observations.push((&child.agent, read_role_child(ctx, run, stage, child).await?));
     }
     let mut store = ctx.store.lock().await;
     let mut ledger = load(&store, &run.item)?;
     let mut changed = false;
-    for record in observations {
+    for (agent, record) in observations {
+        // A verdict read before the watchdog found the review ineligible no longer counts.
+        if crate::pump::ineligible_review(&store, agent)?.is_some() {
+            changed |= ledger.void_verdicts(agent.as_str());
+        }
         changed |= ledger.record_outcome(record);
     }
     if changed {

@@ -448,7 +448,7 @@ async fn read_reviewer(
     let Some(task) = &child.task else {
         return Ok(Err("has no review task".into()));
     };
-    if let Some(why) = crate::pump::over_cap_review(&*ctx.store.lock().await, &child.agent)? {
+    if let Some(why) = crate::pump::ineligible_review(&*ctx.store.lock().await, &child.agent)? {
         return Ok(Err(why));
     }
     let read = if explicit {

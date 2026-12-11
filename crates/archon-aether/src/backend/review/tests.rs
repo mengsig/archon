@@ -940,6 +940,11 @@ fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
         json!({"outcome": "BLOCKED"}),
         json!({"verdict": "BLOCKED"}),
         json!({"outcome": "BLOCKED", "role": "code_reviewer"}),
+        json!({"head": "abcdef1"}),
+        json!({"base": "abcdef1"}),
+        json!({"verification_role": "qa"}),
+        json!({"review": {"role": "qa"}}),
+        json!({"role": "tester"}),
     ] {
         let initial = StageOutcome::Completed {
             summary: text.clone(),
@@ -954,7 +959,8 @@ fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
     }
     let agreeing = StageOutcome::Completed {
         summary: text,
-        structured: Some(json!({"outcome": "accepted", "risk": {"level": "low"}})),
+        structured: Some(json!({"outcome": "accepted", "risk": {"level": "low"},
+            "head": "C612B7CB", "review": {"role": "Code reviewer"}})),
     };
     let StageOutcome::Completed {
         structured: Some(data),

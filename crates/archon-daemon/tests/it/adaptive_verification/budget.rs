@@ -226,10 +226,10 @@ async fn unlabelled_and_contradictory_role_verdicts_are_recorded_as_verdicts() {
     );
 }
 
-/// A reviewer the watchdog marked as having run above the effort cap is never a
-/// verdict: its acceptance is recorded as infra, so the role still needs a fresh reviewer.
+/// A reviewer the watchdog found ineligible (over the effort cap, clamp unfinished, or
+/// cancelled by policy) is never a verdict, even one the ledger recorded before the mark.
 #[tokio::test]
-async fn an_over_cap_reviewer_s_acceptance_is_infra_not_a_verdict() {
+async fn an_ineligible_reviewer_s_acceptance_is_infra_not_a_verdict() {
     let h = roles_harness().await;
     let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
     let run = h.run(&item.id).await;
@@ -244,32 +244,63 @@ async fn an_over_cap_reviewer_s_acceptance_is_infra_not_a_verdict() {
             json!({"role": "code_reviewer"}),
         )
     };
-    let over_cap = h.backend.delegate(&lead, REVIEW_MODEL);
-    let marker = format!("link_over_cap_{over_cap}");
-    h.ctx
-        .store
-        .lock()
-        .await
-        .kv_set(&marker, "x_high:high")
-        .unwrap();
-    h.backend.complete_delegated_with(&over_cap, accepted());
-    executor::reviewer_settled(&h.ctx, &lead, &over_cap)
-        .await
-        .unwrap();
-    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
-    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
-    let record = ledger.records.iter().find(|r| r.agent == over_cap.as_str());
-    let Some(RoleRecordKind::Infra { reason }) = record.map(|r| &r.kind) else {
-        panic!("an over-cap review is infra: {ledger:?}");
+    let ledger = || async {
+        let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+        serde_json::from_str::<ReviewBudgetLedger>(&raw).unwrap()
     };
-    assert!(reason.contains("above the policy cap high"), "{reason}");
+    let early = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.complete_delegated_with(&early, accepted());
+    executor::reviewer_settled(&h.ctx, &lead, &early)
+        .await
+        .unwrap();
+    assert_eq!(recorded(&ledger().await, &early).1, RoleOutcome::Accepted);
+    let marks = [
+        (
+            early.clone(),
+            "link_over_cap_",
+            "x_high:high",
+            "above the policy cap high",
+        ),
+        (
+            h.backend.delegate(&lead, REVIEW_MODEL),
+            "link_clamp_",
+            "x_high:high:resume",
+            "above the policy cap high",
+        ),
+        (
+            h.backend.delegate(&lead, REVIEW_MODEL),
+            "link_cancelled_",
+            "1",
+            "policy cancelled",
+        ),
+    ];
+    for (agent, prefix, value, _) in &marks {
+        let key = format!("{prefix}{agent}");
+        h.ctx.store.lock().await.kv_set(&key, value).unwrap();
+        if agent != &early {
+            h.backend.complete_delegated_with(agent, accepted());
+        }
+    }
     let capped = h.backend.delegate(&lead, REVIEW_MODEL);
     h.backend.complete_delegated_with(&capped, accepted());
     executor::reviewer_settled(&h.ctx, &lead, &capped)
         .await
         .unwrap();
-    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
-    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    let ledger = ledger().await;
+    for (agent, _, _, why) in &marks {
+        let kinds: Vec<_> = ledger
+            .records
+            .iter()
+            .filter(|r| r.agent == agent.as_str())
+            .collect();
+        assert!(!kinds.is_empty(), "{agent} is recorded: {ledger:?}");
+        for record in kinds {
+            let RoleRecordKind::Infra { reason } = &record.kind else {
+                panic!("an ineligible review is infra: {ledger:?}");
+            };
+            assert!(reason.contains(why), "{reason}");
+        }
+    }
     assert_eq!(
         recorded(&ledger, &capped),
         (
@@ -279,6 +310,7 @@ async fn an_over_cap_reviewer_s_acceptance_is_infra_not_a_verdict() {
         ),
         "a fresh reviewer at the cap counts"
     );
+    assert_eq!(ledger.reviewed_heads, [head.to_owned()]);
 }
 
 /// A readable role result on `head` whose role labels are exactly `labels`.

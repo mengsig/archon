@@ -73,25 +73,40 @@ fn over_cap_key(agent: &AetherAgentId) -> String {
     format!("link_over_cap_{agent}")
 }
 
-/// Why `agent`'s review is ineligible: it ran above the policy effort cap.
-pub(crate) fn over_cap_review(
+/// Why `agent`'s review never counts toward the gate: it ran above the policy effort
+/// cap, its clamp has not finished, or Archon's policy cancelled it (maybe after it completed).
+pub(crate) fn ineligible_review(
     store: &Store,
     agent: &AetherAgentId,
 ) -> Result<Option<String>, ArchonError> {
-    let Some(raw) = store.kv_get(&over_cap_key(agent))? else {
+    if store.kv_get(&cancelled_key(agent))?.is_some() {
+        return Ok(Some(
+            "Archon's policy cancelled this reviewer; its review does not count. \
+             Delegate a fresh reviewer that meets the policy"
+                .into(),
+        ));
+    }
+    let pending = pending_clamp(store, agent)?.map(|(from, cap, _)| (from, cap));
+    let over_cap = match store.kv_get(&over_cap_key(agent))? {
+        Some(raw) => Some(parse_over_cap(&raw)?),
+        None => pending,
+    };
+    let Some((from, cap)) = over_cap else {
         return Ok(None);
     };
-    let (from, cap) = raw
-        .split_once(':')
-        .ok_or_else(|| ArchonError::Corrupt(format!("kv over-cap = {raw:?}")))?;
-    assert!(
-        !from.is_empty() && !cap.is_empty(),
-        "both efforts are named"
-    );
+    assert!(from > cap, "only an over-cap effort is ineligible");
     Ok(Some(format!(
         "reviewer ran at effort {from}, above the policy cap {cap}, before its clamp took \
          hold; its review does not count. Delegate a fresh reviewer at effort {cap} or lower"
     )))
+}
+
+fn parse_over_cap(raw: &str) -> Result<(Effort, Effort), ArchonError> {
+    let corrupt = || ArchonError::Corrupt(format!("kv over-cap = {raw:?}"));
+    let (from, cap) = raw.split_once(':').ok_or_else(corrupt)?;
+    let from = Effort::from_str(from).map_err(|_| corrupt())?;
+    let cap = Effort::from_str(cap).map_err(|_| corrupt())?;
+    Ok((from, cap))
 }
 
 /// `kv`: how many delegations a watched child is below a stage agent or the

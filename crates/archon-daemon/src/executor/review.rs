@@ -1683,16 +1683,16 @@ fn earlier_reviewers<'a>(
 }
 
 /// An Aether failure the pump retries, not a verdict on the review.
-/// A settled reviewer's result as the gate reads it. One that ran above the policy effort
-/// cap before its clamp took hold reads as an infrastructure failure, never as a verdict.
+/// A settled reviewer's result as the gate reads it. One whose review is ineligible (run
+/// above the policy effort cap, or cancelled by policy) reads as an infrastructure failure.
 async fn review_outcome(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     task: &AetherTaskId,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
-    let over_cap = crate::pump::over_cap_review(&*ctx.store.lock().await, agent)?;
-    if let Some(error) = over_cap {
+    let ineligible = crate::pump::ineligible_review(&*ctx.store.lock().await, agent)?;
+    if let Some(error) = ineligible {
         assert!(!error.is_empty(), "an ineligible review says why");
         return Ok(Some(StageOutcome::Failed { error, infra: true }));
     }
@@ -1812,6 +1812,9 @@ async fn result_of(
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
     let task = reviewer.task.as_ref().expect("picked with a task");
+    if let Some(why) = crate::pump::ineligible_review(&*ctx.store.lock().await, &reviewer.agent)? {
+        return Ok(Err(why));
+    }
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
         let stage = store.stage_run_by_agent(&reviewer.parent)?;

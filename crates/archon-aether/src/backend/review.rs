@@ -314,38 +314,33 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     result
 }
 
-/// Carries `existing` onto the text `record`: daemon-bound assignment fields, the reviewed
-/// range, and every statement the text leaves out. `Err` names a key the two state differently.
+/// Carries `existing` onto the text `record`: daemon-bound assignment fields and every
+/// statement the text leaves out. `Err` names a statement the two make differently.
 fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), String> {
-    let Some(existing) = existing.and_then(Value::as_object) else {
+    let Some(existing) = existing.filter(|data| data.is_object()) else {
         return Ok(());
     };
+    let fields = existing.as_object().expect("checked to be an object");
     assert!(record.is_object(), "a review record is a JSON object");
+    let (stated_role, said_role) = (role_label(existing), role_label(record));
+    if let (Some(stated), Some(said)) = (&stated_role, &said_role)
+        && stated != said
+    {
+        return Err("role".into());
+    }
     for key in ["assigned_role", "assigned_range"] {
-        if let Some(value) = existing.get(key) {
+        if let Some(value) = fields.get(key) {
             record[key] = value.clone();
         }
     }
-    for key in ["head", "base"] {
-        let Some(kept) = existing.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        if record[key].as_str() != Some(kept) && record["assigned_range"][key].is_null() {
-            if !record["assigned_range"].is_object() {
-                record["assigned_range"] = json!({});
-            }
-            record["assigned_range"][key] = kept.into();
-        }
-    }
-    let stated = existing.iter().filter(|(key, value)| {
-        !value.is_null()
-            && !["assigned_role", "assigned_range", "head", "base"].contains(&key.as_str())
+    let stated = fields.iter().filter(|(key, value)| {
+        !value.is_null() && !["assigned_role", "assigned_range"].contains(&key.as_str())
     });
     for (key, value) in stated {
         let said = &record[key.as_str()];
         if said.is_null() {
             record[key.as_str()] = value.clone();
-        } else if !same_statement(value, said) {
+        } else if !same_statement(key, value, said) {
             return Err(key.clone());
         }
     }
@@ -356,12 +351,38 @@ fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), St
     Ok(())
 }
 
-/// Whether two statements of one key agree; words compare without case or padding.
-fn same_statement(a: &Value, b: &Value) -> bool {
-    match (a.as_str(), b.as_str()) {
-        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
-        _ => a == b,
+/// The verification role a result names, by the labels and order the role reader uses;
+/// the generic `reviewer` names none.
+fn role_label(data: &Value) -> Option<String> {
+    let review_role = &data["review"]["role"];
+    [&data["role"], review_role, &data["verification_role"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(|raw| {
+            raw.trim()
+                .trim_matches(['`', '*', '"', '\''])
+                .to_ascii_lowercase()
+                .replace(['-', ' '], "_")
+        })
+        .find(|role| !role.is_empty() && role != "reviewer")
+}
+
+/// Whether two statements of `key` agree: commits when one abbreviates the other,
+/// words without case or padding.
+fn same_statement(key: &str, a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
+        return a == b;
+    };
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    if ["head", "base"].contains(&key) {
+        let (short, long) = if a.len() <= b.len() {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        return short.len() >= 7 && long.starts_with(short.as_str());
     }
+    a == b
 }
 
 /// Whether `text` holds more than one `Review result:` or `VERDICT:` line, so no

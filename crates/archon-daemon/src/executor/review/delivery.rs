@@ -239,13 +239,15 @@ fn roles_delivery(
     head: &str,
     reported_failure: bool,
 ) -> Option<Delivery> {
-    let delivery = outage_delivery(ledger, eval, head, reported_failure)?;
+    if let Some(unread) = unreplaced_unreadable(&ledger.records) {
+        return Some(Delivery::Fail(unread));
+    }
+    let delivery = outage_delivery(ledger, eval, head, reported_failure);
     assert!(
-        !matches!(delivery, Delivery::Fail(_)),
+        !matches!(delivery, Some(Delivery::Fail(_))),
         "an outage alone never fails the stage"
     );
-    let unread = unreplaced_unreadable(&ledger.records);
-    Some(unread.map_or(delivery, Delivery::Fail))
+    delivery
 }
 
 /// Known open blockers give a draft; otherwise an infra-only history, or accepts whose
@@ -298,7 +300,7 @@ fn first_infra_reason(records: &[RoleReviewRecord]) -> Option<String> {
 
 /// The first unreadable result no later readable verdict replaced, naming its reviewer
 /// and why. A verdict of its role replaces it, or of its reviewer when it named no role.
-fn unreplaced_unreadable(records: &[RoleReviewRecord]) -> Option<String> {
+pub(super) fn unreplaced_unreadable(records: &[RoleReviewRecord]) -> Option<String> {
     records.iter().enumerate().find_map(|(at, unread)| {
         let RoleRecordKind::Infra {
             reason,
@@ -420,7 +422,36 @@ async fn outage(
     if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
         return Ok(None);
     }
+    if let Some(unresolved) = unresolved_head(&run.workspace, &reads)? {
+        return Ok(Some(Delivery::Fail(unresolved)));
+    }
     Ok(reason.map(Delivery::Note))
+}
+
+/// The first read whose head names no commit in `workspace`: its verdict reviewed
+/// nothing Archon can find, so it cannot vouch for an outage delivery.
+fn unresolved_head(
+    workspace: &std::path::Path,
+    reads: &[Read],
+) -> Result<Option<String>, ArchonError> {
+    assert!(
+        workspace.is_absolute(),
+        "a run workspace is an absolute path"
+    );
+    for (agent, verdict) in reads {
+        assert!(!verdict.head.is_empty(), "a read verdict names its head");
+        let spec = format!("{}^{{commit}}", verdict.head);
+        let ran = DaemonGit::sealed_in(workspace)
+            .args(["rev-parse", "--verify", "--quiet", spec.as_str()])
+            .output()?;
+        if !ran.status.success() {
+            return Ok(Some(format!(
+                "reviewer {agent}: head {} does not resolve to a commit",
+                verdict.head
+            )));
+        }
+    }
+    Ok(None)
 }
 
 async fn blocks_outage_delivery(
@@ -541,19 +572,25 @@ async fn read_reviewer(
 ) -> Result<Result<Verdict, Unread>, ArchonError> {
     assert_ne!(child.agent, child.parent);
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    // Archon asks again only after receiving a result it could not read.
+    let asked = super::restate::asked_for_record(ctx, stage, child).await?;
+    let unread_restate = |why| {
+        Unread::Record(format!(
+            "its result was unreadable and its restate gave none ({why})"
+        ))
+    };
     let read = match reviewer_result(ctx, stage, child, explicit).await? {
         Ok(read) => read,
+        Err(why) if asked => return Ok(Err(unread_restate(why))),
         Err(why) => return Ok(Err(Unread::Outage(why))),
     };
     // A reviewer that answered, other than to say it could not run, gave a record.
     let answered = matches!(&read, StageOutcome::Completed { summary, structured }
         if review::unable_to_run(summary, structured.as_ref()).is_none());
-    let fault = |why| {
-        if answered {
-            Unread::Record(why)
-        } else {
-            Unread::Outage(why)
-        }
+    let fault = |why| match (answered, asked) {
+        (true, _) => Unread::Record(why),
+        (false, true) => unread_restate(why),
+        (false, false) => Unread::Outage(why),
     };
     let result = if explicit
         && let StageOutcome::Completed {
@@ -1033,6 +1070,19 @@ mod tests {
             assert!(unreplaced_unreadable(&[unnamed.clone(), other]).is_some());
             let restated = verdict("agt_x", B, RoleOutcome::Accepted);
             assert_eq!(unreplaced_unreadable(&[unnamed, restated]), None);
+        }
+
+        #[test]
+        fn an_unreadable_role_result_fails_even_with_no_draft_or_note_owed() {
+            let mut qa = unread("agt_qa", "resolution \"prose\" must be a finding ID");
+            qa.role = Some(VerificationRole::Qa);
+            let records = vec![verdict("agt_cr", B, RoleOutcome::Accepted), qa];
+            assert_eq!(
+                decide(records, true),
+                Some(Delivery::Fail(
+                    "reviewer agt_qa: resolution \"prose\" must be a finding ID".into()
+                ))
+            );
         }
 
         #[test]

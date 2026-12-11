@@ -536,3 +536,64 @@ async fn an_unable_report_stays_an_outage() {
     );
     assert_eq!(gh.count("pr create"), 1);
 }
+
+/// Another role's readable accept never stands in for an unreadable result: a
+/// ship record claiming a pass is refused and the stage fails naming the tester.
+#[tokio::test]
+async fn an_accept_beside_an_unreadable_tester_never_ships_as_reviewed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap().to_owned();
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    let tester = h.backend.delegate(&lead, REVIEW_MODEL);
+    let accept = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        &head,
+        None,
+        json!([]),
+        json!([]),
+        json!(["src/lib.rs"]),
+    );
+    let malformed = role_outcome(
+        "tester",
+        "ACCEPTED",
+        &head,
+        None,
+        json!([]),
+        json!([PROSE_RESOLUTION]),
+        json!(["src/lib.rs"]),
+    );
+    reviewer_ends(&h, &lead, &code, accept).await;
+    reviewer_ends(&h, &lead, &tester, malformed.clone()).await;
+    assert_eq!(
+        h.backend.reopens().len(),
+        1,
+        "the tester is asked once more"
+    );
+    reviewer_ends(&h, &lead, &tester, malformed).await;
+
+    let mut shipped = built.clone();
+    shipped["review"] = json!({"verdict": "pass", "reviewers": [code.as_str()]});
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Implemented and reviewed.".into(),
+        structured: Some(shipped.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let failed = stage_error(&h, &stage).await;
+    assert!(
+        failed.starts_with(&format!(
+            "Review record unreadable: reviewer {tester}: resolution"
+        )),
+        "{failed:?} {:?}",
+        h.state(&item.id).await
+    );
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+    assert_eq!(gh.count("pr create"), 0);
+}

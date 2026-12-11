@@ -160,19 +160,42 @@ impl ReviewBudgetLedger {
             self.reviewed_heads.push(head.to_owned());
             self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
         }
-        let same = self.records.iter_mut().find(|r| {
+        let same = self.records.iter().position(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         });
-        if let Some(existing) = same {
-            // An unreadable result outranks an outage recorded for it, even before the flag existed.
-            if existing.kind.is_outage() && record.kind.is_unreadable() {
-                *existing = record;
-                return true;
-            }
-            return spawned || released;
+        if let Some(at) = same {
+            return self.reread(at, record) || spawned || released;
         }
         self.records.push(record);
         true
+    }
+
+    /// Fold a re-read `record` into the one at `at` it matches; `true` when recorded.
+    /// An unreadable result outranks an outage recorded for it, and is moved after
+    /// any verdict its reviewer gave since, so that verdict cannot pass for its restate.
+    fn reread(&mut self, at: usize, record: RoleReviewRecord) -> bool {
+        assert!(at < self.records.len(), "the matched record exists");
+        assert_eq!(
+            self.records[at].agent, record.agent,
+            "a re-read is of the same reviewer"
+        );
+        let existing = &self.records[at].kind;
+        if !record.kind.is_unreadable() || !(existing.is_outage() || existing.is_unreadable()) {
+            return false;
+        }
+        let verdict_since = self.records[at + 1..].iter().any(|later| {
+            later.agent == record.agent && matches!(later.kind, RoleRecordKind::Verdict { .. })
+        });
+        if verdict_since {
+            self.records.remove(at);
+            self.records.push(record);
+            return true;
+        }
+        if existing.is_outage() {
+            self.records[at] = record;
+            return true;
+        }
+        false
     }
 
     /// Whether a reviewer may review `head` without exceeding the persistent budget.

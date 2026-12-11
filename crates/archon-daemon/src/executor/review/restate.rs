@@ -186,6 +186,16 @@ async fn ask_for_record(
     Ok(true)
 }
 
+/// Whether `reviewer` was asked again for a record, which Archon does only after
+/// receiving a result it could not read: a later outage leaves that result unread.
+pub(super) async fn asked_for_record(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+) -> Result<bool, ArchonError> {
+    again::was_asked(ctx, stage, reviewer).await
+}
+
 /// Whether the completed `reviewer` of an explicit review is still owed its
 /// one ask for a record: its result holds none, states no verdict, and was never asked.
 pub(super) async fn record_owed(

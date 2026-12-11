@@ -4518,6 +4518,43 @@ async fn a_lead_that_names_the_unreadable_reviewer_fails_without_a_pass() {
     assert!(error.contains("no readable verdict"), "{error}");
 }
 
+/// An unreadable result whose restate then crashes stays unread, not an outage:
+/// a lead reporting reviewer infrastructure fails instead of shipping unreviewed.
+#[tokio::test]
+async fn an_unreadable_result_whose_restate_crashes_never_ships_unreviewed() {
+    let h = Harness::new().await;
+    let item = structured_review_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let lead_id = lead_agent(&lead);
+    let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
+    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    assert!(
+        h.backend
+            .reopens()
+            .iter()
+            .any(|(agent, ..)| agent == &unreadable),
+        "the unreadable result goes back once"
+    );
+    let crashed = StageOutcome::Failed {
+        error: "codex exited with signal 9".into(),
+        infra: true,
+    };
+    h.backend.stop_delegated(&unreadable, crashed);
+    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    shipped_by(&h, &lead, "Reviewed", pass_by(&[])).await;
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "REVIEWER INFRASTRUCTURE: my reviewer crashed".into(),
+        infra: false,
+    })
+    .await;
+    let error = failed_unreadable(&h, &item, &unreadable).await;
+    assert!(error.contains("its restate gave none"), "{error}");
+}
+
 /// The notes are bounded: a third unreadable reviewer of one attempt is left
 /// to the gate, and a worker's result or a readable verdict sends nothing.
 #[tokio::test]

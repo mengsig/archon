@@ -491,8 +491,9 @@ adaptive verification and the legacy gate:
   more for its record, and its lead told if that answer is unreadable too.
   Unless a later readable verdict of its role, or of the same reviewer when it
   named no role, replaces it, the stage fails with `Review record unreadable:
-  reviewer <agt_…>: <why>` instead of an outage note or a draft, under the
-  legacy gate too; it never ships unreviewed. A reviewer that says
+  reviewer <agt_…>: <why>` instead of an outage note, a draft or a pass
+  another role carried, under the legacy gate too; it never ships unreviewed.
+  A restate that crashes leaves the result unread. A reviewer that says
   `"verdict": "unable"` had an outage, not an unreadable record.
 - **Legacy gate (`strategy = "legacy"`).** End the task summary or final message
   with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later

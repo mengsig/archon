@@ -9,7 +9,9 @@ use archon_core::ports::{PausedMember, TreePause};
 use archon_core::run::{StageRun, StageState};
 use archon_queue::Store;
 
-use super::{Entry, Op, Scope, Step, covering, entries, load, next_serial, save, scopes};
+use super::{
+    Entry, Op, ReceiptRecovery, Scope, Step, covering, entries, load, next_serial, save, scopes,
+};
 use crate::context::DaemonContext;
 use crate::executor::{text_end, turn_lock, wake};
 
@@ -39,6 +41,8 @@ enum Answer {
     Settled,
     /// No answer: the step may or may not have been applied.
     Unanswered(String),
+    /// The replay had no usable answer. Only a tree read can settle it now.
+    ReadTree(String),
     /// Aether applied nothing and said why.
     Refused(String),
 }
@@ -71,6 +75,7 @@ impl Step {
             at: now,
             asked: now,
             tries: 0,
+            receipt_recovery: None,
             refused: None,
             spared: None,
             rooted: Vec::new(),
@@ -196,32 +201,143 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
         if asked == MAX_STEPS {
             break;
         }
-        let answer = match step.op {
-            Op::Pause => pause(ctx, agent, &step).await,
-            Op::Release => match release(ctx, agent, &step).await {
-                Ok(Released::Done) => Ok(Vec::new()),
-                // The stored step is asked again at once, on a new read of the tree.
-                Ok(Released::Changed) => continue,
-                // The step stays as stored: the next pass reads the tree again.
-                Ok(Released::Waits(why)) => return Ok(Settled::Failed(why)),
-                Err(error) => Err(error),
-            },
-        };
-        // Bound here: a guard in the `match` would be held through its arms.
-        let said = answered(&mut *ctx.store.lock().await, agent, &step, answer)?;
-        match said {
-            Answer::Settled => {}
-            Answer::Unanswered(why) => return Ok(Settled::Failed(why)),
-            Answer::Refused(why) => {
-                if !let_go_of_stopped(ctx, agent, &step).await? {
-                    return Ok(Settled::Failed(why));
-                }
-            }
+        if let Some(result) = settle_step(ctx, agent, &step).await? {
+            return Ok(result);
         }
     }
     Ok(Settled::Failed(
         "still being settled; the next sweep goes on".to_owned(),
     ))
+}
+
+/// Ask or recover one step. `None` continues planning in the same pass.
+async fn settle_step(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+) -> Result<Option<Settled>, ArchonError> {
+    assert!(!step.key.is_empty(), "only a stored step is settled");
+    assert!(step.receipt_recovery.is_none() || step.refused.is_none());
+    if step.receipt_recovery == Some(ReceiptRecovery::ReadTree) {
+        return Ok(recover_receipt(ctx, agent, step)
+            .await?
+            .map(Settled::Failed));
+    }
+    let answer = match step.op {
+        Op::Pause => pause(ctx, agent, step).await,
+        Op::Release => match release(ctx, agent, step).await {
+            Ok(Released::Done) => Ok(Vec::new()),
+            Ok(progress @ (Released::Changed | Released::Waits(_))) => {
+                set_replay_phase(ctx, agent, step, ReceiptRecovery::Replay).await?;
+                return Ok(match progress {
+                    Released::Waits(why) => Some(Settled::Failed(why)),
+                    _ => None,
+                });
+            }
+            Err(error) => Err(error),
+        },
+    };
+    let said = answered(&mut *ctx.store.lock().await, agent, step, answer)?;
+    match said {
+        Answer::Settled => Ok(None),
+        Answer::ReadTree(why) => {
+            tracing::debug!(%agent, key = %step.key, %why, "recovering an unreadable pause ledger receipt");
+            Ok(None)
+        }
+        Answer::Unanswered(why) => Ok(Some(Settled::Failed(why))),
+        Answer::Refused(why) => {
+            let stopped = let_go_of_stopped(ctx, agent, step).await?;
+            Ok((!stopped).then_some(Settled::Failed(why)))
+        }
+    }
+}
+
+/// Reserve the replay before sending it. Readable release progress leaves
+/// it available while the tree still owes work.
+async fn set_replay_phase(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+    phase: ReceiptRecovery,
+) -> Result<(), ArchonError> {
+    if step.receipt_recovery != Some(ReceiptRecovery::Replay) {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let mut entry = load(&store, agent)?
+        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    let pending = entry.pending.as_mut().expect("the step asked is stored");
+    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
+    assert!(
+        pending.receipt_recovery.is_some(),
+        "the step has an unreadable receipt"
+    );
+    if pending.receipt_recovery == Some(phase) {
+        return Ok(());
+    }
+    pending.receipt_recovery = Some(phase);
+    save(&mut store, &entry, None)
+}
+
+/// After the replay, only the tree can settle an unreadable mutation reply.
+async fn recover_receipt(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+) -> Result<Option<String>, ArchonError> {
+    assert_eq!(step.receipt_recovery, Some(ReceiptRecovery::ReadTree));
+    let tree = match read_tree(ctx, agent).await {
+        Ok(tree) => tree,
+        Err(ArchonError::NotFound(_)) => TreePause::default(),
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => {
+            return Ok(Some(format!(
+                "receipt {} is unreadable; cannot check the tree: {error}",
+                step.key
+            )));
+        }
+    };
+    let mut store = ctx.store.lock().await;
+    let mut entry = answer_entry(&store, agent, step)?;
+    let mut pending = entry.pending.take().expect("the step asked is stored");
+    if pending.op == Op::Release && still_owned(agent, &pending, &tree) {
+        return Ok(Some(format!(
+            "receipt {} is unreadable and the pause remains; operator action is needed",
+            step.key
+        )));
+    }
+    if pending.op == Op::Pause && !entry.scopes.is_empty() && !tree.unpaused.is_empty() {
+        return Ok(Some(format!(
+            "receipt {} is unreadable and some members are running; operator action is needed",
+            step.key
+        )));
+    }
+    let owns_pause = pending.op == Op::Pause && recover_paused(agent, &mut pending, &tree);
+    let serial = confirmed(&store, &mut entry, &pending, owns_pause)?;
+    finish_answer(&mut store, entry, &Answer::Settled, serial)?;
+    Ok(None)
+}
+
+fn recover_paused(agent: &AetherAgentId, step: &mut Step, tree: &TreePause) -> bool {
+    assert_eq!(step.op, Op::Pause, "only a pause records ownership");
+    recheck_spared(agent, step, tree);
+    let live = tree.paused.iter();
+    let lead_stamp = tree.stamped.iter().filter(|member| member.agent == *agent);
+    live.chain(lead_stamp)
+        .any(|member| still_owned_member(agent, step, member))
+}
+
+/// A read has no keyed receipt. Its unreadable reply leaves the step pending.
+async fn read_tree(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<TreePause, ArchonError> {
+    ctx.backend
+        .tree_pause(agent)
+        .await
+        .map_err(|error| match error {
+            ArchonError::Protocol(_) => ArchonError::Unavailable(format!(
+                "the paused tree of {agent} could not be read: {error}"
+            )),
+            error => error,
+        })
 }
 
 /// Ask the pause `step`. Before its first ask, and again after a refusal,
@@ -238,10 +354,12 @@ async fn pause(
     let entry = load(&*ctx.store.lock().await, agent)?;
     let refresh = !step.adopted && entry.is_some_and(|e| e.paused || e.foreign.is_some());
     if first || refresh {
-        let tree = match ctx.backend.tree_pause(agent).await {
+        let tree = match read_tree(ctx, agent).await {
             Ok(tree) => tree,
             // An earlier ask may have applied: a read that failed refuses nothing.
-            Err(error) if !first && !matches!(error, ArchonError::NotFound(_)) => {
+            Err(error)
+                if !first && !error.is_store() && !matches!(error, ArchonError::NotFound(_)) =>
+            {
                 return Err(ArchonError::Unavailable(format!(
                     "the tree of {agent} could not be read before its pause was asked again: {error}"
                 )));
@@ -250,6 +368,7 @@ async fn pause(
         };
         spare(&mut *ctx.store.lock().await, agent, step, &tree)?;
     }
+    set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
     let moved = ctx.backend.pause_tree(agent, &step.key).await?;
     settle_doubt(ctx, agent, step).await?;
     Ok(moved)
@@ -268,7 +387,7 @@ async fn settle_doubt(
     if !doubt {
         return Ok(());
     }
-    let tree = match ctx.backend.tree_pause(agent).await {
+    let tree = match read_tree(ctx, agent).await {
         Ok(tree) => tree,
         // Unread, the step stays pending: its retry replays and reads again,
         // and no fresh pause is asked that could write over another's.
@@ -288,12 +407,20 @@ async fn settle_doubt(
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     assert_eq!(pending.op, Op::Pause, "only a pause is in doubt");
-    let spared = (pending.spared.clone()).expect("read before it was asked");
-    let theirs = theirs_still(agent, &spared, &pending.rooted, &tree);
-    pending.rooted = theirs.rooted;
-    pending.spared = Some(theirs.spared);
-    pending.recheck = false;
+    recheck_spared(agent, pending, &tree);
     save(&mut store, &entry, None)
+}
+
+fn recheck_spared(agent: &AetherAgentId, step: &mut Step, tree: &TreePause) {
+    assert_eq!(step.op, Op::Pause, "only a pause records what it spared");
+    let spared = step
+        .spared
+        .as_deref()
+        .expect("read before the pause was asked");
+    let theirs = theirs_still(agent, spared, &step.rooted, tree);
+    step.rooted = theirs.rooted;
+    step.spared = Some(theirs.spared);
+    step.recheck = false;
 }
 
 /// Store with `agent`'s pause step the members of `tree` it spares, and drop
@@ -476,7 +603,7 @@ async fn release(
     step: &Step,
 ) -> Result<Released, ArchonError> {
     assert_eq!(step.op, Op::Release, "only a release resumes");
-    let tree = ctx.backend.tree_pause(agent).await?;
+    let tree = read_tree(ctx, agent).await?;
     // A subtree resume sent applied unless Archon's pause still shows; one
     // that never applied is planned anew from the tree as it is now.
     if step.sent_tree && !still_owned(agent, step, &tree) {
@@ -487,19 +614,23 @@ async fn release(
             if !step.sent_tree {
                 sending_tree(&mut *ctx.store.lock().await, agent, step)?;
             }
+            set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
             ctx.backend.resume_tree(agent, &step.key).await?;
             return Ok(Released::Done);
         }
         Lift::Members { own, lead_stamped } => (own, lead_stamped),
     };
-    if resume_members(ctx, step, &own).await? {
-        return Ok(Released::Changed);
+    if !own.is_empty() {
+        set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
+        if resume_members(ctx, step, &own).await? {
+            return Ok(Released::Changed);
+        }
     }
     if lead_stamped {
         return Ok(Released::Waits(LEAD_WAITS.to_owned()));
     }
     // A helper delegated since the read was born under the pause: read again.
-    let again = ctx.backend.tree_pause(agent).await?;
+    let again = read_tree(ctx, agent).await?;
     let born = (again.paused.iter())
         .filter(|member| !own.contains(&member.agent))
         .any(|member| still_owned_member(agent, step, member));
@@ -524,16 +655,26 @@ async fn resume_members(
         "a spared member is never resumed"
     );
     let mut changed = false;
+    let mut unreadable = None;
     for member in own {
         let key = format!("{}:{member}", step.key);
         assert!(key.len() <= 200, "Aether takes a key of at most 200 bytes");
         match ctx.backend.resume_paused(member, &key).await {
             Ok(()) => {}
             Err(ArchonError::Invalid(_) | ArchonError::NotFound(_)) => changed = true,
-            Err(error) => return Err(error),
+            Err(error @ ArchonError::Protocol(_)) => {
+                unreadable.get_or_insert(error);
+            }
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => {
+                return Err(match unreadable {
+                    Some(receipt) => receipt.with_detail(&format!("resume of {member}: {error}")),
+                    None => error,
+                });
+            }
         }
     }
-    Ok(changed)
+    unreadable.map_or(Ok(changed), Err)
 }
 
 /// Store that `agent`'s release `step` is sent as one subtree resume, before
@@ -548,12 +689,11 @@ fn sending_tree(store: &mut Store, agent: &AetherAgentId, step: &Step) -> Result
     save(store, &entry, None)
 }
 
-/// Record Archon's pause of `entry`'s tree, acknowledged under `step`, which
-/// `moved` these: Archon's to lift but for the members the step spares.
-fn took(entry: &mut Entry, step: &Step, moved: &[AetherAgentId]) {
+/// Record which pause holds the tree and preserve the members the step spares.
+fn took(entry: &mut Entry, step: &Step, owns_pause: bool) {
     assert_eq!(step.op, Op::Pause, "only a pause takes a tree");
     let mut spared = (step.spared.clone()).expect("read before the pause was asked");
-    let holds = step.adopted || entry.paused || !moved.is_empty();
+    let holds = step.adopted || entry.paused || owns_pause;
     if !holds && spared.is_empty() {
         // Another paused the tree between the read and the pause: all theirs.
         spared.push(entry.agent.clone());
@@ -596,10 +736,10 @@ async fn let_go_of_stopped(
         return Ok(false);
     }
     // The lead tells nothing of its helpers; a tree that cannot be read keeps the release.
-    match ctx.backend.tree_pause(agent).await {
+    match read_tree(ctx, agent).await {
         Ok(tree) if still_owned(agent, step, &tree) => return Ok(false),
         Ok(_) | Err(ArchonError::NotFound(_)) => {}
-        Err(_) => return Ok(false),
+        Err(error) => return Err(error),
     }
     let mut store = ctx.store.lock().await;
     let Some(mut entry) = load(&store, agent)? else {
@@ -629,7 +769,11 @@ fn still_owned(lead: &AetherAgentId, step: &Step, tree: &TreePause) -> bool {
         "a stamp names the root of its subtree pause"
     );
     let held = (tree.paused.iter()).any(|member| still_owned_member(lead, step, member));
-    let stamped = (tree.stamped.iter()).any(|m| m.agent == *lead && m.via.as_ref() == Some(lead));
+    let stamped = !step.rooted.contains(lead)
+        && tree
+            .stamped
+            .iter()
+            .any(|m| m.agent == *lead && m.via.as_ref() == Some(lead));
     held || stamped
 }
 
@@ -640,14 +784,14 @@ fn still_owned_member(lead: &AetherAgentId, step: &Step, member: &PausedMember) 
     member.via.as_ref() == Some(lead) && !spared.contains(&member.agent)
 }
 
-/// What waited on the pause of `entry`'s agent, now that none holds it, goes
-/// on: its quota note is dropped and its stage's decision window starts anew.
+/// Clear the quota note and restart the wake and decision windows on release.
 fn let_go(store: &mut Store, entry: &mut Entry) -> Result<(), ArchonError> {
     assert!(
         !entry.pause_held(),
         "only an agent no pause holds is let go"
     );
     entry.quota = false;
+    wake::restart_retry_window(store, &entry.stage, &entry.agent)?;
     text_end::extend_window(store, &entry.stage)
 }
 
@@ -807,10 +951,15 @@ fn released(entry: &mut Entry) {
     entry.lifted.clear();
 }
 
-/// Whether Aether's answer leaves unknown if `step` was applied: none came,
-/// or one that does not decode. Asked again under its key, it is replayed.
-fn unclear(error: &ArchonError) -> bool {
-    wake::unanswered(error) || matches!(error, ArchonError::Protocol(_))
+fn answer_entry(store: &Store, agent: &AetherAgentId, step: &Step) -> Result<Entry, ArchonError> {
+    let mut entry = load(store, agent)?
+        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    let pending = entry.pending.as_ref().expect("the step asked is stored");
+    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
+    assert_eq!(pending.op, step.op, "the same operation is being settled");
+    let led = store.stage_run_by_agent(agent)?;
+    fold(&mut entry, wanted(store, led.as_ref())?);
+    Ok(entry)
 }
 
 /// Store Aether's `answer` to `step`, and say what it came to.
@@ -820,38 +969,44 @@ fn answered(
     step: &Step,
     answer: Result<Vec<AetherAgentId>, ArchonError>,
 ) -> Result<Answer, ArchonError> {
-    let mut entry = load(store, agent)?
-        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
-    // The scopes in force now, not as last planned: one may have changed meanwhile.
-    let led = store.stage_run_by_agent(agent)?;
-    fold(&mut entry, wanted(store, led.as_ref())?);
+    let mut entry = answer_entry(store, agent, step)?;
     let pending = entry.pending.as_mut().expect("the step asked is stored");
-    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     pending.asked = archon_core::now();
-    pending.tries += 1;
-    // As stored: a pause step has what it spares since it was planned.
+    pending.tries = pending.tries.saturating_add(1);
     let asked = pending.clone();
+    let replay_pending = asked.receipt_recovery == Some(ReceiptRecovery::Replay);
     let mut serial = None;
     let said = match answer {
         Ok(moved) => {
             entry.pending = None;
-            serial = confirmed(store, &mut entry, &asked, &moved)?;
+            serial = confirmed(store, &mut entry, &asked, !moved.is_empty())?;
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(error) if unclear(&error) => Answer::Unanswered(format!(
-            "Aether gave no answer it could read ({error}); archond asks again under the same key"
-        )),
-        // Nothing is left to resume of an agent Aether no longer knows.
+        Err(error) if asked.receipt_recovery == Some(ReceiptRecovery::ReadTree) => {
+            return Ok(Answer::ReadTree(error.to_string()));
+        }
+        Err(error @ ArchonError::Protocol(_)) => {
+            pending.receipt_recovery = Some(ReceiptRecovery::Replay);
+            pending.refused = None;
+            Answer::Unanswered(format!(
+                "Aether receipt {} could not be read: {error}",
+                step.key
+            ))
+        }
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
             entry.pending = None;
             released(&mut entry);
             Answer::Settled
         }
+        // Before the replay is reserved, a failed read cannot refuse the mutation.
+        Err(error) if replay_pending || wake::unanswered(&error) => Answer::Unanswered(format!(
+            "Aether gave no answer ({error}); archond asks again under the same key"
+        )),
         // What the older archond paused stays Archon's to lift, whatever this came to.
         Err(_) if asked.adopted && asked.spared.is_some() => {
             entry.pending = None;
-            took(&mut entry, &asked, &[]);
+            took(&mut entry, &asked, false);
             Answer::Settled
         }
         // A refused pause was never Archon's: with no scope left it goes, unresumed.
@@ -864,12 +1019,21 @@ fn answered(
             Answer::Refused(format!("Aether refused: {refusal}"))
         }
     };
-    let serial = owed(store, &mut entry, &said, serial)?;
+    finish_answer(store, entry, &said, serial)?;
+    Ok(said)
+}
+
+fn finish_answer(
+    store: &mut Store,
+    mut entry: Entry,
+    said: &Answer,
+    serial: Option<u64>,
+) -> Result<(), ArchonError> {
+    let serial = owed(store, &mut entry, said, serial)?;
     if !entry.pause_held() {
         let_go(store, &mut entry)?;
     }
-    save(store, &entry, serial)?;
-    Ok(said)
+    save(store, &entry, serial)
 }
 
 /// What `entry` owes under the scopes it holds now, once `said` is stored
@@ -895,22 +1059,20 @@ fn owed(
     Ok(asked_anew)
 }
 
-/// Record that Aether applied `step`, which `moved` these, under the scopes
-/// `entry` holds now. A pause in doubt that left a member running is asked
-/// anew in this same write, so no state in between shows it held: the
-/// serial its new step took is returned.
+/// Record the observed result under the current scopes. A pause in doubt
+/// that left a member running is re-planned here with a new serial.
 fn confirmed(
     store: &Store,
     entry: &mut Entry,
     step: &Step,
-    moved: &[AetherAgentId],
+    owns_pause: bool,
 ) -> Result<Option<u64>, ArchonError> {
     assert!(entry.pending.is_none(), "the step is answered");
     if step.op == Op::Release {
         released(entry);
         return Ok(None);
     }
-    took(entry, step, moved);
+    took(entry, step, owns_pause);
     // With no scope left its release is owed instead (see `answered`).
     if !step.recheck || entry.scopes.is_empty() {
         return Ok(None);

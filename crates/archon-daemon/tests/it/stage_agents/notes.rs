@@ -1,10 +1,13 @@
 //! A note to an idle held agent whose answer was lost, and decisions that
 //! come too late or name a task the stage left.
 
+use super::pause::{HARD, item_of, lift, pause, running_item};
+
 use super::{
     RECORD_PLEASE, agent, ended_in_text, fail_stage, kv, resume, resumed, shift_hold, stage_now,
     task, text, unavailable,
 };
+use archon_core::aether_ids::AetherAgentId;
 
 use archon_core::error::ArchonError;
 use archon_core::ports::AgentTurn;
@@ -28,6 +31,92 @@ async fn noted_unanswered(h: &Harness) -> StageRun {
     assert!(matches!(lost, ArchonError::Unavailable(_)), "{lost:?}");
     assert!(kv(h, &format!("wake:{}", stage.id)).await.is_some());
     stage
+}
+
+#[tokio::test]
+async fn a_pending_wake_gets_a_full_retry_window_after_a_long_pause() {
+    let h = Harness::new().await;
+    let stage = noted_unanswered(&h).await;
+    h.backend.set_turn(&agent(&stage), AgentTurn::Running);
+    pause(&h, HARD).await.expect("hard pause");
+    let key = format!("wake:{}", stage.id);
+    let mut intent: serde_json::Value = serde_json::from_str(&kv(&h, &key).await.unwrap()).unwrap();
+    intent["unanswered"] = serde_json::json!(2);
+    intent["at"] = serde_json::json!(archon_core::now() - chrono::Duration::hours(2));
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &intent.to_string())
+        .unwrap();
+
+    lift(&h, HARD).await.expect("hard pause lifted");
+    h.backend.set_turn(&agent(&stage), AgentTurn::Idle);
+    h.backend.fail_next_message(unavailable());
+    h.dispatch().await;
+    let pending = kv(&h, &key).await.expect("the retry window is open");
+    let retried: serde_json::Value = serde_json::from_str(&pending).unwrap();
+    assert_eq!(retried["unanswered"], 3, "the first retry after lift ran");
+    assert_eq!(retried["key"], intent["key"], "the wake keeps its key");
+    assert_eq!(
+        retried["at"], intent["at"],
+        "the original decision time is kept"
+    );
+    h.dispatch().await;
+    assert_eq!(kv(&h, &key).await, None, "the note was delivered");
+}
+
+#[tokio::test]
+async fn a_corrupt_pause_scope_does_not_stop_an_unrelated_wake() {
+    let unrelated = archon_core::id::QueueItemId::new();
+    let raw = serde_json::json!({"scope": "global", "since": archon_core::now()});
+    let cases = [
+        (format!("pause_scope:item:{unrelated}"), raw.to_string()),
+        ("pause_scope:global".to_owned(), "{".to_owned()),
+    ];
+    for (key, raw) in cases {
+        let h = Harness::new().await;
+        let stage = noted_unanswered(&h).await;
+        h.ctx.store.lock().await.kv_set(&key, &raw).unwrap();
+
+        h.dispatch().await;
+        assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None, "{key}");
+        assert_eq!(kv(&h, &format!("text_end:{}", stage.id)).await, None);
+        assert!(
+            kv(&h, &key).await.is_some(),
+            "the bad record remains visible"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_corrupt_agent_hold_does_not_stop_an_unrelated_text_timeout() {
+    let h = Harness::new().await;
+    let (_, stage) = ended_in_text(&h).await;
+    let (item, _, lead) = running_item(&h, "another item with an agent hold").await;
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    let key = format!("agent_hold:{lead}");
+    let mut entry: serde_json::Value = serde_json::from_str(&kv(&h, &key).await.unwrap()).unwrap();
+    let other = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    entry["agent"] = serde_json::json!(other);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &entry.to_string())
+        .unwrap();
+    shift_hold(&h, &stage, chrono::Duration::minutes(-1)).await;
+
+    h.dispatch().await;
+    assert!(matches!(
+        stage_now(&h, &stage).await.state,
+        StageState::Failed { .. }
+    ));
+    assert_eq!(
+        h.backend.paused(),
+        vec![lead],
+        "the affected agent stays held"
+    );
 }
 
 /// The held task ends again while its note waits: the end is the note's answer.

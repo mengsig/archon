@@ -94,6 +94,9 @@ pub(crate) struct Intent {
     pub message: String,
     pub mode: Mode,
     pub at: Timestamp,
+    /// When a pause last let this wake go, restarting its retry window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_since: Option<Timestamp>,
     /// How often Aether gave this wake no answer.
     #[serde(default)]
     pub unanswered: u32,
@@ -442,6 +445,7 @@ fn store_intent(
         message: message.to_owned(),
         mode,
         at: archon_core::now(),
+        retry_since: None,
         unanswered: 0,
     };
     let raw = serde_json::to_string(&intent)?;
@@ -555,6 +559,25 @@ pub(super) fn unanswered(error: &ArchonError) -> bool {
         || archon_aether::wire::is_internal(error)
 }
 
+/// Restart the retry clock for the wake waiting on this pause's release.
+pub(super) fn restart_retry_window(
+    store: &mut Store,
+    stage: &StageRunId,
+    agent: &AetherAgentId,
+) -> Result<(), ArchonError> {
+    let Some(mut intent) = pending(store, stage)?.filter(|intent| intent.agent == *agent) else {
+        return Ok(());
+    };
+    assert!(intent.decision > 0, "a stored wake has a decision number");
+    let since = intent.retry_since.unwrap_or(intent.at);
+    assert!(
+        since >= intent.at,
+        "a clock restart cannot precede the wake"
+    );
+    intent.retry_since = Some(since.max(archon_core::now()));
+    store.kv_set(&intent_key(stage), &serde_json::to_string(&intent)?)
+}
+
 /// Count one more try of `intent` that Aether gave no answer to. Within the
 /// retry bound the wake stays pending for the sweep; past it the wake is
 /// given up as refused, so the stage's timeout and `fail_stage` decide again.
@@ -568,7 +591,7 @@ async fn unanswered_again(
     let stored = pending(&store, stage)?;
     assert_eq!(stored.as_ref(), Some(intent), "the intent driven is stored");
     let tries = intent.unanswered + 1;
-    let waited = archon_core::now() - intent.at;
+    let waited = archon_core::now() - intent.retry_since.unwrap_or(intent.at);
     let spent =
         tries >= MIN_UNANSWERED_TRIES && waited >= chrono::Duration::minutes(UNANSWERED_MINUTES);
     if !spent {

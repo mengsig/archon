@@ -75,6 +75,7 @@ impl Step {
             spared: None,
             rooted: Vec::new(),
             adopted: false,
+            sent_tree: false,
         }
     }
 }
@@ -222,8 +223,9 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
     ))
 }
 
-/// Ask the pause `step`. Before its first ask, and again after a refusal,
-/// which applied nothing, what another's pause holds is read and stored.
+/// Ask the pause `step`. Before its first ask, again after a refusal, which
+/// applied nothing, and before each ask under Archon's own earlier pause,
+/// what another's pause holds is read and stored.
 async fn pause(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -231,7 +233,9 @@ async fn pause(
 ) -> Result<Vec<AetherAgentId>, ArchonError> {
     assert_eq!(step.op, Op::Pause, "only a pause is asked here");
     assert!(!step.key.is_empty(), "a step is keyed before it is asked");
-    if step.spared.is_none() || step.refused.is_some() {
+    let entry = load(&*ctx.store.lock().await, agent)?;
+    let under_own = entry.is_some_and(|entry| entry.paused && !step.adopted);
+    if step.spared.is_none() || step.refused.is_some() || under_own {
         let tree = ctx.backend.tree_pause(agent).await?;
         spare(&mut *ctx.store.lock().await, agent, step, &tree)?;
     }
@@ -248,13 +252,19 @@ fn spare(
 ) -> Result<(), ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
-    let known = (entry.paused).then(|| (entry.spared.clone(), entry.rooted.clone()));
+    let mut known = (entry.paused).then(|| (entry.spared.clone(), entry.rooted.clone()));
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     assert_eq!(pending.op, Op::Pause, "only a pause spares");
+    // What an earlier read of this step spared stays spared: its ask may have
+    // applied, stamping Archon's pause over it.
+    if let (Some((spared, rooted)), Some(read)) = (known.as_mut(), pending.spared.as_ref()) {
+        union(spared, read);
+        union(rooted, &pending.rooted);
+    }
     let theirs = match &known {
         // Archon's earlier pause holds whatever else is paused.
-        Some((spared, rooted)) if !pending.adopted => theirs_still(spared, rooted, tree),
+        Some((spared, rooted)) if !pending.adopted => theirs_still(agent, spared, rooted, tree),
         _ => theirs_at_first(agent, pending.adopted, tree),
     };
     pending.rooted = theirs.rooted;
@@ -298,25 +308,47 @@ fn theirs_at_first(lead: &AetherAgentId, adopted: bool, tree: &TreePause) -> The
     }
 }
 
-/// Sort `tree` under Archon's pause, which stamped over how each of `spared`
-/// was paused: only those can still be another's. One not among `rooted`
+/// Sort `tree` under Archon's pause of `lead`, which stamped over how each of
+/// `spared` was paused: those, and any paused since by another (one rooted
+/// elsewhere or alone), are another's. One of `spared` not among `rooted`
 /// that ended is not: the pause of it alone ended with it.
-fn theirs_still(spared: &[AetherAgentId], rooted: &[AetherAgentId], tree: &TreePause) -> Theirs {
+fn theirs_still(
+    lead: &AetherAgentId,
+    spared: &[AetherAgentId],
+    rooted: &[AetherAgentId],
+    tree: &TreePause,
+) -> Theirs {
     assert!(
         rooted.iter().all(|member| spared.contains(member)),
         "only a spared member is rooted in another's pause"
     );
-    let was = |member: &&PausedMember| spared.contains(&member.agent);
-    let is_rooted = |member: &&PausedMember| rooted.contains(&member.agent);
+    let later = |member: &&PausedMember| member.via.as_ref() != Some(lead);
+    let was = |member: &&PausedMember| spared.contains(&member.agent) || later(member);
+    // How a member paused since is held shows; Archon's stamp hides the rest.
+    let is_rooted = |member: &&PausedMember| match later(member) {
+        true => member.via.is_some(),
+        false => rooted.contains(&member.agent),
+    };
     let ended = (tree.stamped.iter()).filter(|member| was(member) && is_rooted(member));
     let still: Vec<&PausedMember> = tree.paused.iter().filter(was).chain(ended).collect();
     assert!(
-        still.len() <= spared.len(),
-        "a later read spares no one new"
+        still
+            .iter()
+            .all(|member| spared.contains(&member.agent) || later(member)),
+        "a later read spares only the earlier spared and later pauses"
     );
     Theirs {
         rooted: named(still.iter().copied().filter(is_rooted)),
         spared: named(still.iter().copied()),
+    }
+}
+
+/// Add to `into` each of `more` it lacks.
+fn union(into: &mut Vec<AetherAgentId>, more: &[AetherAgentId]) {
+    for agent in more {
+        if !into.contains(agent) {
+            into.push(agent.clone());
+        }
     }
 }
 
@@ -345,9 +377,13 @@ enum Lift {
 /// not paused, so it is sent only when none of that touches another's.
 fn lift_of(lead: &AetherAgentId, step: &Step, tree: &TreePause) -> Lift {
     let spared = step.spared.as_deref().unwrap_or_default();
-    let theirs = |member: &&PausedMember| spared.contains(&member.agent);
+    // A pause not rooted at the lead came after Archon's, which it replaced.
+    let later = |member: &&PausedMember| member.via.as_ref() != Some(lead);
+    let theirs = |member: &&PausedMember| spared.contains(&member.agent) || later(member);
     // Only another's subtree pause keeps its stamp on a member that ended.
-    let kept = |member: &&PausedMember| theirs(member) && step.rooted.contains(&member.agent);
+    let kept = |member: &&PausedMember| {
+        later(member) || (theirs(member) && step.rooted.contains(&member.agent))
+    };
     let lead_stamp = tree.stamped.iter().find(|member| member.agent == *lead);
     // The stamp of a pause rooted above the lead is that pause's, not Archon's.
     let above = lead_stamp.is_some_and(|stamp| stamp.via.as_ref() != Some(lead));
@@ -390,29 +426,75 @@ async fn release(
 ) -> Result<Released, ArchonError> {
     assert_eq!(step.op, Op::Release, "only a release resumes");
     let tree = ctx.backend.tree_pause(agent).await?;
+    // A subtree resume sent applied unless Archon's pause still shows; one
+    // that never applied is planned anew from the tree as it is now.
+    if step.sent_tree && !still_owned(agent, step, &tree) {
+        return Ok(Released::Done);
+    }
     let (own, lead_stamped) = match lift_of(agent, step, &tree) {
         Lift::Tree => {
+            if !step.sent_tree {
+                sending_tree(&mut *ctx.store.lock().await, agent, step)?;
+            }
             ctx.backend.resume_tree(agent, &step.key).await?;
             return Ok(Released::Done);
         }
         Lift::Members { own, lead_stamped } => (own, lead_stamped),
     };
+    if resume_members(ctx, step, &own).await? {
+        return Ok(Released::Changed);
+    }
+    if lead_stamped {
+        return Ok(Released::Waits(LEAD_WAITS.to_owned()));
+    }
+    // A helper delegated since the read was born under the pause: read again.
+    let again = ctx.backend.tree_pause(agent).await?;
+    let born = (again.paused.iter())
+        .filter(|member| !own.contains(&member.agent))
+        .any(|member| still_owned_member(agent, step, member));
+    Ok(if born {
+        Released::Changed
+    } else {
+        Released::Done
+    })
+}
+
+/// Resume each of `own` alone under `step`; `true` when Aether refused one
+/// that ended or was resumed since the read, so the tree is read again.
+async fn resume_members(
+    ctx: &DaemonContext,
+    step: &Step,
+    own: &[AetherAgentId],
+) -> Result<bool, ArchonError> {
+    assert_eq!(step.op, Op::Release, "only a release resumes");
+    let spared = step.spared.as_deref().unwrap_or_default();
+    assert!(
+        own.iter().all(|m| !spared.contains(m)),
+        "a spared member is never resumed"
+    );
     let mut changed = false;
-    for member in &own {
+    for member in own {
         let key = format!("{}:{member}", step.key);
         assert!(key.len() <= 200, "Aether takes a key of at most 200 bytes");
         match ctx.backend.resume_paused(member, &key).await {
             Ok(()) => {}
-            // Aether refuses one that ended or was resumed since the read.
             Err(ArchonError::Invalid(_) | ArchonError::NotFound(_)) => changed = true,
             Err(error) => return Err(error),
         }
     }
-    Ok(match (changed, lead_stamped) {
-        (true, _) => Released::Changed,
-        (false, true) => Released::Waits(LEAD_WAITS.to_owned()),
-        (false, false) => Released::Done,
-    })
+    Ok(changed)
+}
+
+/// Store that `agent`'s release `step` is sent as one subtree resume, before
+/// it is: a lost answer is then asked for again as that, under its key.
+fn sending_tree(store: &mut Store, agent: &AetherAgentId, step: &Step) -> Result<(), ArchonError> {
+    let mut entry = load(store, agent)?
+        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    let pending = entry.pending.as_mut().expect("the step asked is stored");
+    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
+    assert_eq!(pending.op, Op::Release, "only a release resumes a tree");
+    pending.sent_tree = true;
+    save(store, &entry, None)
 }
 
 /// Record Archon's pause of `entry`'s tree, acknowledged under `step`, which
@@ -447,8 +529,8 @@ fn waits_out(step: &Step) -> Option<String> {
     waiting.then(|| format!("Aether refused: {refused}"))
 }
 
-/// Whether the release Aether refused is of an agent that stopped: nothing of
-/// it is left to resume, so its entry lets go.
+/// Whether the release Aether refused is of an agent that stopped, with
+/// nothing of Archon's pause left in its tree: then its entry lets go.
 async fn let_go_of_stopped(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -456,6 +538,12 @@ async fn let_go_of_stopped(
 ) -> Result<bool, ArchonError> {
     if step.op != Op::Release || !ctx.backend.is_stopped(agent).await? {
         return Ok(false);
+    }
+    // The lead tells nothing of its helpers; a tree that cannot be read keeps the release.
+    match ctx.backend.tree_pause(agent).await {
+        Ok(tree) if still_owned(agent, step, &tree) => return Ok(false),
+        Ok(_) | Err(ArchonError::NotFound(_)) => {}
+        Err(_) => return Ok(false),
     }
     let mut store = ctx.store.lock().await;
     let Some(mut entry) = load(&store, agent)? else {
@@ -468,9 +556,32 @@ async fn let_go_of_stopped(
     );
     entry.pending = None;
     released(&mut entry);
-    let_go(&mut store, &mut entry)?;
+    // A scope put back meanwhile holds it again: the pass goes on to plan its pause.
+    if !entry.pause_held() {
+        let_go(&mut store, &mut entry)?;
+    }
     save(&mut store, &entry, None)?;
     Ok(true)
+}
+
+/// Whether `tree` still shows Archon's pause of `lead` under the release
+/// `step`: a member it holds that can act, or the lead's own stamp.
+fn still_owned(lead: &AetherAgentId, step: &Step, tree: &TreePause) -> bool {
+    assert_eq!(step.op, Op::Release, "only a release is let go");
+    assert!(
+        tree.stamped.iter().all(|member| member.via.is_some()),
+        "a stamp names the root of its subtree pause"
+    );
+    let held = (tree.paused.iter()).any(|member| still_owned_member(lead, step, member));
+    let stamped = (tree.stamped.iter()).any(|m| m.agent == *lead && m.via.as_ref() == Some(lead));
+    held || stamped
+}
+
+/// Whether paused `member` is held by Archon's pause of `lead` that the
+/// release `step` lifts: rooted at the lead, and spared by none.
+fn still_owned_member(lead: &AetherAgentId, step: &Step, member: &PausedMember) -> bool {
+    let spared = step.spared.as_deref().unwrap_or_default();
+    member.via.as_ref() == Some(lead) && !spared.contains(&member.agent)
 }
 
 /// What waited on the pause of `entry`'s agent, now that none holds it, goes
@@ -520,6 +631,7 @@ fn plan_hold(
         "an entry is of its stage's lead"
     );
     let before = entry.clone();
+    entry.lifted.retain(|label| !wanted.contains(label));
     entry.scopes = wanted;
     entry.stage = stage.id.clone();
     entry.stage_id = stage.stage_id.clone();
@@ -548,7 +660,11 @@ fn plan_release(
     running: bool,
 ) -> Result<Option<Step>, ArchonError> {
     let before = entry.clone();
-    entry.scopes.clear();
+    for label in std::mem::take(&mut entry.scopes) {
+        if !entry.lifted.contains(&label) {
+            entry.lifted.push(label);
+        }
+    }
     // A pause Aether refused applied nothing: none is left to confirm.
     let refused = |step: &Step| step.op == Op::Pause && step.refused.is_some();
     if entry.pending.as_ref().is_some_and(refused) {
@@ -571,6 +687,7 @@ fn plan_release(
     if entry.pending.is_none() {
         entry.spared.clear();
         entry.rooted.clear();
+        entry.lifted.clear();
     }
     if !entry.pause_held() && (before.pause_held() || entry.quota) {
         let_go(store, &mut entry)?;
@@ -596,6 +713,13 @@ fn released(entry: &mut Entry) {
     entry.adopted = false;
     entry.spared.clear();
     entry.rooted.clear();
+    entry.lifted.clear();
+}
+
+/// Whether Aether's answer leaves unknown if `step` was applied: none came,
+/// or one that does not decode. Asked again under its key, it is replayed.
+fn unclear(error: &ArchonError) -> bool {
+    wake::unanswered(error) || matches!(error, ArchonError::Protocol(_))
 }
 
 /// Store Aether's `answer` to `step`, and say what it came to.
@@ -623,8 +747,8 @@ fn answered(
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(error) if wake::unanswered(&error) => Answer::Unanswered(format!(
-            "Aether gave no answer ({error}); archond asks again under the same key"
+        Err(error) if unclear(&error) => Answer::Unanswered(format!(
+            "Aether gave no answer it could read ({error}); archond asks again under the same key"
         )),
         // Nothing is left to resume of an agent Aether no longer knows.
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
@@ -648,6 +772,10 @@ fn answered(
             Answer::Refused(format!("Aether refused: {refusal}"))
         }
     };
+    // A pause that stands under a scope in force owes no earlier lift.
+    if entry.pending.is_none() && !entry.scopes.is_empty() {
+        entry.lifted.clear();
+    }
     if !entry.pause_held() {
         let_go(store, &mut entry)?;
     }

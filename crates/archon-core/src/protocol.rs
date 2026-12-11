@@ -2236,7 +2236,31 @@ pub enum AgentHoldState {
     Resuming,
 }
 
+/// How `PausedAgent::scopes` names a lifted pause whose resume is still
+/// owed, with the scopes it was (`item qi_...`), so a retried resume finds it.
+pub fn lifted_pause(scopes: &[String]) -> String {
+    assert!(
+        scopes.iter().all(|scope| !scope.contains(", ")),
+        "a scope label holds no list separator"
+    );
+    match scopes.is_empty() {
+        true => "a lifted pause".to_owned(),
+        false => format!("a lifted pause ({})", scopes.join(", ")),
+    }
+}
+
 impl PausedAgent {
+    /// Whether a lift of `scope` (as `item qi_...`) still owes this agent its
+    /// resume: the scope holds it, or its lifted pause names the scope.
+    pub fn held_by(&self, scope: &str) -> bool {
+        assert!(!scope.is_empty(), "a scope is named");
+        let lifted = |held: &str| {
+            let list = held.strip_prefix("a lifted pause (")?.strip_suffix(')')?;
+            Some(list.split(", ").any(|named| named == scope))
+        };
+        (self.scopes.iter()).any(|held| held == scope || lifted(held) == Some(true))
+    }
+
     /// One line, as `status` and `queue_status` show it.
     pub fn describe(&self) -> String {
         assert!(!self.scopes.is_empty(), "a held agent names what holds it");
@@ -3208,6 +3232,28 @@ impl From<&ArchonError> for ErrorReply {
 mod tests {
     use super::*;
     use crate::github::OperatorUsers;
+
+    /// A lifted pause still owed names its scopes, and a retried lift finds it.
+    #[test]
+    fn a_lifted_pause_names_the_scopes_a_retried_lift_still_owes() {
+        let item = "item qi_01M9HQAW39M4QT826FH6S5YFNY".to_owned();
+        assert_eq!(lifted_pause(&[]), "a lifted pause");
+        let held = PausedAgent {
+            agent: crate::aether_ids::AetherAgentId::parse("agt_1").unwrap(),
+            item: QueueItemId::parse("qi_01M9HQAW39M4QT826FH6S5YFNY").unwrap(),
+            stage: "build".into(),
+            scopes: vec![lifted_pause(&[item.clone(), "pipeline adaptive".into()])],
+            since: crate::now(),
+            state: AgentHoldState::Resuming,
+        };
+        assert!(held.held_by(&item) && held.held_by("pipeline adaptive"));
+        assert!(!held.held_by("pipeline direct") && !held.held_by("a lifted pause"));
+        let in_force = PausedAgent {
+            scopes: vec!["pipeline direct".into()],
+            ..held
+        };
+        assert!(in_force.held_by("pipeline direct") && !in_force.held_by(&item));
+    }
 
     /// A refresh Archon owes and will make itself is shown as delayed, with
     /// why: "prompt outdated" is only said when the operator must restart.

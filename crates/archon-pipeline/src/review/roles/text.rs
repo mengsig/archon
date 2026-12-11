@@ -11,6 +11,8 @@ const MAX_QUOTED_CHARS: usize = 120;
 
 /// The verdicts a summary states at top level: each labelled `Verdict:` line's in order,
 /// and the final line's when it is one. `Err` for a labelled line naming no one verdict.
+/// A list item's verdict must agree, but never states the outcome: a list may be examples.
+/// Nor does a decorated line (bold, heading): only a bare `Verdict:` line states it.
 pub(super) struct SummaryVerdicts {
     pub lines: Vec<RoleOutcome>,
     pub last: Option<RoleOutcome>,
@@ -31,16 +33,67 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
             .trim()
             .trim_matches(['*', '_', '`'])
             .trim_end_matches(['.', '!']);
-        let outcome = RoleOutcome::parse_word(value)
-            .ok_or_else(|| format!("unreadable verdict line `{}`", quoted(line)))?;
+        let outcome = RoleOutcome::parse_word(value);
+        if is_list_item(line) {
+            lines.extend(outcome);
+            continue;
+        }
+        let outcome =
+            outcome.ok_or_else(|| format!("unreadable verdict line `{}`", quoted(line)))?;
         lines.push(outcome);
-        last = Some(outcome);
+        if is_bare_label(line) {
+            last = Some(outcome);
+        }
     }
     assert!(
         last.is_none_or(|last| lines.last() == Some(&last)),
         "the final verdict is one of the lines"
     );
     Ok(SummaryVerdicts { lines, last })
+}
+
+/// Whether `line` opens with the `Verdict` label itself, undecorated.
+fn is_bare_label(line: &str) -> bool {
+    let line = line.trim_start();
+    line.get(..7)
+        .is_some_and(|label| label.eq_ignore_ascii_case("verdict"))
+}
+
+/// A top-level list item: a `-`, `*` or `+` bullet or a numbered item.
+fn is_list_item(line: &str) -> bool {
+    let line = line.trim_start();
+    if let Some(rest) = line.strip_prefix(['-', '*', '+']) {
+        return rest.starts_with([' ', '\t']);
+    }
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    digits > 0 && line[digits..].starts_with(['.', ')'])
+}
+
+/// Whether a summary or its structured result claims a blocker anywhere a reader takes as
+/// meant: a blocking verdict or blocking finding at top level, in a record, or structured.
+pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
+    let blocks = |record: &Value| {
+        let stated = ["outcome", "verdict"].iter().any(|key| {
+            record[*key]
+                .as_str()
+                .and_then(RoleOutcome::parse_word)
+                .is_some_and(|said| !said.is_accepted())
+        });
+        let listed = record["findings"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|f| f["blocking"] == Value::Bool(true)));
+        stated || listed
+    };
+    let said = markdown_lines(summary)
+        .filter(|(kind, _)| *kind == LineKind::Prose)
+        .filter_map(|(_, line)| strip_label(line, "verdict"))
+        .any(|value| {
+            let value = value.trim().trim_matches(['*', '_', '`']);
+            let value = value.trim_end_matches(['.', '!']);
+            RoleOutcome::parse_word(value).is_some_and(|said| !said.is_accepted())
+        });
+    let recorded = records(summary).is_ok_and(|found| found.iter().any(blocks));
+    said || recorded || structured.is_some_and(blocks)
 }
 
 /// Whether every verdict line agrees with `outcome` on accepting or blocking.
@@ -63,6 +116,8 @@ pub(super) struct Settled<'a> {
     pub outcome: RoleOutcome,
     pub head: Option<&'a str>,
     pub base: Option<&'a str>,
+    pub resolved: &'a [String],
+    pub unresolved: &'a [String],
 }
 
 /// `Err` when a review record the summary holds at top level (a `Review result:` line or
@@ -123,15 +178,48 @@ fn record_agrees(record: &Value, settled: &Settled<'_>) -> Result<(), String> {
         .map(|key| &record[*key])
         .chain([&record["review"]["role"]])
         .filter_map(Value::as_str)
-        .find_map(VerificationRole::parse);
-    if let Some(named) = named.filter(|named| *named != settled.role) {
+        .filter_map(VerificationRole::parse);
+    for named in named {
+        if named != settled.role {
+            return Err(format!(
+                "its text record names role {named}, its result {}",
+                settled.role
+            ));
+        }
+    }
+    commit_agrees("head", &record["head"], settled.head)?;
+    // A result with no base is a whole-change review: a text record naming one disagrees.
+    if settled.base.is_none() && !record["base"].is_null() {
         return Err(format!(
-            "its text record names role {named}, its result {}",
-            settled.role
+            "its text record names base {}, its result none",
+            record["base"]
         ));
     }
-    for (key, settled) in [("head", settled.head), ("base", settled.base)] {
-        commit_agrees(key, &record[key], settled)?;
+    commit_agrees("base", &record["base"], settled.base)?;
+    resolutions_agree(record, settled)
+}
+
+/// `Err` when a record's resolutions differ from the result's, by ID and resolved or not.
+fn resolutions_agree(record: &Value, settled: &Settled<'_>) -> Result<(), String> {
+    if record.get("resolved_findings").is_none() && record.get("resolutions").is_none() {
+        return Ok(());
+    }
+    let (resolved, unresolved) = super::parse_resolutions(Some(record))
+        .map_err(|why| format!("its text record states unreadable resolutions: {why}"))?;
+    let sorted = |ids: &[String]| {
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    if sorted(&resolved) != sorted(settled.resolved)
+        || sorted(&unresolved) != sorted(settled.unresolved)
+    {
+        return Err(format!(
+            "its text record resolves {resolved:?} and leaves {unresolved:?} open, its result \
+             resolves {:?} and leaves {:?} open",
+            settled.resolved, settled.unresolved
+        ));
     }
     Ok(())
 }

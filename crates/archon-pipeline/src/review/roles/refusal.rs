@@ -40,7 +40,7 @@ pub fn refusal_reason(eval: &RoleEvaluation, ledger: &ReviewBudgetLedger) -> Str
     let voided = voided(ledger);
     if !voided.is_empty() {
         parts.push(format!(
-            "reviews Archon's policy voided, which count for nothing: {}",
+            "voided reviews, which count for nothing: {}",
             voided.join("; ")
         ));
     }
@@ -106,7 +106,7 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
         .collect()
 }
 
-/// One entry per reviewer whose review Archon's policy voided, with why.
+/// One entry per reviewer whose review was voided, with why.
 fn voided(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut voided: BTreeMap<&str, (Option<VerificationRole>, &str)> = BTreeMap::new();
     for record in &ledger.records {
@@ -236,7 +236,7 @@ mod tests {
         );
         let why = refusal_reason(&eval, &ledger);
         assert!(
-            why.contains("policy voided") && why.contains("agt_over (code_reviewer): ran above"),
+            why.contains("voided reviews") && why.contains("agt_over (code_reviewer): ran above"),
             "{why}"
         );
         assert!(why.contains("Delegate a fresh reviewer"), "{why}");
@@ -266,6 +266,30 @@ mod tests {
             RoleRecordKind::Ineligible { reason: reason() },
         ));
         assert_eq!(recheck.accepted_then_infra(), None, "{recheck:?}");
+        let mut replaced = ReviewBudgetLedger::default();
+        replaced.record_outcome(record(
+            "agt_over",
+            None,
+            RoleRecordKind::Ineligible { reason: reason() },
+        ));
+        replaced.record_outcome(read_at(
+            "agt_first",
+            HEAD,
+            FORK,
+            verdict(RoleOutcome::Accepted, &[], &[]),
+        ));
+        replaced.record_outcome(record(
+            "agt_crash",
+            None,
+            RoleRecordKind::Infra {
+                reason: "reviewer crashed".into(),
+            },
+        ));
+        assert_eq!(
+            replaced.accepted_then_infra(),
+            None,
+            "a voided review before the accept still excuses nothing: {replaced:?}"
+        );
         let mut was_infra = ReviewBudgetLedger::default();
         was_infra.record_outcome(record(
             "agt_over",

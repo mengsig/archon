@@ -16,7 +16,7 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, review_budget_key};
 use archon_pipeline::review::roles::{
     MAX_VERIFICATION_ROLES, ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord,
-    SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
+    SelectionCheck, VerificationRole, claims_blocker, evaluate_role_rounds, is_docs_only,
 };
 use archon_queue::Store;
 
@@ -326,6 +326,8 @@ async fn read_role_child(
             RoleRecordKind::Infra { reason },
         )
     };
+    // Held to the cap before any outcome: a stopped over-cap reviewer is voided, no outage.
+    crate::pump::mark_unclamped_over_cap(ctx, child).await?;
     let Some(task) = &child.task else {
         return Ok(infra(None, "reviewer has no task".into()));
     };
@@ -391,6 +393,12 @@ async fn parse_role_verdict(
             .await?
         {
             Ok(found) => found,
+            // A result that claims a blocker yet reads unreadable is no outage: it stays owed.
+            Err((role, why)) if claims_blocker(summary, structured) => {
+                let reason = format!("its result claims a blocker but is unreadable: {why}");
+                let kind = RoleRecordKind::Ineligible { reason };
+                return Ok(make_record(child, stage, role, None, None, kind));
+            }
             Err((role, why)) => return Ok(infra(role, why)),
         };
     let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);

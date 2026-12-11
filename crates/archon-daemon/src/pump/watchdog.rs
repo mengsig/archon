@@ -862,7 +862,10 @@ async fn held_by_aether(
     let client = ctx.aether.client()?;
     let command = Command::GetAgent { id: agent.clone() };
     match client.request(command, "agent").await {
-        Ok(held) => Ok(Some(held)),
+        Ok(held) if held.is_object() => Ok(Some(held)),
+        Ok(held) => Err(ArchonError::Protocol(format!(
+            "Aether's agent reply for {agent} is not an object: {held}"
+        ))),
         Err(ArchonError::NotFound(why)) => {
             tracing::info!(%agent, %why, "child gone before Aether was asked about it; checking its model only");
             Ok(None)

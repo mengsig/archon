@@ -1085,6 +1085,8 @@ async fn a_quoted_result_tail_is_no_record_and_replaces_nothing() {
         format!("I did not finish. The format is:\n~~~~\n{tail}\n~~~"),
         format!("> The format to end with is\n{tail}"),
         format!("- an item\n  {tail}"),
+        format!("```json\n{accepted}"),
+        format!("Review result:\n~~~\n{accepted}"),
     ] {
         assert!(warm_role_result(&summary, None).is_err(), "{summary}");
         assert_eq!(record_in_text(&summary), None, "quoted: {summary}");
@@ -1100,6 +1102,26 @@ async fn a_quoted_result_tail_is_no_record_and_replaces_nothing() {
         assert_eq!(walk(&blocked, &[later(&quoted)]).await, blocked, "{quoted}");
     }
     assert!(record_in_text(&format!("Reviewed.\n{tail}")).is_some());
+    assert!(record_in_text(&format!("```json\n{accepted}\n```")).is_some());
+    for beside in [
+        format!(" VERDICT: BLOCKED\n```json\n{accepted}\n```"),
+        format!("\tVERDICT: FAIL\n{accepted}"),
+        format!("```json\n{accepted}\nVERDICT: BLOCKED\n```"),
+        format!("```json\n{accepted}\n```\n  VERDICT: BLOCKED"),
+        format!("```\nVERDICT: BLOCKED\n{accepted}\n```"),
+        format!("> VERDICT: BLOCKED\n\n{accepted}"),
+    ] {
+        assert_eq!(
+            record_in_text(&beside),
+            None,
+            "a contradicted record: {beside}"
+        );
+        let read = with_text_record(text_only(&beside), &agent);
+        assert!(
+            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
+            "a contradicted record is no acceptance: {beside}"
+        );
+    }
 }
 
 /// The #622 merge-review probes: a complete structured result is still checked against

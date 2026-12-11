@@ -29,8 +29,9 @@ pub enum RoleRecordKind {
     Infra {
         reason: String,
     },
-    /// Archon's policy voided the review (it ran above the effort cap, its clamp never
-    /// finished, or policy cancelled it): neither a verdict nor an outage, it excuses no
+    /// A review that counts for nothing: Archon's policy voided it (it ran above the effort
+    /// cap, its clamp never finished, or policy cancelled it), or its result contradicted
+    /// itself while claiming a blocker. Neither a verdict nor an outage, it excuses no
     /// delivery without review, and its role still needs an eligible reviewer.
     Ineligible {
         reason: String,
@@ -260,8 +261,12 @@ impl ReviewBudgetLedger {
 
     /// The last readable verdict's head and the roles whose latest verdict accepted it,
     /// when every role's latest verdict accepts and only infrastructure outcomes follow it.
-    /// A voided review after it is no failed re-check: the re-check is still owed.
+    /// A voided review anywhere excuses nothing, as in [`Self::has_only_infra`].
     pub fn accepted_then_infra(&self) -> Option<AcceptedThenInfra<'_>> {
+        let voided = |r: &RoleReviewRecord| matches!(r.kind, RoleRecordKind::Ineligible { .. });
+        if self.records.iter().any(voided) {
+            return None;
+        }
         let is_verdict = |r: &RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
         let last = self.records.iter().rposition(is_verdict)?;
         let after = &self.records[last + 1..];

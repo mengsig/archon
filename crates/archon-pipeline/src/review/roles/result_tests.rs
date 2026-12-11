@@ -156,10 +156,95 @@ fn a_quoted_final_verdict_line_states_no_outcome() {
         "Example of the format:\n```\nVERDICT: ACCEPTED",
         "> The format is\nVERDICT: ACCEPTED",
         "Notes:\n    VERDICT: ACCEPTED",
+        "Examples:\n- VERDICT: ACCEPTED",
+        "Examples:\n1. Verdict: ACCEPTED",
+        "Done.\n**Verdict:** Accepted",
+        "Done.\n## verdict: pass",
+        "Done.\n* Verdict: accepted",
     ] {
         let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
         assert!(read.is_err(), "no outcome stated: {summary}\n{read:?}");
     }
     let read = RoleVerdict::parse("agt_reviewer", "Fine.\nVERDICT: ACCEPTED", Some(&data));
     assert!(read.is_ok_and(|v| v.outcome.is_accepted()));
+}
+
+/// The #622 re-review probes: a text record must resolve exactly what its result resolves,
+/// and a result with no base (a whole-change review) states no base in its text either.
+#[test]
+fn a_text_record_states_the_resolutions_and_range_its_result_does() {
+    let mut data = accepted();
+    data["resolved_findings"] = json!(["R1"]);
+    let mut kept_open = data.clone();
+    kept_open["resolved_findings"] = json!([{"id": "R1", "resolved": false}]);
+    let mut none_resolved = data.clone();
+    none_resolved["resolved_findings"] = json!([]);
+    for record in [&kept_open, &none_resolved] {
+        let summary = format!("Re-checked.\nReview result: {record}\nVERDICT: ACCEPTED");
+        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+        assert!(read.is_err(), "resolutions disagree: {summary}\n{read:?}");
+    }
+    let summary = format!("Re-checked.\nReview result: {data}\nVERDICT: ACCEPTED");
+    let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data)).unwrap();
+    assert_eq!(read.resolved_findings, ["R1"]);
+    let mut whole = accepted();
+    whole.as_object_mut().unwrap().remove("base");
+    let summary = format!(
+        "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+        accepted()
+    );
+    let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&whole));
+    assert!(
+        read.is_err(),
+        "a stated base is no whole-change review: {read:?}"
+    );
+    let summary = format!("Reviewed.\nReview result: {whole}\nVERDICT: ACCEPTED");
+    let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&whole));
+    assert!(read.is_ok_and(|v| v.base.is_none()));
+}
+
+/// A list item's verdict must agree with the outcome, but a list never states one.
+#[test]
+fn a_listed_verdict_must_agree_but_states_nothing() {
+    let data = accepted();
+    for summary in [
+        "- Verdict: BLOCKED\n\nVERDICT: ACCEPTED",
+        "Notes:\n* VERDICT: BLOCKED\nVERDICT: ACCEPTED",
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
+        assert!(read.is_err(), "a listed blocker disagrees: {summary}");
+    }
+    for summary in [
+        "- Verdict: PASS or FAIL\nVERDICT: ACCEPTED",
+        "- Verdict: ACCEPTED\nVERDICT: ACCEPTED",
+        "**Verdict:** Accepted\nVERDICT: ACCEPTED",
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
+        assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
+    }
+}
+
+/// What reads as a blocker claim keeps an unreadable result owed rather than an outage.
+#[test]
+fn a_blocker_is_claimed_by_a_verdict_a_finding_or_a_record() {
+    use super::claims_blocker;
+    let mut listed = accepted();
+    listed["findings"] = json!([{"id": "B1", "blocking": true, "summary": "a bug"}]);
+    assert!(claims_blocker(
+        "VERDICT: BLOCKED\nVERDICT: ACCEPTED",
+        Some(&accepted())
+    ));
+    assert!(claims_blocker("VERDICT: ACCEPTED", Some(&listed)));
+    let summary = format!("Review result: {listed}\nVERDICT: ACCEPTED");
+    assert!(claims_blocker(&summary, None));
+    assert!(claims_blocker("", Some(&json!({"verdict": "fail"}))));
+    assert!(!claims_blocker("VERDICT: ACCEPTED", Some(&accepted())));
+    assert!(!claims_blocker(
+        "> VERDICT: BLOCKED\nVERDICT: ACCEPTED",
+        None
+    ));
+    assert!(!claims_blocker(
+        "```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED",
+        None
+    ));
 }

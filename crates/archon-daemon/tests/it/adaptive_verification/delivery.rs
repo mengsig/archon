@@ -92,6 +92,90 @@ async fn a_policy_voided_review_never_delivers_unreviewed() {
     assert_eq!(pushed(&origin_of(&h), &run.branch), None);
 }
 
+/// The #622 re-review probe: a reviewer that stopped above the effort cap, read before the
+/// watchdog ever marked it (as at a reconnect), is voided, not an outage that delivers.
+#[tokio::test]
+async fn a_stopped_over_cap_reviewer_read_before_the_watchdog_never_delivers() {
+    let mut config = Config::default();
+    config.models.max_effort = Some(archon_core::model::Effort::High);
+    let h = roles_harness_with(config).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend
+        .set_delegated_effort(&reviewer, archon_core::model::Effort::XHigh);
+    h.backend.stop_delegated(
+        &reviewer,
+        StageOutcome::Failed {
+            error: "provider HTTP 503 upstream timeout".into(),
+            infra: true,
+        },
+    );
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "bailing out because my subagent died unexpectedly".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "an over-cap reviewer's stop delivered the change unreviewed: {state:?}"
+    );
+    assert_eq!(gh.count("pr create"), 0, "nothing is delivered");
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+    assert_eq!(
+        h.kv(&format!("link_over_cap_{reviewer}")).await.as_deref(),
+        Some("x_high:high")
+    );
+}
+
+/// The #622 re-review probe: a result that contradicts itself while claiming a blocker
+/// (a structured acceptance under a BLOCKED verdict line) is no outage: it stays owed.
+#[tokio::test]
+async fn a_contradictory_result_claiming_a_blocker_never_delivers() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap();
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let StageOutcome::Completed { structured, .. } = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([]),
+        json!(["src/lib.rs"]),
+    ) else {
+        unreachable!("a role outcome is completed");
+    };
+    let contradictory = StageOutcome::Completed {
+        summary: "VERDICT: BLOCKED\nThe change loses data.\nVERDICT: ACCEPTED".into(),
+        structured,
+    };
+    h.backend.complete_delegated_with(&reviewer, contradictory);
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "bailing out because my subagent died unexpectedly".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "a contradictory blocker delivered the change unreviewed: {state:?}"
+    );
+    assert_eq!(gh.count("pr create"), 0, "nothing is delivered");
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+}
+
 /// An accepted head whose fix touched the accepted scope, with a re-check that ended
 /// only in an outage, delivers with a note naming the accepted and final heads.
 #[tokio::test]

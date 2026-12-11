@@ -19,6 +19,7 @@ pub use selection::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use text::claims_blocker;
 
 use super::{ReviewFinding, Verdict, commit_of};
 
@@ -259,6 +260,8 @@ impl RoleVerdict {
             outcome,
             head: coverage_error.is_none().then_some(head.as_str()),
             base: base.as_deref(),
+            resolved: &resolved_findings,
+            unresolved: &unresolved_findings,
         };
         text::records_agree(summary, &settled)?;
         Ok(Self {

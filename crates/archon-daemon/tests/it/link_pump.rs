@@ -2404,6 +2404,46 @@ async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
     );
 }
 
+/// The #622 merge-review probe: an agent reply that is no object is a protocol error the
+/// pump retries, never a panic, and the retried check then holds the child as usual.
+#[tokio::test]
+async fn a_malformed_agent_reply_is_retried_not_a_panic() {
+    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
+    harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    let (agents, pump) = running_pump(&harness).await;
+    let mut held = agents.set("agt_0131", "running");
+    held["role"] = json!("reviewer");
+    held["config"] = json!({"effort": "high"});
+    agents.0.lock().unwrap().insert("agt_0131".into(), held);
+    let malformed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let table = agents.clone();
+    harness.fake.set_responder(
+        "get_agent",
+        Arc::new(move |cmd| {
+            let id = cmd["id"].as_str().unwrap_or_default();
+            if id == "agt_0131" && !malformed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Scripted::reply("agent", Value::Null);
+            }
+            match table.get(id) {
+                Some(agent) => Scripted::reply("agent", agent),
+                None => Scripted::refuse("not_found", "no such agent"),
+            }
+        }),
+    );
+    push(
+        &harness,
+        created("agt_0131", STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    assert!(!pump.is_finished(), "the pump survives a malformed reply");
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    assert_eq!(harness.kv("link_unchecked_agt_0131").await, None);
+}
+
 /// With no reviewer plan on the item, a lead's reviewers are held to the
 /// models its contract named, as its sent policy lists them: a clone of the
 /// lead passed off as a reviewer is cancelled, and a worker is Aether's.

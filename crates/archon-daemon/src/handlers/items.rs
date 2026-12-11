@@ -82,6 +82,7 @@ async fn enqueue_item_as(
         pipeline: &resolved.pipeline,
         origin: req.origin.as_ref(),
         current: None,
+        reshaped: false,
     };
     let risk = risk_accept::decide(req.autonomy.escalate, target, provenance)?;
     let key = req
@@ -976,6 +977,8 @@ fn write_update(
     update: Update<'_>,
 ) -> Result<(QueueItem, bool, Option<risk_accept::RiskNote>), ArchonError> {
     let mut item = store.item(id)?;
+    // Before any revision side effect: a refused risk change leaves nothing behind.
+    risk_accept::check_unstarted(&item, update.risk)?;
     let ran = !store.runs_for_item(id)?.is_empty();
     check_patchable(&item, &update.patch, (update.replaces_plan, ran))?;
     let sizer = update.resizing.map(|env| env.resolved_policy(ctx));
@@ -987,7 +990,6 @@ fn write_update(
     if let Some(revision) = update.revision {
         revise::apply(store, table, &mut item, revision)?;
     }
-    risk_accept::check_unstarted(&item, update.risk)?;
     let risk_note = risk_accept::apply(&mut item, update.risk);
     apply_patch(&mut item, update.patch, update.plan)?;
     item.settle_sizing(archon_core::now());

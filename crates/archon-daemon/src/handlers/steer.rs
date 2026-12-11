@@ -29,36 +29,29 @@ const STATE_CHANGES: usize = 3;
 
 /// Replies `Reply::Item` with the item as steered (`ItemBudgetsOff` when
 /// it set a budget while budgets are off). Its `autonomy` is checked first
-/// and applied after the rest, as `update_item` would. A steer that moves a
-/// direct item off its own stages first clears an accepted risk, saying so.
+/// and applied after the rest, as `update_item` would. A steer that reshapes
+/// a waiting direct item clears an accepted risk in the same write, saying so.
 pub(super) async fn steer(
     ctx: &DaemonContext,
     by: SteeredBy,
     id: &QueueItemId,
     steer: Steer,
 ) -> Result<Reply, ArchonError> {
-    if let Some(why) = reshape_of(&steer) {
-        let escalate = steer.autonomy.as_ref().and_then(|knobs| knobs.escalate);
-        if escalate.is_some() {
-            return Err(ArchonError::Invalid(format!(
-                "this steer reshapes item {id} ({why}): set autonomy.escalate in a steer of its \
-                 own"
-            )));
-        }
-        // Cleared first: a steer that then fails leaves the item escalating, the safe side.
-        clear_reshaped_risk(ctx, id, &why).await?;
+    let escalate = steer.autonomy.as_ref().and_then(|knobs| knobs.escalate);
+    if let Some(why) = reshape_of(&steer)
+        && escalate.is_some()
+    {
+        return Err(ArchonError::Invalid(format!(
+            "this steer reshapes item {id} ({why}): set autonomy.escalate in a steer of its own"
+        )));
     }
     steer_knobs(ctx, by, id, steer).await
 }
 
-/// Why `steer` moves an item off the direct pipeline's own stages, if it does.
+/// Why `steer` gives an item a stage list of its own, if it does: any
+/// switch, to direct too, or an inserted stage.
 fn reshape_of(steer: &Steer) -> Option<String> {
-    use archon_pipeline::builtin::DEFAULT_PIPELINE;
-    if let Some(target) = steer
-        .switch_pipeline
-        .as_ref()
-        .filter(|p| *p != DEFAULT_PIPELINE)
-    {
+    if let Some(target) = &steer.switch_pipeline {
         return Some(format!("it was switched to the {target} pipeline"));
     }
     steer
@@ -67,34 +60,39 @@ fn reshape_of(steer: &Steer) -> Option<String> {
         .map(|_| "a stage was inserted into its pipeline".to_owned())
 }
 
-/// Clear the accepted risk of item `id` before a reshaping steer. A started
-/// build that holds one is refused: it runs the prompt it was given.
-async fn clear_reshaped_risk(
-    ctx: &DaemonContext,
-    id: &QueueItemId,
-    why: &str,
-) -> Result<(), ArchonError> {
-    let (item, note) = {
-        let _table = ctx.runs.lock().await;
-        let mut store = ctx.store.lock().await;
-        let mut item = store.item(id)?;
-        if item.risk_accepted && item.state.is_active() {
-            return Err(ArchonError::InvalidTransition(format!(
-                "item {id} is {} with its risk accepted, a build whose prompt cannot change: \
-                 cancel and retry it with escalate=on to reshape it",
-                item.state.kind()
-            )));
-        }
-        let Some(note) = super::risk_accept::clear_on_reshape(&mut item, why) else {
-            return Ok(());
-        };
-        item.updated_at = archon_core::now().max(item.updated_at);
-        store.update_item(&item)?;
-        (item, note)
+/// Refuse reshaping a running build that holds an accepted risk: its prompt
+/// cannot change, and a live switch would carry or drop it.
+fn check_live_reshape(item: &QueueItem, steer: &Steer) -> Result<(), ArchonError> {
+    assert!(
+        item.state.is_active(),
+        "only a started build is steered live"
+    );
+    let Some(why) = reshape_of(steer) else {
+        return Ok(());
     };
-    assert!(!item.risk_accepted, "a reshaped item escalates again");
-    super::risk_accept::announce(ctx, id, &note).await;
-    Ok(())
+    if !item.risk_accepted {
+        return Ok(());
+    }
+    Err(ArchonError::InvalidTransition(format!(
+        "item {} is {} with its risk accepted, so it cannot be reshaped ({why}): cancel it and \
+         retry it with escalate=on first",
+        item.id,
+        item.state.kind()
+    )))
+}
+
+/// Refuse an `autonomy.escalate` change `knobs` asks of `item` before any
+/// live effect of the same request reaches its run.
+async fn check_risk_first(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    knobs: &archon_core::autonomy::AutonomyPatch,
+    by: SteeredBy,
+) -> Result<(), ArchonError> {
+    use super::risk_accept::{Provenance, check_unstarted, decide_for};
+    let provenance = Provenance::of(by.into());
+    let change = decide_for(ctx, item, knobs.escalate, &provenance).await?;
+    check_unstarted(item, &change)
 }
 
 async fn steer_knobs(
@@ -115,6 +113,7 @@ async fn steer_knobs(
         return items::update(ctx, id, patch, by.into()).await;
     }
     let item = ctx.store.lock().await.item(id)?;
+    check_risk_first(ctx, &item, &knobs, by).await?;
     // The update runs after the switch, so its knobs are read on the target.
     if let Some(target) = &steer.switch_pipeline {
         revise::check_switch(ctx, &item, &knobs, target).await?;
@@ -273,9 +272,12 @@ async fn steer_as(
     id: &QueueItemId,
 ) -> Result<QueueItem, ArchonError> {
     for _ in 0..STATE_CHANGES {
-        let state = ctx.store.lock().await.item(id)?.state;
-        let steered = match state {
-            QueueState::Running { .. } => live::steer_run(ctx, asked, id).await?,
+        let item = ctx.store.lock().await.item(id)?;
+        let steered = match item.state {
+            QueueState::Running { .. } => {
+                check_live_reshape(&item, asked.steer)?;
+                live::steer_run(ctx, asked, id).await?
+            }
             _ => steer_waiting(ctx, asked, id).await?,
         };
         if let Some(item) = steered {
@@ -307,6 +309,7 @@ pub(super) async fn update(
     }
     if let Some(knobs) = &patch.autonomy {
         revise::prepare(ctx, &item, knobs, Ceiling::Enforced).await?;
+        check_risk_first(ctx, &item, knobs, by).await?;
     }
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let steer = Steer {
@@ -551,6 +554,13 @@ async fn store_steer(
         }
         what.push("queued it again on its branch".to_owned());
     }
+    let cleared = shape
+        .as_ref()
+        .and_then(|_| reshape_of(asked.steer))
+        .and_then(|why| super::risk_accept::clear_on_reshape(&mut item, &why));
+    if cleared.is_some() {
+        what.push("cleared its accepted risk".to_owned());
+    }
     item.updated_at = item.updated_at.max(now).max(loaded.updated_at);
     let what = what.join("; ");
     let record = SteerRecord {
@@ -568,8 +578,15 @@ async fn store_steer(
         item
     };
     drop(store);
+    assert!(
+        cleared.is_none() || !item.risk_accepted,
+        "a reshaped item escalates again"
+    );
     let text = live::history_line(&item.id, asked.by, &what, asked.steer.note.as_deref());
     items::post_note(ctx, &item.id, &text).await;
+    if let Some(note) = &cleared {
+        super::risk_accept::announce(ctx, &item.id, note).await;
+    }
     Ok(item)
 }
 

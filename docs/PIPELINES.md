@@ -1621,10 +1621,11 @@ it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),
 and `archon queue show`, the outcome post and the PR body say so. An item
 queued for an external GitHub request refuses it from every caller: enqueue the
 work afresh without that origin. It applies
-to `direct` only: switching pipelines or inserting a stage clears it first,
-and a steer that does so sets no `escalate` of its own. A build keeps the
-prompt it started with, so `escalate` changes only while the item is queued
-or with `retry_item`; a started item that holds it is not reshaped. Retries
+to `direct` only: any switch (to `direct` too) or inserted stage clears it in
+the steer's own write, and such a steer sets no `escalate` of its own; an item
+a steer reshaped refuses it. A build keeps the prompt it started with, so
+`escalate` changes only while the item is queued or with `retry_item`; a
+running item that holds it is not reshaped. Retries
 keep it; new, dependent and `onto` items never inherit it.
 
 ### `adaptive`

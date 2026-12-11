@@ -52,6 +52,8 @@ pub(crate) struct Target<'a> {
     /// The GitHub thread that asked for it.
     pub origin: Option<&'a GithubThread>,
     pub current: Option<&'a RiskAcceptance>,
+    /// A steer gave it a stage list of its own, whose build prompt is not direct's.
+    pub reshaped: bool,
 }
 
 pub(crate) const OPERATOR_ONLY: &str = "escalate=off is operator-only: call request_authority \
@@ -83,6 +85,12 @@ fn grant(target: Target<'_>, provenance: &Provenance) -> Result<RiskChange, Arch
             target.pipeline
         )));
     }
+    if target.reshaped {
+        return Err(ArchonError::Invalid(format!(
+            "{DIRECT_ONLY}, as queued: a steer reshaped this item's stages; enqueue the work \
+             afresh to accept its risk"
+        )));
+    }
     let Provenance::Operator(cited) = provenance else {
         return Err(ArchonError::Forbidden(OPERATOR_ONLY.into()));
     };
@@ -110,11 +118,16 @@ pub(crate) async fn decide_for(
     if asked.is_none() {
         return Ok(RiskChange::Keep);
     }
-    let switched = crate::executor::steer::switched_to(&*ctx.store.lock().await, item)?;
+    let (switched, reshaped) = {
+        let store = ctx.store.lock().await;
+        let switched = crate::executor::steer::switched_to(&store, item)?;
+        (switched, crate::executor::steer::reshaped(&store, item)?)
+    };
     let target = Target {
         pipeline: switched.as_deref().unwrap_or(&item.pipeline),
         origin: item.origin.as_ref(),
         current: item.risk_acceptance.as_deref(),
+        reshaped,
     };
     decide(asked, target, provenance)
 }
@@ -279,6 +292,7 @@ mod tests {
             pipeline: DEFAULT_PIPELINE,
             origin: None,
             current: None,
+            reshaped: false,
         }
     }
 
@@ -361,6 +375,12 @@ mod tests {
             let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();
             assert!(refused.to_string().contains(DIRECT_ONLY), "{refused}");
         }
+        let reshaped = Target {
+            reshaped: true,
+            ..direct()
+        };
+        let refused = decide(Some(EscalateMode::Off), reshaped, &operator).unwrap_err();
+        assert!(refused.to_string().contains("reshaped"), "{refused}");
     }
 
     #[test]

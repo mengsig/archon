@@ -145,6 +145,34 @@ async fn refuse_before_asking(ctx: &DaemonContext, item: &QueueItem) -> Result<(
     check_unstarted(item, &change)
 }
 
+/// [`refuse_before_asking`] for an enqueue or retry: what the request itself
+/// shows would be refused; the rest is checked again as it applies.
+async fn refuse_new_before_asking(
+    ctx: &DaemonContext,
+    action: &Request,
+) -> Result<(), ArchonError> {
+    use crate::handlers::risk_accept::DIRECT_ONLY;
+    assert!(turns_escalate_off(action), "only an escalate=off request");
+    match action {
+        Request::Enqueue(enqueue) if enqueue.origin.is_some() => Err(ArchonError::Forbidden(
+            "an item queued for an external request never gets escalate=off; enqueue the work \
+             without that origin"
+                .into(),
+        )),
+        Request::Enqueue(enqueue) => match enqueue.pipeline.as_deref() {
+            Some(pipeline) if pipeline != archon_pipeline::builtin::DEFAULT_PIPELINE => Err(
+                ArchonError::Invalid(format!("{DIRECT_ONLY}; this request names {pipeline:?}")),
+            ),
+            _ => Ok(()),
+        },
+        Request::RetryItem { item, .. } => {
+            let item = ctx.store.lock().await.item(item)?;
+            refuse_before_asking(ctx, &item).await
+        }
+        other => unreachable!("not an enqueue or retry: {}", handlers::command_name(other)),
+    }
+}
+
 pub(super) async fn needs_confirmation(
     ctx: &DaemonContext,
     action: &Request,
@@ -153,7 +181,13 @@ pub(super) async fn needs_confirmation(
     match action {
         Request::Pause(_) | Request::SetDirective { .. } => Ok(false),
         // Accepting risk loosens: it is confirmed, and refused where GitHub may not loosen.
-        Request::Enqueue(_) | Request::RetryItem { .. } => Ok(turns_escalate_off(action)),
+        Request::Enqueue(_) | Request::RetryItem { .. } => {
+            if !turns_escalate_off(action) {
+                return Ok(false);
+            }
+            refuse_new_before_asking(ctx, action).await?;
+            Ok(true)
+        }
         Request::SetSettings { repo, settings, .. } => {
             super::settings::loosens(ctx, repo, settings, before).await
         }

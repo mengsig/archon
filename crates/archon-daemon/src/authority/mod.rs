@@ -109,7 +109,7 @@ async fn perform(
                 "GitHub loosening is disabled by authority.github_may_loosen".into(),
             ));
         }
-        return confirmations::ask(ctx, message, action, before).await;
+        return confirmations::ask(ctx, (message, quote), action, before).await;
     }
     apply_audited(ctx, (message, quote), action, before).await
 }

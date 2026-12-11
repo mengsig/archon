@@ -85,6 +85,9 @@ async fn accepted_items(h: &Harness) -> Vec<QueueItem> {
 async fn confirmed(h: &Harness, request: Request, seq: u64) {
     let asked = h.orchestrator(cited(request, seq, SAID)).await;
     assert!(matches!(asked, Ok(Reply::Question(_))), "{asked:?}");
+    // A maintenance pass while it waits neither panics nor closes it.
+    let pass = archon_daemon::executor::coordination::reconcile(&h.ctx).await;
+    assert!(pass.is_ok(), "{pass:?}");
     deliver(h, seq + 1, user("yes")).await;
 }
 
@@ -295,11 +298,29 @@ async fn a_started_build_keeps_the_escalate_it_started_with() {
         },
     };
     assert!(
-        h.cli(switch).await.is_err(),
+        h.cli(switch.clone()).await.is_err(),
         "a started build is not reshaped"
     );
     assert!(!h.item(&queued.id).await.risk_accepted);
     assert!(h.item(&accepted.id).await.risk_accepted);
+    let missing = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("no-such-pipeline".into()),
+            ..Steer::default()
+        },
+    };
+    let accepted_queued = item(h.cli(enqueue("direct", "escalate=off")).await);
+    let Request::SteerItem { steer, .. } = missing else {
+        unreachable!("built as a steer")
+    };
+    let missing = Request::SteerItem {
+        item: accepted_queued.id.clone(),
+        steer,
+    };
+    assert!(h.cli(missing).await.is_err(), "no such pipeline");
+    let kept = h.item(&accepted_queued.id).await;
+    assert!(kept.risk_accepted, "a refused steer keeps the citation");
 }
 
 #[tokio::test]
@@ -361,4 +382,56 @@ async fn a_retry_keeps_it_and_a_dependent_never_inherits_it() {
             .transition_item(&accepted.id, cancelled, archon_core::now())
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_switch_even_to_direct_clears_it() {
+    let h = harness(AetherMode::Dedicated).await;
+    let accepted = item(h.cli(enqueue("direct", "escalate=off")).await);
+    let switch = Request::SteerItem {
+        item: accepted.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("direct".into()),
+            ..Steer::default()
+        },
+    };
+    h.cli(switch).await.expect("the switch applies");
+    let switched = h.item(&accepted.id).await;
+    assert!(!switched.risk_accepted && switched.risk_acceptance.is_none());
+    assert_eq!(authority_feed(&h).await, ["escalate=off", "escalate=on"]);
+    // Back on direct's own stages, the operator may accept it again.
+    let again = item(h.cli(update(&switched, "escalate=off")).await);
+    assert!(again.risk_accepted);
+}
+
+#[tokio::test]
+async fn a_confirmed_citation_keeps_only_the_quoted_words() {
+    let h = harness(AetherMode::Dedicated).await;
+    let message = format!("Pause the docs item for now. {SAID}");
+    deliver(&h, 1, user(&message)).await;
+    confirmed(&h, enqueue("direct", "escalate=off"), 1).await;
+    let [stored] = accepted_items(&h)
+        .await
+        .try_into()
+        .expect("one accepted item");
+    let citation = stored.risk_acceptance.expect("the citation is kept");
+    assert_eq!(
+        citation.quote, SAID,
+        "the verified quote, not the whole message"
+    );
+}
+
+#[tokio::test]
+async fn a_cited_request_that_would_be_refused_is_refused_before_asking() {
+    let h = harness(AetherMode::Dedicated).await;
+    deliver(&h, 1, user(SAID)).await;
+    let asked = h
+        .orchestrator(cited(enqueue("adaptive", "escalate=off"), 1, SAID))
+        .await;
+    let refused = asked.expect_err("refused, not asked");
+    assert!(
+        refused.to_string().contains("direct pipeline only"),
+        "{refused}"
+    );
+    assert!(accepted_items(&h).await.is_empty());
 }

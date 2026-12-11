@@ -41,6 +41,8 @@ enum Answer {
     Settled,
     /// No answer: the step may or may not have been applied.
     Unanswered(String),
+    /// The replay had no usable answer. Only a tree read can settle it now.
+    ReadTree(String),
     /// Aether applied nothing and said why.
     Refused(String),
 }
@@ -216,35 +218,32 @@ async fn settle_step(
 ) -> Result<Option<Settled>, ArchonError> {
     assert!(!step.key.is_empty(), "only a stored step is settled");
     assert!(step.receipt_recovery.is_none() || step.refused.is_none());
-    let replay = step.receipt_recovery == Some(ReceiptRecovery::Replay);
-    match step.receipt_recovery {
-        Some(ReceiptRecovery::ReadTree) => {
-            return Ok(recover_receipt(ctx, agent, step)
-                .await?
-                .map(Settled::Failed));
-        }
-        Some(ReceiptRecovery::Replay) => start_replay(&mut *ctx.store.lock().await, agent, step)?,
-        None => {}
+    if step.receipt_recovery == Some(ReceiptRecovery::ReadTree) {
+        return Ok(recover_receipt(ctx, agent, step)
+            .await?
+            .map(Settled::Failed));
     }
     let answer = match step.op {
         Op::Pause => pause(ctx, agent, step).await,
         Op::Release => match release(ctx, agent, step).await {
             Ok(Released::Done) => Ok(Vec::new()),
-            Ok(Released::Changed) => return Ok(None),
-            Ok(Released::Waits(why)) => return Ok(Some(Settled::Failed(why))),
+            Ok(progress @ (Released::Changed | Released::Waits(_))) => {
+                set_replay_phase(ctx, agent, step, ReceiptRecovery::Replay).await?;
+                return Ok(match progress {
+                    Released::Waits(why) => Some(Settled::Failed(why)),
+                    _ => None,
+                });
+            }
             Err(error) => Err(error),
         },
     };
-    if replay
-        && let Err(error) = &answer
-        && !error.is_store()
-    {
-        tracing::debug!(%agent, key = %step.key, %error, "recovering an unreadable pause ledger receipt");
-        return Ok(None);
-    }
     let said = answered(&mut *ctx.store.lock().await, agent, step, answer)?;
     match said {
         Answer::Settled => Ok(None),
+        Answer::ReadTree(why) => {
+            tracing::debug!(%agent, key = %step.key, %why, "recovering an unreadable pause ledger receipt");
+            Ok(None)
+        }
         Answer::Unanswered(why) => Ok(Some(Settled::Failed(why))),
         Answer::Refused(why) => {
             let stopped = let_go_of_stopped(ctx, agent, step).await?;
@@ -253,15 +252,31 @@ async fn settle_step(
     }
 }
 
-/// Reserve the one replay before sending it, so a crash cannot renew it.
-fn start_replay(store: &mut Store, agent: &AetherAgentId, step: &Step) -> Result<(), ArchonError> {
-    let mut entry = load(store, agent)?
+/// Reserve the replay before sending it. Readable release progress leaves
+/// it available while the tree still owes work.
+async fn set_replay_phase(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+    phase: ReceiptRecovery,
+) -> Result<(), ArchonError> {
+    if step.receipt_recovery != Some(ReceiptRecovery::Replay) {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let mut entry = load(&store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
-    assert_eq!(pending.receipt_recovery, Some(ReceiptRecovery::Replay));
-    pending.receipt_recovery = Some(ReceiptRecovery::ReadTree);
-    save(store, &entry, None)
+    assert!(
+        pending.receipt_recovery.is_some(),
+        "the step has an unreadable receipt"
+    );
+    if pending.receipt_recovery == Some(phase) {
+        return Ok(());
+    }
+    pending.receipt_recovery = Some(phase);
+    save(&mut store, &entry, None)
 }
 
 /// After the replay, only the tree can settle an unreadable mutation reply.
@@ -353,6 +368,7 @@ async fn pause(
         };
         spare(&mut *ctx.store.lock().await, agent, step, &tree)?;
     }
+    set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
     let moved = ctx.backend.pause_tree(agent, &step.key).await?;
     settle_doubt(ctx, agent, step).await?;
     Ok(moved)
@@ -598,13 +614,17 @@ async fn release(
             if !step.sent_tree {
                 sending_tree(&mut *ctx.store.lock().await, agent, step)?;
             }
+            set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
             ctx.backend.resume_tree(agent, &step.key).await?;
             return Ok(Released::Done);
         }
         Lift::Members { own, lead_stamped } => (own, lead_stamped),
     };
-    if resume_members(ctx, step, &own).await? {
-        return Ok(Released::Changed);
+    if !own.is_empty() {
+        set_replay_phase(ctx, agent, step, ReceiptRecovery::ReadTree).await?;
+        if resume_members(ctx, step, &own).await? {
+            return Ok(Released::Changed);
+        }
     }
     if lead_stamped {
         return Ok(Released::Waits(LEAD_WAITS.to_owned()));
@@ -963,6 +983,9 @@ fn answered(
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
+        Err(error) if asked.receipt_recovery == Some(ReceiptRecovery::ReadTree) => {
+            return Ok(Answer::ReadTree(error.to_string()));
+        }
         Err(error @ ArchonError::Protocol(_)) => {
             pending.receipt_recovery = Some(ReceiptRecovery::Replay);
             pending.refused = None;

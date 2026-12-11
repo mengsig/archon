@@ -288,6 +288,63 @@ async fn an_unconfirmed_garbled_release_surfaces_without_more_replays() {
     assert_eq!(h.backend.resume_keys(&lead).len(), 2);
 }
 
+#[tokio::test]
+async fn a_garbled_release_can_wait_for_a_safe_subtree_resume() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its garbled release must wait").await;
+    let helper = helper(&h, &lead, "running");
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend
+        .fail_next_tree_resume(ArchonError::Protocol("unreadable release".into()));
+    lift(&h, item_of(&item.id)).await.expect_err("unreadable");
+
+    h.backend.set_turn(&lead, AgentTurn::Ended);
+    h.backend.pause_outside(&helper, false);
+    let waiting = lift(&h, item_of(&item.id))
+        .await
+        .expect_err("helper running");
+    assert!(
+        waiting
+            .to_string()
+            .contains("its lead ended under the pause")
+    );
+    let keys = h.backend.resume_keys(&lead);
+    assert_eq!(
+        keys.len(),
+        1,
+        "no subtree request while it would reach the helper"
+    );
+
+    h.backend.set_turn(&helper, AgentTurn::Ended);
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("the subtree can be resumed");
+    assert_eq!(h.backend.resume_keys(&lead), vec![keys[0].clone(); 2]);
+    assert!(h.backend.paused().is_empty(), "the lead's stamp is cleared");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+#[tokio::test]
+async fn a_garbled_release_can_replan_when_a_helper_is_born() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its garbled release sees a new helper").await;
+    let running = helper(&h, &lead, "running");
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend
+        .fail_next_tree_resume(ArchonError::Protocol("unreadable release".into()));
+    lift(&h, item_of(&item.id)).await.expect_err("unreadable");
+
+    h.backend.pause_outside(&running, false);
+    let born = AetherAgentId::parse(&format!("{lead}_born")).expect("an agent id");
+    h.backend.delegate_at_resume(&lead, &born);
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("both paused members are released");
+    assert!(h.backend.paused().is_empty(), "the new helper was released");
+    assert_eq!(h.backend.resume_keys(&born).len(), 1);
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
 /// A resume whose release Aether left unanswered is retried by the next
 /// resume of the same scope, which reports it until Aether answers.
 #[tokio::test]

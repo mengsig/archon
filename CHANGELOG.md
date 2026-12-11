@@ -50,6 +50,17 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   an example, is never read. A structured record always wins. A reviewer
   with no record is asked once more, with its role, head and base, and its
   lead is told to replace it only if that answer has none either.
+- **An unreadable role review never ships unreviewed.** A role reviewer's
+  result Archon received but could not read as a verdict (a resolution that
+  names no finding, an unreadable verdict line, a head or base that does not
+  resolve, a coverage error) was recorded as an infrastructure outage, so
+  risk-high work was delivered with "Review could not be completed: …;
+  delivered unreviewed". Such a reviewer is now asked once more for its
+  record, even when it gave one, and its lead is told if the answer is still
+  unreadable. If no readable verdict follows, the stage fails with `Review
+  record unreadable: reviewer <agt_…>: <why>`, naming the entry. Genuine
+  outages (a reviewer that crashed, timed out, was cancelled, had no task, or
+  whose result Aether could not show) keep their delivery with a note.
 
 ## 1.7.1
 

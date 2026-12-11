@@ -28,6 +28,10 @@ pub enum RoleRecordKind {
     },
     Infra {
         reason: String,
+        /// The reviewer returned a result Archon could not read as a verdict: a
+        /// record fault its restate repairs, never an outage that ships unreviewed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unreadable: bool,
     },
 }
 

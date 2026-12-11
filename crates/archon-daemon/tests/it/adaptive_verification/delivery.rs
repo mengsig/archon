@@ -310,3 +310,189 @@ async fn a_text_end_hold_is_never_delivered_unreviewed() {
     );
     assert_eq!(gh.count("pr create"), 0);
 }
+
+/// The resolution a reviewer sent on 2026-12-11: prose naming no finding.
+const PROSE_RESOLUTION: &str =
+    "New restack and refresh constructors clear the acceptance flag and citation.";
+
+/// A code review accepting `head` whose only resolution is [`PROSE_RESOLUTION`].
+fn malformed_accept(head: &str) -> StageOutcome {
+    role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([PROSE_RESOLUTION]),
+        json!(["src/lib.rs"]),
+    )
+}
+
+/// The error `stage` failed with; empty when it did not fail.
+async fn stage_error(h: &Harness, stage: &StageRun) -> String {
+    let settled = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+    match settled.state {
+        archon_core::run::StageState::Failed { error } => error,
+        _ => String::new(),
+    }
+}
+
+/// `reviewer` ends with `outcome`, as the daemon then hears.
+async fn reviewer_ends(
+    h: &Harness,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    outcome: StageOutcome,
+) {
+    h.backend.complete_delegated_with(reviewer, outcome);
+    executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
+}
+
+/// The incident: a malformed resolution is asked for once more, and when the
+/// restate is malformed too the stage fails naming it; nothing ships unreviewed.
+#[tokio::test]
+async fn a_malformed_resolution_restated_badly_fails_the_stage() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap().to_owned();
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+
+    reviewer_ends(&h, &lead, &reviewer, malformed_accept(&head)).await;
+    let asked = h.backend.reopens();
+    assert_eq!(
+        asked.len(),
+        1,
+        "the malformed record goes back once: {asked:?}"
+    );
+    assert!(
+        asked[0].1.contains("must be a finding ID"),
+        "{}",
+        asked[0].1
+    );
+    reviewer_ends(&h, &lead, &reviewer, malformed_accept(&head)).await;
+    assert_eq!(h.backend.reopens().len(), 1, "never asked twice");
+
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Implemented and reviewed.".into(),
+        structured: Some(built.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let failed = stage_error(&h, &stage).await;
+    assert!(
+        failed.starts_with(&format!(
+            "Review record unreadable: reviewer {reviewer}: resolution"
+        )) && failed.contains(PROSE_RESOLUTION),
+        "the stage fails naming the reviewer and entry: {failed:?} {:?}",
+        h.state(&item.id).await
+    );
+    assert!(
+        !matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        "an unreadable review never ships"
+    );
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+    assert_eq!(gh.count("pr create"), 0);
+}
+
+/// A malformed resolution restated as a readable verdict counts as the review.
+#[tokio::test]
+async fn a_malformed_resolution_restated_readably_ships_reviewed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap().to_owned();
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+
+    reviewer_ends(&h, &lead, &reviewer, malformed_accept(&head)).await;
+    assert_eq!(
+        h.backend.reopens().len(),
+        1,
+        "the malformed record goes back once"
+    );
+    let readable = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        &head,
+        None,
+        json!([]),
+        json!([]),
+        json!(["src/lib.rs"]),
+    );
+    reviewer_ends(&h, &lead, &reviewer, readable).await;
+
+    let mut shipped = built.clone();
+    shipped["review"] = json!({"verdict": "pass", "reviewers": [reviewer.as_str()]});
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Implemented and reviewed.".into(),
+        structured: Some(shipped.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
+        panic!("a readable restate ships: {:?}", h.state(&item.id).await)
+    };
+    assert!(!summary.contains("delivered unreviewed"), "{summary}");
+    assert_eq!(
+        pushed(&origin_of(&h), &run.branch).as_deref(),
+        Some(head.as_str())
+    );
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+/// The second incident: a role result whose verdict line cannot be read never
+/// ships unreviewed; once its restate is unreadable too, the stage fails.
+#[tokio::test]
+async fn an_unreadable_verdict_line_never_ships_unreviewed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let head = built["commit"].as_str().unwrap().to_owned();
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let unreadable = StageOutcome::Completed {
+        summary: "Looks good to me.\nVERDICT: SHIP IT".into(),
+        structured: Some(json!({"role": "code_reviewer", "head": head, "findings": []})),
+    };
+
+    reviewer_ends(&h, &lead, &reviewer, unreadable.clone()).await;
+    assert_eq!(
+        h.backend.reopens().len(),
+        1,
+        "the unreadable record goes back once"
+    );
+    reviewer_ends(&h, &lead, &reviewer, unreadable).await;
+
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "required review could not be recorded".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    let failed = stage_error(&h, &stage).await;
+    assert!(
+        failed.starts_with(&format!(
+            "Review record unreadable: reviewer {reviewer}: unreadable verdict line"
+        )),
+        "{failed:?}"
+    );
+    assert!(!matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert_eq!(pushed(&origin_of(&h), &run.branch), None);
+    assert_eq!(gh.count("pr create"), 0);
+}

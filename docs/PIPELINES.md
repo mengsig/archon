@@ -485,6 +485,12 @@ adaptive verification and the legacy gate:
   an infrastructure outcome: the note names the accepted head, its roles and
   the final head. Known open blockers take
   precedence and settle as a draft PR, while no committed work fails the run.
+  An unreadable result is no outage there: a reviewer whose result Archon
+  received but could not read as a verdict (a resolution naming no finding, an
+  unreadable verdict line, a head or base that does not resolve) is asked once
+  more for its record, its lead told if that answer is unreadable too, and when
+  no readable verdict follows it the stage fails with `Review record
+  unreadable: reviewer <agt_…>: <why>`; it never ships unreviewed.
 - **Legacy gate (`strategy = "legacy"`).** End the task summary or final message
   with `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Archon uses the later
   source, preferring the task result when it cannot establish the order. The

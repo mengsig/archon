@@ -126,7 +126,8 @@ fn holds_no_record(outcome: &StageOutcome) -> bool {
 }
 
 /// Ask the completed `child` of an explicit review once more when its result holds
-/// no record, and have its lead replace a role reviewer that cannot give one.
+/// no record (under the role strategy, none it can read), and have its lead
+/// replace a role reviewer that cannot give one.
 /// `true` when nothing else is left to do for this result.
 async fn ask_for_record(
     ctx: &DaemonContext,
@@ -173,12 +174,9 @@ async fn ask_for_record(
     };
     assert!(!why.is_empty(), "an unreadable role result says why");
     let shape = Shape::Role(assigned_role(ctx, child).await?);
-    if !recorded && !clarified && again::ask(ctx, stage, child, &why, shape).await? {
+    // A record wrong in its content is asked for again too: left unread, it fails the stage.
+    if !clarified && again::ask(ctx, stage, child, &why, shape).await? {
         return Ok(true);
-    }
-    // A record wrong in its content, never asked for again, is left to the gate.
-    if recorded && !clarified && !again::was_asked(ctx, stage, child).await? {
-        return Ok(false);
     }
     tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
     Ok(true)

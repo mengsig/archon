@@ -537,6 +537,11 @@ async fn settle_unreviewed(
     let Some(delivery) = unreviewed::recover(ctx, &run, &stage, &outcome, reason).await? else {
         return Ok(None);
     };
+    // A reviewer's unreadable record fails the stage with its own reason: nothing ships.
+    if matches!(delivery, StageOutcome::Failed { .. }) {
+        let mut table = ctx.runs.lock().await;
+        return settle_locked(ctx, &mut table, id, delivery).await.map(Some);
+    }
     let delivery = super::intent::verify(ctx, &run, &stage, delivery).await?;
     let delivery = ship::verify(ctx, &run, &stage, true, delivery)
         .boxed()

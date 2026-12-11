@@ -249,7 +249,10 @@ async fn read_role_child(
             role,
             None,
             None,
-            RoleRecordKind::Infra { reason },
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
         )
     };
     let Some(task) = &child.task else {
@@ -301,14 +304,18 @@ async fn parse_role_verdict(
     summary: &str,
     structured: Option<&serde_json::Value>,
 ) -> Result<RoleReviewRecord, ArchonError> {
-    let infra = |role, reason| {
+    // The reviewer answered, but not as a verdict: its record is at fault, not infrastructure.
+    let unreadable = |role, reason| {
         make_record(
             child,
             stage,
             role,
             None,
             None,
-            RoleRecordKind::Infra { reason },
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: true,
+            },
         )
     };
     let workspace = &run.workspace;
@@ -317,7 +324,7 @@ async fn parse_role_verdict(
             .await?
         {
             Ok(found) => found,
-            Err((role, why)) => return Ok(infra(role, why)),
+            Err((role, why)) => return Ok(unreadable(role, why)),
         };
     let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
     Ok(make_record(

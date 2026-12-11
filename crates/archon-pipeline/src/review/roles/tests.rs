@@ -306,6 +306,7 @@ fn persistent_budget_caps_at_three_reviewed_heads_and_infra_spends_no_head() {
         base: None,
         kind: RoleRecordKind::Infra {
             reason: "crashed".into(),
+            unreadable: false,
         },
     });
     assert_eq!(ledger.reviewed_heads.len(), 0);

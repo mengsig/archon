@@ -10,7 +10,7 @@ use archon_core::github::GithubThread;
 use archon_core::id::QueueItemId;
 use archon_core::notify::FeedEntry;
 use archon_core::plan_origin::Authority;
-use archon_core::queue::QueueItem;
+use archon_core::queue::{QueueItem, QueueState};
 use archon_core::risk_acceptance::RiskAcceptance;
 use archon_pipeline::builtin::DEFAULT_PIPELINE;
 use serde_json::json;
@@ -119,6 +119,29 @@ pub(crate) async fn decide_for(
     decide(asked, target, provenance)
 }
 
+/// Refuse `change` of an item whose build has started or succeeded: that
+/// build keeps the prompt it started with, and its PR and outcome say so.
+pub(crate) fn check_unstarted(item: &QueueItem, change: &RiskChange) -> Result<(), ArchonError> {
+    assert_eq!(
+        item.risk_accepted,
+        item.risk_acceptance.is_some(),
+        "the flag follows the citation"
+    );
+    if *change == RiskChange::Keep {
+        return Ok(());
+    }
+    let started = item.state.is_active() || matches!(item.state, QueueState::Succeeded { .. });
+    if !started {
+        return Ok(());
+    }
+    Err(ArchonError::InvalidTransition(format!(
+        "item {} is {}: its build keeps the prompt it started with, so change escalate while \
+         it is queued, or with retry_item",
+        item.id,
+        item.state.kind()
+    )))
+}
+
 /// What a change of an item's acceptance tells: the note for its history,
 /// and the Authority feed entry when no audited authority request wrote one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,12 +156,13 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
     let (text, audit) = match change {
         RiskChange::Keep => return None,
         RiskChange::Clear => {
+            // A concurrent change may have cleared it already: nothing to tell.
+            let cleared = before.as_ref()?;
             item.set_risk_acceptance(None);
             let text = format!(
                 "escalate of {} turned back on: risky work escalates again.",
                 item.id
             );
-            let cleared = before.as_ref().expect("only a held acceptance is cleared");
             (
                 text,
                 Some(audit_clear(&item.id, cleared, "escalate=on asked")),

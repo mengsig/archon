@@ -20712,7 +20712,7 @@
           ]
         },
         "quote": {
-          "description": "The operator's words, verbatim (clipped to [`MAX_QUOTE_CHARS`]).",
+          "description": "The operator's words, verbatim and in full, as archond verified them.",
           "type": "string"
         },
         "said_at": {

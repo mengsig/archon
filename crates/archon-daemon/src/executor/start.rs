@@ -236,8 +236,13 @@ fn fill_legacy_live_judge(
 }
 
 /// `spec` with its build prompt accepting the risk the operator accepted for
-/// `item` (`autonomy.escalate = off`); unchanged for any other item.
-fn risk_accepted(item: &QueueItem, spec: PipelineSpec) -> Result<PipelineSpec, ArchonError> {
+/// `item` (`autonomy.escalate = off`), which runs `effective` after any
+/// switch; unchanged for any other item. A reshape clears it before it lands.
+fn risk_accepted(
+    item: &QueueItem,
+    effective: &str,
+    spec: PipelineSpec,
+) -> Result<PipelineSpec, ArchonError> {
     let Some(acceptance) = &item.risk_acceptance else {
         return Ok(spec);
     };
@@ -245,8 +250,13 @@ fn risk_accepted(item: &QueueItem, spec: PipelineSpec) -> Result<PipelineSpec, A
         item.risk_accepted,
         "an acceptance marks the item risk-accepted"
     );
-    if spec.name() != archon_pipeline::builtin::DEFAULT_PIPELINE {
-        return Ok(spec);
+    if effective != archon_pipeline::builtin::DEFAULT_PIPELINE {
+        return Err(ArchonError::Invalid(format!(
+            "item {} holds {} but runs {effective:?}; escalate=off applies to the direct \
+             pipeline only, so set escalate=on and retry it",
+            item.id,
+            acceptance.line()
+        )));
     }
     archon_pipeline::risk_accepted::accept_risk(&spec, &acceptance.describe())
 }
@@ -267,7 +277,10 @@ async fn prepare(
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
     // A steer may have given the item a stage list of its own (§6.6).
-    let mut current = risk_accepted(item, super::steer::shaped(ctx, item, current).await?)?;
+    let shaped = super::steer::shaped(ctx, item, current).await?;
+    let switched = super::steer::switched_to(&*ctx.store.lock().await, item)?;
+    let effective = switched.as_deref().unwrap_or(&item.pipeline);
+    let mut current = risk_accepted(item, effective, shaped)?;
     // A run keeps the review strategy it started with, whatever a reload says later.
     current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;
@@ -1289,7 +1302,7 @@ mod tests {
     fn without_accepted_risk_the_build_prompt_is_byte_identical() {
         let item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
         assert!(!item.risk_accepted);
-        let spec = risk_accepted(&item, builtin("direct")).unwrap();
+        let spec = risk_accepted(&item, "direct", builtin("direct")).unwrap();
         assert_eq!(
             spec.prompts[DIRECT_PROMPT].as_bytes(),
             TODAYS_PROMPT.as_bytes()
@@ -1301,7 +1314,7 @@ mod tests {
     fn accepted_risk_rewrites_only_the_direct_build_prompt() {
         let mut item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
         item.set_risk_acceptance(Some(RiskAcceptance::from_cli(archon_core::now())));
-        let spec = risk_accepted(&item, builtin("direct")).unwrap();
+        let spec = risk_accepted(&item, "direct", builtin("direct")).unwrap();
         let prompt = &spec.prompts[DIRECT_PROMPT];
         assert!(!prompt.contains(RISK_ESCALATION), "{prompt}");
         assert!(
@@ -1309,7 +1322,14 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("operator CLI, operator at"), "{prompt}");
-        let adaptive = risk_accepted(&item, builtin("adaptive")).unwrap();
-        assert_eq!(adaptive.prompts, builtin("adaptive").prompts);
+        let mut switched = builtin("adaptive");
+        switched.prompts = builtin("direct").prompts;
+        let rewritten = risk_accepted(&item, "direct", switched).unwrap();
+        assert!(!rewritten.prompts[DIRECT_PROMPT].contains(RISK_ESCALATION));
+        let refused = risk_accepted(&item, "adaptive", builtin("adaptive")).unwrap_err();
+        assert!(
+            refused.to_string().contains("direct pipeline only"),
+            "{refused}"
+        );
     }
 }

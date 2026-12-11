@@ -75,7 +75,7 @@ loosening from GitHub, explicit or not, asks for confirmation first.
 | Verification tiers (`integration_branch`, `release_branch`, fast and full checks, the confirmed committed fast check) | `archon repo set --integration-branch …` | — | — | `repo_update` | any change |
 | Saved defaults, ceiling, budgets and pipeline | `archon settings [--repo R] --set JSON` / `--reset` | `/archon set [--repo R] key=value` / `reset` | this thread's repository only (`--repo R`); global **refused** | `set_settings`, `reset_settings` | when effective or stored permission rises, a budget loosens, or the default pipeline changes |
 | Item autonomy after enqueue / delivery | socket `update_item` | `/archon item qi_… merge=auto` | items of this thread's repository only | autonomy-only `update_item` | when a changed knob exceeds its ceiling |
-| Accept risk on a direct item (`autonomy.escalate=off`) | `archon queue add --escalate off`, socket `update_item` | `/archon item qi_… escalate=off` | items of this thread's repository only | `enqueue`, `retry_item` or autonomy-only `update_item` with the citation | none; the citation is the operator's word |
+| Accept risk on a direct item (`autonomy.escalate=off`) | `archon queue add --escalate off`, socket `update_item` | `/archon item qi_… escalate=off` | items of this thread's repository only | `enqueue`, `retry_item` or autonomy-only `update_item` with the citation | always for a cited request; an explicit `/archon` command applies at once (GitHub: refused with `github_may_loosen=false`) |
 | Caps and budgets (`set_caps`) | `archon queue caps` | `/archon apply {…}` | **refused** (global) | `set_caps` | when any limit rises, is cleared (zero) or budgets are turned off |
 | Hard pause | `archon pause --hard` | `/archon pause --hard` | **refused** (global) | `pause` | no |
 | Hard resume | `archon resume --hard` | `/archon resume --hard` | **refused** (global) | `resume` | always |
@@ -352,7 +352,9 @@ Stage-changing autonomy cannot be combined with `model_plan` in one update.
 `autonomy.escalate=off` (direct pipeline only) is operator-only and is no
 ceiling knob: it never raises a ceiling and no default or maximum can set it.
 `request_authority` can `enqueue` or `retry_item` with it, or `update_item`
-an item to it, citing the operator. A call without that citation, an agent,
+an item to it, citing the operator; accepting risk loosens, so the operator
+confirms it, and GitHub is refused when `github_may_loosen` is off. An item
+whose build has started or succeeded keeps its `escalate`. A call without that citation, an agent,
 relay or stage message, or a web observer is refused. An item queued for an
 external GitHub request refuses it from every caller, the operator's CLI and
 comments on that thread included: enqueue the work afresh without that origin.

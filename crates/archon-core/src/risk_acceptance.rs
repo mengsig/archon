@@ -7,9 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::Timestamp;
 use crate::authority::{OperatorChannel, OperatorMessage};
 
-/// Longest quote kept; the operator's message is verified in full before.
-pub const MAX_QUOTE_CHARS: usize = 1000;
-
 /// Who accepted the risk, where and when, as archond verified it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RiskAcceptance {
@@ -18,7 +15,7 @@ pub struct RiskAcceptance {
     /// The operator inbox sequence cited; `None` from the operator's CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox: Option<u64>,
-    /// The operator's words, verbatim (clipped to [`MAX_QUOTE_CHARS`]).
+    /// The operator's words, verbatim and in full, as archond verified them.
     pub quote: String,
     /// `operator`, or the GitHub login with operator standing.
     pub who: String,
@@ -31,8 +28,8 @@ pub struct RiskAcceptance {
 impl RiskAcceptance {
     /// The citation of a verified operator message, quoting `quote` from it.
     pub fn cited(message: &OperatorMessage, quote: &str, now: Timestamp) -> Self {
+        // No ordering of message.at against now: a skewed clock must not panic a handler.
         assert!(!quote.trim().is_empty(), "a verified citation quotes words");
-        assert!(message.at <= now, "an operator message precedes its use");
         let who = match &message.channel {
             OperatorChannel::Github { login, .. } => login.clone(),
             _ => "operator".to_owned(),
@@ -41,7 +38,7 @@ impl RiskAcceptance {
         Self {
             channel: message.channel.clone(),
             inbox,
-            quote: clip(quote.trim()),
+            quote: quote.trim().to_owned(),
             who,
             said_at: message.at,
             set_at: now,
@@ -93,13 +90,6 @@ impl RiskAcceptance {
     }
 }
 
-fn clip(text: &str) -> String {
-    match text.char_indices().nth(MAX_QUOTE_CHARS) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,8 +135,9 @@ mod tests {
         let cited = RiskAcceptance::cited(&message(channel), "accept the risk", crate::now());
         assert_eq!(cited.cite(), "https://github.com/o/r/issues/7");
         assert_eq!(cited.who, "lead");
-        let long = "x".repeat(MAX_QUOTE_CHARS + 5);
-        let clipped = clip(&long);
-        assert_eq!(clipped.chars().count(), MAX_QUOTE_CHARS + 1);
+        let long = format!("{} accept the risk", "x".repeat(3000));
+        let kept =
+            RiskAcceptance::cited(&message(OperatorChannel::AetherChat), &long, crate::now());
+        assert_eq!(kept.quote, long, "the verified quote is kept in full");
     }
 }

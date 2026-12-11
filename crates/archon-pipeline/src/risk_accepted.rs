@@ -5,7 +5,6 @@
 
 use archon_core::error::ArchonError;
 
-use crate::builtin::DEFAULT_PIPELINE;
 use crate::spec::PipelineSpec;
 
 /// The direct pipeline's build prompt.
@@ -43,14 +42,12 @@ fn accepted(citation: &str) -> String {
 /// the operator accepted in `citation`. A customised prompt that words its
 /// escalation otherwise gets the instruction as a closing section instead.
 pub fn accept_risk(spec: &PipelineSpec, citation: &str) -> Result<PipelineSpec, ArchonError> {
-    assert_eq!(
-        spec.name(),
-        DEFAULT_PIPELINE,
-        "only the direct build accepts risk"
-    );
+    assert!(!citation.trim().is_empty(), "the operator is cited");
+    // A steer that switched an item to direct keeps the spec's old name.
     let prompt = spec.prompts.get(DIRECT_PROMPT).ok_or_else(|| {
         ArchonError::Pipeline(format!(
-            "pipeline {DEFAULT_PIPELINE:?} has no {DIRECT_PROMPT} prompt to accept risk in"
+            "pipeline {:?} has no {DIRECT_PROMPT} prompt to accept risk in",
+            spec.name()
         ))
     })?;
     let rewritten = match prompt.matches(RISK_ESCALATION).count() {
@@ -76,6 +73,7 @@ pub fn accept_risk(spec: &PipelineSpec, citation: &str) -> Result<PipelineSpec, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builtin::DEFAULT_PIPELINE;
     use crate::template;
 
     fn direct() -> PipelineSpec {

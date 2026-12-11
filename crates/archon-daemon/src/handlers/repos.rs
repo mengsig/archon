@@ -206,6 +206,7 @@ fn patched_repo(mut repo: Repo, patch: RepoPatch) -> Result<Repo, ArchonError> {
     repo.base_branch = patch.base_branch.apply(repo.base_branch);
     repo.default_pipeline = patch.default_pipeline.apply(repo.default_pipeline);
     if let Some(max) = patch.autonomy_max {
+        max.refuse_item_only("autonomy_max")?;
         repo.autonomy_max = max;
     }
     if let Some(grant) = patch.grant_merge {

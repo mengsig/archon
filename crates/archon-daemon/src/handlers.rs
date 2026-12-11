@@ -692,8 +692,9 @@ async fn handle_adaptive(
         Request::UpdateInitiative { initiative, change } => {
             initiatives::update(ctx, &initiative, &change).await
         }
-        Request::SteerItem { item, steer } => steer::steer(ctx, by, &item, steer).await,
-        Request::UpdateItem { item, patch } => steer::update(ctx, by, &item, patch).await,
+        // Boxed: this dispatch frame would otherwise hold both large futures inline.
+        Request::SteerItem { item, steer } => Box::pin(steer::steer(ctx, by, &item, steer)).await,
+        Request::UpdateItem { item, patch } => Box::pin(steer::update(ctx, by, &item, patch)).await,
         Request::RecordLesson(draft) => lessons::record(ctx, client, draft).await,
         Request::Lessons(query) => lessons::list(ctx, &query).await,
         Request::UpdateLesson { lesson, patch } => lessons::update(ctx, &lesson, patch).await,

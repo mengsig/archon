@@ -4,7 +4,7 @@ use archon_core::authority::OperatorMessage;
 use archon_core::autonomy::EscalateMode;
 use archon_core::error::ArchonError;
 use archon_core::protocol::{ClientKind, PauseTarget, Reply, RepoPatch, Request};
-use archon_core::queue::Caps;
+use archon_core::queue::{Caps, QueueItem};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::risk_acceptance::RiskAcceptance;
 use serde_json::{Value, json};
@@ -93,13 +93,17 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
         Request::UpdateItem { item, .. } => {
             let item = ctx.store.lock().await.item(item)?;
             let policy = RepoEnv::load(ctx, item.repo.as_ref()).await?.autonomy(ctx);
-            Ok(json!({
+            let mut snapshot = json!({
                 "item": item.id,
                 "autonomy": item.autonomy,
-                "risk_acceptance": item.risk_acceptance,
                 "state": item.state,
                 "ceiling": policy.ceiling,
-            }))
+            });
+            // Only when held, so a snapshot of an item that never had one reads as before 1.7.2.
+            if let Some(accepted) = &item.risk_acceptance {
+                snapshot["risk_acceptance"] = serde_json::to_value(accepted)?;
+            }
+            Ok(snapshot)
         }
         Request::RepoUpdate { repo, .. } | Request::RepoRemove { repo } => {
             match ctx.store.lock().await.repo(repo) {
@@ -132,6 +136,15 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
     }
 }
 
+/// Refuse escalate=off for `item` before the operator is asked to confirm
+/// what would be refused anyway: another pipeline, an external request, a started build.
+async fn refuse_before_asking(ctx: &DaemonContext, item: &QueueItem) -> Result<(), ArchonError> {
+    use crate::handlers::risk_accept::{Provenance, check_unstarted, decide_for};
+    let operator = Provenance::Operator(RiskAcceptance::from_cli(archon_core::now()));
+    let change = decide_for(ctx, item, Some(EscalateMode::Off), &operator).await?;
+    check_unstarted(item, &change)
+}
+
 pub(super) async fn needs_confirmation(
     ctx: &DaemonContext,
     action: &Request,
@@ -139,8 +152,8 @@ pub(super) async fn needs_confirmation(
 ) -> Result<bool, ArchonError> {
     match action {
         Request::Pause(_) | Request::SetDirective { .. } => Ok(false),
-        // The citation is the operator's word; every other knob meets the ceiling as ever.
-        Request::Enqueue(_) | Request::RetryItem { .. } => Ok(false),
+        // Accepting risk loosens: it is confirmed, and refused where GitHub may not loosen.
+        Request::Enqueue(_) | Request::RetryItem { .. } => Ok(turns_escalate_off(action)),
         Request::SetSettings { repo, settings, .. } => {
             super::settings::loosens(ctx, repo, settings, before).await
         }
@@ -153,6 +166,10 @@ pub(super) async fn needs_confirmation(
             let (base, _) = crate::knobs::item_specs(&env, &item)?;
             let policy = env.autonomy(ctx);
             let autonomy = patch.autonomy.as_ref().expect("allowlisted autonomy patch");
+            if autonomy.escalate == Some(EscalateMode::Off) {
+                refuse_before_asking(ctx, &item).await?;
+                return Ok(true);
+            }
             let after = crate::knobs::revise(&base, item.autonomy, autonomy, &policy)?;
             Ok(crate::knobs::check_raised(&policy, &env, &base, item.autonomy, after).is_err())
         }

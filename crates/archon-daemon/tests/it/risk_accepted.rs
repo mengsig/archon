@@ -11,8 +11,8 @@ use archon_core::config::AetherMode;
 use archon_core::error::ArchonError;
 use archon_core::github::GithubThread;
 use archon_core::notify::FeedEntry;
-use archon_core::protocol::{EnqueueRequest, ItemPatch, Reply, RepoRef, Request};
-use archon_core::queue::QueueItem;
+use archon_core::protocol::{EnqueueRequest, ItemPatch, ItemQuery, Reply, RepoRef, Request};
+use archon_core::queue::{QueueItem, QueueState};
 use archon_core::steer::Steer;
 use common::{Harness, REPO_NAME};
 use serde_json::json;
@@ -68,6 +68,24 @@ async fn queued(h: &Harness) -> QueueItem {
     assert!(!queued.risk_accepted && queued.risk_acceptance.is_none());
     assert_eq!(queued.escalate(), EscalateMode::On);
     queued
+}
+
+/// The items whose risk the operator accepted.
+async fn accepted_items(h: &Harness) -> Vec<QueueItem> {
+    let items = h.ctx.store.lock().await.items(&ItemQuery::default());
+    let items = items.expect("items listed");
+    items
+        .into_iter()
+        .filter(|item| item.risk_accepted)
+        .collect()
+}
+
+/// Ask for `request` citing inbox `seq`, then confirm it with the operator's
+/// "yes" at `seq + 1`: escalate=off loosens, so a cited request is confirmed.
+async fn confirmed(h: &Harness, request: Request, seq: u64) {
+    let asked = h.orchestrator(cited(request, seq, SAID)).await;
+    assert!(matches!(asked, Ok(Reply::Question(_))), "{asked:?}");
+    deliver(h, seq + 1, user("yes")).await;
 }
 
 /// The operator actions the Authority feed says were applied.
@@ -128,20 +146,17 @@ async fn escalate_off_needs_a_fresh_verbatim_operator_citation() {
     assert!(authority_feed(&h).await.is_empty());
 
     deliver(&h, 11, user(SAID)).await;
-    let accepted = item(
-        h.orchestrator(cited(enqueue("direct", "escalate=off"), 11, SAID))
-            .await,
-    );
-    let stored = h.item(&accepted.id).await;
-    assert!(stored.risk_accepted);
+    confirmed(&h, enqueue("direct", "escalate=off"), 11).await;
+    let [stored] = accepted_items(&h)
+        .await
+        .try_into()
+        .expect("one accepted item");
     let citation = stored.risk_acceptance.expect("the citation is kept");
     assert_eq!((citation.inbox, citation.quote.as_str()), (Some(11), SAID));
     assert_eq!(citation.line(), "risk accepted by operator (inbox 11)");
-    let updated = item(
-        h.orchestrator(cited(update(&queued, "escalate=off"), 11, SAID))
-            .await,
-    );
-    assert!(h.item(&updated.id).await.risk_accepted);
+    deliver(&h, 13, user(SAID)).await;
+    confirmed(&h, update(&queued, "escalate=off"), 13).await;
+    assert!(h.item(&queued.id).await.risk_accepted);
     assert_eq!(
         authority_feed(&h).await.len(),
         2,
@@ -249,4 +264,101 @@ async fn an_item_queued_for_an_external_request_refuses_it() {
         "{refused}"
     );
     assert!(!h.item(&external.id).await.risk_accepted);
+}
+
+#[tokio::test]
+async fn a_started_build_keeps_the_escalate_it_started_with() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let accepted = item(h.cli(enqueue("direct", "escalate=off")).await);
+    for id in [&queued.id, &accepted.id] {
+        let mut store = h.ctx.store.lock().await;
+        store
+            .transition_item(id, QueueState::Dispatching, archon_core::now())
+            .unwrap();
+    }
+    let refused = h.cli(update(&queued, "escalate=off")).await.unwrap_err();
+    assert!(
+        matches!(refused, ArchonError::InvalidTransition(_)),
+        "{refused}"
+    );
+    let refused = h.orchestrator(update(&accepted, "escalate=on")).await;
+    assert!(
+        matches!(refused, Err(ArchonError::InvalidTransition(_))),
+        "{refused:?}"
+    );
+    let switch = Request::SteerItem {
+        item: accepted.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("adaptive".into()),
+            ..Steer::default()
+        },
+    };
+    assert!(
+        h.cli(switch).await.is_err(),
+        "a started build is not reshaped"
+    );
+    assert!(!h.item(&queued.id).await.risk_accepted);
+    assert!(h.item(&accepted.id).await.risk_accepted);
+}
+
+#[tokio::test]
+async fn a_steer_that_reshapes_sets_escalate_on_its_own() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let both = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            switch_pipeline: Some("adaptive".into()),
+            autonomy: Some(knobs("escalate=off")),
+            ..Steer::default()
+        },
+    };
+    let refused = h.cli(both).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("steer of its own"),
+        "{refused}"
+    );
+    assert_eq!(h.item(&queued.id).await.pipeline, "direct");
+}
+
+#[tokio::test]
+async fn a_retry_keeps_it_and_a_dependent_never_inherits_it() {
+    let h = harness(AetherMode::Dedicated).await;
+    let accepted = item(h.cli(enqueue("direct", "escalate=off")).await);
+    let mut dependent = enqueue("direct", "");
+    let Request::Enqueue(dependent_request) = &mut dependent else {
+        unreachable!("built as an enqueue")
+    };
+    dependent_request.depends_on = vec![accepted.id.clone()];
+    let dependent = item(h.cli(dependent).await);
+    assert!(!dependent.risk_accepted && dependent.risk_acceptance.is_none());
+    let cancelled = QueueState::Cancelled { reason: None };
+    h.ctx
+        .store
+        .lock()
+        .await
+        .transition_item(&accepted.id, cancelled, archon_core::now())
+        .unwrap();
+    for fresh in [false, true] {
+        let retry = Request::RetryItem {
+            item: accepted.id.clone(),
+            autonomy: None,
+            model_plan: None,
+            model_reasons: None,
+            fresh,
+            brief_append: None,
+            stage_timeouts: Default::default(),
+        };
+        let retried = item(h.cli(retry).await);
+        assert!(retried.risk_accepted, "fresh={fresh}");
+        assert_eq!(retried.risk_acceptance, accepted.risk_acceptance);
+        let cancelled = QueueState::Cancelled { reason: None };
+        h.ctx
+            .store
+            .lock()
+            .await
+            .transition_item(&accepted.id, cancelled, archon_core::now())
+            .unwrap();
+    }
 }

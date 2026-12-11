@@ -766,6 +766,7 @@ async fn prepare_update(
 ) -> Result<Prepared, ArchonError> {
     let escalate = patch.autonomy.as_ref().and_then(|knobs| knobs.escalate);
     let risk = risk_accept::decide_for(ctx, &current, escalate, provenance).await?;
+    risk_accept::check_unstarted(&current, &risk)?;
     let revision = match patch.autonomy.take() {
         Some(knobs) => Some(revise::prepare(ctx, &current, &knobs, ceiling).await?),
         None => None,
@@ -986,6 +987,7 @@ fn write_update(
     if let Some(revision) = update.revision {
         revise::apply(store, table, &mut item, revision)?;
     }
+    risk_accept::check_unstarted(&item, update.risk)?;
     let risk_note = risk_accept::apply(&mut item, update.risk);
     apply_patch(&mut item, update.patch, update.plan)?;
     item.settle_sizing(archon_core::now());
@@ -1113,6 +1115,7 @@ async fn after_success(
     }
     let knobs = patch.autonomy.expect("the caller checked the patch");
     let risk = risk_accept::decide_for(ctx, &current, knobs.escalate, provenance).await?;
+    risk_accept::check_unstarted(&current, &risk)?;
     let revision = revise::prepare(ctx, &current, &knobs, ceiling).await?;
     if !revision.changes() && risk == risk_accept::RiskChange::Keep {
         return Ok(Reply::Item(current));

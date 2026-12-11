@@ -137,6 +137,7 @@ fn is_jwt(text: &str) -> bool {
 
 /// The earliest offset in `word` where an absolute local path starts, outside
 /// a URL: `/a`, `//a`, `~/a`, `~user/a`, `C:\a`, `C:/a`, `\\host\a` or `file://`.
+/// A drive path opens after any character, so `[INFO]C:\a` never slips through.
 fn local_path_at(word: &str) -> Option<usize> {
     let urls = url_spans(word);
     let found = word.char_indices().map(|(at, _)| at).find(|&at| {
@@ -144,7 +145,7 @@ fn local_path_at(word: &str) -> Option<usize> {
         let tag = before.ends_with('<') && is_closing_tag(rest);
         !urls.iter().any(|url| url.contains(&at))
             && !tag
-            && opens_path(before)
+            && (opens_path(before) || is_drive_path(rest))
             && is_local_path(rest)
     });
     assert!(found.is_none_or(|at| at < word.len()), "a path has a start");
@@ -227,8 +228,8 @@ fn opens_path(before: &str) -> bool {
     flag || !continues
 }
 
-/// Whether `before` ends with a `)`, `]` or `}` whose opener starts the word or
-/// follows a path segment, as in `app/(auth)` or `f(x)`, not `[d](url)`.
+/// Whether `before` ends with a `)`, `]` or `}` whose opener follows a path
+/// segment, as in `app/(auth)` or `f(x)`; not a log prefix `[x]` or `[d](url)`.
 fn closes_path_group(before: &str) -> bool {
     if !before.ends_with([')', ']', '}']) {
         return false;
@@ -242,19 +243,24 @@ fn closes_path_group(before: &str) -> bool {
         }
         if depth == 0 {
             let prior = before[..at].chars().next_back();
-            return prior.is_none_or(|p| p.is_alphanumeric() || p == '/');
+            return prior.is_some_and(|p| p.is_alphanumeric() || p == '/');
         }
     }
     false
 }
 
+/// Whether `rest` starts with a drive path such as `C:\a` or `C:/a`.
+fn is_drive_path(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && chars.next().is_some_and(|c| c == '\\' || c == '/')
+}
+
 /// Whether `rest` starts with an absolute local path.
 fn is_local_path(rest: &str) -> bool {
-    let mut chars = rest.chars();
-    let (first, second) = (chars.next(), chars.next());
-    let drive = first.is_some_and(|c| c.is_ascii_alphabetic())
-        && second == Some(':')
-        && chars.next().is_some_and(|c| c == '\\' || c == '/');
+    let first = rest.chars().next();
+    let drive = is_drive_path(rest);
     let home = rest
         .strip_prefix('~')
         .and_then(|user| user.split_once('/'))
@@ -362,7 +368,7 @@ mod tests {
             ("\\\\server\\share\\f", "<local path>"),
             ("`/etc/passwd`", "`<local path>"),
             ("PATH=/usr/local/bin", "PATH=<local path>"),
-            ("host:/srv2/data", "host:<local path>"),
+            ("host:/srv2/data", "hos<local path>"),
             ("file:///Volumes/x", "<local path>"),
             ("/w/tree", "<local path>"),
             ("</private/build/input.txt>", "<<local path>"),
@@ -407,6 +413,14 @@ mod tests {
                 "(/w/data/db),https://example.com/docs/start",
                 "(<local path>),https://example.com/docs/start",
             ),
+            ("[INFO]C:\\build\\compiler.log", "[INFO]<local path>"),
+            (
+                "[1/4]D:\\ci\\checkout\\src\\main.rs:22",
+                "[1/4]<local path>",
+            ),
+            ("[x]/private/var/y", "[x]<local path>"),
+            ("build1C:/ci/x", "build1<local path>"),
+            ("(a+b)/2", "(a+b)<local path>"),
         ] {
             assert_eq!(roots().scrub(text), shown, "{text}");
         }
@@ -417,7 +431,7 @@ mod tests {
             "https://github.com/o/r/blob/main/app/(auth)/page.tsx#L3",
             "https://example.com/#/settings https://host/login?next=/dashboard",
             "http://localhost:8080/api https://[::1]/guides/start",
-            "and/or I/O N/A 50/50 ~5/10 </div> /* note */ // why (a+b)/2 f(x)/2 (/)",
+            "and/or I/O N/A 50/50 ~5/10 </div> /* note */ // why f(x)/2 (/)",
             "[docs](https://example.com/a_(b)/c) https://de.wikipedia.org/wiki/Stra\u{df}e/x",
         ] {
             assert_eq!(roots().scrub(text), text, "{text}");

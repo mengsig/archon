@@ -2954,9 +2954,14 @@ baseline and the files changed since it (`git diff -z --name-only`; the delta
 is per file, so old code in a changed file still blocks). A blocking finding
 whose location names a file tracked at the reviewed head outside that delta
 becomes a follow-up, its summary marked `[outside the carried review scope]`,
-unless its `category` or summary names a crash, panic, data loss, corruption
-or a security defect, or its ID is a carried open blocker; any other location
-keeps its flag. A BLOCKED verdict
+only when its `category` is one of `FOLLOW_UP_CATEGORIES` (`style`, `docs`,
+`documentation`, `naming`, `readability`, `maintainability`,
+`simplification`, `test-coverage`, `test-gap`, `nit`, `performance`; case and
+punctuation aside, matched whole), its summary names no crash, panic, data
+loss, corruption or security defect, and its ID is no carried open blocker.
+The rule fails closed: a missing, unknown or any other category (such as
+`correctness`, `security`, `data-loss` or `concurrency`) keeps the flag, as
+does any other location. A BLOCKED verdict
 left with no blocker and no unresolved ID reads as accepted with
 recommendations. This happens when the ledger records the verdict and when
 the lead's round is read, so wording cannot reopen the scope. Blockers the

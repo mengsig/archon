@@ -320,10 +320,7 @@ impl Issues<'_> {
     }
 
     async fn is_open(&self, url: &str) -> Result<bool, ArchonError> {
-        let prefix = format!("https://{GH_HOST}/{}/issues/", self.slug);
-        let number: u64 = url
-            .strip_prefix(&prefix)
-            .and_then(|n| n.parse().ok())
+        let number = issue_number(url, self.slug)
             .ok_or_else(|| ArchonError::Corrupt(format!("recorded issue URL: {url}")))?;
         let endpoint = format!("repos/{}/issues/{number}", self.slug);
         let ran = self.api(&[&endpoint, "--jq", ".state"], None).await?;
@@ -378,13 +375,30 @@ impl Issues<'_> {
         let ran = self.api(&args, Some(&issue.to_string())).await?;
         let url = gh::succeeded(ran, "gh api create a follow-up issue")?;
         let url = url.trim();
-        if !url.starts_with(&format!("https://{GH_HOST}/{}/issues/", self.slug)) {
+        if issue_number(url, self.slug).is_none() {
             return Err(ArchonError::Protocol(format!(
                 "GitHub returned no follow-up issue URL: {url}"
             )));
         }
         Ok(url.to_owned())
     }
+}
+
+/// The number of `url` when it is an issue of `slug` on github.com. GitHub
+/// names hosts and repositories case-insensitively and returns their own case.
+fn issue_number(url: &str, slug: &str) -> Option<u64> {
+    assert!(slug.split('/').count() == 2, "a slug is owner/repo: {slug}");
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    let (owner, rest) = path.split_once('/')?;
+    let (name, number) = rest.split_once("/issues/")?;
+    let named = format!("{owner}/{name}");
+    if !host.eq_ignore_ascii_case(GH_HOST) || !named.eq_ignore_ascii_case(slug) {
+        return None;
+    }
+    let digits = !number.is_empty() && !number.starts_with('0');
+    let number: u64 = number.parse().ok().filter(|_| digits)?;
+    assert!(number > 0, "an issue number is positive");
+    Some(number)
 }
 
 /// Replace `pr`'s section for the run's item with `links`; the new body.
@@ -491,6 +505,29 @@ mod tests {
             fingerprint("o/r", &finding("src/a.rs", 1, "Remove the doc comment.")),
         ] {
             assert_ne!(one, other);
+        }
+    }
+
+    #[test]
+    fn an_issue_url_matches_its_repository_whatever_the_case() {
+        for url in [
+            "https://github.com/mengsig/Archon/issues/7",
+            "https://GitHub.com/MENGSIG/archon/issues/7",
+            "https://github.com/mengsig/archon/issues/7",
+        ] {
+            assert_eq!(issue_number(url, "mengsig/archon"), Some(7), "{url}");
+        }
+        for url in [
+            "https://github.com/mengsig/other/issues/7",
+            "https://github.com/mengsig/archon/pull/7",
+            "https://github.com/mengsig/archon/issues/07",
+            "https://github.com/mengsig/archon/issues/",
+            "https://github.com/mengsig/archon/issues/7x",
+            "https://gitlab.com/mengsig/archon/issues/7",
+            "http://github.com/mengsig/archon/issues/7",
+            "https://github.com/mengsig/archon/extra/issues/7",
+        ] {
+            assert_eq!(issue_number(url, "mengsig/archon"), None, "{url}");
         }
     }
 

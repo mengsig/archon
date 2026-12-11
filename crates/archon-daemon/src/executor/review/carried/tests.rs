@@ -121,9 +121,11 @@ fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_still_blocks() {
     let mut read = blocked(
         &repo.head,
         vec![
-            finding("agt_r:1", "src/old.rs:1", Some("correctness")),
+            finding("agt_r:1", "src/old.rs:1", Some("maintainability")),
             finding("agt_r:2", "src/old.rs:1", Some("crash")),
             finding("agt_r:3", "src/new.rs:1", None),
+            finding("agt_r:4", "src/old.rs:1", Some("correctness")),
+            finding("agt_r:5", "src/old.rs:1", None),
         ],
     );
     assert_eq!(read.freeze(&scope), vec!["agt_r:1".to_owned()]);
@@ -131,7 +133,7 @@ fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_still_blocks() {
         .filter(|f| f.blocking)
         .map(|f| f.id.as_str())
         .collect();
-    assert_eq!(blocking, ["agt_r:2", "agt_r:3"]);
+    assert_eq!(blocking, ["agt_r:2", "agt_r:3", "agt_r:4", "agt_r:5"]);
     assert_eq!(read.outcome, RoleOutcome::Blocked);
 }
 
@@ -145,7 +147,10 @@ fn only_old_code_findings_accept_with_recommendations() {
     let scope = scope_in(repo.path(), &carried, &repo.head)
         .unwrap()
         .unwrap();
-    let mut read = blocked(&repo.head, vec![finding("agt_r:1", "src/old.rs:1", None)]);
+    let mut read = blocked(
+        &repo.head,
+        vec![finding("agt_r:1", "src/old.rs:1", Some("style"))],
+    );
     assert_eq!(read.freeze(&scope).len(), 1);
     assert_eq!(read.outcome, RoleOutcome::AcceptedWithRecommendations);
     assert!(
@@ -198,8 +203,8 @@ fn carried_open_blockers_keep_blocking_in_old_code() {
     let mut read = blocked(
         &repo.head,
         vec![
-            finding("agt_old:1", "src/old.rs:1", None),
-            finding("agt_other:2", "src/old.rs:1", None),
+            finding("agt_old:1", "src/old.rs:1", Some("style")),
+            finding("agt_other:2", "src/old.rs:1", Some("style")),
         ],
     );
     assert!(read.freeze(&scope).is_empty());

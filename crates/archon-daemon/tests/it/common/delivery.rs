@@ -277,7 +277,8 @@ else:
     assert len(body)<=65536
     if "labels" in payload:
         n=101+len(list(s.glob("follow-*.json")))
-        url=f"https://github.com/o/r/issues/{n}"
+        owner_repo="O/R" if (s/"mixed-case-issues").exists() else "o/r"
+        url=f"https://github.com/{owner_repo}/issues/{n}"
         (s/f"follow-{n}.json").write_text(json.dumps(dict(payload, url=url, state="open")))
         print(url)
         sys.exit(0)
@@ -393,6 +394,11 @@ impl FakeGh {
             serde_json::from_str(&std::fs::read_to_string(&file).expect("an issue")).expect("json");
         issue["state"] = json!("closed");
         std::fs::write(file, issue.to_string()).expect("closed");
+    }
+
+    /// GitHub names follow-up issues as `O/R`, the case the repository has there.
+    pub fn mixed_case_issue_urls(&self) {
+        std::fs::write(self.state.join("mixed-case-issues"), "").unwrap();
     }
 
     pub fn deny_issue_creation(&self) {

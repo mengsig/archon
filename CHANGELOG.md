@@ -58,7 +58,9 @@ and pipeline pauses hold running agents with their context. It requires
   deduplicated `archon-follow-up` GitHub issue per non-blocking review
   follow-up and links them in its body. Issue text is redacted and never
   carries briefs or operator text. A filing failure is shown on the item by
-  `archon queue show`, notified once, and never fails it.
+  `archon queue show`, notified once, and never fails it. An issue GitHub
+  names in another case than the repository's slug (`Owner/Repo`) counts as
+  that repository's when created or reused.
 
 ### Changed
 
@@ -66,8 +68,12 @@ and pipeline pauses hold running agents with their context. It requires
   plain retry or a fix item queued onto the same pull request no longer
   re-opens code an earlier review already read: its role reviewers are judged
   on the delta from the newest head an earlier review of the change read. A new
-  blocking finding outside that delta is recorded as a follow-up unless its
-  category is crash, panic, data loss, corruption or security. Blockers the
+  blocking finding outside that delta is recorded as a follow-up only when its
+  `category` is a low-stakes one (style, docs, documentation, naming,
+  readability, maintainability, simplification, test-coverage, test-gap, nit,
+  performance) and its summary names no crash, panic, data loss, corruption or
+  security defect; a missing, unknown or any other category, such as
+  correctness, keeps it blocking. Blockers the
   earlier item left open carry over by ID and hold the gate until a review
   resolves them. A fresh retry is reviewed in full. Before, such items could
   restart on findings in old code (PR #621).

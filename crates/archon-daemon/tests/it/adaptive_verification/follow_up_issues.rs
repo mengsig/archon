@@ -209,6 +209,47 @@ async fn a_lost_record_finds_the_open_issue_by_its_marker() {
     assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
 }
 
+async fn filing_error(h: &Harness, item: &QueueItem) -> Option<String> {
+    let request = Request::GetItem {
+        item: item.id.clone(),
+    };
+    let Reply::ItemDetail(detail) = h.cli(request).await.unwrap() else {
+        panic!("item detail");
+    };
+    detail.follow_up_issue_error
+}
+
+#[tokio::test]
+async fn a_mixed_case_repository_creates_and_reuses_its_linked_issue() {
+    let (h, gh) = filing_harness(FollowUpIssues::On).await;
+    gh.mixed_case_issue_urls();
+    let first = ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+    assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
+    assert_eq!(
+        filing_error(&h, &first).await,
+        None,
+        "a created issue files"
+    );
+    assert!(
+        gh.pr_labels(1)
+            .1
+            .contains("https://github.com/O/R/issues/101")
+    );
+
+    let second = ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+    assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
+    assert_eq!(
+        filing_error(&h, &second).await,
+        None,
+        "a reused issue files"
+    );
+    assert!(
+        gh.pr_labels(2)
+            .1
+            .contains("https://github.com/O/R/issues/101")
+    );
+}
+
 #[tokio::test]
 async fn a_failure_to_file_is_recorded_shown_and_told_once_without_failing_the_item() {
     let (h, gh) = filing_harness(FollowUpIssues::On).await;

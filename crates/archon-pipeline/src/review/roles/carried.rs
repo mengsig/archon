@@ -17,8 +17,50 @@ const ALWAYS_BLOCKING: [&str; 7] = [
     "secret",
 ];
 
+/// The only categories a blocking finding outside the carried delta may be made
+/// a follow-up for; any other, unknown or missing category keeps it blocking.
+pub const FOLLOW_UP_CATEGORIES: [&str; 11] = [
+    "style",
+    "docs",
+    "documentation",
+    "naming",
+    "readability",
+    "maintainability",
+    "simplification",
+    "test-coverage",
+    "test-gap",
+    "nit",
+    "performance",
+];
+
 /// Prefix Archon gives the summary of a finding the carried scope made a follow-up.
 pub const CARRIED_SCOPE_NOTE: &str = "[outside the carried review scope]";
+
+/// `text` lowercased with each run of other characters as one `-`, trimmed.
+fn normalized(text: &str) -> String {
+    let dashed: String = (text.to_lowercase().chars())
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let joined = (dashed.split('-').filter(|part| !part.is_empty()))
+        .collect::<Vec<_>>()
+        .join("-");
+    assert!(!joined.starts_with('-') && !joined.ends_with('-'));
+    joined
+}
+
+/// Whether `category` is one of [`FOLLOW_UP_CATEGORIES`] exactly, case and
+/// punctuation aside: only such a finding may leave the carried scope.
+pub fn may_follow_up(category: Option<&str>) -> bool {
+    let Some(category) = category.map(normalized).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    let eligible = FOLLOW_UP_CATEGORIES.contains(&category.as_str());
+    assert!(
+        !eligible || !always_blocks(Some(&category)),
+        "no follow-up category names a crash, data loss or security defect"
+    );
+    eligible
+}
 
 /// Whether `text` (a finding's category or summary) names a crash, data loss or
 /// security defect, which blocks outside the carried delta too.
@@ -26,11 +68,7 @@ pub fn always_blocks(text: Option<&str>) -> bool {
     let Some(raw) = text else {
         return false;
     };
-    let normalized: String = raw
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect();
+    let normalized = normalized(raw);
     let blocks = ALWAYS_BLOCKING.iter().any(|word| normalized.contains(word));
     assert!(
         blocks || !normalized.contains("crash"),
@@ -78,15 +116,17 @@ impl CarriedScope {
     }
 
     /// Whether a blocking finding is a follow-up under this scope: it answers no
-    /// carried ID, neither its category nor its summary names a crash, data loss
-    /// or security defect, and its location names a file tracked at the reviewed
-    /// head outside the delta. Any other location keeps its blocking flag.
+    /// carried ID, its category is one of [`FOLLOW_UP_CATEGORIES`], neither its
+    /// category nor its summary names a crash, data loss or security defect, and
+    /// its location names a file tracked at the reviewed head outside the delta.
+    /// Anything else keeps its blocking flag.
     pub fn frees(&self, finding: &RoleFinding) -> bool {
         assert!(!finding.id.is_empty(), "a role finding has an ID");
         if !finding.blocking || self.carried_open.contains(&finding.id) {
             return false;
         }
-        if always_blocks(finding.category.as_deref()) || always_blocks(Some(&finding.summary)) {
+        let category = finding.category.as_deref();
+        if !may_follow_up(category) || always_blocks(Some(&finding.summary)) {
             return false;
         }
         let path = finding.path().map(normalize_path).unwrap_or_default();
@@ -163,8 +203,12 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_in_old_code_is_a_follow_up_and_the_verdict_accepts() {
-        let mut read = verdict(vec![finding("agt_r:1", Some("src/old.rs:12"), None)]);
+    fn an_allowlisted_finding_in_old_code_is_a_follow_up_and_the_verdict_accepts() {
+        let mut read = verdict(vec![finding(
+            "agt_r:1",
+            Some("src/old.rs:12"),
+            Some("naming"),
+        )]);
         assert_eq!(read.freeze(&scope(&[])), vec!["agt_r:1".to_owned()]);
         assert!(!read.findings[0].blocking);
         assert!(read.findings[0].summary.starts_with(CARRIED_SCOPE_NOTE));
@@ -197,12 +241,60 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_unknown_or_unlisted_category_keeps_blocking_in_old_code() {
+        for category in [
+            None,
+            Some(""),
+            Some("correctness"),
+            Some("concurrency"),
+            Some("data"),
+            Some("regression"),
+            Some("docs/correctness"),
+            Some("style but wrong"),
+        ] {
+            let mut read = verdict(vec![finding("agt_r:1", Some("src/old.rs:3"), category)]);
+            assert!(read.freeze(&scope(&[])).is_empty(), "{category:?} blocks");
+            assert_eq!(read.outcome, RoleOutcome::Blocked);
+        }
+    }
+
+    #[test]
+    fn a_correctness_finding_deleting_records_stays_blocking() {
+        let mut raised = finding("agt_r:1", Some("src/old.rs:3"), Some("correctness"));
+        raised.summary =
+            "Replacing the destination deletes the only copy of the customer records".into();
+        let mut read = verdict(vec![raised]);
+        assert!(read.freeze(&scope(&[])).is_empty());
+        assert!(read.findings[0].blocking);
+        assert_eq!(read.outcome, RoleOutcome::Blocked);
+    }
+
+    #[test]
+    fn each_follow_up_category_frees_however_it_is_written() {
+        for category in FOLLOW_UP_CATEGORIES.into_iter().chain([
+            "Style",
+            " DOCS ",
+            "test_coverage",
+            "Test Coverage",
+            "nit.",
+        ]) {
+            let mut read = verdict(vec![finding(
+                "agt_r:1",
+                Some("src/old.rs:3"),
+                Some(category),
+            )]);
+            assert_eq!(read.freeze(&scope(&[])).len(), 1, "{category:?} frees");
+            assert_eq!(read.outcome, RoleOutcome::AcceptedWithRecommendations);
+        }
+    }
+
+    #[test]
     fn delta_carried_and_pathless_findings_keep_blocking() {
         let mut read = verdict(vec![
             finding("agt_r:1", Some("src/new.rs:4"), Some("correctness")),
-            finding("agt_r:2", Some("docs/a.md"), None),
-            finding("agt_old:1", Some("src/old.rs:9"), None),
-            finding("agt_r:3", None, None),
+            finding("agt_r:2", Some("docs/a.md"), Some("docs")),
+            finding("agt_old:1", Some("src/old.rs:9"), Some("style")),
+            finding("agt_r:3", None, Some("style")),
         ]);
         assert!(read.freeze(&scope(&["agt_old:1"])).is_empty());
         assert!(read.findings.iter().all(|f| f.blocking));
@@ -216,7 +308,7 @@ mod tests {
             "Crashes the daemon",
             "leaks a secret token",
         ] {
-            let mut raised = finding("agt_r:1", Some("src/old.rs:3"), None);
+            let mut raised = finding("agt_r:1", Some("src/old.rs:3"), Some("style"));
             raised.summary = summary.into();
             let mut read = verdict(vec![raised]);
             assert!(read.freeze(&scope(&[])).is_empty(), "{summary} blocks");
@@ -238,11 +330,11 @@ mod tests {
             "././:1",
             "./",
         ] {
-            let mut read = verdict(vec![finding("agt_r:1", Some(location), None)]);
+            let mut read = verdict(vec![finding("agt_r:1", Some(location), Some("style"))]);
             assert!(read.freeze(&scope(&[])).is_empty(), "{location} blocks");
             assert_eq!(read.outcome, RoleOutcome::Blocked);
         }
-        let mut read = verdict(vec![finding("agt_r:1", Some("src/né.rs:2"), None)]);
+        let mut read = verdict(vec![finding("agt_r:1", Some("src/né.rs:2"), Some("style"))]);
         assert_eq!(
             read.freeze(&scope(&[])).len(),
             1,
@@ -252,7 +344,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_carried_id_keeps_the_verdict_blocked() {
-        let mut read = verdict(vec![finding("agt_r:1", Some("src/old.rs:1"), None)]);
+        let mut read = verdict(vec![finding("agt_r:1", Some("src/old.rs:1"), Some("nit"))]);
         read.unresolved_findings = vec!["agt_old:1".into()];
         assert_eq!(read.freeze(&scope(&["agt_old:1"])).len(), 1);
         assert_eq!(read.outcome, RoleOutcome::Blocked);

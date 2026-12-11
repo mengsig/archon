@@ -110,7 +110,9 @@ async fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_blocks() {
     let built = commit_file(&workspace, "src/new.rs", "pub fn new() {}\n", "feat");
     let later_head = built["commit"].as_str().unwrap();
     let findings = json!([
-        {"id": "CR-1", "blocking": true, "location": "src/lib.rs:1", "summary": "old naming is unclear"},
+        {"id": "CR-1", "blocking": true, "location": "src/lib.rs:1", "category": "naming", "summary": "old naming is unclear"},
+        {"id": "CR-4", "blocking": true, "location": "src/lib.rs:1", "category": "correctness", "summary": "Replacing the destination deletes the only copy of the customer records"},
+        {"id": "CR-5", "blocking": true, "location": "src/lib.rs:1", "summary": "old naming has no category"},
         {"id": "CR-2", "blocking": true, "location": "src/lib.rs:1", "category": "security", "summary": "old input is trusted"},
         {"id": "CR-3", "blocking": true, "location": "src/new.rs:1", "summary": "new code is wrong"}
     ]);
@@ -125,6 +127,8 @@ async fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_blocks() {
     );
     assert!(flag("CR-2").1, "a security defect blocks anywhere");
     assert!(flag("CR-3").1, "the delta's defect blocks");
+    assert!(flag("CR-4").1, "a correctness defect blocks anywhere");
+    assert!(flag("CR-5").1, "a finding without a category blocks");
 }
 
 async fn deliver_draft_with_a_crash(h: &Harness) -> QueueItem {

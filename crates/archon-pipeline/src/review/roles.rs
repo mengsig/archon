@@ -10,7 +10,9 @@ mod result_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
-pub use carried::{CARRIED_SCOPE_NOTE, CarriedScope, always_blocks};
+pub use carried::{
+    CARRIED_SCOPE_NOTE, CarriedScope, FOLLOW_UP_CATEGORIES, always_blocks, may_follow_up,
+};
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
 pub use refusal::refusal_reason;
@@ -190,7 +192,7 @@ pub struct RoleFinding {
     pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
-    /// The reviewer's `category`; [`always_blocks`] names those the carried scope never frees.
+    /// The reviewer's `category`; the carried scope frees only a [`may_follow_up`] one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }

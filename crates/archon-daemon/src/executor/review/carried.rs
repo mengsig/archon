@@ -1,8 +1,8 @@
 //! The review scope a run carries from earlier reviews of its change: an earlier
 //! run of the item on its branch, or the items an `onto` item continues
 //! (ARCHITECTURE §8.2). Reviewers read the delta from the newest head an earlier
-//! review read; a new finding outside it is a follow-up unless it is a crash,
-//! data loss or a security defect, and the blockers handed over stay open by ID.
+//! review read; a new finding outside it is a follow-up only when its category
+//! is a low-stakes one, and the blockers handed over stay open by ID.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -12,8 +12,8 @@ use archon_core::id::QueueItemId;
 use archon_core::pull_request::OntoTarget;
 use archon_core::run::PipelineRun;
 use archon_pipeline::review::roles::{
-    CarriedScope, ReviewBudgetLedger, RoleEvaluation, RoleFinding, RoleRecordKind,
-    RoleReviewRecord, RoleVerdict, VerificationRole,
+    CarriedScope, FOLLOW_UP_CATEGORIES, ReviewBudgetLedger, RoleEvaluation, RoleFinding,
+    RoleRecordKind, RoleReviewRecord, RoleVerdict, VerificationRole,
 };
 use archon_queue::{RunReview, Store};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
@@ -494,11 +494,17 @@ fn handed_line(finding: &RoleFinding) -> String {
 
 fn rule_text(carried: &Carried) -> String {
     let baseline = carried.heads.first().expect("a carried scope has a head");
+    let categories = (FOLLOW_UP_CATEGORIES.iter())
+        .map(|c| format!("`{c}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut text = format!(
         "\n\n## Carried review scope\n\nAn earlier review of this change read `{baseline}`. \
 Have each reviewer read the delta from the newest such head that is an ancestor of the reviewed head. \
-A new finding in code outside that delta is `\"blocking\": false` (a follow-up) unless its `category` is \
-`crash`, `panic`, `data-loss`, `corruption` or `security` or its summary names one. Have each finding set `category` and a `location` of `path:line` relative to the repository. Archon enforces this on the reviewer's record.\n"
+A new finding in code outside that delta is `\"blocking\": false` (a follow-up) only when its `category` is \
+one of {categories} and its summary names no crash, panic, data loss, corruption or security defect; \
+any other or missing `category` (such as `correctness`, `security`, `data-loss` or `concurrency`) keeps it blocking. \
+Have each finding set `category` and a `location` of `path:line` relative to the repository. Archon enforces this on the reviewer's record.\n"
     );
     let open: Vec<String> = carried.carried_open().into_iter().collect();
     if !open.is_empty() {

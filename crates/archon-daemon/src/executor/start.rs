@@ -1335,4 +1335,33 @@ mod tests {
             "{refused}"
         );
     }
+
+    /// QA-1: a `direct` whose build is followed by a shipped report that can
+    /// commit too has no one build prompt, so its run refuses to start.
+    #[test]
+    fn accepted_risk_refuses_to_start_a_build_followed_by_a_shipped_work_report() {
+        let mut item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
+        item.set_risk_acceptance(Some(RiskAcceptance::from_cli(archon_core::now())));
+        let mut spec = builtin("direct");
+        let mut report = spec.file.stages[0].clone();
+        assert_eq!(report.kind, archon_core::catalog::StageKind::Work);
+        report.id = "report".into();
+        report.prompt = "report.md".into();
+        spec.file.stages.push(report);
+        spec.file
+            .pipeline
+            .ship
+            .as_mut()
+            .expect("direct ships")
+            .stage = "report".into();
+        spec.prompts
+            .insert("report.md".into(), TODAYS_PROMPT.into());
+        let refused = risk_accepted(&item, "direct", spec)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("2 stages that can commit ([\"implement\", \"report\"])"),
+            "{refused}"
+        );
+    }
 }

@@ -165,6 +165,16 @@ mod tests {
     /// A repository override of `direct` whose build reads `build.md` and
     /// whose stage after it, of `kind`, reads `prompt`; `ship` is shipped.
     fn overridden(kind: &str, prompt: &str, ship: &str) -> (tempfile::TempDir, PipelineSpec) {
+        discovered(&format!(
+            "[pipeline.ship]\nstage = \"{ship}\"\n\n[[stage]]\nid = \"build\"\n\
+             kind = \"work\"\nprompt = \"build.md\"\n\n[[stage]]\nid = \"report\"\n\
+             kind = \"{kind}\"\nprompt = \"{prompt}\"\n"
+        ))
+    }
+
+    /// A repository override of `direct` declaring `body` (its ship and stages)
+    /// with `build.md` and `implement.md` both holding the built-in prompt.
+    fn discovered(body: &str) -> (tempfile::TempDir, PipelineSpec) {
         let repo = tempfile::tempdir().unwrap();
         let dir = archon_core::paths::repo_archon_dir(repo.path())
             .join("pipelines")
@@ -172,10 +182,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = format!(
             "[pipeline]\nname = \"direct\"\ndescription = \"override\"\nversion = 1\n\
-             workspace = \"worktree\"\nrequires_repo = true\n\n[pipeline.ship]\n\
-             stage = \"{ship}\"\n\n[[stage]]\nid = \"build\"\nkind = \"work\"\n\
-             prompt = \"build.md\"\n\n[[stage]]\nid = \"report\"\nkind = \"{kind}\"\n\
-             prompt = \"{prompt}\"\n"
+             workspace = \"worktree\"\nrequires_repo = true\n\n{body}"
         );
         std::fs::write(dir.join(crate::catalog::PIPELINE_FILE), manifest).unwrap();
         let builtin = &direct().prompts[DIRECT_PROMPT];
@@ -234,6 +241,45 @@ mod tests {
         readonly.file.pipeline.workspace = WorkspaceMode::RepoReadonly;
         let refused = accept_risk(&readonly, "inbox 9").unwrap_err();
         assert!(refused.to_string().contains("no worktree"), "{refused}");
+    }
+
+    /// QA-1: the report shipped after the build may commit too, so which
+    /// prompt is the build's is ambiguous: refused, neither prompt rewritten.
+    #[test]
+    fn a_shipped_work_report_after_the_build_is_refused_not_rewritten() {
+        let (_repo, spec) = overridden("work", "implement.md", "report");
+        assert_eq!(spec.file.pipeline.ship.as_ref().unwrap().stage, "report");
+        let ids: Vec<_> = spec.file.stages.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["build", "report"], "the build comes first");
+        let refused = accept_risk(&spec, "inbox 9").unwrap_err().to_string();
+        assert!(
+            refused.contains("2 stages that can commit ([\"build\", \"report\"])"),
+            "{refused}"
+        );
+        assert_eq!(spec.prompts["build.md"], direct().prompts[DIRECT_PROMPT]);
+        assert_eq!(spec.prompts[DIRECT_PROMPT], direct().prompts[DIRECT_PROMPT]);
+    }
+
+    #[test]
+    fn a_read_only_ship_stage_rewrites_the_build_and_a_legacy_ship_agent_is_refused() {
+        let (_repo, reviewed) = discovered(
+            "[pipeline.ship]\nstage = \"report\"\n\n[[stage]]\nid = \"build\"\n\
+             kind = \"work\"\nprompt = \"build.md\"\n\n[[stage]]\nid = \"report\"\n\
+             kind = \"review\"\nprompt = \"implement.md\"\ngate = \"all_pass\"\n",
+        );
+        let accepted = accept_risk(&reviewed, "inbox 9").unwrap();
+        assert!(!accepted.prompts["build.md"].contains(RISK_ESCALATION));
+        assert_eq!(
+            accepted.prompts[DIRECT_PROMPT], reviewed.prompts[DIRECT_PROMPT],
+            "the shipped review's prompt stays as written"
+        );
+        let (_repo, legacy) = discovered(
+            "[[stage]]\nid = \"build\"\nkind = \"work\"\nprompt = \"build.md\"\n\n\
+             [[stage]]\nid = \"ship\"\nkind = \"ship\"\nprompt = \"implement.md\"\n",
+        );
+        assert!(legacy.file.pipeline.ship.is_none(), "an agent ships it");
+        let refused = accept_risk(&legacy, "inbox 9").unwrap_err().to_string();
+        assert!(refused.contains("[pipeline.ship] is missing"), "{refused}");
     }
 
     #[test]

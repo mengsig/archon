@@ -1616,11 +1616,17 @@ or `/archon item qi_… escalate=off`). The lead then builds risky work
 "Risks accepted by the operator" in the PR body and its summary; it still
 escalates for scope beyond the task, missing access, blocked dependencies or
 a contract it cannot meet. The prompt rewritten is the build's, whatever its
-file is named: the one stage that can commit, a `work` stage. A repository
-override of `direct` with no `[pipeline.ship]`, a workspace other than
-`worktree`, more than one `work` or `team` stage, a `team` build, or a build
-sharing its prompt file with another stage refuses to start an item holding
-it. Only the operator
+file is named: the one stage that can commit, a `work` stage, chosen by its
+kind and never by `[pipeline.ship]`. The shipped stage may be that build or a
+later one-agent `review` or `test` stage, whose prompt stays as written. A
+repository override of `direct` that leaves the build ambiguous is refused:
+no `[pipeline.ship]` (so a legacy override whose `kind = "ship"` agent ships
+is refused), a workspace other than `worktree`, more than one `work` or
+`team` stage (such as a shipped `work` report after the build), a `team`
+build, or a build sharing its prompt file with another stage. Granting
+`escalate=off` does not check the override: the refusal comes at run start,
+where the item fails before its run begins, with the reason as its error and
+no prompt rewritten. Only the operator
 can turn it off: their CLI, an `/archon` command, or `request_authority` with
 their citation; anyone can turn
 it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),

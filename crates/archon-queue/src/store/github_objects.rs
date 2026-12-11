@@ -469,8 +469,8 @@ impl Store {
 pub const IMPORT_KEY_PREFIX: &str = "github:";
 
 impl Store {
-    /// The import key `item` was queued under, if any: an import cut short
-    /// before its `imported` link was written is known by that alone.
+    /// The key in the import namespace `item` was queued under, if any: an
+    /// import cut short before its `imported` link is known by that alone.
     pub fn import_key_of(&self, item: &QueueItemId) -> Result<Option<String>, ArchonError> {
         use rusqlite::OptionalExtension;
         let key: Option<Option<String>> = self
@@ -485,12 +485,29 @@ impl Store {
         let Some(key) = key else {
             return Err(ArchonError::NotFound(format!("queue item {item}")));
         };
-        let key = key.filter(|key| key.starts_with(IMPORT_KEY_PREFIX));
-        assert!(
-            key.as_ref()
-                .is_none_or(|k| k.len() > IMPORT_KEY_PREFIX.len())
-        );
-        Ok(key)
+        // A bare prefix is still in the reserved namespace: an earlier caller's own key.
+        Ok(key.filter(|key| key.starts_with(IMPORT_KEY_PREFIX)))
+    }
+}
+
+impl Store {
+    /// Every readable item holding the operator's acceptance of risk; a
+    /// malformed row is left to the reads that report it.
+    pub fn risk_accepted_items(&self) -> Result<Vec<QueueItemId>, ArchonError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id FROM items \
+                 WHERE json_valid(data) AND json_extract(data, '$.risk_acceptance') IS NOT NULL \
+                 ORDER BY seq",
+            )
+            .ctx("prepare the risk-accepted items query")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .ctx("list risk-accepted items")?
+            .map(|id| QueueItemId::parse(&id.ctx("read a risk-accepted item")?))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
     }
 }
 

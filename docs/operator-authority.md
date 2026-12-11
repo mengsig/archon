@@ -358,7 +358,8 @@ whose build has started or succeeded keeps its `escalate`. A call without that c
 relay or stage message, or a web observer is refused. An item queued for an
 external GitHub request, an item imported from a GitHub issue (by its
 `imported_from`, `imported` link or `github:` import key), an initiative
-member, and a restack fix or refresh refuse it from every caller, the operator's CLI and
+member, and a restack fix or refresh archond queued refuse it from every
+caller, the operator's CLI and
 comments on that thread included: enqueue the work afresh as a standalone
 item. A whole-message command is trimmed once, so the evidence quotes the
 words it was parsed from; a citation that quotes no words is refused, and a
@@ -366,8 +367,8 @@ GitHub command whose words start past the first 4000 characters, which its
 evidence keeps, is ignored. Every
 stored set writes an `escalate=off` Authority entry naming its item (a cited
 enqueue's new item too) and the citation, besides the request's own entry,
-in one transaction with a per-item marker; a build start restores a missing
-entry, or the build does not start.
+once, in one transaction with a per-item marker. Daemon start, build start
+(or the build does not start) and a clear restore a missing entry.
 `escalate=on` is a tightening anyone may set; it clears the
 acceptance. See [the `direct` pipeline](PIPELINES.md#direct).
 

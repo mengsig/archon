@@ -787,18 +787,42 @@ async fn a_refresh_never_gets_escalate_off() {
     assert!(!h.item(&refreshed.id).await.risk_accepted);
 }
 
+/// Work the operator queued onto another item's branch is their own, so
+/// unlike a refresh it may be granted.
+#[tokio::test]
+async fn an_item_queued_onto_a_branch_is_still_the_callers_own() {
+    let h = harness(AetherMode::Dedicated).await;
+    let owner = queued(&h).await;
+    let model = queued(&h).await;
+    let mut onto = model.clone();
+    onto.id = archon_core::id::QueueItemId::new();
+    onto.model_plan = model.model_plan.copy_for(&model.id, &onto.id, None);
+    let fix = archon_queue::store::stacks::StackFix {
+        owner: owner.id.clone(),
+        branch: "archon/owner".into(),
+        team: false,
+        refresh: None,
+    };
+    let target = archon_core::pull_request::OntoTarget::Item(owner.id.clone());
+    let asked = archon_queue::store::Asked::everything(&onto);
+    let onto = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .enqueue_onto_branch(&onto, (None, &asked), &target, Some(&fix))
+        .unwrap();
+    let granted = item(h.cli(update(&onto, "escalate=off")).await);
+    assert!(granted.risk_accepted, "{granted:?}");
+}
+
 /// A grant stored without its Authority entry, as a crash between the two
 /// writes leaves it, gets the entry before its build starts; once only.
 #[tokio::test]
 async fn a_build_never_takes_an_unaudited_risk() {
     let h = harness(AetherMode::Dedicated).await;
     let queued = queued(&h).await;
-    let mut crashed = h.item(&queued.id).await;
-    crashed.set_risk_acceptance(Some(
-        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
-    ));
-    h.ctx.store.lock().await.update_item(&crashed).unwrap();
-    assert!(escalate_off_audits(&h).await.is_empty(), "no entry yet");
+    crash_after_storing(&h, &queued).await;
     h.dispatch().await;
     assert!(
         h.item(&queued.id).await.state.is_active(),
@@ -826,6 +850,86 @@ async fn a_build_never_takes_an_unaudited_risk() {
         1,
         "an audited grant is not audited again"
     );
+}
+
+/// Store `accepted` on `item` with no Authority entry, as a crash between
+/// the item's write and its entry leaves it.
+async fn crash_after_storing(h: &Harness, item: &QueueItem) {
+    let mut crashed = h.item(&item.id).await;
+    crashed.set_risk_acceptance(Some(
+        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
+    ));
+    h.ctx.store.lock().await.update_item(&crashed).unwrap();
+    assert!(escalate_off_audits(h).await.is_empty(), "no entry yet");
+}
+
+/// A grant never used still gets its entry: a daemon start restores it for
+/// a cancelled item, and a clear writes the grant's entry before its own.
+#[tokio::test]
+async fn every_stored_grant_gets_its_entry_once_used_or_not() {
+    let h = harness(AetherMode::Dedicated).await;
+    let cancelled = queued(&h).await;
+    crash_after_storing(&h, &cancelled).await;
+    let cancel = Request::CancelItem {
+        item: cancelled.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancelled");
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover");
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover again");
+    let audits = escalate_off_audits(&h).await;
+    assert_eq!(audits.len(), 1, "restored once: {audits:?}");
+    assert_eq!(audits[0].0, cancelled.id.as_str());
+
+    let cleared = queued(&h).await;
+    let mut crashed = h.item(&cleared.id).await;
+    crashed.set_risk_acceptance(Some(
+        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
+    ));
+    h.ctx.store.lock().await.update_item(&crashed).unwrap();
+    h.cli(update(&cleared, "escalate=on"))
+        .await
+        .expect("cleared");
+    let audits = escalate_off_audits(&h).await;
+    assert_eq!(audits.len(), 2, "the cleared grant's entry: {audits:?}");
+    assert_eq!(audits[1].0, cleared.id.as_str());
+    let actions = authority_feed(&h).await;
+    assert!(
+        actions.ends_with(&["escalate=off".into(), "escalate=on".into()]),
+        "{actions:?}"
+    );
+}
+
+/// A key a caller gave before `github:` was reserved, even the bare prefix,
+/// refuses escalate=off like an import and never stops archond.
+#[tokio::test]
+async fn a_bare_import_prefix_key_refuses_escalate_off_without_a_panic() {
+    let h = harness(AetherMode::Dedicated).await;
+    let model = queued(&h).await;
+    let mut legacy = model.clone();
+    legacy.id = archon_core::id::QueueItemId::new();
+    legacy.model_plan = model.model_plan.copy_for(&model.id, &legacy.id, None);
+    let legacy = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .insert_item(&legacy, Some("github:"))
+        .unwrap();
+    let refused = h.cli(update(&legacy, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("import key \"github:\""),
+        "{refused}"
+    );
+    h.cli(update(&legacy, "escalate=on"))
+        .await
+        .expect("a tightening still applies");
+    assert!(!h.item(&legacy.id).await.risk_accepted);
 }
 
 /// The post of a failed build keeps the acceptance, however long its title.

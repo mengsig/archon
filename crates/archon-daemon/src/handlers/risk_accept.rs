@@ -165,7 +165,7 @@ pub(crate) async fn decide_for(
         let switched = crate::executor::steer::switched_to(&store, item)?;
         let reshaped = crate::executor::steer::reshaped(&store, item)?;
         let key = store.import_key_of(&item.id)?;
-        let derived = store.stack_fix(&item.id)?.is_some();
+        let derived = generated_fix(&store, &item.id)?;
         (
             switched,
             reshaped,
@@ -185,6 +185,18 @@ pub(crate) async fn decide_for(
         reshaped,
     };
     decide(asked, target, provenance)
+}
+
+/// Whether `id` is a restack fix or refresh archond queued itself, not an
+/// item its caller queued `onto` another item's branch.
+fn generated_fix(store: &archon_queue::Store, id: &QueueItemId) -> Result<bool, ArchonError> {
+    let fix = store.stack_fix(id)?;
+    let onto = store.onto_branch(id)?;
+    assert!(
+        onto.is_none() || fix.is_some(),
+        "an onto item is indexed as a fix"
+    );
+    Ok(fix.is_some() && onto.is_none())
 }
 
 /// The issue `item` was imported from by its `imported` link: an item
@@ -231,30 +243,33 @@ pub(crate) fn check_unstarted(item: &QueueItem, change: &RiskChange) -> Result<(
 }
 
 /// What a change of an item's acceptance tells: the note for its history,
-/// and the Authority feed entry naming the item it was stored on.
+/// the acceptance whose `escalate=off` entry must exist (the one set or the
+/// one cleared), and for a clear its own `escalate=on` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RiskNote {
     pub text: String,
-    pub audit: Option<FeedEntry>,
-    /// For a set, the marker written with its entry, so a build knows it was audited.
-    pub marker: Option<String>,
+    pub granted: RiskAcceptance,
+    pub cleared: Option<FeedEntry>,
 }
 
 /// Apply `change` to `item`; what it tells when it changed.
 pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNote> {
-    let before = item.risk_acceptance.as_deref().cloned();
-    let (text, audit, marker) = match change {
+    let note = match change {
         RiskChange::Keep => return None,
         RiskChange::Clear => {
             // A concurrent change may have cleared it already: nothing to tell.
-            let cleared = before.as_ref()?;
+            let cleared = item.risk_acceptance.as_deref()?.clone();
             item.set_risk_acceptance(None);
             let text = format!(
                 "escalate of {} turned back on: risky work escalates again.",
                 item.id
             );
-            let audit = audit_clear(&item.id, cleared, "escalate=on asked");
-            (text, Some(audit), None)
+            let entry = audit_clear(&item.id, &cleared, "escalate=on asked");
+            RiskNote {
+                text,
+                granted: cleared,
+                cleared: Some(entry),
+            }
         }
         RiskChange::Set(cited) => {
             item.set_risk_acceptance(Some(cited.clone()));
@@ -264,7 +279,11 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
                 item.id,
                 cited.line()
             );
-            (text, Some(audit_set(&item.id, cited)), Some(marker(cited)))
+            RiskNote {
+                text,
+                granted: cited.clone(),
+                cleared: None,
+            }
         }
     };
     assert_eq!(
@@ -272,11 +291,7 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
         matches!(change, RiskChange::Set(_)),
         "the item follows the change"
     );
-    Some(RiskNote {
-        text,
-        audit,
-        marker,
-    })
+    Some(note)
 }
 
 /// Clear the acceptance of an item a steer moved off the direct pipeline's
@@ -289,42 +304,67 @@ pub(crate) fn clear_on_reshape(item: &mut QueueItem, why: &str) -> Option<RiskNo
         "{why}, so its {} no longer applies: escalate is on again and risky work escalates.",
         cleared.line()
     );
-    let audit = Some(audit_clear(&item.id, &cleared, why));
-    let marker = None;
+    let entry = audit_clear(&item.id, &cleared, why);
     Some(RiskNote {
         text,
-        audit,
-        marker,
+        granted: cleared,
+        cleared: Some(entry),
     })
 }
 
-/// Post `note` to the item's history and write its Authority feed entry.
-/// The change is already stored: a failed entry is logged, and a build of a
-/// set without its entry restores it or refuses to start ([`ensure_audited`]).
+/// Post `note` to the item's history and write its Authority feed entries.
+/// The change is already stored: a failed entry is logged, and a build start
+/// or daemon start restores a missing set entry ([`ensure_audited`]).
 pub(crate) async fn announce(ctx: &DaemonContext, id: &QueueItemId, note: &RiskNote) {
     super::items::post_note(ctx, id, &note.text).await;
-    let Some(entry) = &note.audit else {
-        return;
+    let mut written = Vec::new();
+    let result = {
+        let mut store = ctx.store.lock().await;
+        write_note(&mut store, id, note, &mut written)
+    };
+    crate::feed::publish(ctx, written);
+    if let Err(error) = result {
+        tracing::error!(item = %id, %error, "escalate change not written to the Authority feed");
+    }
+}
+
+/// Write `note`'s entries: the set's once, then any clear's, which cites it.
+fn write_note(
+    store: &mut archon_queue::Store,
+    id: &QueueItemId,
+    note: &RiskNote,
+    written: &mut Vec<archon_core::notify::FeedItem>,
+) -> Result<(), ArchonError> {
+    written.extend(record_set(store, id, &note.granted)?);
+    let Some(entry) = &note.cleared else {
+        return Ok(());
     };
     assert!(
-        matches!(entry, FeedEntry::Authority { .. }),
+        matches!(entry, FeedEntry::Authority { action, .. } if action == "escalate=on"),
+        "a clear's own entry"
+    );
+    written.push(store.append_feed(entry.clone(), archon_core::now())?);
+    Ok(())
+}
+
+/// Append the `escalate=off` entry of `set` on item `id` with its marker, in
+/// one transaction, unless the marker says it is there: so never twice.
+fn record_set(
+    store: &mut archon_queue::Store,
+    id: &QueueItemId,
+    set: &RiskAcceptance,
+) -> Result<Option<archon_core::notify::FeedItem>, ArchonError> {
+    let (key, marker) = (audit_key(id), marker(set));
+    if store.kv_get(&key)?.as_deref() == Some(marker.as_str()) {
+        return Ok(None);
+    }
+    let entry = audit_set(id, set);
+    let written = store.append_feed_with_kv(entry, archon_core::now(), &[(&key, &marker)])?;
+    assert!(
+        matches!(written.entry, FeedEntry::Authority { .. }),
         "an Authority entry"
     );
-    let marker = note.marker.as_deref().map(|marker| (audit_key(id), marker));
-    let mut store = ctx.store.lock().await;
-    let written = match &marker {
-        Some((key, marker)) => {
-            store.append_feed_with_kv(entry.clone(), archon_core::now(), &[(key, marker)])
-        }
-        None => store.append_feed(entry.clone(), archon_core::now()),
-    };
-    drop(store);
-    match written {
-        Ok(item) => crate::feed::publish(ctx, vec![item]),
-        Err(error) => {
-            tracing::error!(item = %id, %error, "escalate change not written to the Authority feed")
-        }
-    }
+    Ok(Some(written))
 }
 
 /// Make sure the acceptance `item` holds has its Authority entry before its
@@ -337,25 +377,38 @@ pub(crate) async fn ensure_audited(
         return Ok(());
     };
     assert!(item.risk_accepted, "the flag follows the citation");
-    let (key, marker) = (audit_key(&item.id), marker(set));
-    let mut store = ctx.store.lock().await;
-    if store.kv_get(&key)?.as_deref() == Some(marker.as_str()) {
-        return Ok(());
+    let restored = record_set(&mut *ctx.store.lock().await, &item.id, set).map_err(|error| {
+        error.with_detail(&format!(
+            "item {} holds {} with no Authority entry, so its build does not start",
+            item.id,
+            set.line()
+        ))
+    })?;
+    if let Some(restored) = restored {
+        tracing::warn!(item = %item.id, "restored the Authority entry of an accepted risk");
+        crate::feed::publish(ctx, vec![restored]);
     }
-    tracing::warn!(item = %item.id, "restoring the Authority entry of an accepted risk before its build");
-    let entry = audit_set(&item.id, set);
-    let written = store
-        .append_feed_with_kv(entry, archon_core::now(), &[(&key, &marker)])
-        .map_err(|error| {
-            error.with_detail(&format!(
-                "item {} holds {} with no Authority entry, so its build does not start",
-                item.id,
-                set.line()
-            ))
-        })?;
-    drop(store);
-    assert!(matches!(written.entry, FeedEntry::Authority { .. }));
-    crate::feed::publish(ctx, vec![written]);
+    Ok(())
+}
+
+/// At daemon start, restore the entry of every acceptance stored without
+/// one, as a crash between the item's write and its entry leaves it. One
+/// that fails is logged and never stops recovery: its build start refuses.
+pub(crate) async fn restore_audits(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let accepted = ctx.store.lock().await.risk_accepted_items()?;
+    for id in accepted {
+        let item = ctx.store.lock().await.item(&id);
+        let restored = match item {
+            Ok(item) => {
+                assert_eq!(item.id, id, "the item asked for");
+                ensure_audited(ctx, &item).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = restored {
+            tracing::error!(item = %id, %error, "accepted risk's Authority entry not restored; its build will not start without it");
+        }
+    }
     Ok(())
 }
 
@@ -612,7 +665,8 @@ mod tests {
         )
         .unwrap();
         assert!(note.text.contains("risk accepted by operator (inbox 14)"));
-        let Some(FeedEntry::Authority { action, result, .. }) = &note.audit else {
+        assert_eq!(note.cleared, None, "a set writes only its own entry");
+        let FeedEntry::Authority { action, result, .. } = audit_set(&item.id, &note.granted) else {
             panic!("a cited set is in the Authority feed with its item: {note:?}");
         };
         assert_eq!(action, "escalate=off");
@@ -623,20 +677,24 @@ mod tests {
         assert_eq!(item.escalate(), EscalateMode::Off);
         let note = clear_on_reshape(&mut item, "it was switched to adaptive").unwrap();
         assert!(note.text.contains("no longer applies"), "{note:?}");
+        assert_eq!(
+            note.granted.inbox,
+            Some(14),
+            "a clear first makes sure of its set"
+        );
         let Some(FeedEntry::Authority {
             action, evidence, ..
-        }) = note.audit
+        }) = note.cleared
         else {
             panic!("a clear is in the Authority feed: {note:?}");
         };
         assert_eq!((action.as_str(), evidence.seq), ("escalate=on", 14));
         assert!(!item.risk_accepted && item.risk_acceptance.is_none());
-        let cli = apply(
-            &mut item,
-            &RiskChange::Set(RiskAcceptance::from_cli(archon_core::now())),
-        );
-        assert!(
-            cli.unwrap().audit.is_some(),
+        let cli = RiskAcceptance::from_cli(archon_core::now());
+        let note = apply(&mut item, &RiskChange::Set(cli.clone()));
+        assert_eq!(
+            note.unwrap().granted,
+            cli,
             "a CLI set is in the Authority feed"
         );
     }

@@ -5919,8 +5919,10 @@ The prompt names only where the operator said it; the quote stays in the
 citation and the Authority feed. An item queued for an external request,
 imported from a GitHub issue (`imported_from`, its `imported` link or its
 `github:` import key), in an initiative, or a restack fix or refresh
-refuses it. Each set's Authority entry is written with a `risk_audit:<item>`
-marker in one transaction; a build start restores a missing entry or fails. Retries keep it; new and dependent items,
+archond queued (not an item queued onto a branch) refuses it. Each set's
+Authority entry is written once, with a `risk_audit:<item>` marker in one
+transaction; daemon start, build start (or it fails) and a clear restore a
+missing one. Retries keep it; new and dependent items,
 restack fixes and refreshes do not inherit it, and a steer that switches
 pipeline or inserts a stage clears it.
 

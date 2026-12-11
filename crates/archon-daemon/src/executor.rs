@@ -752,8 +752,10 @@ pub async fn decide_gate(
 /// On daemon start: rebuild drivers for active runs with `RunDriver::resume`
 /// and requeue `dispatching` items that never got a run. `ctx.recovery`
 /// counts the runs as they recover and is finished once all did; a failure
-/// is left to the caller, which decides between standby and an exit.
+/// is left to the caller, which decides between standby and an exit. First,
+/// every accepted risk stored without its Authority entry gets it.
 pub async fn recover(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    crate::handlers::risk_accept::restore_audits(ctx).await?;
     let follow = recover::recover(ctx).await?;
     run_follow_up(ctx, follow).await?;
     ctx.recovery.finish();

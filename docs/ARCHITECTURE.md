@@ -5917,8 +5917,10 @@ derived `risk_accepted`), and its build prompt then lists security,
 concurrency, migration and public-API risks instead of escalating for them.
 The prompt names only where the operator said it; the quote stays in the
 citation and the Authority feed. An item queued for an external request,
-imported from a GitHub issue (`imported_from`, or its `imported` link) or
-in an initiative refuses it. Retries keep it; new and dependent items,
+imported from a GitHub issue (`imported_from`, its `imported` link or its
+`github:` import key), in an initiative, or a restack fix or refresh
+refuses it. Each set's Authority entry is written with a `risk_audit:<item>`
+marker in one transaction; a build start restores a missing entry or fails. Retries keep it; new and dependent items,
 restack fixes and refreshes do not inherit it, and a steer that switches
 pipeline or inserts a stage clears it.
 

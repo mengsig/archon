@@ -453,7 +453,7 @@ impl Store {
 
     /// The item an earlier import created under idempotency `key`.
     pub fn imported_item(&self, key: &str) -> Result<Option<QueueItem>, ArchonError> {
-        assert!(key.starts_with("github:"), "an import's key");
+        assert!(key.starts_with(IMPORT_KEY_PREFIX), "an import's key");
         let item = super::items::by_key(&self.conn, key)?;
         Ok(item)
     }
@@ -462,6 +462,35 @@ impl Store {
     /// (SQLite's `total_changes`), so a check can show that a path wrote nothing.
     pub fn rows_written(&self) -> u64 {
         self.conn.total_changes()
+    }
+}
+
+/// The idempotency key prefix `import_issue` alone queues items under.
+pub const IMPORT_KEY_PREFIX: &str = "github:";
+
+impl Store {
+    /// The import key `item` was queued under, if any: an import cut short
+    /// before its `imported` link was written is known by that alone.
+    pub fn import_key_of(&self, item: &QueueItemId) -> Result<Option<String>, ArchonError> {
+        use rusqlite::OptionalExtension;
+        let key: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT idempotency_key FROM items WHERE id = ?1",
+                [item.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ctx("read an item's idempotency key")?;
+        let Some(key) = key else {
+            return Err(ArchonError::NotFound(format!("queue item {item}")));
+        };
+        let key = key.filter(|key| key.starts_with(IMPORT_KEY_PREFIX));
+        assert!(
+            key.as_ref()
+                .is_none_or(|k| k.len() > IMPORT_KEY_PREFIX.len())
+        );
+        Ok(key)
     }
 }
 

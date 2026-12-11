@@ -60,15 +60,21 @@ and pipeline pauses hold running agents with their context. It requires
   accepted by the operator" instead of escalating. Only the operator turns it
   off, for exactly that item: an item queued for an external GitHub request,
   an item imported from a GitHub issue (now recorded as `imported_from`; an
-  earlier import is known by its `imported` link) and an initiative member
-  refuse it, and restack fixes and refreshes made from the item never inherit
-  it. The build prompt names only where the operator said it, never the
-  quoted words, which stay in the item's citation and the Authority feed. Each
-  stored set has an `escalate=off` Authority entry naming its item, a cited
-  enqueue's new item included. A whole-message command is trimmed once before
-  its evidence is kept, so leading whitespace no longer leaves a blank quote
-  that stopped archond; a blank quote is refused. Failed outcome posts carry
-  the acceptance like the others, however long the title.
+  earlier import is known by its `imported` link or its `github:` import
+  key), an initiative member, and a restack fix or refresh refuse it; fixes
+  and refreshes made from the item never inherit it. Idempotency keys
+  starting `github:` are reserved for `import_issue`, and an import never
+  adopts an item holding an acceptance. The build prompt names only where
+  the operator said it, never the quoted words, which stay in the item's
+  citation and the Authority feed. Each stored set has an `escalate=off`
+  Authority entry naming its item, a cited enqueue's new item included,
+  written with a marker in the same transaction; a build whose set has no
+  entry, as a crash between writes leaves it, restores the entry or does not
+  start. A whole-message command is trimmed once before its evidence is
+  kept, so leading whitespace no longer leaves a blank quote that stopped
+  archond; a blank quote is refused, and a GitHub command whose words start
+  past the first 4000 characters is ignored. Failed outcome posts carry the
+  acceptance like the others, however long the title.
 
 ### Changed
 

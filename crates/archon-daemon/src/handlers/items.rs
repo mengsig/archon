@@ -84,8 +84,31 @@ pub(super) async fn enqueue_imported(
     let by = Authority::Daemon;
     let provenance = risk_accept::Provenance::of(by);
     let item = enqueue_from(ctx, req, (by, &provenance), Some(issue)).await?;
-    assert!(!item.risk_accepted, "an imported item never accepts risk");
+    if item.risk_accepted {
+        return Err(ArchonError::Forbidden(format!(
+            "the import key of https://{}/{}/issues/{} names item {}, which holds the \
+             operator's acceptance of risk: an import never resumes an item queued another way",
+            issue.host, issue.repo, issue.number, item.id
+        )));
+    }
     Ok(item)
+}
+
+/// Refuse a key in the import namespace from anything but `import_issue`,
+/// so an import's replay never returns an item queued another way.
+fn check_import_key(key: Option<&str>, imported: Option<&GithubRef>) -> Result<(), ArchonError> {
+    let reserved = key.is_some_and(|key| key.starts_with(archon_queue::store::IMPORT_KEY_PREFIX));
+    assert!(
+        imported.is_none() || reserved,
+        "import_issue keys its items in the import namespace"
+    );
+    if reserved && imported.is_none() {
+        return Err(ArchonError::Invalid(format!(
+            "idempotency keys starting {:?} are reserved for import_issue",
+            archon_queue::store::IMPORT_KEY_PREFIX
+        )));
+    }
+    Ok(())
 }
 
 async fn enqueue_item_as(
@@ -110,6 +133,8 @@ async fn enqueue_from(
         pipeline: &resolved.pipeline,
         origin: req.origin.as_ref(),
         imported,
+        import_key: None,
+        derived: false,
         initiative: None,
         current: None,
         reshaped: false,
@@ -119,6 +144,7 @@ async fn enqueue_from(
         .idempotency_key
         .as_deref()
         .filter(|k| !k.trim().is_empty());
+    check_import_key(key, imported)?;
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
     let onto = enqueue_onto(ctx, &env, &resolved.spec, target, key).await?;
     req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;

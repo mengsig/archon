@@ -16,6 +16,11 @@ use crate::{chat_answer, chat_merge, feed};
 /// The audit result of a command whose own result line follows it.
 pub(crate) const OUTCOME_FOLLOWS: &str = "received; outcome follows";
 
+/// Why a command whose words lie past the recorded evidence never runs.
+const UNCITED_COMMAND: &str = "Operator command ignored: its words start past the first 4000 \
+     characters of the message, so its citation could not quote them. Send the command at \
+     the start of a message.";
+
 pub(crate) async fn handle(
     ctx: &DaemonContext,
     event: &AetherEvent,
@@ -103,13 +108,16 @@ async fn execute(
     if crate::authority::bare_reply(ctx, &evidence).await? {
         return Ok(());
     }
-    let text = command_text(text, github);
-    let text = unalias(text);
+    let command = command_text(text, github);
+    let text = unalias(command);
     let text = text.as_ref();
     if text.starts_with('/') && text.chars().count() > evidence::MAX_MESSAGE_CHARS {
         return feed::system(ctx, "Operator command exceeds the 4000-character limit.")
             .await
             .map(drop);
+    }
+    if text.starts_with('/') && !evidence.text.contains(command) {
+        return feed::system(ctx, UNCITED_COMMAND).await.map(drop);
     }
     if let Some(result) = crate::authority::command(ctx, &evidence, text).await {
         let label = command_label(text);

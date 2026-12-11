@@ -282,6 +282,7 @@ async fn prepare(
     let switched = super::steer::switched_to(&*ctx.store.lock().await, item)?;
     let effective = switched.as_deref().unwrap_or(&item.pipeline);
     let mut current = risk_accepted(item, effective, shaped)?;
+    crate::handlers::risk_accept::ensure_audited(ctx, item).await?;
     // A run keeps the review strategy it started with, whatever a reload says later.
     current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;

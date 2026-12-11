@@ -2,7 +2,7 @@
 //! of risk on a direct item, whose build then goes ahead on risky work
 //! instead of escalating; `on`, a tightening anyone may ask for, clears it.
 //! Only operator provenance turns it off, and never for an external request,
-//! an imported issue or an initiative member.
+//! an imported issue, an initiative member or a restack fix or refresh.
 
 use archon_core::authority::OperatorMessage;
 use archon_core::autonomy::EscalateMode;
@@ -55,6 +55,10 @@ pub(crate) struct Target<'a> {
     pub origin: Option<&'a GithubThread>,
     /// The GitHub issue it was imported from, whose words are its brief.
     pub imported: Option<&'a GithubRef>,
+    /// The import key it was queued under: an import cut short before its link has only that.
+    pub import_key: Option<&'a str>,
+    /// A restack fix or refresh archond queued for another item's work.
+    pub derived: bool,
     /// The initiative it is a member of, whose plan the operator never approved item by item.
     pub initiative: Option<&'a InitiativeId>,
     pub current: Option<&'a RiskAcceptance>,
@@ -107,8 +111,8 @@ fn grant(target: Target<'_>, provenance: &Provenance) -> Result<RiskChange, Arch
     Ok(RiskChange::Set(cited.clone()))
 }
 
-/// Refuse escalate=off for an item whose work an outsider or a plan wrote:
-/// queued for a GitHub request, imported from an issue, or an initiative member.
+/// Refuse escalate=off for an item whose work an outsider, a plan or archond
+/// wrote: a GitHub request, an imported issue, an initiative member or a fix.
 fn refuse_external(target: Target<'_>) -> Result<(), ArchonError> {
     let afresh = "enqueue the work afresh, as a standalone item of your own, to accept its risk";
     if let Some(thread) = target.origin {
@@ -123,6 +127,18 @@ fn refuse_external(target: Target<'_>) -> Result<(), ArchonError> {
             "this item was imported from the GitHub issue https://{}/{}/issues/{}, whose \
              words are its brief: like an external request it never gets escalate=off; {afresh}",
             issue.host, issue.repo, issue.number
+        )));
+    }
+    if let Some(key) = target.import_key {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was queued under the import key {key:?}, so a GitHub issue's words \
+             are its brief: like an external request it never gets escalate=off; {afresh}"
+        )));
+    }
+    if target.derived {
+        return Err(ArchonError::Forbidden(format!(
+            "this item is a restack fix or refresh archond queued for another item's work: \
+             escalate=off is an operator grant for one standalone item; {afresh}"
         )));
     }
     if let Some(initiative) = target.initiative {
@@ -144,16 +160,26 @@ pub(crate) async fn decide_for(
     if asked.is_none() {
         return Ok(RiskChange::Keep);
     }
-    let (switched, reshaped, linked) = {
+    let (switched, reshaped, linked, key, derived) = {
         let store = ctx.store.lock().await;
         let switched = crate::executor::steer::switched_to(&store, item)?;
         let reshaped = crate::executor::steer::reshaped(&store, item)?;
-        (switched, reshaped, imported_link(&store, item)?)
+        let key = store.import_key_of(&item.id)?;
+        let derived = store.stack_fix(&item.id)?.is_some();
+        (
+            switched,
+            reshaped,
+            imported_link(&store, item)?,
+            key,
+            derived,
+        )
     };
     let target = Target {
         pipeline: switched.as_deref().unwrap_or(&item.pipeline),
         origin: item.origin.as_ref(),
         imported: item.imported_from.as_deref().or(linked.as_ref()),
+        import_key: key.as_deref(),
+        derived,
         initiative: item.initiative.as_ref(),
         current: item.risk_acceptance.as_deref(),
         reshaped,
@@ -205,17 +231,19 @@ pub(crate) fn check_unstarted(item: &QueueItem, change: &RiskChange) -> Result<(
 }
 
 /// What a change of an item's acceptance tells: the note for its history,
-/// and the Authority feed entry when no audited authority request wrote one.
+/// and the Authority feed entry naming the item it was stored on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RiskNote {
     pub text: String,
     pub audit: Option<FeedEntry>,
+    /// For a set, the marker written with its entry, so a build knows it was audited.
+    pub marker: Option<String>,
 }
 
 /// Apply `change` to `item`; what it tells when it changed.
 pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNote> {
     let before = item.risk_acceptance.as_deref().cloned();
-    let (text, audit) = match change {
+    let (text, audit, marker) = match change {
         RiskChange::Keep => return None,
         RiskChange::Clear => {
             // A concurrent change may have cleared it already: nothing to tell.
@@ -225,10 +253,8 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
                 "escalate of {} turned back on: risky work escalates again.",
                 item.id
             );
-            (
-                text,
-                Some(audit_clear(&item.id, cleared, "escalate=on asked")),
-            )
+            let audit = audit_clear(&item.id, cleared, "escalate=on asked");
+            (text, Some(audit), None)
         }
         RiskChange::Set(cited) => {
             item.set_risk_acceptance(Some(cited.clone()));
@@ -238,7 +264,7 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
                 item.id,
                 cited.line()
             );
-            (text, Some(audit_set(&item.id, cited)))
+            (text, Some(audit_set(&item.id, cited)), Some(marker(cited)))
         }
     };
     assert_eq!(
@@ -246,7 +272,11 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
         matches!(change, RiskChange::Set(_)),
         "the item follows the change"
     );
-    Some(RiskNote { text, audit })
+    Some(RiskNote {
+        text,
+        audit,
+        marker,
+    })
 }
 
 /// Clear the acceptance of an item a steer moved off the direct pipeline's
@@ -260,11 +290,17 @@ pub(crate) fn clear_on_reshape(item: &mut QueueItem, why: &str) -> Option<RiskNo
         cleared.line()
     );
     let audit = Some(audit_clear(&item.id, &cleared, why));
-    Some(RiskNote { text, audit })
+    let marker = None;
+    Some(RiskNote {
+        text,
+        audit,
+        marker,
+    })
 }
 
 /// Post `note` to the item's history and write its Authority feed entry.
-/// The change is already stored, so like the note a failed entry is logged.
+/// The change is already stored: a failed entry is logged, and a build of a
+/// set without its entry restores it or refuses to start ([`ensure_audited`]).
 pub(crate) async fn announce(ctx: &DaemonContext, id: &QueueItemId, note: &RiskNote) {
     super::items::post_note(ctx, id, &note.text).await;
     let Some(entry) = &note.audit else {
@@ -274,9 +310,64 @@ pub(crate) async fn announce(ctx: &DaemonContext, id: &QueueItemId, note: &RiskN
         matches!(entry, FeedEntry::Authority { .. }),
         "an Authority entry"
     );
-    if let Err(error) = crate::feed::append(ctx, entry.clone()).await {
-        tracing::error!(item = %id, %error, "escalate change not written to the Authority feed");
+    let marker = note.marker.as_deref().map(|marker| (audit_key(id), marker));
+    let mut store = ctx.store.lock().await;
+    let written = match &marker {
+        Some((key, marker)) => {
+            store.append_feed_with_kv(entry.clone(), archon_core::now(), &[(key, marker)])
+        }
+        None => store.append_feed(entry.clone(), archon_core::now()),
+    };
+    drop(store);
+    match written {
+        Ok(item) => crate::feed::publish(ctx, vec![item]),
+        Err(error) => {
+            tracing::error!(item = %id, %error, "escalate change not written to the Authority feed")
+        }
     }
+}
+
+/// Make sure the acceptance `item` holds has its Authority entry before its
+/// build takes the risk: restore a missing one, or refuse to start.
+pub(crate) async fn ensure_audited(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+) -> Result<(), ArchonError> {
+    let Some(set) = item.risk_acceptance.as_deref() else {
+        return Ok(());
+    };
+    assert!(item.risk_accepted, "the flag follows the citation");
+    let (key, marker) = (audit_key(&item.id), marker(set));
+    let mut store = ctx.store.lock().await;
+    if store.kv_get(&key)?.as_deref() == Some(marker.as_str()) {
+        return Ok(());
+    }
+    tracing::warn!(item = %item.id, "restoring the Authority entry of an accepted risk before its build");
+    let entry = audit_set(&item.id, set);
+    let written = store
+        .append_feed_with_kv(entry, archon_core::now(), &[(&key, &marker)])
+        .map_err(|error| {
+            error.with_detail(&format!(
+                "item {} holds {} with no Authority entry, so its build does not start",
+                item.id,
+                set.line()
+            ))
+        })?;
+    drop(store);
+    assert!(matches!(written.entry, FeedEntry::Authority { .. }));
+    crate::feed::publish(ctx, vec![written]);
+    Ok(())
+}
+
+/// The kv key marking which acceptance of item `id` has its Authority entry.
+fn audit_key(id: &QueueItemId) -> String {
+    format!("risk_audit:{id}")
+}
+
+/// The marker of `set`: the moment it was set, which a later grant changes.
+fn marker(set: &RiskAcceptance) -> String {
+    set.set_at
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 /// The operator message `accepted` cites, as the Authority feed shows it.
@@ -344,6 +435,8 @@ mod tests {
             pipeline: DEFAULT_PIPELINE,
             origin: None,
             imported: None,
+            import_key: None,
+            derived: false,
             initiative: None,
             current: None,
             reshaped: false,
@@ -464,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn an_imported_issue_or_an_initiative_member_never_gets_escalate_off() {
+    fn an_import_an_initiative_member_or_a_fix_never_gets_escalate_off() {
         let issue = GithubRef {
             host: "github.com".into(),
             repo: "o/r".into(),
@@ -480,12 +573,22 @@ mod tests {
             initiative: Some(&initiative),
             ..direct()
         };
+        let keyed = Target {
+            import_key: Some("github:github.com/o/r#9"),
+            ..direct()
+        };
+        let derived = Target {
+            derived: true,
+            ..direct()
+        };
         let operator = Provenance::Operator(cited(OperatorChannel::Cli));
         for (target, said) in [
             (
                 imported,
                 "imported from the GitHub issue https://github.com/o/r/issues/9",
             ),
+            (keyed, "import key \"github:github.com/o/r#9\""),
+            (derived, "restack fix or refresh"),
             (member, "member of initiative"),
         ] {
             let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();

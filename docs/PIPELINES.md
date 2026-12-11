@@ -1636,9 +1636,11 @@ Aether operator chat`, a GitHub thread or `operator CLI`); the quote stays in
 the item's citation and the Authority feed, whose `escalate=off` entry names
 the item it was stored on. An item queued for an external GitHub request, an
 item imported from a GitHub issue (`import_issue` records the issue as
-`imported_from`; an earlier import is known by its `imported` link) and an
-initiative member refuse it from every caller: enqueue the work afresh as a
-standalone item. It applies
+`imported_from`; an earlier import is known by its `imported` link or its
+`github:` import key, a prefix reserved for `import_issue`), an initiative
+member, and a restack fix or refresh refuse it from every caller: enqueue the
+work afresh as a standalone item. A build whose set lacks its Authority entry
+restores the entry before it starts, or does not start. It applies
 to `direct` only: any switch (to `direct` too) or inserted stage clears it in
 the steer's own write, and such a steer sets no `escalate` of its own; an item
 a steer reshaped refuses it. A build keeps the prompt it started with, so

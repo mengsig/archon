@@ -228,6 +228,61 @@ async fn a_command_after_leading_whitespace_quotes_its_own_words() {
     );
 }
 
+/// Connect `h` to a fake Aether whose GitHub watcher serves `o/r`; the
+/// returned guard keeps it running.
+async fn github_watcher(h: &Harness) -> (tempfile::TempDir, archon_aether::fake::FakeAether) {
+    use archon_aether::{AetherClient, fake::FakeAether};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeAether::start(&dir.path().join("authority.sock"))
+        .await
+        .unwrap();
+    let status = json!({"revision": 1, "repositories": [], "config": {
+        "enabled": true, "mention_regex": "m", "label_regex": "l", "poll_interval_secs": 120,
+        "repositories": [{"repository": "o/r", "enabled": true, "agent": common::ORCHESTRATOR,
+            "dispatch": {"mode": "fixed"}, "allowed_users": null}]}});
+    fake.set_default(
+        "get_github_watcher",
+        archon_aether::fake::Scripted::reply("github_watcher", status),
+    );
+    let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
+    h.ctx
+        .aether
+        .replace(Some(std::sync::Arc::new(client)))
+        .unwrap();
+    (dir, fake)
+}
+
+fn github_comment(text: &str) -> serde_json::Value {
+    json!({"kind":"external_trigger", "source":"github", "operator":true,
+        "payload":{"repository":"o/r", "number":12,"requester":"octocat","operator":true,"text":text}})
+}
+
+#[tokio::test]
+async fn a_github_command_past_its_cited_words_never_applies() {
+    let h = harness(AetherMode::Dedicated).await;
+    let _aether = github_watcher(&h).await;
+    let padded = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", padded.id);
+    let text = format!("@archon{}{command}", " ".repeat(4_000));
+    deliver(&h, 1, github_comment(&text)).await;
+    deliver(&h, 2, github_comment("@archon yes")).await;
+    let stored = h.item(&padded.id).await;
+    assert!(
+        !stored.risk_accepted && stored.risk_acceptance.is_none(),
+        "a command its citation cannot quote never applies: {stored:?}"
+    );
+    let feed =
+        serde_json::to_string(&h.ctx.store.lock().await.feed_after(0, 1000).unwrap()).unwrap();
+    assert!(feed.contains("Operator command ignored"), "{feed}");
+    let plain = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", plain.id);
+    deliver(&h, 3, github_comment(&format!("@archon {command}"))).await;
+    deliver(&h, 4, github_comment("@archon yes")).await;
+    let citation = h.item(&plain.id).await.risk_acceptance;
+    let citation = citation.expect("a command at the start of a comment applies, confirmed");
+    assert!(citation.quote.contains(&command), "{citation:?}");
+}
+
 #[tokio::test]
 async fn escalate_off_is_direct_only_and_a_switch_away_clears_it() {
     let h = harness(AetherMode::Dedicated).await;
@@ -667,6 +722,18 @@ async fn an_initiative_member_never_gets_escalate_off() {
         refused.to_string().contains("member of initiative"),
         "{refused}"
     );
+    let steer = Request::SteerItem {
+        item: member.id.clone(),
+        steer: Steer {
+            autonomy: Some(knobs("escalate=off")),
+            ..Steer::default()
+        },
+    };
+    let refused = h.cli(steer).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
     let cancelled = QueueState::Cancelled { reason: None };
     let now = archon_core::now();
     let store = &h.ctx.store;
@@ -690,6 +757,75 @@ async fn an_initiative_member_never_gets_escalate_off() {
         "{refused}"
     );
     assert!(accepted_items(&h).await.is_empty());
+}
+
+/// A refresh is work archond wrote for another item, so it is never granted.
+#[tokio::test]
+async fn a_refresh_never_gets_escalate_off() {
+    let h = harness(AetherMode::Dedicated).await;
+    let owner = queued(&h).await;
+    h.dispatch().await;
+    let refreshed = {
+        let mut store = h.ctx.store.lock().await;
+        let run = store.runs_for_item(&owner.id).unwrap().pop();
+        let refresh = archon_queue::store::stacks::Refresh {
+            base: "main".into(),
+            sha: "c".repeat(40),
+            from: None,
+        };
+        let owner = store.item(&owner.id).unwrap();
+        let run = run.expect("the owner's run");
+        store.enqueue_refresh(&owner, &run, &refresh).unwrap()
+    };
+    assert_eq!(refreshed.pipeline, "direct");
+    let refused = h.cli(update(&refreshed, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("restack fix or refresh"),
+        "{refused}"
+    );
+    assert!(!h.item(&refreshed.id).await.risk_accepted);
+}
+
+/// A grant stored without its Authority entry, as a crash between the two
+/// writes leaves it, gets the entry before its build starts; once only.
+#[tokio::test]
+async fn a_build_never_takes_an_unaudited_risk() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let mut crashed = h.item(&queued.id).await;
+    crashed.set_risk_acceptance(Some(
+        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
+    ));
+    h.ctx.store.lock().await.update_item(&crashed).unwrap();
+    assert!(escalate_off_audits(&h).await.is_empty(), "no entry yet");
+    h.dispatch().await;
+    assert!(
+        h.item(&queued.id).await.state.is_active(),
+        "its build started"
+    );
+    let audits = escalate_off_audits(&h).await;
+    let [(named, result)] = audits.as_slice() else {
+        panic!("one entry restored: {audits:?}");
+    };
+    assert_eq!(named, queued.id.as_str());
+    assert!(
+        result.starts_with(&format!("applied to {}", queued.id)),
+        "{result}"
+    );
+
+    let h = harness(AetherMode::Dedicated).await;
+    let accepted = item(h.cli(enqueue("direct", "escalate=off")).await);
+    h.dispatch().await;
+    assert!(
+        h.item(&accepted.id).await.state.is_active(),
+        "its build started"
+    );
+    assert_eq!(
+        escalate_off_audits(&h).await.len(),
+        1,
+        "an audited grant is not audited again"
+    );
 }
 
 /// The post of a failed build keeps the acceptance, however long its title.

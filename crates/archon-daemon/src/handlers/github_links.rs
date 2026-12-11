@@ -172,13 +172,21 @@ pub(super) async fn import_issue(
 }
 
 /// `item`, which imported `reference`: linked (again, which changes
-/// nothing), with the issue cached as just read.
+/// nothing), with the issue cached as just read. An item holding the
+/// operator's acceptance of risk was queued another way and is never linked.
 async fn imported(
     ctx: &DaemonContext,
     reference: &GithubRef,
     read: Option<&archon_queue::store::CachedObject>,
     item: QueueItem,
 ) -> Result<Reply, ArchonError> {
+    if item.risk_accepted {
+        return Err(ArchonError::Forbidden(format!(
+            "the import key of https://{}/{}/issues/{} names item {}, which holds the \
+             operator's acceptance of risk: an import never adopts an item queued another way",
+            reference.host, reference.repo, reference.number, item.id
+        )));
+    }
     let link = GithubLink {
         item: item.id.clone(),
         reference: reference.clone(),

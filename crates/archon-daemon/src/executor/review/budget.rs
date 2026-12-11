@@ -387,9 +387,9 @@ async fn evaluate_at_head_with_selection(
     let head_owned = head.to_owned();
     let ledger_cloned = ledger.clone();
     let handed = super::carried::handed_to(&*ctx.store.lock().await, run)?;
-    let mut eval = tokio::task::spawn_blocking(move || {
+    let eval = tokio::task::spawn_blocking(move || {
         let mut history = super::History::new(&workspace);
-        evaluate_role_rounds(
+        let mut eval = evaluate_role_rounds(
             &ledger_cloned,
             &head_owned,
             selection,
@@ -397,11 +397,19 @@ async fn evaluate_at_head_with_selection(
             |ancestor, of| history.holds(ancestor, of).map_err(|e| e.to_string()),
             |from, to| diff_names(&workspace, from, to).map_err(|e| e.to_string()),
         )
-        .map_err(ArchonError::Protocol)
+        .map_err(ArchonError::Protocol)?;
+        super::carried::hold_handed(
+            &handed,
+            &ledger_cloned,
+            &head_owned,
+            |ancestor, of| history.holds(ancestor, of).map_err(|e| e.to_string()),
+            &mut eval,
+        )
+        .map_err(ArchonError::Protocol)?;
+        Ok::<_, ArchonError>(eval)
     })
     .await
     .map_err(|e| ArchonError::io("evaluate role reviews", std::io::Error::other(e)))??;
-    super::carried::hold_handed(&handed, ledger, &mut eval);
     Ok((eval, selection))
 }
 

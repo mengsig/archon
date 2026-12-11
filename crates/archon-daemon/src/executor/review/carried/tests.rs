@@ -249,9 +249,11 @@ fn a_handed_blocker_holds_the_gate_until_a_review_resolves_it() {
         "agt_other:2".to_owned(),
         finding("agt_other:2", "src/old.rs:1", None),
     )]);
+    let head = "5".repeat(40);
+    let always = |_: &str, _: &str| Ok(true);
     let mut ledger = ReviewBudgetLedger::default();
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &mut eval);
+    hold_handed(&handed, &ledger, &head, always, &mut eval).unwrap();
     assert!(!eval.passed);
     assert!(
         eval.open_blockers
@@ -264,13 +266,36 @@ fn a_handed_blocker_holds_the_gate_until_a_review_resolves_it() {
 
     ledger
         .records
-        .push(record(&"5".repeat(40), Vec::new(), &["agt_other:2"]));
+        .push(record(&head, Vec::new(), &["agt_other:2"]));
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &mut eval);
+    hold_handed(&handed, &ledger, &head, |_, _| Ok(false), &mut eval).unwrap();
+    assert!(
+        !eval.passed,
+        "a resolution off the reviewed line settles nothing"
+    );
+    let mut eval = evaluation(true);
+    hold_handed(&handed, &ledger, &head, always, &mut eval).unwrap();
     assert!(
         eval.passed && eval.open_blockers.is_empty(),
         "a resolved ID is settled"
     );
+}
+
+#[test]
+fn only_the_handed_blockers_role_settles_it() {
+    let handed = BTreeMap::from([(
+        "agt_other:2".to_owned(),
+        finding("agt_other:2", "src/old.rs:1", None),
+    )]);
+    let head = "5".repeat(40);
+    let mut ledger = ReviewBudgetLedger::default();
+    ledger.records.push(RoleReviewRecord {
+        role: Some(VerificationRole::Qa),
+        ..record(&head, Vec::new(), &["agt_other:2"])
+    });
+    let mut eval = evaluation(true);
+    hold_handed(&handed, &ledger, &head, |_, _| Ok(true), &mut eval).unwrap();
+    assert!(!eval.passed, "another role's resolution settles nothing");
 }
 
 #[test]
@@ -284,6 +309,24 @@ fn the_reviewer_rule_names_the_baseline_the_exceptions_and_carried_ids() {
     assert!(text.contains(&"6".repeat(40)));
     assert!(text.contains("`\"blocking\": false`") && text.contains("`security`"));
     assert!(text.contains("agt_old:1"));
+    assert!(
+        text.contains("category"),
+        "the rule names the category field"
+    );
+}
+
+#[test]
+fn the_reviewer_rule_describes_each_handed_blocker() {
+    let mut handed = finding("agt_a:2", "src/b.rs:7", None);
+    handed.evidence = Some("the loop never ends\non empty input".into());
+    let carried = Carried {
+        heads: vec!["6".repeat(40)],
+        own_open: BTreeSet::new(),
+        handed: BTreeMap::from([("agt_a:2".to_owned(), handed)]),
+    };
+    let text = rule_text(&carried);
+    assert!(text.contains("- `agt_a:2`: code_reviewer at src/b.rs:7: defect agt_a:2"));
+    assert!(text.contains("Evidence: the loop never ends on empty input"));
 }
 
 mod gathered {
@@ -458,6 +501,94 @@ mod gathered {
             carried(&store, &fresh).unwrap(),
             None,
             "a fresh branch carries nothing"
+        );
+    }
+
+    fn onto_pr(head_sha: &str) -> OntoPullRequest {
+        OntoPullRequest {
+            target: OntoTarget::Pr(621),
+            pr: pr(),
+            node_id: None,
+            head_repository: "o/r".into(),
+            head_ref: "archon/part-1".into(),
+            base_ref: "next".into(),
+            head_sha: head_sha.into(),
+            review_only: false,
+        }
+    }
+
+    fn delivered(
+        store: &mut Store,
+        item: &QueueItemId,
+        ledger_records: Vec<super::RoleReviewRecord>,
+    ) {
+        let run = start(store, item, "archon/part-1");
+        store.record_run_pull_request(&run.id, &pr(), None).unwrap();
+        let mut ledger = budget::load(store, item).unwrap();
+        for record in ledger_records {
+            ledger.record_outcome(record);
+        }
+        budget::save(store, item, &ledger).unwrap();
+    }
+
+    #[test]
+    fn a_blocker_one_item_settled_is_not_handed_to_the_next() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (read, fixed) = ("1".repeat(40), "2".repeat(40));
+        let first = enqueue(&mut store, None);
+        delivered(
+            &mut store,
+            &first,
+            vec![record(
+                &read,
+                vec![finding("agt_a:1", "src/a.rs:3", None)],
+                &[],
+            )],
+        );
+        let second = enqueue(&mut store, Some(onto_pr(&read)));
+        delivered(
+            &mut store,
+            &second,
+            vec![super::RoleReviewRecord {
+                agent: "agt_b".into(),
+                ..record(&fixed, Vec::new(), &["agt_a:1"])
+            }],
+        );
+        let third = enqueue(&mut store, Some(onto_pr(&fixed)));
+        let run = start(&mut store, &third, "archon/part-1");
+        let found = carried(&store, &run)
+            .unwrap()
+            .expect("a reviewed change carries");
+        assert!(
+            found.handed.is_empty(),
+            "agt_a:1 was settled by the second item"
+        );
+        assert!(found.heads.contains(&fixed) && found.heads.contains(&read));
+    }
+
+    #[test]
+    fn a_fresh_retry_of_an_onto_item_carries_nothing_from_the_pull_request() {
+        let mut store = Store::open_in_memory().unwrap();
+        let read = "1".repeat(40);
+        let first = enqueue(&mut store, None);
+        delivered(
+            &mut store,
+            &first,
+            vec![record(
+                &read,
+                vec![finding("agt_a:1", "src/a.rs:3", None)],
+                &[],
+            )],
+        );
+        let later = enqueue(&mut store, Some(onto_pr(&read)));
+        let mut item = store.item(&later).unwrap();
+        item.fresh_retries = 1;
+        store.update_item(&item).unwrap();
+        let run = start(&mut store, &later, "archon/part-1-fresh-1");
+        assert_eq!(
+            carried(&store, &run).unwrap(),
+            None,
+            "a fresh retry is reviewed in full"
         );
     }
 

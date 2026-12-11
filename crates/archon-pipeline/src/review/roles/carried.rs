@@ -5,45 +5,57 @@ use std::collections::BTreeSet;
 
 use super::{RoleFinding, RoleOutcome, RoleVerdict, normalize_path};
 
-/// Finding categories that block wherever they are: a crash or panic, data loss
+/// Words naming a defect that blocks wherever it is: a crash or panic, data loss
 /// or corruption, and a security defect.
-const ALWAYS_BLOCKING: [&str; 6] = [
+const ALWAYS_BLOCKING: [&str; 7] = [
     "crash",
     "panic",
     "data-loss",
-    "corruption",
-    "data-corruption",
+    "corrupt",
     "security",
+    "vulnerab",
+    "secret",
 ];
 
 /// Prefix Archon gives the summary of a finding the carried scope made a follow-up.
 pub const CARRIED_SCOPE_NOTE: &str = "[outside the carried review scope]";
 
-/// Whether a finding's `category` is one that blocks outside the carried delta too.
-pub fn always_blocks(category: Option<&str>) -> bool {
-    let Some(raw) = category else {
+/// Whether `text` (a finding's category or summary) names a crash, data loss or
+/// security defect, which blocks outside the carried delta too.
+pub fn always_blocks(text: Option<&str>) -> bool {
+    let Some(raw) = text else {
         return false;
     };
     let normalized: String = raw
-        .trim()
-        .to_ascii_lowercase()
+        .to_lowercase()
         .chars()
-        .map(|c| if c == '_' || c == ' ' { '-' } else { c })
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect();
-    ALWAYS_BLOCKING.contains(&normalized.as_str())
+    let blocks = ALWAYS_BLOCKING.iter().any(|word| normalized.contains(word));
+    assert!(
+        blocks || !normalized.contains("crash"),
+        "a crash always blocks"
+    );
+    blocks
 }
 
 /// The head an earlier review of this change last read, the paths changed since
-/// it up to the reviewed head, and the blocking IDs it handed over still open.
+/// it up to the reviewed head, the paths tracked at that head, and the blocking
+/// IDs it handed over still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarriedScope {
     pub baseline: String,
     pub delta_paths: BTreeSet<String>,
+    pub tracked_paths: BTreeSet<String>,
     pub carried_open: BTreeSet<String>,
 }
 
 impl CarriedScope {
-    pub fn new(baseline: &str, delta_paths: &[String], carried_open: BTreeSet<String>) -> Self {
+    pub fn new(
+        baseline: &str,
+        (delta_paths, tracked_paths): (&[String], &[String]),
+        carried_open: BTreeSet<String>,
+    ) -> Self {
         assert!(
             matches!(baseline.len(), 40 | 64) && baseline.bytes().all(|b| b.is_ascii_hexdigit()),
             "a carried baseline is a full commit id, not {baseline:?}"
@@ -52,33 +64,37 @@ impl CarriedScope {
             carried_open.iter().all(|id| !id.trim().is_empty()),
             "a carried blocker has an ID"
         );
-        let delta_paths = delta_paths
-            .iter()
-            .map(|p| normalize_path(p))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let normalized = |paths: &[String]| -> BTreeSet<String> {
+            (paths.iter().map(|p| normalize_path(p)))
+                .filter(|p| !p.is_empty())
+                .collect()
+        };
         Self {
             baseline: baseline.to_owned(),
-            delta_paths,
+            delta_paths: normalized(delta_paths),
+            tracked_paths: normalized(tracked_paths),
             carried_open,
         }
     }
 
     /// Whether a blocking finding is a follow-up under this scope: it answers no
-    /// carried ID, its category is not one that always blocks, and it names a path
-    /// outside the delta. A finding with no path keeps its blocking flag.
+    /// carried ID, neither its category nor its summary names a crash, data loss
+    /// or security defect, and its location names a file tracked at the reviewed
+    /// head outside the delta. Any other location keeps its blocking flag.
     pub fn frees(&self, finding: &RoleFinding) -> bool {
         assert!(!finding.id.is_empty(), "a role finding has an ID");
         if !finding.blocking || self.carried_open.contains(&finding.id) {
             return false;
         }
-        if always_blocks(finding.category.as_deref()) {
+        if always_blocks(finding.category.as_deref()) || always_blocks(Some(&finding.summary)) {
             return false;
         }
-        let Some(path) = finding.path() else {
+        let Some(path) = finding.path().map(normalize_path) else {
             return false;
         };
-        !self.delta_paths.contains(&normalize_path(path))
+        let outside = self.tracked_paths.contains(&path) && !self.delta_paths.contains(&path);
+        assert!(!path.is_empty(), "a finding's path names a file");
+        outside
     }
 }
 
@@ -127,8 +143,11 @@ mod tests {
 
     fn scope(open: &[&str]) -> CarriedScope {
         let delta = vec!["src/new.rs".to_owned(), "./docs/a.md".to_owned()];
+        let tracked: Vec<String> = ["src/new.rs", "src/old.rs", "docs/a.md", "src/né.rs"]
+            .map(str::to_owned)
+            .to_vec();
         let open = open.iter().map(|id| (*id).to_owned()).collect();
-        CarriedScope::new(&"a".repeat(40), &delta, open)
+        CarriedScope::new(&"a".repeat(40), (&delta, &tracked), open)
     }
 
     fn verdict(findings: Vec<RoleFinding>) -> RoleVerdict {
@@ -163,6 +182,10 @@ mod tests {
             "data loss",
             "corruption",
             "security",
+            "crash/panic",
+            "data loss/corruption",
+            "security defect",
+            "Data-Corruption",
         ] {
             let mut read = verdict(vec![finding(
                 "agt_r:1",
@@ -186,6 +209,45 @@ mod tests {
         assert!(read.freeze(&scope(&["agt_old:1"])).is_empty());
         assert!(read.findings.iter().all(|f| f.blocking));
         assert_eq!(read.outcome, RoleOutcome::Blocked);
+    }
+
+    #[test]
+    fn a_summary_naming_a_crash_or_leak_blocks_without_a_category() {
+        for summary in [
+            "this unwrap panics on empty input",
+            "Crashes the daemon",
+            "leaks a secret token",
+        ] {
+            let mut raised = finding("agt_r:1", Some("src/old.rs:3"), None);
+            raised.summary = summary.into();
+            let mut read = verdict(vec![raised]);
+            assert!(read.freeze(&scope(&[])).is_empty(), "{summary} blocks");
+            assert_eq!(read.outcome, RoleOutcome::Blocked);
+        }
+    }
+
+    #[test]
+    fn a_location_naming_no_tracked_file_outside_the_delta_keeps_blocking() {
+        for location in [
+            "/home/u/work/src/old.rs:1",
+            "`src/new.rs`:1",
+            "src/new.rs#L1",
+            "src/new.rs line 1",
+            "src/new.rs (fn new)",
+            "src/new.rs:1, src/old.rs:1",
+            "new.rs:1",
+            "fn new in the parser",
+        ] {
+            let mut read = verdict(vec![finding("agt_r:1", Some(location), None)]);
+            assert!(read.freeze(&scope(&[])).is_empty(), "{location} blocks");
+            assert_eq!(read.outcome, RoleOutcome::Blocked);
+        }
+        let mut read = verdict(vec![finding("agt_r:1", Some("src/né.rs:2"), None)]);
+        assert_eq!(
+            read.freeze(&scope(&[])).len(),
+            1,
+            "a tracked unicode path frees"
+        );
     }
 
     #[test]

@@ -56,28 +56,25 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     let same_branch = earlier.filter(|r| r.branch == run.branch && r.workspace == run.workspace);
     let mut own_records = Vec::new();
     for earlier in same_branch.collect::<Vec<_>>().into_iter().rev() {
-        let stages: BTreeSet<String> = (store.stage_runs(&earlier.id)?.into_iter())
-            .map(|s| s.id.to_string())
-            .collect();
-        let records: Vec<_> = (ledger.records.iter())
-            .filter(|r| stages.contains(&r.stage_run))
-            .collect();
-        found
-            .heads
-            .extend(reviewed_heads(store.run_review(&earlier.id)?, &records));
+        let (heads, records) = run_heads(store, earlier, &ledger)?;
+        found.heads.extend(heads);
         own_records.extend(records);
     }
     found.own_open = open_in(own_records.into_iter()).into_keys().collect();
     // A fresh retry starts again from the base branch: it carries no other item's review.
     if let Some(onto) = item.onto.as_ref().filter(|_| item.fresh_retries == 0) {
-        let mut sources = store.items_delivered_to(&onto.pr)?;
+        let mut sources = Vec::new();
         if let OntoTarget::Item(target) = &onto.target {
             sources.push(target.clone());
         }
+        sources.extend(store.items_delivered_to(&onto.pr)?);
         sources.retain(|source| *source != item.id);
+        let mut resolved = BTreeSet::new();
         for source in dedupe(sources).into_iter().rev() {
-            handed_from(store, &source, &mut found)?;
+            handed_from(store, &source, &mut found, &mut resolved)?;
         }
+        // A blocker one source raised and another settled is not handed over.
+        found.handed.retain(|id, _| !resolved.contains(id));
     }
     found.heads = dedupe(found.heads);
     found.heads.truncate(MAX_BASELINES);
@@ -88,32 +85,62 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     Ok((!found.heads.is_empty()).then_some(found))
 }
 
-/// Add what item `source`'s reviews left: the heads they read and its open blockers.
+/// The heads run `run`'s reviews read, newest first, and its role records.
+fn run_heads<'a>(
+    store: &Store,
+    run: &PipelineRun,
+    ledger: &'a ReviewBudgetLedger,
+) -> Result<(Vec<String>, Vec<&'a RoleReviewRecord>), ArchonError> {
+    let stages: BTreeSet<String> = (store.stage_runs(&run.id)?.into_iter())
+        .map(|s| s.id.to_string())
+        .collect();
+    let records: Vec<_> = (ledger.records.iter())
+        .filter(|r| stages.contains(&r.stage_run))
+        .collect();
+    let heads = reviewed_heads(store.run_review(&run.id)?, &records);
+    assert!(
+        records.len() <= ledger.records.len(),
+        "a run's records are its item's"
+    );
+    Ok((heads, records))
+}
+
+/// Add what item `source`'s reviews left: the heads they read, run by run from
+/// the newest, its open blockers, and every ID it resolved to `resolved`.
 fn handed_from(
     store: &Store,
     source: &QueueItemId,
     found: &mut Carried,
+    resolved: &mut BTreeSet<String>,
 ) -> Result<(), ArchonError> {
     let ledger: ReviewBudgetLedger = budget::load(store, source)?;
-    let records: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
     let heads_before = found.heads.len();
     let runs = store.runs_for_item(source)?;
-    let mut verified = Vec::new();
+    let mut passed = None;
     for run in runs.iter().rev() {
-        verified.push(store.run_review(&run.id)?.map(|r| r.head));
+        let (heads, _) = run_heads(store, run, &ledger)?;
+        // A verified pass of its newest run leaves nothing open, however its IDs were settled.
+        passed.get_or_insert(store.run_review(&run.id)?.is_some());
+        found.heads.extend(heads);
     }
-    // A verified pass of its newest run leaves nothing open, however its IDs were settled.
-    let passed = verified.first().is_some_and(Option::is_some);
-    found.heads.extend(verified.into_iter().flatten());
-    found.heads.extend(reviewed_heads(None, &records));
-    if !passed {
-        for (id, finding) in open_in(records.into_iter()) {
+    let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
+    found.heads.extend(reviewed_heads(None, &all));
+    for record in &ledger.records {
+        if let RoleRecordKind::Verdict {
+            resolved_findings, ..
+        } = &record.kind
+        {
+            resolved.extend(resolved_findings.iter().cloned());
+        }
+    }
+    if passed != Some(true) {
+        for (id, finding) in open_in(ledger.records.iter()) {
             found.handed.entry(id).or_insert(finding);
         }
     }
     assert!(found.heads.len() >= heads_before, "heads are only added");
     assert!(
-        !passed || found.heads.len() > heads_before,
+        passed != Some(true) || found.heads.len() > heads_before,
         "a verified pass names its head"
     );
     Ok(())
@@ -190,18 +217,46 @@ pub(super) fn scope_in(
         if !worktree::is_ancestor(workspace, &base, &head)? {
             continue;
         }
-        let paths = budget::diff_names(workspace, &base, &head)?;
+        let paths = git_paths(
+            workspace,
+            &[
+                "diff",
+                "-z",
+                "--name-only",
+                &format!("{base}..{head}"),
+                "--",
+            ],
+        )?;
         assert!(
             base != head || paths.is_empty(),
             "a head changes nothing from itself"
         );
+        let tracked = git_paths(workspace, &["ls-tree", "-r", "-z", "--name-only", &head])?;
         return Ok(Some(CarriedScope::new(
             &base,
-            &paths,
+            (&paths, &tracked),
             carried.carried_open(),
         )));
     }
     Ok(None)
+}
+
+/// The NUL-separated paths a git command lists, unquoted.
+fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError> {
+    assert!(args.contains(&"-z"), "paths are read NUL-separated");
+    let out = crate::worktree::daemon_git::DaemonGit::sealed_in(workspace)
+        .args(args.iter().copied())
+        .text()?;
+    let paths: Vec<String> = (out.split('\0'))
+        .map(|p| p.trim_matches('\n'))
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        paths.iter().all(|p| !p.contains('\0')),
+        "a path holds no NUL"
+    );
+    Ok(paths)
 }
 
 /// Make `verdict`'s blocking findings outside its run's carried scope follow-ups;
@@ -242,23 +297,36 @@ pub(super) async fn freeze(
 }
 
 /// Hold each blocker other items handed over open in `eval` until a review in
-/// `ledger` resolves its ID: fixed, or rejected with a reason.
+/// `ledger` of its role, at `head` or an ancestor, resolves its ID.
 pub(super) fn hold_handed(
     handed: &BTreeMap<String, RoleFinding>,
     ledger: &ReviewBudgetLedger,
+    head: &str,
+    mut holds: impl FnMut(&str, &str) -> Result<bool, String>,
     eval: &mut RoleEvaluation,
-) {
-    let resolved: BTreeSet<&String> = ledger
-        .records
-        .iter()
-        .filter_map(|r| match &r.kind {
+) -> Result<(), String> {
+    assert!(!head.is_empty(), "the gate reads a head");
+    let mut resolved = BTreeSet::new();
+    for record in &ledger.records {
+        let (
             RoleRecordKind::Verdict {
                 resolved_findings, ..
-            } => Some(resolved_findings),
-            RoleRecordKind::Infra { .. } => None,
-        })
-        .flatten()
-        .collect();
+            },
+            Some(read),
+        ) = (&record.kind, record.head.as_deref())
+        else {
+            continue;
+        };
+        let wanted = resolved_findings.iter().filter(|id| {
+            handed
+                .get(*id)
+                .is_some_and(|f| record.role.is_none_or(|role| role == f.role))
+        });
+        let wanted: Vec<&String> = wanted.collect();
+        if !wanted.is_empty() && holds(read, head)? {
+            resolved.extend(wanted);
+        }
+    }
     for (id, finding) in handed.iter().filter(|(id, _)| !resolved.contains(id)) {
         assert!(finding.blocking, "only blockers are handed over");
         eval.open_blockers
@@ -271,6 +339,7 @@ pub(super) fn hold_handed(
         eval.open_blockers.is_empty() || !eval.passed,
         "an open blocker never passes"
     );
+    Ok(())
 }
 
 /// The handed-over blockers `run` must settle; empty unless it continues other items.
@@ -289,13 +358,33 @@ pub(in crate::executor) fn handoff_text(
     Ok(carried(store, run)?.map(|carried| rule_text(&carried)))
 }
 
+/// A handed blocker as a reviewer reads it: role, location, summary and evidence.
+fn handed_line(finding: &RoleFinding) -> String {
+    const MAX_EVIDENCE: usize = 600;
+    let mut line = format!(
+        "{} at {}: {}",
+        finding.role,
+        finding.location.as_deref().unwrap_or("no location"),
+        finding.summary
+    );
+    if let Some(evidence) = finding.evidence.as_deref().filter(|e| !e.trim().is_empty()) {
+        let cut: String = evidence.chars().take(MAX_EVIDENCE).collect();
+        line.push_str(&format!(" Evidence: {cut}"));
+    }
+    assert!(
+        line.contains(&finding.summary),
+        "the line carries the summary"
+    );
+    line.replace('\n', " ")
+}
+
 fn rule_text(carried: &Carried) -> String {
     let baseline = carried.heads.first().expect("a carried scope has a head");
     let mut text = format!(
         "\n\n## Carried review scope\n\nAn earlier review of this change read `{baseline}`. \
 Have each reviewer read the delta from the newest such head that is an ancestor of the reviewed head. \
 A new finding in code outside that delta is `\"blocking\": false` (a follow-up) unless its `category` is \
-`crash`, `panic`, `data-loss`, `corruption` or `security`. Archon enforces this on the reviewer's record.\n"
+`crash`, `panic`, `data-loss`, `corruption` or `security` or its summary names one. Have each finding set `category` and a `location` of `path:line` relative to the repository. Archon enforces this on the reviewer's record.\n"
     );
     let open: Vec<String> = carried.carried_open().into_iter().collect();
     if !open.is_empty() {
@@ -303,6 +392,9 @@ A new finding in code outside that delta is `\"blocking\": false` (a follow-up) 
             "These blocking IDs are carried over and stay open until a reviewer lists each in `resolved_findings`, fixed or rejected with its reason: {}.\n",
             open.join(", ")
         ));
+    }
+    for finding in carried.handed.values() {
+        text.push_str(&format!("- `{}`: {}\n", finding.id, handed_line(finding)));
     }
     assert!(
         text.contains(baseline.as_str()),

@@ -601,6 +601,17 @@ pub async fn stage_deadline_stopped(
     run_follow_up(ctx, follow).await
 }
 
+/// The IDs of the role blockers the review gate holds open for `run`'s newest
+/// stage at `head`; for tests of the gate.
+#[doc(hidden)]
+pub async fn open_role_blockers(
+    ctx: &DaemonContext,
+    run: &archon_core::run::PipelineRun,
+    head: &str,
+) -> Result<Vec<String>, ArchonError> {
+    review::open_role_blockers(ctx, run, head).await
+}
+
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, settled
 /// its task and again when Aether lists it completed: stops the lead's stage, escalating, once its review-fix loop
 /// failed [`archon_pipeline::contract::REVIEW_ROUND_CAP`] rounds, and

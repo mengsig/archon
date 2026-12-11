@@ -1036,11 +1036,20 @@ struct FakeState {
     resume_reply_lost: bool,
     /// The next `pause_tree` waits for its gate.
     pause_hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// The next `open_tool_call` waits for its gate.
+    open_call_hold: Option<Arc<tokio::sync::Semaphore>>,
     /// Agents a spent provider suspends: a resume of one not paused lifts it.
     suspended: BTreeSet<AetherAgentId>,
     suspensions_lifted: Vec<AetherAgentId>,
     /// Agents whose turn ends just before their next `resume_paused` arrives.
     ends_at_resume: BTreeSet<AetherAgentId>,
+    /// A lead and the helper it delegates as its next `resume_paused` lands:
+    /// born under the subtree pause still rooted at the lead.
+    born_at_resume: Option<(AetherAgentId, AetherAgentId)>,
+    /// The next `tree_pause` reads fail with these.
+    tree_read_failures: VecDeque<ArchonError>,
+    /// The next pause is applied but its answer does not decode.
+    pause_reply_garbled: bool,
     /// Each failure, and whether another client resumed the agent just before.
     inspection_failures: VecDeque<(ArchonError, bool)>,
     /// Runs once, after the next `update_agent` is recorded: what else
@@ -1974,6 +1983,13 @@ impl FakeBackend {
         gate
     }
 
+    /// Hold the next `open_tool_call` until the gate opens; `calls_held` counts it.
+    pub fn hold_next_open_call(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state().open_call_hold = Some(gate.clone());
+        gate
+    }
+
     /// A spent provider suspends `agent`, as Aether holds it until a resume.
     pub fn suspend(&self, agent: &AetherAgentId) {
         self.state().suspended.insert(agent.clone());
@@ -1983,6 +1999,22 @@ impl FakeBackend {
     /// of it alone that follows.
     pub fn end_at_resume(&self, agent: &AetherAgentId) {
         self.state().ends_at_resume.insert(agent.clone());
+    }
+
+    /// `lead` delegates `helper` just as its next resume of it alone lands:
+    /// the helper is born under the subtree pause still rooted at the lead.
+    pub fn delegate_at_resume(&self, lead: &AetherAgentId, helper: &AetherAgentId) {
+        self.state().born_at_resume = Some((lead.clone(), helper.clone()));
+    }
+
+    /// The next `tree_pause` reads fail with these errors.
+    pub fn fail_next_tree_read(&self, error: ArchonError) {
+        self.state().tree_read_failures.push_back(error);
+    }
+
+    /// The next `pause_tree` pauses the tree, and its answer does not decode.
+    pub fn garble_next_pause_reply(&self) {
+        self.state().pause_reply_garbled = true;
     }
 
     /// The agents whose provider suspension a resume lifted.
@@ -2528,6 +2560,15 @@ impl AgentBackend for FakeBackend {
         &self,
         agent: &AetherAgentId,
     ) -> Result<Option<OpenToolCall>, ArchonError> {
+        let hold = {
+            let mut state = self.state();
+            let hold = state.open_call_hold.take();
+            state.calls_held += u32::from(hold.is_some());
+            hold
+        };
+        if let Some(gate) = hold {
+            let _open = gate.acquire().await.expect("the hold's gate stays open");
+        }
         Ok(self.state().open_calls.get(agent).cloned())
     }
 
@@ -2576,11 +2617,14 @@ impl AgentBackend for FakeBackend {
         root: &AetherAgentId,
     ) -> Result<archon_core::ports::TreePause, ArchonError> {
         use archon_core::ports::PausedMember;
-        let state = self.state();
+        let mut state = self.state();
         assert!(
             state.knows(root),
             "read the tree of an agent Aether never made"
         );
+        if let Some(error) = state.tree_read_failures.pop_front() {
+            return Err(error);
+        }
         let mut found = archon_core::ports::TreePause::default();
         for agent in state.tree(root) {
             let via = state.paused.get(&agent).cloned();
@@ -2641,6 +2685,11 @@ impl AgentBackend for FakeBackend {
             }
         }
         state.pause_receipts.insert(key.to_owned(), moved.clone());
+        if std::mem::take(&mut state.pause_reply_garbled) {
+            return Err(ArchonError::Protocol(
+                "`pause_tree` reply did not decode: missing field `paused`".into(),
+            ));
+        }
         match std::mem::take(&mut state.pause_reply_lost) {
             true => Err(ArchonError::Unavailable(
                 "aetherd closed the connection".into(),
@@ -2700,6 +2749,15 @@ impl AgentBackend for FakeBackend {
         }
         state.lift(agent);
         state.pause_receipts.insert(key.to_owned(), Vec::new());
+        let born = state.born_at_resume.take_if(|(lead, _)| lead == agent);
+        if let Some((lead, helper)) = born {
+            state
+                .helpers
+                .entry(lead.clone())
+                .or_default()
+                .push(helper.clone());
+            state.paused.insert(helper, Some(lead));
+        }
         Ok(())
     }
 

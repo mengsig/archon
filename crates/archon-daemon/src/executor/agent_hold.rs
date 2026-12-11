@@ -13,8 +13,10 @@
 //! the agent leads, whether Aether acknowledged Archon's pause of its tree,
 //! the Aether task the stage was on, and at most one pending step: a pause or
 //! a release with the idempotency key minted for that step, stored before
-//! Aether is asked. A step whose answer was lost is asked again under the
-//! stored key, never a new one, so Aether replays its first answer.
+//! Aether is asked. A step whose answer was lost, or did not decode, is asked
+//! again under the stored key, never a new one, so Aether replays its first
+//! answer. The entry also names the scopes lifted while their release is
+//! still owed: a resume retried after one Aether left unanswered asks again.
 //!
 //! **Rules.**
 //! 1. [`reconcile`] alone pauses and resumes trees. It runs after every scope
@@ -46,13 +48,16 @@
 //!    a wake brings a lead that ended under the pause back paused. So a tree
 //!    is resumed whole only when every pause in it is Archon's and every
 //!    member that can still act is paused, also when none can act any more.
-//!    Otherwise each member Aether shows paused, the spared left out, is
-//!    resumed alone, and the tree is read again when Aether refuses one
-//!    that ended meanwhile. A lead that ended under Archon's pause then keeps
-//!    the release pending, read again every sweep, until the tree can be
-//!    resumed whole. A spared member that ended stands in its way only if
-//!    it is rooted in another's subtree pause: the stamp any other keeps is
-//!    the one Archon's own pause wrote over it.
+//!    Otherwise each member Archon's pause holds, rooted at the lead and not
+//!    spared, is resumed alone: a pause rooted elsewhere came after Archon's
+//!    and stays. The tree is read again when Aether refuses one that ended
+//!    meanwhile, and after the resumes: a helper delegated meanwhile was born
+//!    under the pause, and the release holds until none is left. A lead that
+//!    ended under Archon's pause then keeps the release pending, read again
+//!    every sweep, until the tree can be resumed whole. A spared member that
+//!    ended stands in its way only if it is rooted in another's subtree
+//!    pause: the stamp any other keeps is the one Archon's own pause wrote
+//!    over it.
 //!
 //!    The hard pause an archond before 1.7.2 left has no record of what it
 //!    paused. Archon takes as that pause the members the lead's own subtree
@@ -62,7 +67,10 @@
 //! 3. A release that finds its pause unanswered asks that pause again under
 //!    its key first, one asked anew beside another's pause included.
 //!    Acknowledged, it is resumed; refused (the agent ended), it is dropped
-//!    with no resume.
+//!    with no resume. A subtree resume is stored as sent before it is sent,
+//!    and a lost answer asks that again under its key, never another command.
+//!    A refused release lets go only of a lead that stopped and whose whole
+//!    tree, read anew, shows nothing of Archon's pause.
 //! 4. A pause and a wake of one stage hold its turn lock in turn. While a
 //!    pause holds a stage no wake is decided, sent or committed for it, and
 //!    its decision window, stall watchdog, inspection clear and quota release
@@ -164,6 +172,10 @@ struct Step {
     rooted: Vec<AetherAgentId>,
     /// A pause of a tree an archond before 1.7.2 paused with no record of it.
     adopted: bool,
+    /// A release sent as one subtree resume, stored before it was sent: its
+    /// lost answer is asked for again as it was, never as another command.
+    #[serde(default)]
+    sent_tree: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +196,10 @@ struct Entry {
     task: Option<AetherTaskId>,
     /// The pause scopes covering the stage, by label.
     scopes: Vec<String>,
+    /// The scopes lifted while their pause or release is still owed, by
+    /// label: a retried resume of one finds what it has yet to settle.
+    #[serde(default)]
+    lifted: Vec<String>,
     /// Aether acknowledged Archon's pause of the tree, not yet released.
     paused: bool,
     /// The members another's pause held before Archon's: never resumed by Archon.
@@ -213,6 +229,7 @@ impl Entry {
             stage_id: stage.stage_id.clone(),
             task: stage.aether_task.clone(),
             scopes: Vec::new(),
+            lifted: Vec::new(),
             paused: false,
             spared: Vec::new(),
             rooted: Vec::new(),
@@ -388,6 +405,16 @@ pub(crate) fn in_force(store: &Store, scope: &Scope) -> Result<bool, ArchonError
     Ok(scopes(store)?.iter().any(|record| record.scope == *scope))
 }
 
+/// Whether a lift of `scope` still owes an agent its pause's settling: a
+/// resume of it that Aether has not answered yet, so a retry asks again.
+pub(crate) fn lifting(store: &Store, scope: &Scope) -> Result<bool, ArchonError> {
+    let label = scope.label();
+    let owes = |entry: &Entry| {
+        entry.pause_held() && (entry.lifted.contains(&label) || entry.scopes.contains(&label))
+    };
+    Ok(entries(store)?.iter().any(owes))
+}
+
 /// Write the dispatch pause `state` and put `scope` in force (`held`) or
 /// lift it, in one transaction: a crash keeps both or neither.
 pub(crate) fn record(
@@ -544,7 +571,7 @@ pub(crate) fn status(store: &Store) -> Result<(Vec<PausedAgent>, Vec<String>), A
         let adopting = entry.pending.as_ref().is_some_and(|step| step.adopted);
         holds.extend((entry.adopted || adopting).then(|| LEGACY.to_owned()));
         if entry.scopes.is_empty() {
-            holds.insert(0, "a lifted pause".to_owned());
+            holds.insert(0, archon_core::protocol::lifted_pause(&entry.lifted));
         }
         agents.push(PausedAgent {
             state: entry.state(),

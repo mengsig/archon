@@ -321,10 +321,11 @@ fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
 
-/// Whether `agent` waits on a person, a quota or a dependency: paused,
-/// `blocked` for anything but inspection, or `waiting` on an approval.
+/// Whether `agent` waits on a person, a quota or a dependency: paused while
+/// it can still act, `blocked` for anything but inspection, or `waiting` on an
+/// approval. An ended agent's pause stamp holds nothing of the tree's work.
 fn is_held(agent: &Agent) -> bool {
-    if agent.paused {
+    if agent.paused && !agent_is_stopped(agent) {
         return true;
     }
     match agent_state(agent).as_str() {
@@ -1715,6 +1716,17 @@ mod tests {
             !inspected.held && inspected.inspection,
             "an agent blocked for inspection waits for nothing: {inspected:?}"
         );
+
+        child.status = serde_json::json!({"state": "completed"});
+        child.paused = true;
+        child.paused_via = Some(lead.id.clone());
+        let stamped = tree_pulse(&lead, std::slice::from_ref(&child));
+        assert!(
+            !stamped.held,
+            "an ended helper's pause stamp holds no running lead: {stamped:?}"
+        );
+        child.status = serde_json::json!({"state": "running"});
+        assert!(tree_pulse(&lead, std::slice::from_ref(&child)).held);
     }
 
     #[test]

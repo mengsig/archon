@@ -1172,8 +1172,10 @@ replaced. `archon resume --repo R` and a plain `archon resume` also lift the
   paused for whoever paused them. While its own pause is in force archond asks again every minute, so
   it takes an agent once the other pause is gone. Two limits: an agent
   someone else pauses in the instant between that read and archond's pause
-  counts as archond's, and so does one paused in a tree archond already
-  holds, because Aether does not say who paused an agent.
+  counts as archond's, and so does one someone pauses together with the
+  whole tree at the same lead, because Aether does not say who paused an
+  agent. One paused later alone, or by a pause of a tree made above the
+  lead, is left paused when archond resumes.
 - A `--hard` pause set by an archond before 1.7.2 is taken over by the first
   sweep or the first pause or resume after the upgrade, whichever comes
   first, and status shows `the hard pause of an archond before 1.7.2`. That
@@ -1192,7 +1194,10 @@ archond records a pause before it asks Aether, and sends each pause and
 resume under a key of its own. When Aether does not answer for an agent, the
 command says which agents did not follow, status shows them as `being paused`
 or `being resumed`, and archond asks again under the same key every sweep,
-across a restart too, so nothing is paused or resumed twice. An agent is
+across a restart too, so nothing is paused or resumed twice. An agent whose
+resume is still owed is shown as held by `a lifted pause (item …)`; running
+`archon resume` for the same target again asks Aether again and reports the
+agents that still did not follow. An agent is
 resumed only if archond's own pause of it was acknowledged, and archond
 reads the tree again before it resumes: it sends no resume when none of its
 agents is paused any more. Aether's resume also lifts a provider's quota

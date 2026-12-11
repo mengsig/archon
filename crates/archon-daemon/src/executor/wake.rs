@@ -917,7 +917,8 @@ async fn mark_read(
 }
 
 /// The outcome Aether shows for `task`, whose agent a note just reached;
-/// `Err` with why when Aether gave no answer, so the wake stays pending.
+/// `Err` with why when the task could not be read, so the wake stays pending.
+/// A failed read is no refusal of the note: the task may hold its answer.
 async fn read_after_note(
     ctx: &DaemonContext,
     stage: &StageRunId,
@@ -926,10 +927,9 @@ async fn read_after_note(
     match ctx.backend.task_outcome(task).await {
         Ok(outcome) => Ok(Ok(outcome)),
         Err(error) if error.is_store() => Err(error),
-        Err(error) if unanswered(&error) => Ok(Err(error)),
         Err(error) => {
-            tracing::warn!(%stage, %task, %error, "a messaged stage's task unread; its events settle it");
-            Ok(Ok(None))
+            tracing::warn!(%stage, %task, %error, "a messaged stage's task unread; the wake stays pending");
+            Ok(Err(error))
         }
     }
 }

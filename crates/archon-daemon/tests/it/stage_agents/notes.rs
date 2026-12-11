@@ -55,6 +55,27 @@ async fn a_record_answering_a_lost_note_settles_the_stage() {
     assert_eq!(kv(&h, &format!("text_end:{}", stage.id)).await, None);
 }
 
+/// A record answering a lost note whose task read comes back malformed once
+/// is read again on the next sweep, never taken for an empty outcome.
+#[tokio::test]
+async fn a_malformed_task_read_after_a_lost_note_keeps_the_record() {
+    let h = Harness::new().await;
+    let stage = noted_unanswered(&h).await;
+    let record = shipped_by(&h, &stage, "Recorded.", serde_json::json!({})).await;
+    ends_again(&h, &stage, record).await;
+    h.backend
+        .fail_next_outcome(ArchonError::Protocol("get_task: malformed reply".into()));
+    h.dispatch().await;
+    assert_eq!(stage_now(&h, &stage).await.state, StageState::Running);
+    assert!(
+        kv(&h, &format!("wake:{}", stage.id)).await.is_some(),
+        "the wake stays pending"
+    );
+    h.dispatch().await;
+    assert_eq!(stage_now(&h, &stage).await.state, StageState::Completed);
+    assert_eq!(kv(&h, &format!("wake:{}", stage.id)).await, None);
+}
+
 /// A failed end while the note waits, whose outcome cannot be read at once,
 /// keeps the note pending, then fails the stage once read.
 #[tokio::test]

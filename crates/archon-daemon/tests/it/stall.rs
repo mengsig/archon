@@ -9,11 +9,12 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
 use archon_core::ports::{OpenToolCall, TreePulse};
-use archon_core::protocol::{Reply, Request};
+use archon_core::protocol::{PauseTarget, Reply, Request};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageRun, StageState};
 use archon_daemon::dispatcher;
 use common::Harness;
+use std::time::Duration;
 
 const DEAD: TreePulse = TreePulse {
     engine_alive: Some(false),
@@ -739,6 +740,45 @@ async fn a_lead_hung_in_a_tool_call_is_woken_once_then_its_stage_retried() {
     assert!(
         progress.iter().any(|p| p.contains("hung again")),
         "{progress:?}"
+    );
+}
+
+/// A pause that succeeds while the scan reads the hung call: the lead it
+/// holds is neither interrupted nor sent a note.
+#[tokio::test]
+async fn a_pause_landing_mid_scan_stops_the_hung_call_interrupt() {
+    let h = Harness::new().await;
+    let item = h.enqueue("paused while the watchdog reads").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let agent = lead(&stage);
+    h.backend.set_pulse(&agent, renewed());
+    h.backend
+        .set_open_call(&agent, open_call("call_1", STUCK, 21));
+    went_silent(&h, &agent, 21);
+    let gate = h.backend.hold_next_open_call();
+
+    let pausing = async {
+        while h.backend.calls_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let target = PauseTarget::Item { item: item.id };
+        h.cli(Request::Pause(target)).await.expect("item pause");
+        gate.add_permits(1);
+    };
+    let both = async { tokio::join!(sweep(&h), pausing) };
+    tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the pause does not wait on the scan");
+
+    assert_eq!(h.backend.paused(), vec![agent.clone()]);
+    assert!(h.backend.interrupts().is_empty(), "a held lead is left be");
+    let mark = format!("hung_tool:{}", stage.id);
+    assert_eq!(h.ctx.store.lock().await.kv_get(&mark).unwrap(), None);
+    let notes = h.backend.notes();
+    assert!(
+        notes.iter().all(|(_, text)| !text.contains("hung")),
+        "{notes:?}"
     );
 }
 

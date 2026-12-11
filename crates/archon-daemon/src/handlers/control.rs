@@ -611,11 +611,13 @@ fn pause_change(
         }
     };
     let hard_scope = matches!(held, Scope::Global | Scope::Repo(_));
-    let in_force = agent_hold::in_force(store, &held)?;
-    // A soft pause holds no agent; a resume lifts whatever is in force.
+    // A resume lifts what is in force, and asks again what its earlier lift still owes.
+    let lifts =
+        !paused && (agent_hold::in_force(store, &held)? || agent_hold::lifting(store, &held)?);
+    // A soft pause holds no agent.
     let scope = match paused {
         true => (hard || !hard_scope).then_some(held),
-        false => in_force.then_some(held),
+        false => lifts.then_some(held),
     };
     assert!(scope.is_some() || before != after || !paused || hard_scope);
     Ok(PauseChange {

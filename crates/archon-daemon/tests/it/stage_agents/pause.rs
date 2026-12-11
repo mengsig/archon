@@ -317,7 +317,7 @@ async fn a_lost_resume_answer_is_settled_without_a_second_resume() {
     assert!(unanswered.to_string().contains("is resumed, but"));
     let (state, scopes) = held(&h, &lead).await.expect("still on record");
     assert_eq!(state, AgentHoldState::Resuming);
-    assert_eq!(scopes, vec!["a lifted pause".to_owned()]);
+    assert_eq!(scopes, vec![format!("a lifted pause (item {})", item.id)]);
     assert!(
         status(&h).await.agent_pauses.is_empty(),
         "the scope is lifted"

@@ -126,6 +126,8 @@ async fn prepare_member(
         provider_switch: None,
         initiative: Some(initiative.id.clone()),
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state: QueueState::Queued,
         created_at: initiative.created_at,
         updated_at: initiative.created_at,

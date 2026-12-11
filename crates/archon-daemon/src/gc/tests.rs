@@ -653,6 +653,8 @@ fn item_in(state: QueueState, updated_secs_ago: i64) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state,
         created_at: at,
         updated_at: at,

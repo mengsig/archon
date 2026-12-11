@@ -201,7 +201,7 @@ pub(super) async fn decide(
     save(ctx, &question.id, &pending).await?;
     apply_audited(
         ctx,
-        &pending.evidence,
+        (&pending.evidence, &pending.evidence.text),
         pending.action.clone(),
         pending.before.clone(),
     )

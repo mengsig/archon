@@ -4312,7 +4312,7 @@ choices. `enqueue`, `update_item` and `retry_item` accept it; provided reasons
 replace the recorded object. Replacing `model_plan` without reasons clears old
 reasons; omitting both preserves them. Old items and clients have no reasons.
 `get_item` and the CLI item view show supplied reasons beside plan choices.
-`autonomy` is `{"review"?, "proposal"?, "report"?, "merge"?, "tools"?}` (§18.1).
+`autonomy` is `{"review"?, "proposal"?, "report"?, "merge"?, "tools"?, "escalate"?}` (§18.1).
 `origin` is the GitHub thread `{"repository":"owner/name","number":N}` a
 request came from; the item's `item_finished` event carries it back.
 `model` accepts the `provider/model` string or Aether's
@@ -5908,6 +5908,15 @@ can raise. The types are in `archon_core::autonomy`.
 | `report` | `before-pr`, `with-pr`, `off` | `with-pr`: a report stage before shipping writes `.archon/reports/change/index.html`. The page is published, the report goes into the PR body, and nothing waits. `before-pr` also waits for the operator before shipping (§18.3). |
 | `merge` | `manual`, `auto` | `auto` sets `{{ship.auto_merge}}`: archond asks GitHub to merge the PR once its checks allow (§8.7), and a ship stage of a pipeline that has one merges its own. Under `manual`, the operator can still have one merged on request (§18.6). |
 | `tools` | `guarded`, `yolo` | What the item's agents may use (§18.4). |
+
+A sixth, `escalate` (`on` by default, or `off`), is per item and no ceiling
+knob: `[autonomy] default`/`max` and the registry refuse it. `off` applies to
+`direct` only and is operator-only (their CLI, an `/archon` command or a cited
+`request_authority`). The item records it as `risk_acceptance` (shown with the
+derived `risk_accepted`), and its build prompt then lists security,
+concurrency, migration and public-API risks instead of escalating for them.
+Retries keep it; new and dependent items do not inherit it, and a steer that
+switches pipeline or inserts a stage clears it.
 
 The defaults are `review = standard`, `proposal = off`, `report = off`,
 `merge = manual` and `tools = guarded`. `[autonomy] default` in either

@@ -108,6 +108,8 @@ impl OperatorSettings {
         if scope == SettingsScope::Repo {
             self.refuse_global_only()?;
         }
+        self.autonomy_default.refuse_item_only("autonomy_default")?;
+        self.autonomy_max.refuse_item_only("autonomy_max")?;
         if let Some(name) = &self.default_pipeline
             && name.trim().is_empty()
         {

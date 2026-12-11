@@ -897,6 +897,8 @@ pub(super) fn item(state: QueueState) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state,
         created_at: archon_core::now(),
         updated_at: archon_core::now(),
@@ -1619,7 +1621,9 @@ fn the_tool_list_stays_within_its_budget() {
     const FROM_1_0: usize = 25;
     const INTENT_BINDING_BYTES: usize = 2 * 1024;
     const INTENT_RECORD_BYTES: usize = 2 * 1024;
-    const FROM_1_0_BUDGET_BYTES: usize = 20_000 + INTENT_BINDING_BYTES;
+    // `autonomy.escalate` on `enqueue` and `request_authority`, operator-only (1.7.2).
+    const ESCALATE_BYTES: usize = 256;
+    const FROM_1_0_BUDGET_BYTES: usize = 20_000 + INTENT_BINDING_BYTES + ESCALATE_BYTES;
     // `submit_verdict`, which every verdict-holding stage calls before it completes.
     const VERDICT_CHECK_BYTES: usize = 512;
     const TIMING_REPORT_BYTES: usize = 512;
@@ -1637,6 +1641,7 @@ fn the_tool_list_stays_within_its_budget() {
     // `resume_agent` and `fail_stage` (1.7.2).
     const STAGE_AGENT_BYTES: usize = 1024;
     const BUDGET_BYTES: usize = 33 * 1024
+        + ESCALATE_BYTES
         + STAGE_AGENT_BYTES
         + ITEM_DEADLINE_BYTES
         + WITHDRAW_QUESTION_BYTES

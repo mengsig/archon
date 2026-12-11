@@ -274,12 +274,43 @@ pub struct QueueItem {
     /// The risk level its last delivery labelled its pull request with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<crate::risk::RiskLevel>,
+    /// Read-only: true only while the operator turned `autonomy.escalate`
+    /// off; always `risk_acceptance.is_some()`, set with it.
+    #[serde(default)]
+    pub risk_accepted: bool,
+    /// The operator citation behind `risk_accepted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_acceptance: Option<Box<crate::risk_acceptance::RiskAcceptance>>,
     pub state: QueueState,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl QueueItem {
+    /// Record or clear the operator's acceptance of risk, keeping
+    /// `risk_accepted` and its citation in step.
+    pub fn set_risk_acceptance(
+        &mut self,
+        acceptance: Option<crate::risk_acceptance::RiskAcceptance>,
+    ) {
+        self.risk_accepted = acceptance.is_some();
+        self.risk_acceptance = acceptance.map(Box::new);
+        debug_assert_eq!(self.risk_accepted, self.risk_acceptance.is_some());
+    }
+
+    /// The item's `autonomy.escalate`: `off` only while the operator accepted the risk.
+    pub fn escalate(&self) -> crate::autonomy::EscalateMode {
+        assert_eq!(
+            self.risk_accepted,
+            self.risk_acceptance.is_some(),
+            "risk_accepted follows its citation"
+        );
+        match self.risk_accepted {
+            true => crate::autonomy::EscalateMode::Off,
+            false => crate::autonomy::EscalateMode::On,
+        }
+    }
+
     /// Whether whoever queued it asked to be told when it finishes.
     pub fn wants_notice(&self) -> bool {
         self.tags.iter().any(|tag| tag == NOTIFY_TAG)
@@ -493,6 +524,8 @@ mod tests {
             provider_switch: None,
             initiative: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
             state: QueueState::Queued,
             created_at: crate::now(),
             updated_at: crate::now(),

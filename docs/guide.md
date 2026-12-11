@@ -1611,6 +1611,10 @@ A question keeps its number for good: if it was answered
 elsewhere in the meantime, the answer is refused instead of reaching another
 question.
 
+A direct item also has `escalate` (`on` by default). Only you can turn it
+`off`, to accept the risk of a risky change instead of having it escalate
+([the `direct` pipeline](PIPELINES.md#direct)). It is not part of the ceiling.
+
 The built-in ceiling allows everything except `merge = auto`. You set the
 defaults and the ceiling in `[autonomy]` in the config, or per repository
 with `archon repo set <repo> --autonomy-max review=none,merge=auto`. A

@@ -1070,6 +1070,10 @@ pub struct QueueAddArgs {
     /// Tool access: guarded or yolo; omitted uses daemon defaults.
     #[arg(long)]
     pub tools: Option<archon_core::autonomy::ToolsMode>,
+    /// Escalation of risky work: on (the default) or off, which accepts the
+    /// risk as the operator; direct pipeline only.
+    #[arg(long)]
+    pub escalate: Option<archon_core::autonomy::EscalateMode>,
 }
 
 #[derive(Debug, Subcommand)]

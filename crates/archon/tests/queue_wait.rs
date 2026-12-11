@@ -40,6 +40,8 @@ fn item(state: QueueState) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state,
         created_at: archon_core::now(),
         updated_at: archon_core::now(),

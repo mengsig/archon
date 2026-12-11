@@ -1,10 +1,12 @@
 //! The finite set of commands delegated operator authority can reach.
 
 use archon_core::authority::OperatorMessage;
+use archon_core::autonomy::EscalateMode;
 use archon_core::error::ArchonError;
 use archon_core::protocol::{ClientKind, PauseTarget, Reply, RepoPatch, Request};
 use archon_core::queue::Caps;
 use archon_core::repo::{Repo, ShipMode};
+use archon_core::risk_acceptance::RiskAcceptance;
 use serde_json::{Value, json};
 
 use crate::{context::DaemonContext, handlers, resolve::RepoEnv};
@@ -61,6 +63,8 @@ pub(super) async fn check_channel(
             let mut rest = patch.clone();
             rest.autonomy.take().is_some() && rest == Default::default()
         }
+        // The operator's citation turns `autonomy.escalate` off as the item is made or retried.
+        Request::Enqueue(_) | Request::RetryItem { .. } => turns_escalate_off(action),
         Request::SteerItem { .. } => false,
         action => action.changes_authority_state(),
     };
@@ -68,6 +72,17 @@ pub(super) async fn check_channel(
         return Err(ArchonError::Forbidden("this action is not available through operator authority; host lifecycle, destructive GC and nested requests stay excluded".into()));
     }
     Ok(())
+}
+
+/// Whether `action` is an enqueue or retry asking for `escalate = off`, the
+/// one reason either goes through operator authority.
+pub(super) fn turns_escalate_off(action: &Request) -> bool {
+    let autonomy = match action {
+        Request::Enqueue(enqueue) => Some(&enqueue.autonomy),
+        Request::RetryItem { autonomy, .. } => autonomy.as_ref(),
+        _ => None,
+    };
+    autonomy.is_some_and(|knobs| knobs.escalate == Some(EscalateMode::Off))
 }
 
 pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Value, ArchonError> {
@@ -78,9 +93,13 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
         Request::UpdateItem { item, .. } => {
             let item = ctx.store.lock().await.item(item)?;
             let policy = RepoEnv::load(ctx, item.repo.as_ref()).await?.autonomy(ctx);
-            Ok(
-                json!({"item":item.id,"autonomy":item.autonomy,"state":item.state,"ceiling":policy.ceiling}),
-            )
+            Ok(json!({
+                "item": item.id,
+                "autonomy": item.autonomy,
+                "risk_acceptance": item.risk_acceptance,
+                "state": item.state,
+                "ceiling": policy.ceiling,
+            }))
         }
         Request::RepoUpdate { repo, .. } | Request::RepoRemove { repo } => {
             match ctx.store.lock().await.repo(repo) {
@@ -120,6 +139,8 @@ pub(super) async fn needs_confirmation(
 ) -> Result<bool, ArchonError> {
     match action {
         Request::Pause(_) | Request::SetDirective { .. } => Ok(false),
+        // The citation is the operator's word; every other knob meets the ceiling as ever.
+        Request::Enqueue(_) | Request::RetryItem { .. } => Ok(false),
         Request::SetSettings { repo, settings, .. } => {
             super::settings::loosens(ctx, repo, settings, before).await
         }
@@ -218,14 +239,24 @@ fn higher(old: f64, new: f64) -> bool {
     old != 0.0 && (new == 0.0 || new > old)
 }
 
-pub(super) async fn apply(ctx: &DaemonContext, action: Request) -> Result<Reply, ArchonError> {
+/// Apply `action`; `cited`, the operator message behind it, decides any
+/// `autonomy.escalate` it carries.
+pub(super) async fn apply(
+    ctx: &DaemonContext,
+    action: Request,
+    cited: RiskAcceptance,
+) -> Result<Reply, ArchonError> {
     if let Request::UpdateItem { item, patch } = action {
         return handlers::update_item_autonomy_above_ceiling(
             ctx,
             &item,
             patch.autonomy.expect("allowlisted autonomy patch"),
+            cited,
         )
         .await;
+    }
+    if turns_escalate_off(&action) {
+        return Box::pin(handlers::route_cited(ctx, action, cited)).await;
     }
     // Only callers that checked the finite allowlist and verified authority
     // reach this internal router. No socket identity is fabricated.

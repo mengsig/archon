@@ -3424,6 +3424,8 @@ mod tests {
             provider_switch: None,
             initiative: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
             state: crate::queue::QueueState::Queued,
             created_at: crate::now(),
             updated_at: crate::now(),

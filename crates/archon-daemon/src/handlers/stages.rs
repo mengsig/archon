@@ -340,6 +340,8 @@ mod tests {
             provider_switch: None,
             initiative: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
             state: QueueState::Queued,
             created_at: now,
             updated_at: now,

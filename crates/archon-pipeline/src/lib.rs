@@ -20,6 +20,7 @@ mod record;
 pub mod reshape;
 pub mod review;
 pub mod risk;
+pub mod risk_accepted;
 mod scenarios;
 mod sections;
 pub mod ship;

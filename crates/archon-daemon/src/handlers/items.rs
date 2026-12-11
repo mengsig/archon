@@ -22,6 +22,7 @@ use archon_queue::store::Asked;
 
 use super::budget_cost::{Budgeted, check_budget_models};
 use super::revise::{self, Ceiling};
+use super::risk_accept;
 use crate::context::DaemonContext;
 use crate::executor::operator_merge;
 use crate::knobs::ItemRoute;
@@ -38,8 +39,17 @@ pub(super) async fn enqueue(
     req: EnqueueRequest,
     by: Authority,
 ) -> Result<Reply, ArchonError> {
+    enqueue_as(ctx, req, (by, risk_accept::Provenance::of(by))).await
+}
+
+/// [`enqueue`] with the provenance its `autonomy.escalate` is decided by.
+pub(crate) async fn enqueue_as(
+    ctx: &DaemonContext,
+    req: EnqueueRequest,
+    (by, provenance): (Authority, risk_accept::Provenance),
+) -> Result<Reply, ArchonError> {
     let set_budget = req.budget_usd.is_some();
-    let item = enqueue_item(ctx, req, by).await?;
+    let item = enqueue_item_as(ctx, req, (by, &provenance)).await?;
     let notices = advice::notices(&item);
     if notices.is_empty() {
         return Ok(item_reply(ctx, item, set_budget).await);
@@ -54,12 +64,26 @@ pub(super) async fn enqueue(
 
 pub(super) async fn enqueue_item(
     ctx: &DaemonContext,
-    mut req: EnqueueRequest,
+    req: EnqueueRequest,
     by: Authority,
+) -> Result<QueueItem, ArchonError> {
+    enqueue_item_as(ctx, req, (by, &risk_accept::Provenance::of(by))).await
+}
+
+async fn enqueue_item_as(
+    ctx: &DaemonContext,
+    mut req: EnqueueRequest,
+    (by, provenance): (Authority, &risk_accept::Provenance),
 ) -> Result<QueueItem, ArchonError> {
     req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
     let (env, mut resolved) = enqueue_context(ctx, &req).await?;
+    let target = risk_accept::Target {
+        pipeline: &resolved.pipeline,
+        origin: req.origin.as_ref(),
+        current: None,
+    };
+    let risk = risk_accept::decide(req.autonomy.escalate, target, provenance)?;
     let key = req
         .idempotency_key
         .as_deref()
@@ -89,6 +113,7 @@ pub(super) async fn enqueue_item(
         }
         legacy = replay.legacy_replay_plan(key)?;
     }
+    let risk_note = risk_accept::apply(&mut item, &risk);
     crate::learned::prepare_routing(ctx, &item.id, &resolved, &req.tags).await?;
     let unrouted = ItemRoute {
         id: &item.id,
@@ -110,6 +135,9 @@ pub(super) async fn enqueue_item(
         stored.id == item.id || key.is_some(),
         "only a key returns an older item"
     );
+    if let (Some(note), true) = (&risk_note, stored.id == item.id) {
+        risk_accept::announce(ctx, &stored.id, note).await;
+    }
     ctx.dispatch.notify_one();
     Ok(stored)
 }
@@ -150,6 +178,8 @@ fn unplanned_item(
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state: QueueState::Queued,
         created_at: now,
         updated_at: now,
@@ -647,22 +677,24 @@ pub(super) async fn update(
     patch: ItemPatch,
     by: Authority,
 ) -> Result<Reply, ArchonError> {
-    update_within(ctx, id, patch, (Ceiling::Enforced, by)).await
+    let provenance = risk_accept::Provenance::of(by);
+    update_within(ctx, id, patch, (Ceiling::Enforced, by, provenance)).await
 }
 
-/// [`update`] with the ceiling `ceiling` says bounds the autonomy knobs.
+/// [`update`] with the ceiling `ceiling` says bounds the autonomy knobs, and
+/// the provenance `autonomy.escalate` is decided by.
 pub(super) async fn update_within(
     ctx: &DaemonContext,
     id: &QueueItemId,
     patch: ItemPatch,
-    (ceiling, by): (Ceiling, Authority),
+    (ceiling, by, provenance): (Ceiling, Authority, risk_accept::Provenance),
 ) -> Result<Reply, ArchonError> {
     check_patch_values(&patch)?;
     let current = ctx.store.lock().await.item(id)?;
     if matches!(current.state, QueueState::Succeeded { .. }) && patch.autonomy.is_some() {
-        return after_success(ctx, current, patch, ceiling).await;
+        return after_success(ctx, current, patch, (ceiling, &provenance)).await;
     }
-    let prepared = prepare_update(ctx, current, patch, (ceiling, by)).await?;
+    let prepared = prepare_update(ctx, current, patch, (ceiling, by), &provenance).await?;
     let stored = {
         let mut table = ctx.runs.lock().await;
         let storing: executor::steer::Erased<'_, _> =
@@ -694,7 +726,9 @@ pub(super) async fn update_steered(
     if !matches!(current.state, QueueState::Running { .. }) {
         return Ok(SteeredUpdate::RunEnded(Box::new(patch)));
     }
-    let prepared = prepare_update(ctx, current, patch, (Ceiling::Enforced, by)).await?;
+    let provenance = risk_accept::Provenance::of(by);
+    let prepared =
+        prepare_update(ctx, current, patch, (Ceiling::Enforced, by), &provenance).await?;
     let stored = Box::pin(store_prepared(ctx, table, id, prepared)).await?;
     Ok(SteeredUpdate::Stored(Box::new(stored)))
 }
@@ -719,6 +753,7 @@ struct Prepared {
     resizing: Option<RepoEnv>,
     replaces_plan: bool,
     by: Authority,
+    risk: risk_accept::RiskChange,
 }
 
 /// Check `patch` of `current` and resolve what it changes; nothing is stored.
@@ -727,7 +762,10 @@ async fn prepare_update(
     current: QueueItem,
     mut patch: ItemPatch,
     (ceiling, by): (Ceiling, Authority),
+    provenance: &risk_accept::Provenance,
 ) -> Result<Prepared, ArchonError> {
+    let escalate = patch.autonomy.as_ref().and_then(|knobs| knobs.escalate);
+    let risk = risk_accept::decide_for(ctx, &current, escalate, provenance).await?;
     let revision = match patch.autonomy.take() {
         Some(knobs) => Some(revise::prepare(ctx, &current, &knobs, ceiling).await?),
         None => None,
@@ -757,6 +795,7 @@ async fn prepare_update(
         resizing,
         replaces_plan,
         by,
+        risk,
     })
 }
 
@@ -805,6 +844,8 @@ pub(super) struct Stored {
     revision: Option<revise::Revision>,
     amendment: Option<String>,
     set_budget: bool,
+    /// What the item's history says of an `autonomy.escalate` change.
+    risk_note: Option<risk_accept::RiskNote>,
 }
 
 async fn store_prepared(
@@ -822,8 +863,9 @@ async fn store_prepared(
         resizing: prepared.resizing.as_ref(),
         replaces_plan: prepared.replaces_plan,
         by: steered_by(prepared.by),
+        risk: &prepared.risk,
     };
-    let (item, follow) = store_update(ctx, table, id, update).await?;
+    let (item, follow, risk_note) = store_update(ctx, table, id, update).await?;
     assert_eq!(&item.id, id, "the item updated");
     Ok(Stored {
         item,
@@ -831,6 +873,7 @@ async fn store_prepared(
         revision: prepared.revision,
         amendment,
         set_budget,
+        risk_note,
     })
 }
 
@@ -844,6 +887,9 @@ pub(super) async fn finish_update(ctx: &DaemonContext, id: &QueueItemId, stored:
     if let Some(revision) = stored.revision.filter(|r| r.changes()) {
         let text = format!("Autonomy of {id} changed: {}.", revision.describe());
         post_note(ctx, id, &text).await;
+    }
+    if let Some(note) = &stored.risk_note {
+        risk_accept::announce(ctx, id, note).await;
     }
     if let Some(follow) = stored.follow {
         executor::steer::follow_resized(ctx, id, follow).await;
@@ -862,6 +908,7 @@ struct Update<'a> {
     resizing: Option<&'a RepoEnv>,
     replaces_plan: bool,
     by: archon_core::steer::SteeredBy,
+    risk: &'a risk_accept::RiskChange,
 }
 
 /// Store `update` of item `id` in one write, the efforts of the stages it
@@ -874,7 +921,14 @@ async fn store_update(
     table: &mut executor::RunTable,
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, Option<executor::FollowUp>), ArchonError> {
+) -> Result<
+    (
+        QueueItem,
+        Option<executor::FollowUp>,
+        Option<risk_accept::RiskNote>,
+    ),
+    ArchonError,
+> {
     let sized = ctx
         .store
         .lock()
@@ -888,15 +942,15 @@ async fn store_update(
         None => None,
     };
     let by = update.by;
-    let (item, resized) = {
+    let (item, resized, risk_note) = {
         let mut store = ctx.store.lock().await;
-        let (item, resized) = write_update(ctx, (&mut store, table), id, update)?;
+        let (item, resized, risk_note) = write_update(ctx, (&mut store, table), id, update)?;
         assert!(!resized || sized, "only a sized plan is sized again");
         let live = live.as_ref().filter(|_| resized);
         if let Some(run) = live {
             executor::steer::record_resized(&mut store, run, by)?;
         }
-        (item, resized)
+        (item, resized, risk_note)
     };
     let running = |run: &archon_core::run::PipelineRun| {
         item.state
@@ -905,20 +959,21 @@ async fn store_update(
             }
     };
     let Some(run) = live.filter(|run| resized && running(run)) else {
-        return Ok((item, None));
+        return Ok((item, None, risk_note));
     };
     let follow = executor::steer::rebuild_resized(ctx, table, run, by).await?;
-    Ok((item, Some(follow)))
+    Ok((item, Some(follow), risk_note))
 }
 
 /// Patch item `id` as `update` says and store it, with the caller's locks.
-/// `true` when the efforts of the stages it has not started were sized again.
+/// `true` when the efforts of the stages it has not started were sized
+/// again, and the note an `autonomy.escalate` change leaves.
 fn write_update(
     ctx: &DaemonContext,
     (store, table): (&mut archon_queue::Store, &executor::RunTable),
     id: &QueueItemId,
     update: Update<'_>,
-) -> Result<(QueueItem, bool), ArchonError> {
+) -> Result<(QueueItem, bool, Option<risk_accept::RiskNote>), ArchonError> {
     let mut item = store.item(id)?;
     let ran = !store.runs_for_item(id)?.is_empty();
     check_patchable(&item, &update.patch, (update.replaces_plan, ran))?;
@@ -931,6 +986,7 @@ fn write_update(
     if let Some(revision) = update.revision {
         revise::apply(store, table, &mut item, revision)?;
     }
+    let risk_note = risk_accept::apply(&mut item, update.risk);
     apply_patch(&mut item, update.patch, update.plan)?;
     item.settle_sizing(archon_core::now());
     // The run starting a dispatching item has read its plan: it is sized as it stands.
@@ -953,7 +1009,7 @@ fn write_update(
         None => store.update_item(&item)?,
     }
     assert!(!item.model_plan.has_unsized(), "a stored plan is sized");
-    Ok((item, resized))
+    Ok((item, resized, risk_note))
 }
 
 /// Who an item's history names for an update by `by`.
@@ -1040,7 +1096,7 @@ async fn after_success(
     ctx: &DaemonContext,
     current: QueueItem,
     patch: ItemPatch,
-    ceiling: Ceiling,
+    (ceiling, provenance): (Ceiling, &risk_accept::Provenance),
 ) -> Result<Reply, ArchonError> {
     let id = &current.id;
     let QueueState::Succeeded { run, .. } = &current.state else {
@@ -1056,20 +1112,25 @@ async fn after_success(
         )));
     }
     let knobs = patch.autonomy.expect("the caller checked the patch");
+    let risk = risk_accept::decide_for(ctx, &current, knobs.escalate, provenance).await?;
     let revision = revise::prepare(ctx, &current, &knobs, ceiling).await?;
-    if !revision.changes() {
+    if !revision.changes() && risk == risk_accept::RiskChange::Keep {
         return Ok(Reply::Item(current));
     }
-    let mut note = format!("Autonomy of {id} changed: {}.", revision.describe());
+    let mut note = match revision.changes() {
+        true => format!("Autonomy of {id} changed: {}.", revision.describe()),
+        false => String::new(),
+    };
     if revision.after.merge == MergeMode::Auto {
         let (_, enabled) = operator_merge::enable_auto_merge(ctx, id).await?;
         note = format!("{note} {enabled}.");
     }
-    let item = {
+    let (item, risk_note) = {
         let _table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let mut item = store.item(id)?;
-        if item.autonomy != revision.before || item.state != current.state {
+        let raced = item.risk_acceptance != current.risk_acceptance;
+        if item.autonomy != revision.before || item.state != current.state || raced {
             return Err(ArchonError::Unavailable(format!(
                 "item {id} changed while its autonomy was updated; send the update again"
             )));
@@ -1080,11 +1141,17 @@ async fn after_success(
             note.push_str(" Its owed auto-merge was withdrawn.");
         }
         item.autonomy = revision.after;
+        let risk_note = risk_accept::apply(&mut item, &risk);
         item.updated_at = archon_core::now().max(item.updated_at);
         revision.save(&mut store, &item)?;
-        item
+        (item, risk_note)
     };
-    post_note(ctx, id, &note).await;
+    if !note.trim().is_empty() {
+        post_note(ctx, id, note.trim()).await;
+    }
+    if let Some(risk_note) = &risk_note {
+        risk_accept::announce(ctx, id, risk_note).await;
+    }
     Ok(Reply::Item(item))
 }
 
@@ -1190,6 +1257,8 @@ pub(super) struct Retry {
     pub brief_append: Option<String>,
     /// Merged into the item's own, within the configured maximum.
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// Who asks, deciding `autonomy.escalate`; a retry keeps the item's otherwise.
+    pub provenance: risk_accept::Provenance,
 }
 
 /// `failed | cancelled → queued` (a new run), optionally with a new plan
@@ -1210,11 +1279,15 @@ pub(super) async fn retry(
         true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
         false => None,
     };
+    let risk_note = prepared.risk_note.clone();
     let (item, fresh_note, dropped) =
         queue_retry(ctx, &current, &spec, prepared, reserved.as_ref()).await?;
     drop(reserved);
     if let Some(note) = &fresh_note {
         post_note(ctx, id, note).await;
+    }
+    if let Some(note) = &risk_note {
+        risk_accept::announce(ctx, id, note).await;
     }
     if let Some(text) = &brief_append {
         note_amendment(ctx, id, text, "retry_item").await;
@@ -1228,6 +1301,9 @@ pub(super) async fn retry(
 
 struct PreparedRetry {
     retry: Retry,
+    risk: risk_accept::RiskChange,
+    /// What `risk` leaves in the item's history, worked out on a copy.
+    risk_note: Option<risk_accept::RiskNote>,
     plan: PlannedPlan,
     provider: Option<String>,
     repaired: Vec<crate::quota::Moved>,
@@ -1247,6 +1323,9 @@ async fn prepare_retry(
     let mut normalised = current.clone();
     knobs::drop_unheld_review(spec, &mut normalised, archon_core::now())?;
     super::retry_autonomy::check_retry_autonomy(retry.autonomy, &normalised, spec)?;
+    let escalate = retry.autonomy.and_then(|knobs| knobs.escalate);
+    let risk = risk_accept::decide_for(ctx, current, escalate, &retry.provenance).await?;
+    let risk_note = risk_accept::apply(&mut current.clone(), &risk);
     let provider = routed_provider(ctx, env, ItemRoute::new(current)).await?;
     let route = ItemRoute {
         id,
@@ -1279,6 +1358,8 @@ async fn prepare_retry(
     check_runs_here(ctx, env, spec).await?;
     Ok(PreparedRetry {
         retry,
+        risk,
+        risk_note,
         plan,
         provider,
         repaired,
@@ -1296,6 +1377,8 @@ async fn queue_retry(
     let id = &current.id;
     let PreparedRetry {
         retry,
+        risk,
+        risk_note: _,
         plan,
         provider,
         repaired,
@@ -1313,6 +1396,12 @@ async fn queue_retry(
     )?;
     drop(store);
     let mut item = loaded.clone();
+    if item.risk_acceptance != current.risk_acceptance {
+        return Err(ArchonError::Unavailable(format!(
+            "item {id} changed while it was retried; send the retry again"
+        )));
+    }
+    risk_accept::apply(&mut item, &risk);
     let dropped = knobs::drop_unheld_review(spec, &mut item, archon_core::now())?;
     let dropped = dropped.and_then(|unheld| unheld.level);
     item.model_plan = plan;

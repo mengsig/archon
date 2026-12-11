@@ -59,6 +59,8 @@ fn critical_item() -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state: archon_core::queue::QueueState::Queued,
         created_at: at,
         updated_at: at,

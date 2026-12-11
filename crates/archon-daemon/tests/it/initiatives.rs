@@ -639,9 +639,14 @@ async fn atomic_members_keep_manual_merge_after_enqueue_and_success() {
                 "{error}"
             );
         }
-        let error = archon_daemon::handlers::update_item_autonomy_above_ceiling(&h.ctx, id, auto)
-            .await
-            .unwrap_err();
+        let error = archon_daemon::handlers::update_item_autonomy_above_ceiling(
+            &h.ctx,
+            id,
+            auto,
+            archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.to_string().contains("merged by hand, together"),
             "{error}"

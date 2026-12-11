@@ -267,6 +267,8 @@ fn item(state: QueueState, repo: Option<RepoId>, minute: i64) -> QueueItem {
         model_reasons: None,
         budget_usd: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
         state,
         autonomy: Default::default(),
         origin: None,

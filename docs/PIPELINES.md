@@ -1609,6 +1609,21 @@ alone is no risk. Explicit constraints in the request override the default
 process, and the lead re-reads the request and what it cites, rule by rule
 against its diff and tests, before it commits.
 
+The operator can accept that risk for one item with
+`autonomy.escalate = off` (default `on`; `archon queue add --escalate off`,
+or `/archon item qi_… escalate=off`). The lead then builds risky work
+(security, concurrency, migration, public API) and lists each such risk under
+"Risks accepted by the operator" in the PR body and its summary; it still
+escalates for scope beyond the task, missing access, blocked dependencies or
+a contract it cannot meet. Only the operator can turn it off: their CLI, an
+`/archon` command, or `request_authority` with their citation; anyone can turn
+it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),
+and `archon queue show`, the outcome post and the PR body say so. An item
+queued for an external GitHub request refuses it from every caller: enqueue the
+work afresh without that origin. It applies
+to `direct` only: switching pipelines or inserting a stage clears it. Retries
+keep it; new, dependent and `onto` items never inherit it.
+
 ### `adaptive`
 
 Use `adaptive` for a repository change where one lead that keeps its

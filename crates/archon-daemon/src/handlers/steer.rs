@@ -29,8 +29,65 @@ const STATE_CHANGES: usize = 3;
 
 /// Replies `Reply::Item` with the item as steered (`ItemBudgetsOff` when
 /// it set a budget while budgets are off). Its `autonomy` is checked first
-/// and applied after the rest, as `update_item` would.
+/// and applied after the rest, as `update_item` would. A steer that moves a
+/// direct item off its own stages clears an accepted risk, saying so.
 pub(super) async fn steer(
+    ctx: &DaemonContext,
+    by: SteeredBy,
+    id: &QueueItemId,
+    steer: Steer,
+) -> Result<Reply, ArchonError> {
+    let reshape = reshape_of(&steer);
+    let reply = steer_knobs(ctx, by, id, steer).await?;
+    let Some(why) = reshape else {
+        return Ok(reply);
+    };
+    let Some(item) = clear_reshaped_risk(ctx, id, &why).await? else {
+        return Ok(reply);
+    };
+    Ok(budgets_off_of(reply, Reply::Item(item)))
+}
+
+/// Why `steer` moves an item off the direct pipeline's own stages, if it does.
+fn reshape_of(steer: &Steer) -> Option<String> {
+    use archon_pipeline::builtin::DEFAULT_PIPELINE;
+    if let Some(target) = steer
+        .switch_pipeline
+        .as_ref()
+        .filter(|p| *p != DEFAULT_PIPELINE)
+    {
+        return Some(format!("it was switched to the {target} pipeline"));
+    }
+    steer
+        .insert_stage
+        .as_ref()
+        .map(|_| "a stage was inserted into its pipeline".to_owned())
+}
+
+/// Clear the accepted risk of item `id` after a reshaping steer; the item
+/// as stored when it held one.
+async fn clear_reshaped_risk(
+    ctx: &DaemonContext,
+    id: &QueueItemId,
+    why: &str,
+) -> Result<Option<QueueItem>, ArchonError> {
+    let (item, note) = {
+        let _table = ctx.runs.lock().await;
+        let mut store = ctx.store.lock().await;
+        let mut item = store.item(id)?;
+        let Some(note) = super::risk_accept::clear_on_reshape(&mut item, why) else {
+            return Ok(None);
+        };
+        item.updated_at = archon_core::now().max(item.updated_at);
+        store.update_item(&item)?;
+        (item, note)
+    };
+    assert!(!item.risk_accepted, "a reshaped item escalates again");
+    super::risk_accept::announce(ctx, id, &note).await;
+    Ok(Some(item))
+}
+
+async fn steer_knobs(
     ctx: &DaemonContext,
     by: SteeredBy,
     id: &QueueItemId,

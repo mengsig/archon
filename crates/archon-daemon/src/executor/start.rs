@@ -235,6 +235,22 @@ fn fill_legacy_live_judge(
     Ok(())
 }
 
+/// `spec` with its build prompt accepting the risk the operator accepted for
+/// `item` (`autonomy.escalate = off`); unchanged for any other item.
+fn risk_accepted(item: &QueueItem, spec: PipelineSpec) -> Result<PipelineSpec, ArchonError> {
+    let Some(acceptance) = &item.risk_acceptance else {
+        return Ok(spec);
+    };
+    assert!(
+        item.risk_accepted,
+        "an acceptance marks the item risk-accepted"
+    );
+    if spec.name() != archon_pipeline::builtin::DEFAULT_PIPELINE {
+        return Ok(spec);
+    }
+    archon_pipeline::risk_accepted::accept_risk(&spec, &acceptance.describe())
+}
+
 /// Everything that can fail before the run exists. Slow parts (git) run
 /// without any lock. The run uses a snapshot of its pipeline.
 async fn prepare(
@@ -251,7 +267,7 @@ async fn prepare(
     let env = RepoEnv::load(ctx, item.repo.as_ref()).await?;
     let (base, current) = knobs::item_specs(&env, item)?;
     // A steer may have given the item a stage list of its own (§6.6).
-    let mut current = super::steer::shaped(ctx, item, current).await?;
+    let mut current = risk_accepted(item, super::steer::shaped(ctx, item, current).await?)?;
     // A run keeps the review strategy it started with, whatever a reload says later.
     current.freeze_review_strategy(ctx.config.review.strategy);
     knobs::check_design_mode(&current, item.autonomy.proposal)?;
@@ -1250,4 +1266,50 @@ async fn fail_unstarted_locked(
     tracing::warn!(item = %id, %error, "item failed to start");
     finish::announce(ctx, &item, None, true, None).await?;
     Ok(FollowUp::poke())
+}
+
+#[cfg(test)]
+mod tests {
+    use archon_core::autonomy::ReviewLevel;
+    use archon_core::risk_acceptance::RiskAcceptance;
+    use archon_pipeline::risk_accepted::{DIRECT_PROMPT, RISK_ESCALATION};
+
+    use super::*;
+
+    const TODAYS_PROMPT: &str = include_str!("../../../../pipelines/direct/implement.md");
+
+    fn builtin(name: &str) -> PipelineSpec {
+        archon_pipeline::Catalog::builtin()
+            .get(name)
+            .expect("built in")
+            .clone()
+    }
+
+    #[test]
+    fn without_accepted_risk_the_build_prompt_is_byte_identical() {
+        let item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
+        assert!(!item.risk_accepted);
+        let spec = risk_accepted(&item, builtin("direct")).unwrap();
+        assert_eq!(
+            spec.prompts[DIRECT_PROMPT].as_bytes(),
+            TODAYS_PROMPT.as_bytes()
+        );
+        assert_eq!(spec.prompts, builtin("direct").prompts);
+    }
+
+    #[test]
+    fn accepted_risk_rewrites_only_the_direct_build_prompt() {
+        let mut item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
+        item.set_risk_acceptance(Some(RiskAcceptance::from_cli(archon_core::now())));
+        let spec = risk_accepted(&item, builtin("direct")).unwrap();
+        let prompt = &spec.prompts[DIRECT_PROMPT];
+        assert!(!prompt.contains(RISK_ESCALATION), "{prompt}");
+        assert!(
+            prompt.contains("The operator accepted the risk"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("operator CLI, operator at"), "{prompt}");
+        let adaptive = risk_accepted(&item, builtin("adaptive")).unwrap();
+        assert_eq!(adaptive.prompts, builtin("adaptive").prompts);
+    }
 }

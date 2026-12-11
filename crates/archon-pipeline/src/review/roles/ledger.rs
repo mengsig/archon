@@ -29,6 +29,13 @@ pub enum RoleRecordKind {
     Infra {
         reason: String,
     },
+    /// A review that counts for nothing: Archon's policy voided it (it ran above the effort
+    /// cap, its clamp never finished, or policy cancelled it), or its result contradicted
+    /// itself while claiming a blocker. Neither a verdict nor an outage, it excuses no
+    /// delivery without review, and its role still needs an eligible reviewer.
+    Ineligible {
+        reason: String,
+    },
 }
 
 /// An accepted head whose later re-checks ended only in infrastructure outcomes.
@@ -66,6 +73,9 @@ impl ReviewBudgetLedger {
         for record in &self.records {
             if record.agent.is_empty() || !self.spawned_reviewers.contains(&record.agent) {
                 return Err("review outcome lacks a recorded spawn".into());
+            }
+            if matches!(record.kind, RoleRecordKind::Ineligible { .. }) && record.head.is_some() {
+                return Err("an ineligible review names a reviewed head".into());
             }
             if let RoleRecordKind::Verdict {
                 outcome,
@@ -126,13 +136,22 @@ impl ReviewBudgetLedger {
         assert!(!record.agent.is_empty(), "a review record names its agent");
         let spawned = self.record_spawn(&record.agent);
         let released = self.reservations.remove(&record.agent).is_some();
+        if let RoleRecordKind::Ineligible { .. } = &record.kind {
+            return self.replace_with_ineligible(record) || spawned || released;
+        }
+        // An outcome read while the reviewer is eligible supersedes an earlier voiding.
+        let before = self.records.len();
+        self.records.retain(|r| {
+            r.agent != record.agent || !matches!(r.kind, RoleRecordKind::Ineligible { .. })
+        });
+        let unvoided = self.records.len() != before;
         if matches!(record.kind, RoleRecordKind::Verdict { .. })
             && record
                 .head
                 .as_ref()
                 .is_some_and(|head| !self.can_review_head(head))
         {
-            return spawned || released;
+            return spawned || released || unvoided;
         }
         if let RoleRecordKind::Verdict { .. } = &record.kind
             && let Some(head) = record.head.as_deref().filter(|h| !h.is_empty())
@@ -147,28 +166,53 @@ impl ReviewBudgetLedger {
         if self.records.iter().any(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
-            return spawned || released;
+            return spawned || released || unvoided;
         }
         self.records.push(record);
         true
     }
 
-    /// Drop `agent`'s verdicts once its review turns out ineligible, with any reviewed head
-    /// only they held. Returns true if one was dropped.
-    pub fn void_verdicts(&mut self, agent: &str) -> bool {
+    /// Void every outcome `agent` has on record once its review turns out ineligible:
+    /// they become one [`RoleRecordKind::Ineligible`] record, and a reviewed head only
+    /// its verdicts held is released. Returns true if the ledger changed.
+    pub fn void_reviewer(&mut self, agent: &str, reason: &str) -> bool {
         assert!(!agent.is_empty(), "a voided reviewer has an agent id");
-        let is_voided = |r: &RoleReviewRecord| {
-            r.agent == agent && matches!(r.kind, RoleRecordKind::Verdict { .. })
+        assert!(!reason.is_empty(), "a voided review says why");
+        let Some(latest) = self.records.iter().rev().find(|r| r.agent == agent) else {
+            return false;
         };
-        let before = self.records.len();
-        self.records.retain(|r| !is_voided(r));
-        if self.records.len() == before {
+        let voided = RoleReviewRecord {
+            head: None,
+            base: None,
+            kind: RoleRecordKind::Ineligible {
+                reason: reason.to_owned(),
+            },
+            ..latest.clone()
+        };
+        self.replace_with_ineligible(voided)
+    }
+
+    /// Replace every record of `voided.agent` with `voided`; false when it is all there is.
+    fn replace_with_ineligible(&mut self, voided: RoleReviewRecord) -> bool {
+        assert!(
+            matches!(voided.kind, RoleRecordKind::Ineligible { .. }),
+            "only an ineligible review replaces a reviewer's outcomes"
+        );
+        assert!(
+            voided.head.is_none(),
+            "an ineligible review reviewed no head"
+        );
+        let mut own = self.records.iter().filter(|r| r.agent == voided.agent);
+        if own.next() == Some(&voided) && own.next().is_none() {
             return false;
         }
+        self.records.retain(|r| r.agent != voided.agent);
+        self.records.push(voided);
         let records = &self.records;
         self.reviewed_heads.retain(|head| {
             records.iter().any(|r| {
-                matches!(r.kind, RoleRecordKind::Verdict { .. }) && r.head.as_deref() == Some(head)
+                matches!(r.kind, RoleRecordKind::Verdict { .. })
+                    && r.head.as_deref().is_some_and(|at| same_commit_id(at, head))
             })
         });
         self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
@@ -198,7 +242,7 @@ impl ReviewBudgetLedger {
         self.spawned_reviewers.len() >= DEFAULT_MAX_REVIEWER_SPAWNS
     }
 
-    /// Whether at least one infrastructure outcome was recorded.
+    /// Whether at least one infrastructure outcome was recorded; a voided review is none.
     pub fn has_any_infra(&self) -> bool {
         self.records
             .iter()
@@ -206,6 +250,7 @@ impl ReviewBudgetLedger {
     }
 
     /// Whether every recorded outcome is an infrastructure outcome (and at least one exists).
+    /// A voided review is no outage: one on record leaves the review owed.
     pub fn has_only_infra(&self) -> bool {
         !self.records.is_empty()
             && self
@@ -216,13 +261,25 @@ impl ReviewBudgetLedger {
 
     /// The last readable verdict's head and the roles whose latest verdict accepted it,
     /// when every role's latest verdict accepts and only infrastructure outcomes follow it.
+    /// A voided review anywhere excuses nothing, as in [`Self::has_only_infra`].
     pub fn accepted_then_infra(&self) -> Option<AcceptedThenInfra<'_>> {
-        let is_verdict = |r: &&RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
-        let last = self.records.iter().rposition(|r| is_verdict(&r))?;
-        let infra = self.records.get(last + 1)?;
+        let voided = |r: &RoleReviewRecord| matches!(r.kind, RoleRecordKind::Ineligible { .. });
+        if self.records.iter().any(voided) {
+            return None;
+        }
+        let is_verdict = |r: &RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
+        let last = self.records.iter().rposition(is_verdict)?;
+        let after = &self.records[last + 1..];
+        if !after
+            .iter()
+            .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
+        {
+            return None;
+        }
+        let infra = after.first()?;
         let head = self.records[last].head.as_deref()?;
         let mut latest = std::collections::BTreeMap::new();
-        for record in self.records[..=last].iter().filter(is_verdict) {
+        for record in self.records[..=last].iter().filter(|r| is_verdict(r)) {
             let RoleRecordKind::Verdict { outcome, .. } = &record.kind else {
                 unreachable!("filtered to verdicts");
             };
@@ -241,10 +298,8 @@ impl ReviewBudgetLedger {
             "the last verdict's role accepted its head"
         );
         assert!(
-            self.records[last + 1..]
-                .iter()
-                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. })),
-            "no readable verdict follows the last one"
+            matches!(infra.kind, RoleRecordKind::Infra { .. }),
+            "an outage follows the last verdict"
         );
         Some(AcceptedThenInfra { head, roles, infra })
     }

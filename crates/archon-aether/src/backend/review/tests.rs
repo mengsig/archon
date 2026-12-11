@@ -1072,3 +1072,97 @@ fn an_ambiguous_verdict_is_unreadable_on_every_text_path() {
         );
     }
 }
+
+/// The #622 merge-review probes: a `Review result:` / `VERDICT:` tail inside an unclosed
+/// fence or lazily continuing a block quote is a quoted example, never a review record.
+#[tokio::test]
+async fn a_quoted_result_tail_is_no_record_and_replaces_nothing() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let accepted = bench_record("ACCEPTED");
+    let tail = format!("Review result: {accepted}\nVERDICT: ACCEPTED");
+    for summary in [
+        format!("I did not finish. The format is:\n```\n{tail}"),
+        format!("I did not finish. The format is:\n~~~~\n{tail}\n~~~"),
+        format!("> The format to end with is\n{tail}"),
+        format!("- an item\n  {tail}"),
+        format!("```json\n{accepted}"),
+        format!("Review result:\n~~~\n{accepted}"),
+    ] {
+        assert!(warm_role_result(&summary, None).is_err(), "{summary}");
+        assert_eq!(record_in_text(&summary), None, "quoted: {summary}");
+        let read = with_text_record(text_only(&summary), &agent);
+        assert!(
+            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
+            "a quoted tail counts as no review: {summary}"
+        );
+    }
+    let blocked = recorded("BLOCKED", blocker());
+    let warm = result_text("ACCEPTED", "7654321", json!({}));
+    for quoted in [format!("```\n{warm}"), format!("> {warm}")] {
+        assert_eq!(walk(&blocked, &[later(&quoted)]).await, blocked, "{quoted}");
+    }
+    assert!(record_in_text(&format!("Reviewed.\n{tail}")).is_some());
+    assert!(record_in_text(&format!("```json\n{accepted}\n```")).is_some());
+    for beside in [
+        format!(" VERDICT: BLOCKED\n```json\n{accepted}\n```"),
+        format!("\tVERDICT: FAIL\n{accepted}"),
+        format!("```json\n{accepted}\nVERDICT: BLOCKED\n```"),
+        format!("```json\n{accepted}\n```\n  VERDICT: BLOCKED"),
+        format!("```\nVERDICT: BLOCKED\n{accepted}\n```"),
+        format!("> VERDICT: BLOCKED\n\n{accepted}"),
+        format!("+ Verdict: BLOCKED\n\n{accepted}"),
+        format!("1. Verdict: BLOCKED\n\n```json\n{accepted}\n```"),
+    ] {
+        assert_eq!(
+            record_in_text(&beside),
+            None,
+            "a contradicted record: {beside}"
+        );
+        let read = with_text_record(text_only(&beside), &agent);
+        assert!(
+            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
+            "a contradicted record is no acceptance: {beside}"
+        );
+    }
+}
+
+/// The #622 merge-review probes: a complete structured result is still checked against
+/// every verdict and record its text states, and a lifted record against its verdict lines.
+#[test]
+fn a_complete_structured_result_is_read_against_its_text() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let accepted = bench_record("ACCEPTED");
+    let mut elsewhere = accepted.clone();
+    elsewhere["head"] = "abcdef1234000000000000000000000000000000".into();
+    let read = |summary: &str, structured: Option<Value>| {
+        let outcome = StageOutcome::Completed {
+            summary: summary.into(),
+            structured,
+        };
+        parsed(with_assignment(
+            with_text_record(outcome, &agent),
+            BENCH_OBJECTIVE,
+        ))
+    };
+    for (summary, structured) in [
+        (
+            "VERDICT: BLOCKED\nA bug.\nVERDICT: ACCEPTED".to_owned(),
+            Some(accepted.clone()),
+        ),
+        (
+            format!("Reviewed.\nReview result: {elsewhere}\nVERDICT: ACCEPTED"),
+            Some(accepted.clone()),
+        ),
+        (format!("VERDICT: BLOCKED\n```json\n{accepted}\n```"), None),
+        (format!("VERDICT: BLOCKED\n\n{accepted}\n"), None),
+    ] {
+        let verdict = read(&summary, structured);
+        assert!(
+            verdict.is_err(),
+            "must be unreadable: {summary}\n{verdict:?}"
+        );
+    }
+    let agreeing = format!("Reviewed.\nReview result: {accepted}\nVERDICT: ACCEPTED");
+    assert!(read(&agreeing, Some(accepted.clone())).is_ok());
+    assert!(read(&agreeing, None).is_ok());
+}

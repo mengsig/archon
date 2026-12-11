@@ -16,7 +16,7 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, review_budget_key};
 use archon_pipeline::review::roles::{
     MAX_VERIFICATION_ROLES, ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord,
-    SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
+    SelectionCheck, VerificationRole, claims_blocker, evaluate_role_rounds, is_docs_only,
 };
 use archon_queue::Store;
 
@@ -118,42 +118,42 @@ fn record_observations(
             agent.as_str(),
             "an observation is its agent's"
         );
-        // A verdict read before the watchdog found the review ineligible no longer counts.
+        // A policy-voided review is no outage either: its role still needs an eligible reviewer.
         if let Some(reason) = crate::pump::ineligible_review(store, agent)? {
             record.head = None;
             record.base = None;
-            record.kind = RoleRecordKind::Infra { reason };
+            record.kind = RoleRecordKind::Ineligible { reason };
         }
         changed |= ledger.record_outcome(record);
     }
     Ok(changed)
 }
 
-/// Drops every recorded verdict, from any attempt or round, whose reviewer the watchdog has
-/// since found ineligible. Returns true if one was dropped.
+/// Voids every recorded outcome, from any attempt or round, whose reviewer the watchdog has
+/// since found ineligible, verdict or outage alike. Returns true if one was voided.
 fn void_ineligible(store: &Store, ledger: &mut ReviewBudgetLedger) -> Result<bool, ArchonError> {
     let owners: BTreeSet<&str> = ledger
         .records
         .iter()
-        .filter(|r| matches!(r.kind, RoleRecordKind::Verdict { .. }))
+        .filter(|r| !matches!(r.kind, RoleRecordKind::Ineligible { .. }))
         .map(|r| r.agent.as_str())
         .collect();
     let mut voided = Vec::new();
     for owner in owners {
         let agent = AetherAgentId::parse(owner)
             .map_err(|e| ArchonError::Corrupt(format!("review ledger agent {owner:?}: {e}")))?;
-        if crate::pump::ineligible_review(store, &agent)?.is_some() {
-            voided.push(owner.to_owned());
+        if let Some(reason) = crate::pump::ineligible_review(store, &agent)? {
+            voided.push((owner.to_owned(), reason));
         }
     }
     let mut changed = false;
-    for owner in &voided {
-        changed |= ledger.void_verdicts(owner);
+    for (owner, reason) in &voided {
+        changed |= ledger.void_reviewer(owner, reason);
     }
     assert_eq!(
         changed,
         !voided.is_empty(),
-        "every ineligible owner held a verdict"
+        "every ineligible owner held an outcome that counted"
     );
     Ok(changed)
 }
@@ -326,6 +326,8 @@ async fn read_role_child(
             RoleRecordKind::Infra { reason },
         )
     };
+    // Held to the cap before any outcome: a stopped over-cap reviewer is voided, no outage.
+    crate::pump::mark_unclamped_over_cap(ctx, child).await?;
     let Some(task) = &child.task else {
         return Ok(infra(None, "reviewer has no task".into()));
     };
@@ -338,7 +340,7 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    let read = super::review_outcome(ctx, &child.agent, task, Some(&roles));
+    let read = super::review_outcome(ctx, child, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
@@ -391,6 +393,12 @@ async fn parse_role_verdict(
             .await?
         {
             Ok(found) => found,
+            // A result that claims a blocker yet reads unreadable is no outage: it stays owed.
+            Err((role, why)) if claims_blocker(summary, structured) => {
+                let reason = format!("its result claims a blocker but is unreadable: {why}");
+                let kind = RoleRecordKind::Ineligible { reason };
+                return Ok(make_record(child, stage, role, None, None, kind));
+            }
             Err((role, why)) => return Ok(infra(role, why)),
         };
     let (mut parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
@@ -693,11 +701,15 @@ mod tests {
             ledger
                 .records
                 .iter()
-                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. })),
-            "no marked verdict stands: {ledger:?}"
+                .all(|r| matches!(r.kind, RoleRecordKind::Ineligible { .. })),
+            "no marked verdict stands, nor reads as an outage: {ledger:?}"
         );
         assert!(ledger.records.iter().any(|r| r.agent == observed.as_str()));
         assert!(ledger.reviewed_heads.is_empty(), "{ledger:?}");
+        assert!(
+            !ledger.has_any_infra(),
+            "a voided review is no outage: {ledger:?}"
+        );
         assert!(ledger.validate().is_ok());
     }
 

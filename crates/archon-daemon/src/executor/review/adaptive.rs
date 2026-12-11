@@ -98,7 +98,10 @@ async fn role_round(
     assert!(!parsed.head.is_empty(), "a readable verdict names its head");
     let run = ctx.store.lock().await.run(&stage.run)?;
     let head = parsed.head.clone();
-    super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
+    let frozen = super::carried::freeze(ctx, &run, (&mut parsed, &summary), &head).await?;
+    if let Err(why) = frozen {
+        return Ok(reask::unreadable(&why));
+    }
     let verdict = parsed.to_verdict();
     assert_eq!(verdict.head, head, "freezing keeps the head read");
     let outcome = StageOutcome::Completed {

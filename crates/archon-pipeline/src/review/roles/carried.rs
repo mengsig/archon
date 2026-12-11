@@ -160,6 +160,26 @@ impl RoleVerdict {
         );
         freed
     }
+
+    /// [`Self::freeze`] a result read from `summary`, unless that would accept it while a
+    /// review record its summary holds lists a blocker freezing did not make a follow-up:
+    /// then `Err`, leaving `self` as read, since its result is ambiguous.
+    pub fn freeze_read(
+        &mut self,
+        scope: &CarriedScope,
+        summary: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut frozen = self.clone();
+        let freed = frozen.freeze(scope);
+        let accepted = frozen.outcome.is_accepted() && !self.outcome.is_accepted();
+        if accepted {
+            let accounted = |f: &RoleFinding| freed.contains(&f.id) && scope.frees(f);
+            super::text::text_blockers_accounted(summary, self.role, accounted)?;
+        }
+        assert_eq!(frozen.head, self.head, "freezing keeps the head read");
+        *self = frozen;
+        Ok(freed)
+    }
 }
 
 #[cfg(test)]
@@ -359,6 +379,64 @@ mod tests {
         let mut read = verdict(vec![finding("agt_r:1", Some("src/old.rs:1"), Some("nit"))]);
         read.unresolved_findings = vec!["agt_old:1".into()];
         assert_eq!(read.freeze(&scope(&["agt_old:1"])).len(), 1);
+        assert_eq!(read.outcome, RoleOutcome::Blocked);
+    }
+
+    fn old_naming() -> RoleVerdict {
+        verdict(vec![finding(
+            "agt_r:1",
+            Some("src/old.rs:12"),
+            Some("naming"),
+        )])
+    }
+
+    const OLD_NAMING: &str = r#"{"id":"agt_r:1","blocking":true,"summary":"a defect","location":"src/old.rs:12","category":"naming"}"#;
+
+    #[test]
+    fn a_text_record_naming_only_the_freed_finding_still_accepts() {
+        let mut read = old_naming();
+        let summary = format!("Review result: {{\"findings\":[{OLD_NAMING}]}}\nVERDICT: BLOCKED");
+        assert_eq!(read.freeze_read(&scope(&[]), &summary).unwrap().len(), 1);
+        assert_eq!(read.outcome, RoleOutcome::AcceptedWithRecommendations);
+    }
+
+    #[test]
+    fn a_text_blocker_freezing_cannot_account_for_refuses_the_acceptance() {
+        let crash = r#"{"id":"B2","blocking":true,"summary":"a crash","location":"src/new.rs:3"}"#;
+        let unnamed = r#"{"blocking":true,"summary":"a defect","location":"src/old.rs:12","category":"naming"}"#;
+        let flagged_text = r#"{"id":"agt_r:1","blocking":"true","summary":"a defect","location":"src/old.rs:12","category":"naming"}"#;
+        let summaries = [
+            format!("Review result: {{\"findings\":[{OLD_NAMING},{crash}]}}\nVERDICT: BLOCKED"),
+            format!("> ```json\n> {{\"findings\":[{crash}]}}\n> ```\nVERDICT: BLOCKED"),
+            format!("Review result: {{\"findings\":[{unnamed}]}}\nVERDICT: BLOCKED"),
+            format!("Review result: {{\"findings\":[{flagged_text}]}}\nVERDICT: BLOCKED"),
+            "Review result: {\"unresolved_findings\":[\"B9\"]}\nVERDICT: BLOCKED".to_owned(),
+            "Review result: {\"outcome\":\"BLOCKED\",\"findings\":[{\"id\":\"B3\",\"summary\":\"x\"}]}"
+                .to_owned(),
+        ];
+        for summary in summaries {
+            let mut read = old_naming();
+            assert!(
+                read.freeze_read(&scope(&[]), &summary).is_err(),
+                "{summary}"
+            );
+            assert_eq!(
+                read,
+                old_naming(),
+                "a refused freeze leaves the result as read"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verdict_that_stays_blocked_needs_no_text_accounting() {
+        let mut read = verdict(vec![
+            finding("agt_r:1", Some("src/old.rs:12"), Some("naming")),
+            finding("agt_r:2", Some("src/new.rs:1"), Some("naming")),
+        ]);
+        let summary =
+            "Review result: {\"findings\":[{\"id\":\"B2\",\"blocking\":true,\"summary\":\"x\"}]}";
+        assert_eq!(read.freeze_read(&scope(&[]), summary).unwrap().len(), 1);
         assert_eq!(read.outcome, RoleOutcome::Blocked);
     }
 

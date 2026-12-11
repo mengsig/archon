@@ -8,7 +8,7 @@ use archon_core::run::{
 };
 use serde_json::Value;
 
-use super::{RoleOutcome, VerificationRole, commit_of, same_commit_id};
+use super::{RoleFinding, RoleOutcome, VerificationRole, commit_of, same_commit_id};
 
 /// The longest line quoted in a refusal.
 const MAX_QUOTED_CHARS: usize = 120;
@@ -198,6 +198,45 @@ fn nested_records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), Stri
             return Err(format!(
                 "a review record in its summary leaves {id} open, its result resolves it"
             ));
+        }
+    }
+    Ok(())
+}
+
+/// `Err` naming a blocker a review record in `summary` lists at any depth that freezing
+/// left unaccounted for: an open ID, or a blocking finding `accounted` does not hold.
+pub(super) fn text_blockers_accounted(
+    summary: &str,
+    role: VerificationRole,
+    mut accounted: impl FnMut(&RoleFinding) -> bool,
+) -> Result<(), String> {
+    for record in nested_records(summary) {
+        assert!(record.is_object(), "a nested record is an object");
+        if let Some(id) = open_ids(&record).first() {
+            return Err(format!("a review record in its summary leaves {id} open"));
+        }
+        // As in a structured result, an unflagged finding of a blocking record blocks.
+        let unflagged_blocks = stated_blocks(&record);
+        let listed = record["findings"].as_array().into_iter().flatten();
+        for (idx, item) in listed.enumerate() {
+            let flag = &item["blocking"];
+            let flagged = flag == &Value::Bool(true) || flag == "true";
+            if !flagged && !(flag.is_null() && unflagged_blocks) {
+                continue;
+            }
+            // An unreadable or unnamed blocker is accounted for by nothing.
+            let read = super::parse_one_finding("text", role, RoleOutcome::Blocked, idx, item);
+            let freed = read.is_ok_and(|finding| {
+                assert!(finding.blocking, "a flagged finding reads as blocking");
+                item["id"].is_string() && accounted(&finding)
+            });
+            if !freed {
+                return Err(format!(
+                    "a review record in its summary lists blocking finding {} its result \
+                     does not make a follow-up",
+                    item["id"]
+                ));
+            }
         }
     }
     Ok(())

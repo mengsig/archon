@@ -402,7 +402,20 @@ async fn parse_role_verdict(
             Err((role, why)) => return Ok(infra(role, why)),
         };
     let (mut parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
-    super::carried::freeze(ctx, run, &mut parsed, &full_head).await?;
+    let frozen = super::carried::freeze(ctx, run, (&mut parsed, summary), &full_head).await?;
+    if let Err(why) = frozen {
+        // A blocked result its own summary contradicts once frozen is no outage: it stays owed.
+        let reason = format!("its result drops a blocker its summary lists: {why}");
+        let kind = RoleRecordKind::Ineligible { reason };
+        return Ok(make_record(
+            child,
+            stage,
+            Some(parsed.role),
+            None,
+            None,
+            kind,
+        ));
+    }
     Ok(make_record(
         child,
         stage,

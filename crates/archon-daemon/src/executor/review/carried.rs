@@ -211,7 +211,7 @@ impl Source {
             .iter()
             .flat_map(|record| match &record.kind {
                 RoleRecordKind::Verdict { findings, .. } => findings.as_slice(),
-                RoleRecordKind::Infra { .. } => &[],
+                RoleRecordKind::Infra { .. } | RoleRecordKind::Ineligible { .. } => &[],
             })
     }
 }
@@ -375,18 +375,19 @@ fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError
 
 /// Make `verdict`'s blocking findings outside its run's carried scope follow-ups;
 /// returns their IDs. A verdict with no blocker, or a run that carries nothing, is unchanged.
+/// The inner `Err` refuses a freeze that would drop a blocker its `summary` lists.
 pub(super) async fn freeze(
     ctx: &DaemonContext,
     run: &PipelineRun,
-    verdict: &mut RoleVerdict,
+    (verdict, summary): (&mut RoleVerdict, &str),
     head: &str,
-) -> Result<Vec<String>, ArchonError> {
+) -> Result<Result<Vec<String>, String>, ArchonError> {
     assert!(!head.is_empty(), "a verdict names the head it read");
     if !verdict.findings.iter().any(|f| f.blocking) {
-        return Ok(Vec::new());
+        return Ok(Ok(Vec::new()));
     }
     let Some(carried) = carried(&*ctx.store.lock().await, run)? else {
-        return Ok(Vec::new());
+        return Ok(Ok(Vec::new()));
     };
     let (workspace, head_owned) = (run.workspace.clone(), head.to_owned());
     let scope = tokio::task::spawn_blocking(move || scope_in(&workspace, &carried, &head_owned))
@@ -395,9 +396,12 @@ pub(super) async fn freeze(
             ArchonError::io("read the carried review scope", std::io::Error::other(e))
         })??;
     let Some(scope) = scope else {
-        return Ok(Vec::new());
+        return Ok(Ok(Vec::new()));
     };
-    let freed = verdict.freeze(&scope);
+    let freed = match verdict.freeze_read(&scope, summary) {
+        Ok(freed) => freed,
+        Err(why) => return Ok(Err(why)),
+    };
     assert!(
         freed
             .iter()
@@ -407,7 +411,7 @@ pub(super) async fn freeze(
     if !freed.is_empty() {
         tracing::info!(run = %run.id, baseline = %scope.baseline, ?freed, "findings outside the carried review scope are follow-ups");
     }
-    Ok(freed)
+    Ok(Ok(freed))
 }
 
 /// Hold each blocker other items handed over open in `eval` until a review in

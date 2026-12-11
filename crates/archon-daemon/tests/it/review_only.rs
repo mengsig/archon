@@ -172,6 +172,40 @@ async fn pass_review(h: &Harness, item: &QueueItem, head: &str) {
     h.dispatch().await;
 }
 
+/// A named reviewer whose review the watchdog found ineligible (it ran above the
+/// effort cap) passes nothing, though its own verdict is a pass.
+#[tokio::test]
+async fn an_over_cap_named_reviewer_passes_nothing() {
+    let (h, _gh, head) = fork_pull_request().await;
+    let item = review_item(&h, &head, ReviewLevel::Standard).await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h
+        .backend
+        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    let marker = format!("link_over_cap_{reviewer}");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&marker, "x_high:high")
+        .unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
+    let verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
+    h.backend.complete_delegated(&reviewer, verdict);
+    let passed = StageOutcome::Completed {
+        summary: format!("Reviewed {FORK_PR} at {head}; checks green"),
+        structured: Some(json!({"review": {"verdict": "pass", "reviewers": [reviewer.as_str()]}})),
+    };
+    h.settle_running(|_| passed.clone()).await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "an over-cap review passed the gate: {state:?}"
+    );
+}
+
 /// A succeeded review of #200 that passed `head`, with merges granted.
 async fn reviewed_fork() -> (Harness, FakeGh, String, QueueItem) {
     let (h, gh, head) = fork_pull_request().await;

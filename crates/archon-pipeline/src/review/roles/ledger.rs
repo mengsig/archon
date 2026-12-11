@@ -153,6 +153,29 @@ impl ReviewBudgetLedger {
         true
     }
 
+    /// Drop `agent`'s verdicts once its review turns out ineligible, with any reviewed head
+    /// only they held. Returns true if one was dropped.
+    pub fn void_verdicts(&mut self, agent: &str) -> bool {
+        assert!(!agent.is_empty(), "a voided reviewer has an agent id");
+        let is_voided = |r: &RoleReviewRecord| {
+            r.agent == agent && matches!(r.kind, RoleRecordKind::Verdict { .. })
+        };
+        let before = self.records.len();
+        self.records.retain(|r| !is_voided(r));
+        if self.records.len() == before {
+            return false;
+        }
+        let records = &self.records;
+        self.reviewed_heads.retain(|head| {
+            records.iter().any(|r| {
+                matches!(r.kind, RoleRecordKind::Verdict { .. }) && r.head.as_deref() == Some(head)
+            })
+        });
+        self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
+        assert!(self.validate().is_ok(), "voiding keeps the ledger valid");
+        true
+    }
+
     /// Whether a reviewer may review `head` without exceeding the persistent budget.
     pub fn can_review_head(&self, head: &str) -> bool {
         assert!(!head.is_empty(), "a head commit is non-empty");

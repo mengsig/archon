@@ -94,18 +94,68 @@ async fn sync_role_ledger_except(
         .filter(|c| skip.is_none_or(|id| c.agent != *id))
         .filter(|c| c.state != DescendantState::Live)
     {
-        observations.push(read_role_child(ctx, run, stage, child).await?);
+        observations.push((&child.agent, read_role_child(ctx, run, stage, child).await?));
     }
     let mut store = ctx.store.lock().await;
     let mut ledger = load(&store, &run.item)?;
-    let mut changed = false;
-    for record in observations {
-        changed |= ledger.record_outcome(record);
-    }
-    if changed {
+    if record_observations(&store, &mut ledger, observations)? {
         save(&mut store, &run.item, &ledger)?;
     }
     Ok(ledger)
+}
+
+/// Records `observations` into `ledger` under the store lock, after voiding every verdict
+/// the watchdog has since found ineligible. Returns true if the ledger changed.
+fn record_observations(
+    store: &Store,
+    ledger: &mut ReviewBudgetLedger,
+    observations: Vec<(&AetherAgentId, RoleReviewRecord)>,
+) -> Result<bool, ArchonError> {
+    let mut changed = void_ineligible(store, ledger)?;
+    for (agent, mut record) in observations {
+        assert_eq!(
+            record.agent,
+            agent.as_str(),
+            "an observation is its agent's"
+        );
+        // A verdict read before the watchdog found the review ineligible no longer counts.
+        if let Some(reason) = crate::pump::ineligible_review(store, agent)? {
+            record.head = None;
+            record.base = None;
+            record.kind = RoleRecordKind::Infra { reason };
+        }
+        changed |= ledger.record_outcome(record);
+    }
+    Ok(changed)
+}
+
+/// Drops every recorded verdict, from any attempt or round, whose reviewer the watchdog has
+/// since found ineligible. Returns true if one was dropped.
+fn void_ineligible(store: &Store, ledger: &mut ReviewBudgetLedger) -> Result<bool, ArchonError> {
+    let owners: BTreeSet<&str> = ledger
+        .records
+        .iter()
+        .filter(|r| matches!(r.kind, RoleRecordKind::Verdict { .. }))
+        .map(|r| r.agent.as_str())
+        .collect();
+    let mut voided = Vec::new();
+    for owner in owners {
+        let agent = AetherAgentId::parse(owner)
+            .map_err(|e| ArchonError::Corrupt(format!("review ledger agent {owner:?}: {e}")))?;
+        if crate::pump::ineligible_review(store, &agent)?.is_some() {
+            voided.push(owner.to_owned());
+        }
+    }
+    let mut changed = false;
+    for owner in &voided {
+        changed |= ledger.void_verdicts(owner);
+    }
+    assert_eq!(
+        changed,
+        !voided.is_empty(),
+        "every ineligible owner held a verdict"
+    );
+    Ok(changed)
 }
 
 /// Enforce persistent review budget and role re-check rules when a lead spawns a reviewer.
@@ -288,7 +338,7 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
+    let read = super::review_outcome(ctx, &child.agent, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
@@ -596,6 +646,43 @@ mod tests {
                 scope_paths: vec!["src/lib.rs".into()],
             },
         }
+    }
+
+    #[test]
+    fn a_policy_mark_voids_every_verdict_it_covers_old_or_just_read() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (persisted, observed) = (
+            AetherAgentId::parse("agt_persisted").unwrap(),
+            AetherAgentId::parse("agt_observed").unwrap(),
+        );
+        let mut ledger = ReviewBudgetLedger::default();
+        let old = blocked_record(
+            persisted.as_str(),
+            VerificationRole::CodeReviewer,
+            "a",
+            &["X"],
+        );
+        assert!(ledger.record_outcome(old));
+        assert_eq!(ledger.reviewed_heads, [H1]);
+        store
+            .kv_set(&format!("link_over_cap_{persisted}"), "x_high:high")
+            .unwrap();
+        store
+            .kv_set(&format!("link_cancelled_{observed}"), "1")
+            .unwrap();
+        let mut read = blocked_record(observed.as_str(), VerificationRole::Qa, "b", &["Y"]);
+        read.head = Some(H2.into());
+        assert!(record_observations(&store, &mut ledger, vec![(&observed, read)]).unwrap());
+        assert!(
+            ledger
+                .records
+                .iter()
+                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. })),
+            "no marked verdict stands: {ledger:?}"
+        );
+        assert!(ledger.records.iter().any(|r| r.agent == observed.as_str()));
+        assert!(ledger.reviewed_heads.is_empty(), "{ledger:?}");
+        assert!(ledger.validate().is_ok());
     }
 
     fn eval_on(

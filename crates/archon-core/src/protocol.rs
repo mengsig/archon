@@ -3957,7 +3957,7 @@ mod authority_lock_tests {
     #[test]
     fn a_retry_is_serialized_with_the_other_item_changes() {
         let retry: Request = serde_json::from_value(serde_json::json!({
-            "cmd": "retry_item", "item": crate::QueueItemId::new(),
+            "cmd": "retry_item", "item": crate::id::QueueItemId::new(),
         }))
         .unwrap();
         assert!(retry.changes_authority_state());

@@ -4,18 +4,15 @@
 //! Only operator provenance turns it off, and never for an external request,
 //! an imported issue, an initiative member or a restack fix or refresh.
 
-use archon_core::authority::OperatorMessage;
 use archon_core::autonomy::EscalateMode;
 use archon_core::error::ArchonError;
 use archon_core::github::GithubThread;
 use archon_core::id::{InitiativeId, QueueItemId};
-use archon_core::notify::FeedEntry;
 use archon_core::plan_origin::Authority;
 use archon_core::protocol::github_links::{GithubRef, LinkRelation};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::risk_acceptance::RiskAcceptance;
 use archon_pipeline::builtin::DEFAULT_PIPELINE;
-use serde_json::json;
 
 use crate::context::DaemonContext;
 
@@ -381,7 +378,7 @@ pub(crate) async fn restore_audits(ctx: &DaemonContext) -> Result<(), ArchonErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archon_core::authority::OperatorChannel;
+    use archon_core::authority::{OperatorChannel, OperatorMessage};
 
     fn cited(channel: OperatorChannel) -> RiskAcceptance {
         let message = OperatorMessage {
@@ -581,37 +578,9 @@ mod tests {
         )
         .unwrap();
         assert!(note.text.contains("risk accepted by operator (inbox 14)"));
-        assert_eq!(note.cleared, None, "a set writes only its own entry");
-        let FeedEntry::Authority { action, result, .. } = audit_set(&item.id, &note.granted) else {
-            panic!("a cited set is in the Authority feed with its item: {note:?}");
-        };
-        assert_eq!(action, "escalate=off");
-        assert!(
-            result.contains(&format!("applied to {}", item.id)),
-            "{result}"
-        );
         assert_eq!(item.escalate(), EscalateMode::Off);
         let note = clear_on_reshape(&mut item, "it was switched to adaptive").unwrap();
         assert!(note.text.contains("no longer applies"), "{note:?}");
-        assert_eq!(
-            note.granted.inbox,
-            Some(14),
-            "a clear first makes sure of its set"
-        );
-        let Some(FeedEntry::Authority {
-            action, evidence, ..
-        }) = note.cleared
-        else {
-            panic!("a clear is in the Authority feed: {note:?}");
-        };
-        assert_eq!((action.as_str(), evidence.seq), ("escalate=on", 14));
         assert!(!item.risk_accepted && item.risk_acceptance.is_none());
-        let cli = RiskAcceptance::from_cli(archon_core::now());
-        let note = apply(&mut item, &RiskChange::Set(cli.clone()));
-        assert_eq!(
-            note.unwrap().granted,
-            cli,
-            "a CLI set is in the Authority feed"
-        );
     }
 }

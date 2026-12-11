@@ -14,7 +14,8 @@ use archon_core::aether_ids::{AetherAgentId, AetherMemoryId, AetherRunId, Aether
 use archon_core::model::Effort;
 use serde_json::{Value, json};
 
-/// v17 + host_context feature (operator logins and opt-in host context).
+/// v17 + host_context feature (operator logins and opt-in host context), and
+/// the `idempotency_key` of `pause` and `resume` (Aether 1.5.4).
 /// Vendored schemas omit issue numbers from Aether's descriptions.
 const SCHEMA: &str = include_str!("fixtures/aether-protocol-v17.schema.json");
 
@@ -272,10 +273,12 @@ fn control_samples() -> Vec<Command> {
         Command::Pause {
             agent: agent(),
             subtree: true,
+            idempotency_key: Some("archon:pause:1".into()),
         },
         Command::Resume {
             agent: agent(),
             subtree: true,
+            idempotency_key: None,
         },
         Command::GetTask { id: task() },
         Command::Subscribe {

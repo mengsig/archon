@@ -8,6 +8,7 @@
 //! is returned as a `FollowUp` and run once the run table is released.
 
 pub(crate) mod acceptance;
+pub(crate) mod agent_hold;
 pub mod archive;
 pub mod coordination;
 mod dependencies;
@@ -142,6 +143,8 @@ pub struct RunTable {
     /// Per-stage turn locks: a task's settlement and a resume to a new task
     /// never interleave. Weak, so an idle stage keeps none.
     pub turn_locks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    /// Held by one pass of the pause ledger at a time.
+    pub hold_pass: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Wait for stage `id`'s turn lock, held by whoever settles one of its tasks
@@ -551,10 +554,18 @@ async fn read_end(
     let moved_to = moved_to.expect("a stage a wake moved is on the new task");
     // An end naming no task is never taken for the new task's: until Aether
     // shows that task's outcome, its own event or the sweep's read settles it.
-    if let Some(outcome) = ctx.backend.task_outcome(moved_to).await? {
+    let outcome = ctx.backend.task_outcome(moved_to).await?;
+    let mut store = ctx.store.lock().await;
+    // The held end a note answered, read again, is no outcome of this end:
+    // the sweep settles the stage by Aether's agent state instead.
+    let replayed = match &outcome {
+        Some(outcome) => wake::replays_noted_end(&store, &current, outcome)?,
+        None => false,
+    };
+    if let Some(outcome) = outcome.filter(|_| !replayed) {
         return Ok(EndReading::Outcome(outcome));
     }
-    wake::end_unread(&mut *ctx.store.lock().await, &current)?;
+    wake::end_unread(&mut store, &current)?;
     Ok(EndReading::Stale)
 }
 

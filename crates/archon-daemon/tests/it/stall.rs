@@ -9,11 +9,12 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::notify::NotificationKind;
 use archon_core::ports::{OpenToolCall, TreePulse};
-use archon_core::protocol::{Reply, Request};
+use archon_core::protocol::{PauseTarget, Reply, Request};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageRun, StageState};
 use archon_daemon::dispatcher;
 use common::Harness;
+use std::time::Duration;
 
 const DEAD: TreePulse = TreePulse {
     engine_alive: Some(false),
@@ -742,6 +743,45 @@ async fn a_lead_hung_in_a_tool_call_is_woken_once_then_its_stage_retried() {
     );
 }
 
+/// A pause that succeeds while the scan reads the hung call: the lead it
+/// holds is neither interrupted nor sent a note.
+#[tokio::test]
+async fn a_pause_landing_mid_scan_stops_the_hung_call_interrupt() {
+    let h = Harness::new().await;
+    let item = h.enqueue("paused while the watchdog reads").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let agent = lead(&stage);
+    h.backend.set_pulse(&agent, renewed());
+    h.backend
+        .set_open_call(&agent, open_call("call_1", STUCK, 21));
+    went_silent(&h, &agent, 21);
+    let gate = h.backend.hold_next_open_call();
+
+    let pausing = async {
+        while h.backend.calls_held() == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let target = PauseTarget::Item { item: item.id };
+        h.cli(Request::Pause(target)).await.expect("item pause");
+        gate.add_permits(1);
+    };
+    let both = async { tokio::join!(sweep(&h), pausing) };
+    tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the pause does not wait on the scan");
+
+    assert_eq!(h.backend.paused(), vec![agent.clone()]);
+    assert!(h.backend.interrupts().is_empty(), "a held lead is left be");
+    let mark = format!("hung_tool:{}", stage.id);
+    assert_eq!(h.ctx.store.lock().await.kv_get(&mark).unwrap(), None);
+    let notes = h.backend.notes();
+    assert!(
+        notes.iter().all(|(_, text)| !text.contains("hung")),
+        "{notes:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_long_foreground_check_is_not_cut_before_its_own_limit() {
     let h = Harness::new().await;
@@ -826,4 +866,74 @@ async fn the_hung_call_mark_is_written_before_the_agent_is_interrupted() {
     assert_eq!(h.backend.interrupts(), vec![agent]);
     let at_interrupt = seen.lock().unwrap().take().expect("interrupted");
     assert!(at_interrupt.is_some(), "the mark was there before the wake");
+}
+
+/// An inspection block is cleared under its own id: a lost answer repeats
+/// the same key, whatever the hour, and a later block gets another.
+#[tokio::test]
+async fn an_inspection_clear_is_keyed_by_the_block_not_the_clock() {
+    let h = Harness::new().await;
+    h.enqueue("blocked twice").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    h.backend.set_pulse(&lead, INSPECTED);
+    h.backend.fail_next_inspection(ArchonError::Unavailable(
+        "aetherd closed the connection".into(),
+    ));
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    let keys = h.backend.inspection_keys();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert_eq!(keys[0], keys[1], "the retry repeats the block's key");
+    assert_eq!(keys[0], format!("archon:inspection:{lead}:1"));
+    assert_eq!(h.backend.inspections_cleared().len(), 1);
+
+    h.backend.set_pulse(&lead, INSPECTED);
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    let keys = h.backend.inspection_keys();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(
+        keys[2],
+        format!("archon:inspection:{lead}:2"),
+        "a new block"
+    );
+    assert_eq!(h.backend.inspections_cleared().len(), 2);
+}
+
+/// A paused stage is silent by design: the watchdog neither stalls it nor
+/// clears an inspection block, whose resume would only unpause the agent.
+#[tokio::test]
+async fn a_paused_stage_is_neither_stalled_nor_cleared_of_an_inspection() {
+    let h = Harness::new().await;
+    let item = h.enqueue("silent under a pause").await;
+    h.dispatch().await;
+    let stage = the_only_running(&h).await;
+    let lead = lead(&stage);
+    let target = archon_core::protocol::PauseTarget::Item {
+        item: item.id.clone(),
+    };
+    h.cli(archon_core::protocol::Request::Pause(target.clone()))
+        .await
+        .expect("item pause");
+    h.backend.set_pulse(&lead, INSPECTED);
+    went_silent(&h, &lead, 90);
+    sweep(&h).await;
+    assert_eq!(the_only_running(&h).await.id, stage.id, "not stalled");
+    assert!(h.backend.inspection_keys().is_empty(), "the clear waits");
+
+    h.cli(archon_core::protocol::Request::Resume(target))
+        .await
+        .expect("item resume");
+    went_silent(&h, &lead, 21);
+    sweep(&h).await;
+    assert_eq!(
+        h.backend.inspections_cleared().len(),
+        1,
+        "cleared once free"
+    );
+    assert_eq!(the_only_running(&h).await.id, stage.id);
 }

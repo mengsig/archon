@@ -862,8 +862,8 @@ fn refresh_item() -> ToolDefinition {
 fn pause_target() -> Value {
     object(
         json!({
-            "scope": {"type": "string", "enum": ["global", "repo", "pipeline"]},
-            "name": {"type": "string", "description": "The repository or pipeline; left out for `global`."},
+            "scope": {"type": "string", "enum": ["global", "repo", "pipeline", "item"]},
+            "name": {"type": "string", "description": "The repository, pipeline or `qi_…` item id; left out for `global`."},
         }),
         &["scope"],
     )
@@ -874,7 +874,8 @@ fn pause() -> ToolDefinition {
         "pause",
         "Pause dispatch",
         "Stop starting new work, everywhere or per repository or pipeline; running agents finish \
-         their stage. resume undoes it.",
+         their stage. A pipeline or item pause also pauses its running agents in Aether with \
+         their context. resume undoes it and continues them where they were.",
         pause_target(),
         false,
     )

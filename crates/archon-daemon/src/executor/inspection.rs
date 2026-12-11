@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::agent_message::{AgentMessage, MessageKind, MessageSender};
 use archon_core::error::ArchonError;
@@ -32,14 +31,22 @@ pub(super) async fn clear(
     ctx: &DaemonContext,
     stage: &StageRun,
     lead: &AetherAgentId,
-    now: Timestamp,
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(stage.state, StageState::Running, "only a running stage");
     assert_eq!(stage.aether_agent.as_ref(), Some(lead), "the stage's lead");
-    // One note an hour at most, however often a lost reply has it re-sent.
-    let key = format!("archon:inspection:{}:{}", stage.id, now.timestamp() / 3600);
+    // In the stage's turn: a pause of its tree is asked before or after, never between
+    // the read below and Aether's resume of a member, which would undo that pause.
+    let _turn = super::turn_lock(ctx, &stage.id).await;
+    // Keyed by the block's own id; under a pause the clear waits.
+    let key = super::agent_hold::inspection_key(&mut *ctx.store.lock().await, stage)?;
+    let Some(key) = key else {
+        return Ok(None);
+    };
     let resumed = match ctx.backend.clear_inspection(lead, NOTE, &key).await {
-        Ok(resumed) => resumed,
+        Ok(resumed) => {
+            super::agent_hold::inspection_cleared(&mut *ctx.store.lock().await, stage)?;
+            resumed
+        }
         Err(error) if resume::unanswered(&error) => {
             tracing::info!(%lead, %error, "inspection resume unanswered; tried again next sweep");
             return Ok(None);
@@ -84,6 +91,8 @@ async fn refused(
     match ctx.backend.pulse(lead).await {
         Ok(Some(pulse)) if !pulse.inspection => {
             tracing::info!(stage = %stage.id, %refusal, "inspection resume refused, but none is blocked now");
+            // That block is over: one seen later is another and gets its own id.
+            super::agent_hold::inspection_cleared(&mut *ctx.store.lock().await, stage)?;
             Ok(None)
         }
         Ok(_) => {

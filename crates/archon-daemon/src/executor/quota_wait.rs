@@ -366,6 +366,12 @@ async fn intervene(
         .expect("a stage with reviewers has a lead");
     assert_ne!(reviewer.agent, *lead, "a lead is not its own reviewer");
     assert_eq!(reviewer.role, "reviewer", "only reviewers wait here");
+    // In the stage's turn, so no pause of its tree lands before the release below:
+    // under a pause Aether's resume would unpause the reviewer, not lift its hold.
+    let _turn = super::turn_lock(ctx, &stage.id).await;
+    if super::agent_hold::defers_quota(&mut *ctx.store.lock().await, stage)? {
+        return Ok(());
+    }
     let key = format!("{WAIT_PREFIX}{}:{}", stage.id, reviewer.agent);
     if let Some(pending) = &wait.replacement
         && pending.from != reviewer.model

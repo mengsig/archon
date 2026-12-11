@@ -78,6 +78,8 @@ loosening from GitHub, explicit or not, asks for confirmation first.
 | Caps and budgets (`set_caps`) | `archon queue caps` | `/archon apply {…}` | **refused** (global) | `set_caps` | when any limit rises, is cleared (zero) or budgets are turned off |
 | Hard pause | `archon pause --hard` | `/archon pause --hard` | **refused** (global) | `pause` | no |
 | Hard resume | `archon resume --hard` | `/archon resume --hard` | **refused** (global) | `resume` | always |
+| Hard repository pause | `archon pause --repo R --hard` | `/archon pause --repo R --hard` | this thread's repository only | `pause` | no |
+| Hard repository resume | `archon resume --repo R` | `/archon resume --repo R --hard` | this thread's repository only | `resume` | always |
 | Register a repository with `auto_merge` (`repo_add`) | `archon repo add` | `/archon apply` | **refused** (global) | `repo_add` | always |
 | Remove a repository | `archon repo remove` | `/archon repo remove R` | this thread's repository only | `repo_remove` | always |
 | Directives (`set_directive`, `clear_directive`) | `archon autonomy direct` / `clear` | `/archon apply` | **refused** (global) | yes | `clear_directive` only |
@@ -100,6 +102,25 @@ reach them as `archon resume-agent agt_… "…"` and `archon fail-stage agt_…
 class both as `mutation`, as the
 [guide](guide.md#agents-talking-to-the-orchestrator) describes. Neither changes
 authority, so neither is in the Authority feed or undoable.
+
+### Pauses that hold agents
+
+A pipeline pause and an item pause hold the running stage agents they cover
+in Aether, and their resume continues them ([guide](guide.md#pausing)).
+Neither is operator-only: the orchestrator may set and lift them with its
+`pause` and `resume` tools. A pause with `--hard`, global or for a
+repository, and its lift are the operator's: from the `archon` CLI on
+archond's host, by the operator's own `/archon` command in chat and, for
+its repository alone, in a GitHub thread, or by a request the orchestrator
+relays through `request_authority`, as the table above lists: the hard pause
+applies as relayed, and its lift once the operator confirms it. The
+orchestrator's `pause` and `resume` tools, the web app, a paired device of
+any role (an operator's phone included) and an `archon` call made from an
+agent's shell are refused with `forbidden`, whether or not the lift itself
+says `hard`. A resume relayed through `request_authority` is confirmed
+against the pauses in force: if a soft pause was made hard before the
+operator answered, the confirmation is refused as changed and nothing is
+lifted.
 
 | Control | CLI | Orchestrator MCP | GitHub | `request_authority` |
 | --- | --- | --- | --- | --- |
@@ -133,6 +154,7 @@ and the other subcommands of `archon --help`.
 /archon reset [--repo NAME]
 /archon item qi_… merge=auto
 /archon pause --hard          /archon resume --hard
+/archon pause --repo NAME --hard     /archon resume --repo NAME --hard
 /archon repo remove NAME
 /archon watcher <change JSON>        # operator chat only
 /archon apply {"cmd": …, …}          # any allowlisted action, as JSON

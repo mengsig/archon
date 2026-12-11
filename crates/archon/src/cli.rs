@@ -290,9 +290,10 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<RemoteCommand>,
     },
-    /// Hold dispatch globally, or for one repo or pipeline.
+    /// Hold dispatch globally or for one repo or pipeline; a pipeline or item
+    /// pause, and `--hard`, also pause running stage agents with their context.
     Pause(PauseArgs),
-    /// Lift a pause.
+    /// Lift a pause; the agents it paused continue where they were.
     Resume(PauseArgs),
     /// Wake a running stage's agent with a message: it continues the same
     /// stage attempt in its worktree and conversation.
@@ -1112,12 +1113,15 @@ pub enum ReportCommand {
 #[derive(Debug, Args)]
 pub struct PauseArgs {
     /// Only this repository (name or repo_… id).
-    #[arg(long, conflicts_with = "pipeline")]
+    #[arg(long, conflicts_with_all = ["pipeline", "item"])]
     pub repo: Option<String>,
-    /// Only items using this pipeline.
-    #[arg(long)]
+    /// Only items using this pipeline; also pauses their running agents.
+    #[arg(long, conflicts_with = "item")]
     pub pipeline: Option<String>,
-    /// Also pause running stage agents in Aether (global only).
+    /// Only this item (qi_… id): pauses its agents in Aether, with their context.
+    #[arg(long)]
+    pub item: Option<String>,
+    /// Also pause running stage agents in Aether (global or --repo).
     #[arg(long)]
     pub hard: bool,
 }
@@ -1967,11 +1971,27 @@ mod tests {
     }
 
     #[test]
-    fn pause_daemon_gc_and_json_parse() {
+    fn a_pause_names_one_scope_and_hard_goes_with_a_repository() {
         let Command::Pause(args) = parse(&["pause", "--hard"]) else {
             panic!()
         };
         assert!(args.hard && args.repo.is_none());
+        let Command::Pause(args) = parse(&["pause", "--item", "qi_1"]) else {
+            panic!()
+        };
+        assert_eq!(args.item.as_deref(), Some("qi_1"));
+        let Command::Resume(args) = parse(&["resume", "--repo", "api", "--hard"]) else {
+            panic!()
+        };
+        assert!(args.hard && args.repo.as_deref() == Some("api"));
+        for other in ["--repo", "--pipeline"] {
+            let two = ["archon", "pause", "--item", "a", other, "b"];
+            assert!(Cli::try_parse_from(two).is_err(), "{other} with --item");
+        }
+    }
+
+    #[test]
+    fn pause_daemon_gc_and_json_parse() {
         assert!(matches!(
             parse(&["resume-agent", "agt_1", "hand in the record"]),
             Command::ResumeAgent { .. }

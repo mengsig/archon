@@ -6,6 +6,7 @@
 //! may not widen its parent's network.
 
 use crate::common;
+mod pause_tree;
 mod repository_root;
 mod steer_helpers;
 

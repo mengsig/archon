@@ -20,7 +20,7 @@ pub struct OperatorCommand {
     pub in_tui: bool,
 }
 
-const PAUSE_ARGS: &str = "[hard | repo <name> | pipeline <name>]";
+const PAUSE_ARGS: &str = "[hard | repo <name> [hard] | pipeline <name> | item <qi_…>]";
 
 pub const OPERATOR_COMMANDS: &[OperatorCommand] = &[
     command(

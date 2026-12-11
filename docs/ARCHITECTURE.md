@@ -184,7 +184,7 @@ Aether restarted, which triggers reconciliation (§16).
 | Resume a stage agent | `wake {agent, message, idempotency_key}` (features `wake_message`, `wake_key`, Aether 1.5.4) | `resume_agent`: the agent's `current_task` becomes the stage's task. An `engine_session` lost across the wake means a restart from the checkpoint. The hold and wake state machine is described in `executor/wake.rs`: the wake (`wake:<stage run>`, key `archon:resume:<stage run>:<task>:<n>`) is stored before Aether is asked, so the sweep repeats one whose answer was lost under the same key instead of timing the hold out; applying it moves the stage's task, drops the hold and records `reopened:<stage run>` in one transaction, and the sweep reads the new task's outcome until one read succeeds (`checked`). A decision is bound to the task its caller saw; one whose stage or run ended or moved on meanwhile is dropped, and a reopened agent is stopped. While a wake is pending or the stage is held, no event, deadline, stall or timeout settles it (`wake::settled_by_decision`). A kept agent Aether shows `ready` or `waiting` gets the message as a keyed note on its own task, Aether's `current_task` when the attempt recorded none; a `running` one, or a state Archon does not know, is refused. |
 | Tune a live agent | `update_agent {id, patch}` | Deadline extension, cost budget top-up. |
 | GitHub watcher | `get_github_watcher`, `configure_github_watcher {config, expected_revision}` | Dedicated mode only: the operator's `archon github-watcher` edits, and repointing Archon's `fixed` repositories at the orchestrator (`docs/github-watcher.md`). Every write sends back the `operator_users` it read; only `archon github-watcher operators` changes them. |
-| Pause fleet | `pause {agent, subtree}`, `resume` | `archon pause --hard` also pauses running stage agents in Aether. |
+| Pause stage agents | `pause {agent, subtree: true, idempotency_key}`, `resume {agent, subtree: true, idempotency_key}` (Aether 1.5.4 replays a keyed call's first answer) | Item and pipeline pauses, `--repo R --hard` and `--hard` hold the running stage agents they cover; a plain global or repository pause holds none. The pause ledger (`executor/agent_hold.rs`, whose module text is the design) keeps one `pause_scope:<scope>` record per pause, written in the transaction that writes the dispatch flag, and one `agent_hold:<agent>` entry per held lead: the scopes covering its stage, whether Aether acknowledged the pause, the Aether task the stage was on, and at most one pending step with its key (`archon:pause:<agent>:<n>` or `archon:release:<agent>:<n>`, `n` from a stored serial), stored before Aether is asked. One pass (`reconcile`), run after every scope change and in every sweep under one lock, derives each agent's next step from the scopes and its entry, so a stage that starts or ends under a pause, a lost answer and a restart all retry under the stored key. A tree is resumed once, when its last scope lets go, and only if the entry says the pause was acknowledged: `resume` on an agent that is not paused lifts a provider suspension. Aether's subtree pause also stamps an agent someone else paused (any whose `paused_via` is not this root) and names it in its `paused` reply like one it paused. So before a pause step is first asked, and again after a refusal, the pass reads the tree's paused agents (`get_agent`, `list_agents` with `include_archived`, since a live agent may sit beneath an archived helper), and stores them with the step: these are spared, and while a scope covers the stage the pause is asked again under a new key a minute later for what the other let go of. An agent that ended keeps the stamp of a subtree pause only, never a pause of it alone. It is spared when that stamp is rooted in another's subtree pause: its `paused_via` is not the lead, or is the lead while the lead itself is paused under its own stamp. A stamp of the lead's own subtree pause that no longer holds the lead is a leftover, such as one an earlier release that resumed the agents one by one could not clear, and is not spared. The step also stores which spared agents are so rooted, since Archon's pause then stamps over all of them, and a later read stops sparing one not rooted that it finds ended: the pause of it alone ended with it. A release reads the tree again. Aether's subtree resume unpauses every agent, lifts a provider suspension from a live one that is not paused, and alone clears the `paused_via` stamp Aether keeps on a completed or failed agent, under which a wake brings it back paused. So the release resumes the tree (`resume {agent, subtree: true}`) only when no spared agent is still paused, none rooted in another's subtree pause is stamped (the stamp any other spared agent keeps past its end is the one Archon's own pause wrote), an ended lead's stamp names the lead itself, and every live agent is paused, also when none is live. Otherwise it resumes each live paused agent but the spared alone (`resume {agent, idempotency_key: <key>:<agent>}`), reads the tree again when Aether refuses one that ended or was resumed meanwhile, and if the lead ended under Archon's own stamp the release stays pending and is read again every sweep until the subtree resume can be sent. A release that finds a pause asked anew still unanswered keeps the minute's mark and asks that pause again under its key before it resumes anything. A refusal is cleared in the store before the step is asked again, so a retry that is applied with its answer lost is confirmed and released like any other. The marker an archond before 1.7.2 left for `pause --hard` (`global_pause_hard`) is turned into the global scope and one pending pause per running lead in one write, by the first pass or the first pause or resume request, also for a lead that already has an entry for a block or a quota hold. That archond's pause was unkeyed and left no list, so its step takes as Archon's the agents whose `paused_via` is the lead itself, the shape that pause leaves, spares every other paused agent, and stands when Aether refuses the confirming pause of a lead that ended. An item scope whose item history retention removed is lifted by the pass. A release that finds its pause unanswered confirms that pause under its key first; a refused pause is dropped with no resume. A pause and a wake of one stage take the stage's turn lock in turn; under a pause no wake is decided, sent or committed, and the text-end window, stall watchdog, inspection clear and quota release wait. An inspection clear and a quota release hold the same turn lock across their Aether call, and a stall or a text-end timeout reads the pause again under it before it stops anything. An inspection block is cleared under `archon:inspection:<agent>:<n>`, the block's own id, and a single-agent `resume` carries `<key>:resume`. The store lock is never held across an Aether call. |
 | Events | `subscribe {after, query, deltas:false}`, `get_events` | Two subscriptions, §4.6. |
 
 Archon never sends `shutdown`, never edits approvals, never touches memory
@@ -825,7 +825,7 @@ narrows this in three ways:
    mutating tool through only for the current orchestrator, by the caller
    Aether names (§11).
 3. Operator-only actions (raising an autonomy ceiling, caps, repo removal,
-   chat messages, answers to questions, hard pause) are not exposed over MCP
+   chat messages, answers to questions, a hard global or repository pause) are not exposed over MCP
    at all.
 
 In shared mode, a non-Archon Aether agent can read with these tools. Through
@@ -4102,7 +4102,7 @@ defined in `archon_core::protocol` and served by `archon-daemon`.
 - `ClientKind` is recorded per connection. The socket's file mode is the
   security boundary. `ClientKind` guards against mistakes, not attacks.
   Every `Request::is_operator_only()` request (`Say`, `Answer`,
-  `RepoUpdate`, a `RepoAdd` with `auto_merge`, a hard pause, `MergeItem`,
+  `RepoUpdate`, a `RepoAdd` with `auto_merge`, a hard global or repository pause, `MergeItem`,
   the `archon learning` mutations, ...) is refused for `archon-mcp`, and
   inside a `ForAgent` from any client. `RecordChatAnswer` is not one of them: it is the
   orchestrator's, checked by caller identity, and cannot answer a gate (§5.2).
@@ -4266,7 +4266,7 @@ can reach the socket (§5.5).
 | `queue_status` | `{}` | `Status` |
 | `model_evidence` | `{repo?, pipeline?, stage?, since?}` | `ModelEvidence` (30 local days by default; stage attempt observations, at most 60 groups) |
 | `cost_report` | `{since?, until?, by?: day\|repo\|pipeline\|model\|provider\|item\|stage\|effort}` | `CostReport` (§5.3) |
-| `pause` / `resume` | `{scope: "global"\|"repo"\|"pipeline", name?}` | `Pause` / `Resume` |
+| `pause` / `resume` | `{scope: "global"\|"repo"\|"pipeline"\|"item", name?}` (`name` is the item id for `item`) | `Pause` / `Resume`; lifting a hard pause is refused (`forbidden`) |
 | `notify` | `{kind: question\|decision\|blocker\|outcome\|progress, text, item?}` | `Notify` |
 | `clear_notifications` | `{item?, all?}` | `ClearNotifications` (resolves the blockers archond posted for the item in Aether's notification center, or every open blocker and outcome with `all`; archond also does so itself when the item is steered, answered or finished) |
 | `ask_operator` | `{text, item?, options?}` | `AskOperator` (Aether's caller identity, when sent, is stored as the question's asker; §5.2) |
@@ -5829,8 +5829,28 @@ removes any wider bits from an existing one.
     `ToolExposure` filters only the bridge, so the stage contract, not Aether,
     keeps stages off them. Archon's ship modes still decide what is pushed.
 11. **Pausing an agent in Aether stops it at a turn boundary.** A turn that
-    is already running completes, so `archon pause --hard` does not stop a
-    stage mid-turn.
+    is already running completes, so a hard, pipeline or item pause does not
+    stop a stage mid-turn. An agent that already ended its turn is not live,
+    and Aether refuses to pause it: Archon holds its wake instead. Helpers of
+    such a lead that still run are not paused. An item's deadline keeps
+    running under a pause. An agent someone else resumes inside a tree
+    Archon paused stays resumed, and Archon then resumes its own agents one
+    by one; one resumed in the instant between Archon's read of the tree and
+    its resume of the whole tree has a provider suspension lifted with it.
+    A tree resumed one by one keeps Aether's pause on its ended agents: a
+    lead that ended under the pause holds the stage as `being resumed` until
+    the tree's other agents have ended and no pause of someone else is left
+    in it (a subtree pause stays on an agent that ended under it until its
+    owner resumes that subtree), and a helper that ended under it
+    comes back paused if it is reopened. A spared agent someone paused
+    alone that ends and is reopened between two of Archon's reads looks as
+    it did before, and stays spared: it is left paused for them to resume.
+    Aether does not say who paused an
+    agent: Archon spares the agents it reads as paused before its own pause,
+    so one that someone else pauses between that read and the pause, or
+    inside a tree Archon already holds, is resumed with Archon's. For the same reason
+    a subtree pause someone else made at a stage's lead cannot be told from
+    the `pause --hard` of an archond before 1.7.2 and is lifted with it.
 12. **A delegated child's workspace must lie under its parent's.** Aether
     compares the two paths as written for a shared workspace, and resolves
     links only for an isolated one. A symlink inside the parent's workspace

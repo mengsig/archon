@@ -2450,6 +2450,12 @@
             "subtree": {
               "default": false,
               "type": "boolean"
+            },
+            "idempotency_key": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2471,6 +2477,12 @@
             "subtree": {
               "default": false,
               "type": "boolean"
+            },
+            "idempotency_key": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

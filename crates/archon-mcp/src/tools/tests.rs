@@ -103,6 +103,7 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             json!({"item": qi(), "model_plan": plan(), "model_reasons": {"implement": "Rebase only"}, "stage_timeouts": {"implement": 30}}),
         ),
         ("pause", json!({"scope": "repo", "name": "web"})),
+        ("pause", json!({"scope": "item", "name": qi()})),
         ("resume", json!({"scope": "pipeline", "name": "direct"})),
         (
             "resume_agent",

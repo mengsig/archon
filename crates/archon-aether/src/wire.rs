@@ -200,13 +200,20 @@ pub enum Command {
         target: ArchiveTarget,
         archived: bool,
     },
+    /// Under an `idempotency_key` Aether replays its first answer to a repeat.
     Pause {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
+    /// Unpauses a paused agent; one that is not paused has its provider
+    /// suspension or inspection block lifted instead, so a repeat needs the key.
     Resume {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     GetTask {
         id: AetherTaskId,
@@ -641,6 +648,19 @@ fn span_in_text(message: &str) -> Option<ExpiredSpan> {
     ExpiredSpan::new(first.parse().ok()?, last.parse().ok()?)
 }
 
+/// The reply to `pause`: the agents it moved, root first; none when the
+/// tree was paused already.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Paused {
+    pub agents: Vec<PausedAgent>,
+}
+
+/// One agent a pause moved; the rest of its record is not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PausedAgent {
+    pub id: AetherAgentId,
+}
+
 /// The fields of Aether's `Agent` Archon reads; the rest are ignored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Agent {
@@ -655,6 +675,9 @@ pub struct Agent {
     pub status: serde_json::Value,
     #[serde(default)]
     pub paused: bool,
+    /// The root of the subtree pause holding it; absent under a pause of it alone.
+    #[serde(default)]
+    pub paused_via: Option<AetherAgentId>,
     #[serde(default)]
     pub current_task: Option<AetherTaskId>,
     /// The Aether run it belongs to; a child's is its parent's.

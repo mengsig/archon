@@ -871,34 +871,43 @@ impl AetherClient {
         Ok(successor)
     }
 
-    /// Pause (`true`) or resume (`false`) an agent and its whole subtree.
-    pub async fn pause(&self, agent: &AetherAgentId, paused: bool) -> Result<(), ArchonError> {
-        let agent = agent.clone();
-        let (command, expected) = match paused {
-            true => (
-                Command::Pause {
-                    agent,
-                    subtree: true,
-                },
-                "paused",
-            ),
-            false => (
-                Command::Resume {
-                    agent,
-                    subtree: true,
-                },
-                "agents",
-            ),
+    /// Pause `agent` and every live agent beneath it under `key`; one created
+    /// beneath it later is born paused. `Ok` names the agents this pause moved.
+    pub async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
+        check_key(key)?;
+        let command = Command::Pause {
+            agent: agent.clone(),
+            subtree: true,
+            idempotency_key: Some(key.to_owned()),
         };
-        self.request(command, expected).await.map(drop)
+        let paused: crate::wire::Paused = self.typed(command, "paused").await?;
+        Ok(paused.agents.into_iter().map(|moved| moved.id).collect())
     }
 
-    /// Resume `agent` alone: lift its pause, its wait or the inspection it
-    /// is blocked for. `Err` when Aether refuses, as for a running agent.
-    pub async fn resume(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+    /// Unpause `agent`'s subtree under `key`. Only for a tree Archon paused:
+    /// a member that is not paused has a provider suspension lifted instead.
+    pub async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        check_key(key)?;
+        let command = Command::Resume {
+            agent: agent.clone(),
+            subtree: true,
+            idempotency_key: Some(key.to_owned()),
+        };
+        self.request(command, "agents").await.map(drop)
+    }
+
+    /// Resume `agent` alone under `key`: lift its pause, else its wait or the
+    /// inspection it is blocked for. `Err` when Aether refuses, as for a running agent.
+    pub async fn resume(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        check_key(key)?;
         let command = Command::Resume {
             agent: agent.clone(),
             subtree: false,
+            idempotency_key: Some(key.to_owned()),
         };
         self.request(command, "agents").await.map(drop)
     }
@@ -1154,6 +1163,17 @@ async fn keepalive(shared: Arc<Shared>, period: Duration) {
     }
 }
 
+/// Aether takes a printable idempotency key of at most 200 bytes.
+fn check_key(key: &str) -> Result<(), ArchonError> {
+    assert!(!key.is_empty(), "a pause or resume is keyed");
+    if key.len() > 200 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(ArchonError::Invalid(format!(
+            "Aether refuses the idempotency key {key:?}: it takes at most 200 printable bytes"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,6 +1235,20 @@ mod tests {
         assert_eq!(serving(24, 25), Some(25));
         assert_eq!(serving(27, 28), None, "newer: retrying older cannot help");
         assert_eq!(fallback_version("unauthorized"), None);
+    }
+
+    #[test]
+    fn a_key_aether_would_refuse_is_refused_before_it_is_sent() {
+        assert!(check_key("archon:pause:agt_1:7").is_ok());
+        assert!(check_key(&"k".repeat(200)).is_ok());
+        for bad in [
+            "k".repeat(201),
+            "two words".to_owned(),
+            "caf\u{e9}".to_owned(),
+        ] {
+            let refused = check_key(&bad).unwrap_err();
+            assert!(matches!(refused, ArchonError::Invalid(_)), "{refused:?}");
+        }
     }
 
     #[test]

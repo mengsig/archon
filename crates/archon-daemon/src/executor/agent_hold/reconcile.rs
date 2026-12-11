@@ -655,10 +655,7 @@ fn let_go(store: &mut Store, entry: &mut Entry) -> Result<(), ArchonError> {
 /// ledger and Aether agree.
 fn plan(store: &mut Store, agent: &AetherAgentId) -> Result<Option<Step>, ArchonError> {
     let led = (store.stage_run_by_agent(agent)?).filter(|s| s.state == StageState::Running);
-    let wanted = match &led {
-        Some(stage) => covering(store, &scopes(store)?, stage)?,
-        None => Vec::new(),
-    };
+    let wanted = wanted(store, led.as_ref())?;
     let entry = match (load(store, agent)?, &led) {
         (Some(entry), _) => entry,
         (None, Some(stage)) if !wanted.is_empty() => {
@@ -687,8 +684,7 @@ fn plan_hold(
         "an entry is of its stage's lead"
     );
     let before = entry.clone();
-    entry.lifted.retain(|label| !wanted.contains(label));
-    entry.scopes = wanted;
+    fold(&mut entry, wanted);
     entry.stage = stage.id.clone();
     entry.stage_id = stage.stage_id.clone();
     let mut serial = None;
@@ -708,6 +704,62 @@ fn plan_hold(
     Ok(entry.pending)
 }
 
+/// The labels of the scopes in force now covering `led`, the running stage
+/// an agent leads: none for an agent that leads none.
+fn wanted(store: &Store, led: Option<&StageRun>) -> Result<Vec<String>, ArchonError> {
+    let Some(stage) = led else {
+        return Ok(Vec::new());
+    };
+    assert!(stage.aether_agent.is_some(), "a led stage names its lead");
+    covering(store, &scopes(store)?, stage)
+}
+
+/// Make `wanted` the scopes holding `entry`. With none left, those it held
+/// are owed their lift; one wanted again owes none.
+fn fold(entry: &mut Entry, wanted: Vec<String>) {
+    let scopes = std::mem::take(&mut entry.scopes);
+    if wanted.is_empty() {
+        for label in scopes {
+            if !entry.lifted.contains(&label) {
+                entry.lifted.push(label);
+            }
+        }
+    }
+    entry.lifted.retain(|label| !wanted.contains(label));
+    entry.scopes = wanted;
+    assert!(
+        entry
+            .scopes
+            .iter()
+            .all(|label| !entry.lifted.contains(label)),
+        "a scope in force is never owed its lift"
+    );
+}
+
+/// Store the release `entry`'s tree is owed now that no scope holds it, with
+/// the serial its key took; none for a tree Archon's pause does not hold.
+fn owe_release(store: &Store, entry: &mut Entry) -> Result<Option<u64>, ArchonError> {
+    assert!(
+        entry.scopes.is_empty(),
+        "only a tree no scope holds is released"
+    );
+    // A pause asked anew beside another's is answered first (rule 3): it may
+    // have taken what the other let go of, and its answer says what to resume.
+    if entry.pending.is_some() {
+        return Ok(None);
+    }
+    entry.foreign = None;
+    if !entry.paused {
+        return Ok(None);
+    }
+    let next = next_serial(store)?;
+    let mut step = Step::new(Op::Release, &entry.agent, next);
+    step.spared = Some(entry.spared.clone());
+    step.rooted = entry.rooted.clone();
+    entry.pending = Some(step);
+    Ok(Some(next))
+}
+
 /// Let go of an agent no scope covers: a pending step first (rule 3), then
 /// one release step, and none for an agent Archon never paused (rule 2).
 fn plan_release(
@@ -716,30 +768,13 @@ fn plan_release(
     running: bool,
 ) -> Result<Option<Step>, ArchonError> {
     let before = entry.clone();
-    for label in std::mem::take(&mut entry.scopes) {
-        if !entry.lifted.contains(&label) {
-            entry.lifted.push(label);
-        }
-    }
+    fold(&mut entry, Vec::new());
     // A pause Aether refused applied nothing: none is left to confirm.
     let refused = |step: &Step| step.op == Op::Pause && step.refused.is_some();
     if entry.pending.as_ref().is_some_and(refused) {
         entry.pending = None;
     }
-    // A pause asked anew beside another's is answered first (rule 3): it may
-    // have taken what the other let go of, and its answer says what to resume.
-    if entry.pending.is_none() {
-        entry.foreign = None;
-    }
-    let mut serial = None;
-    if entry.pending.is_none() && entry.paused {
-        let next = next_serial(store)?;
-        let mut step = Step::new(Op::Release, &entry.agent, next);
-        step.spared = Some(entry.spared.clone());
-        step.rooted = entry.rooted.clone();
-        entry.pending = Some(step);
-        serial = Some(next);
-    }
+    let serial = owe_release(store, &mut entry)?;
     if entry.pending.is_none() {
         entry.spared.clear();
         entry.rooted.clear();
@@ -787,6 +822,9 @@ fn answered(
 ) -> Result<Answer, ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    // The scopes in force now, not as last planned: one may have changed meanwhile.
+    let led = store.stage_run_by_agent(agent)?;
+    fold(&mut entry, wanted(store, led.as_ref())?);
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     pending.asked = archon_core::now();
@@ -826,10 +864,7 @@ fn answered(
             Answer::Refused(format!("Aether refused: {refusal}"))
         }
     };
-    // A pause that stands under a scope in force owes no earlier lift.
-    if matches!(said, Answer::Settled) && !entry.scopes.is_empty() {
-        entry.lifted.clear();
-    }
+    let serial = owed(store, &mut entry, &said, serial)?;
     if !entry.pause_held() {
         let_go(store, &mut entry)?;
     }
@@ -837,9 +872,33 @@ fn answered(
     Ok(said)
 }
 
-/// Record that Aether applied `step`, which `moved` these. A pause in doubt
-/// that left a member running is asked anew in this same write, so no state
-/// in between shows it held: the serial its new step took is returned.
+/// What `entry` owes under the scopes it holds now, once `said` is stored
+/// with the pause `asked_anew`: with none left, the release of its tree.
+/// The serial the new step took is returned.
+fn owed(
+    store: &Store,
+    entry: &mut Entry,
+    said: &Answer,
+    asked_anew: Option<u64>,
+) -> Result<Option<u64>, ArchonError> {
+    if entry.scopes.is_empty() {
+        assert!(
+            asked_anew.is_none(),
+            "a pause is asked anew only under a scope"
+        );
+        return owe_release(store, entry);
+    }
+    if matches!(said, Answer::Settled) {
+        // A pause that stands under a scope in force owes no earlier lift.
+        entry.lifted.clear();
+    }
+    Ok(asked_anew)
+}
+
+/// Record that Aether applied `step`, which `moved` these, under the scopes
+/// `entry` holds now. A pause in doubt that left a member running is asked
+/// anew in this same write, so no state in between shows it held: the
+/// serial its new step took is returned.
 fn confirmed(
     store: &Store,
     entry: &mut Entry,
@@ -852,15 +911,8 @@ fn confirmed(
         return Ok(None);
     }
     took(entry, step, moved);
-    if !step.recheck {
-        return Ok(None);
-    }
-    // The scopes in force now, not as last planned: one put back meanwhile holds it.
-    let wanted = match store.stage_run_by_agent(&entry.agent)? {
-        Some(stage) => covering(store, &scopes(store)?, &stage)?,
-        None => Vec::new(),
-    };
-    if wanted.is_empty() {
+    // With no scope left its release is owed instead (see `answered`).
+    if !step.recheck || entry.scopes.is_empty() {
         return Ok(None);
     }
     assert!(entry.foreign.is_some(), "a pause asked anew is a refresh");

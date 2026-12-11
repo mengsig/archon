@@ -23,7 +23,10 @@
 //!    change and in every sweep, one pass at a time, and derives each agent's
 //!    next step from the scopes in force and its entry: a stage that starts
 //!    under a pause, ends under one, or whose step a restart cut short needs
-//!    no other path and is never asked twice under two keys.
+//!    no other path and is never asked twice under two keys. The write that
+//!    stores Aether's answer to a step takes in the scopes in force by then:
+//!    with none left the release owed is stored with it, and a scope in
+//!    force leaves no earlier lift owed.
 //! 2. A tree is paused while at least one pause scope covers its stage, and
 //!    resumed once, when the last one lets go, and only if the entry says
 //!    Aether acknowledged Archon's pause. Aether's subtree pause also takes

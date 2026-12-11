@@ -519,7 +519,7 @@ async fn a_failed_install_holds_nothing_and_restarts_nothing() {
     assert!(
         outcomes
             .iter()
-            .any(|t| t.contains("no release v9.9.9") && t.contains("Nothing was restarted")),
+            .any(|t| t.contains("no release v9.9.9") && t.contains("did not hand off a restart")),
         "{outcomes:?}"
     );
     worker.abort();

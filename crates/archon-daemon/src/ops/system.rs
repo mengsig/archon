@@ -130,11 +130,16 @@ impl OpsPort for SystemOps {
         archon_core::paths::cargo_bin_dir()
     }
 
-    async fn install(&self, step: &InstallStep) -> Result<(), ArchonError> {
+    async fn install(&self, step: &InstallStep) -> Result<Option<String>, ArchonError> {
         let args: Vec<&str> = step.args.iter().map(String::as_str).collect();
         let ran = self.run(&step.command, &args, INSTALL_TIMEOUT).await?;
         if ran.code == Some(0) {
-            return Ok(());
+            let notes = if step.program == Program::Aether && args.first() == Some(&"update") {
+                aether_update_notes(&ran.stdout).map(str::to_owned)
+            } else {
+                None
+            };
+            return Ok(notes);
         }
         let said = format!("{}{}", ran.stderr.trim(), ran.stdout.trim());
         Err(ArchonError::Unavailable(format!(
@@ -195,6 +200,13 @@ impl OpsPort for SystemOps {
     }
 }
 
+/// Aether prints these sections between the release summary and the download URL.
+fn aether_update_notes(stdout: &str) -> Option<&str> {
+    let (release, _) = stdout.split_once("\nDownloading ")?;
+    let start = release.find("\nBefore updating to ")?;
+    Some(release[start..].trim())
+}
+
 /// The release a `<program> update --check --json` names: archon's
 /// `release`, aether's `latest`.
 fn latest_in(json: &str) -> Result<String, ArchonError> {
@@ -242,6 +254,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archon_core::ops::UpgradeTarget;
 
     #[test]
     fn the_latest_release_is_read_from_either_programs_check() {
@@ -291,6 +304,44 @@ esac"#;
             error.contains("exit 3") && error.contains("no such tag"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_aether_release_install_confirms_migration_without_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+[ "$1" = update ] || exit 2
+for arg in "$@"; do
+    if [ "$arg" = --yes ]; then
+        printf '%s\n' 'Updating aether to 1.5.5.' '' 'What 1.5.5 brings:' '' 'Release summary.' '' \
+            'Before updating to 1.5.5:' '' 'The store migrates one way. Backups go in migration-backups/.' '' \
+            'Downloading https://example.invalid/archive' 'Installed aether 1.5.5.'
+        exit 0
+    fi
+done
+echo 'migration not confirmed' >&2
+exit 1
+"#;
+        let aether = script(dir.path(), "aether", body);
+        let ops = ops(dir.path(), dir.path().join("archon"));
+        for target in [
+            UpgradeTarget::Latest,
+            UpgradeTarget::Version("1.5.5".into()),
+        ] {
+            let step =
+                super::super::install::plan(Program::Aether, &target, &aether, None).unwrap();
+            assert_eq!(step.command, aether);
+            let notes = tokio::time::timeout(Duration::from_secs(2), ops.install(&step))
+                .await
+                .expect("the fake installer exits promptly")
+                .unwrap();
+            assert_eq!(
+                notes.as_deref(),
+                Some(
+                    "Before updating to 1.5.5:\n\nThe store migrates one way. Backups go in migration-backups/."
+                )
+            );
+        }
     }
 
     #[tokio::test]

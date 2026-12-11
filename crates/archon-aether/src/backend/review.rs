@@ -338,11 +338,14 @@ fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), St
     });
     for (key, value) in stated {
         let said = &record[key.as_str()];
-        if said.is_null() {
+        if said.is_null() || more_precise_commit(key, value, said) {
             record[key.as_str()] = value.clone();
         } else if !same_statement(key, value, said) {
             return Err(key.clone());
         }
+    }
+    if stated_role.is_some() && role_label(record) != stated_role {
+        return Err("role".into());
     }
     assert!(
         record["findings"].is_array(),
@@ -351,20 +354,45 @@ fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), St
     Ok(())
 }
 
-/// The verification role a result names, by the labels and order the role reader uses;
-/// the generic `reviewer` names none.
-fn role_label(data: &Value) -> Option<String> {
+/// Whether `stated` names the same commit as `said`, only more precisely.
+fn more_precise_commit(key: &str, stated: &Value, said: &Value) -> bool {
+    let longer = match (stated.as_str(), said.as_str()) {
+        (Some(stated), Some(said)) => stated.trim().len() > said.trim().len(),
+        _ => false,
+    };
+    longer && same_statement(key, stated, said) && ["head", "base"].contains(&key)
+}
+
+/// The verification role a result names: the first of `role`, `review.role` and
+/// `verification_role` that names a known role, as the gate's role reader takes it.
+fn role_label(data: &Value) -> Option<&'static str> {
     let review_role = &data["review"]["role"];
     [&data["role"], review_role, &data["verification_role"]]
         .into_iter()
         .filter_map(Value::as_str)
-        .map(|raw| {
-            raw.trim()
-                .trim_matches(['`', '*', '"', '\''])
-                .to_ascii_lowercase()
-                .replace(['-', ' '], "_")
-        })
-        .find(|role| !role.is_empty() && role != "reviewer")
+        .find_map(known_role)
+}
+
+/// Mirrors archon-pipeline's `VerificationRole::parse`, which this crate cannot depend on;
+/// a test pins the two together.
+fn known_role(raw: &str) -> Option<&'static str> {
+    fn unquoted(text: &str) -> &str {
+        text.trim().trim_matches(['`', '*', '"', '\'']).trim()
+    }
+    let cleaned = unquoted(raw);
+    role_name(cleaned).or_else(|| {
+        let name = cleaned.split(['(', ',', ';', '\u{2014}']).next()?;
+        role_name(unquoted(name))
+    })
+}
+
+fn role_name(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "code_reviewer" | "code" | "code_review" => Some("code_reviewer"),
+        "tester" | "test" => Some("tester"),
+        "qa" | "quality_assurance" => Some("qa"),
+        _ => None,
+    }
 }
 
 /// Whether two statements of `key` agree: commits when one abbreviates the other,

@@ -1210,6 +1210,10 @@ async fn left_out_fails(
             }
             continue;
         };
+        if voided(ctx, child).await? {
+            tracing::debug!(%agent, "a voided review's fail does not stand");
+            continue;
+        }
         // A fail Aether could not show may be the one that stands.
         let outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
@@ -1607,6 +1611,10 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
+        if voided(ctx, child).await? {
+            tracing::debug!(agent = %child.agent, "a voided review anchors nothing");
+            continue;
+        }
         // A fail Aether could not show may be the one that stands.
         let mut outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
@@ -1805,6 +1813,12 @@ impl ReviewResult {
             Self::Task(raw) | Self::VerifiedRound(raw, _, _) | Self::Fresh(raw, _) => raw,
         }
     }
+}
+
+/// Whether Archon's policy voided `reviewer`'s review, so it counts for nothing.
+async fn voided(ctx: &DaemonContext, reviewer: &Descendant) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    Ok(crate::pump::ineligible_review(&store, &reviewer.agent)?.is_some())
 }
 
 async fn result_of(

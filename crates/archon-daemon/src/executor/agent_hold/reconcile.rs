@@ -250,7 +250,41 @@ async fn pause(
         };
         spare(&mut *ctx.store.lock().await, agent, step, &tree)?;
     }
-    ctx.backend.pause_tree(agent, &step.key).await
+    let moved = ctx.backend.pause_tree(agent, &step.key).await?;
+    settle_doubt(ctx, agent, step).await?;
+    Ok(moved)
+}
+
+/// A pause in doubt (see [`Step::recheck`]) was answered: read the tree once.
+/// With no member left running nothing is asked anew, so no other pause made
+/// meanwhile is written over.
+async fn settle_doubt(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    step: &Step,
+) -> Result<(), ArchonError> {
+    let stored = load(&*ctx.store.lock().await, agent)?.and_then(|entry| entry.pending);
+    let doubt = stored.is_some_and(|pending| pending.key == step.key && pending.recheck);
+    if !doubt {
+        return Ok(());
+    }
+    let tree = match ctx.backend.tree_pause(agent).await {
+        Ok(tree) => tree,
+        // Unread, the doubt stands: the pause is asked anew, which reads again.
+        Err(error) if !error.is_store() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !tree.unpaused.is_empty() {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let mut entry = load(&store, agent)?
+        .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    let pending = entry.pending.as_mut().expect("the step asked is stored");
+    assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
+    assert_eq!(pending.op, Op::Pause, "only a pause is in doubt");
+    pending.recheck = false;
+    save(&mut store, &entry, None)
 }
 
 /// Store with `agent`'s pause step the members of `tree` it spares, and drop
@@ -274,7 +308,7 @@ fn spare(
         retry.is_none() || (known.is_some() && !pending.adopted),
         "only a pause under Archon's own is read again on a retry"
     );
-    pending.recheck = retry.is_some();
+    pending.recheck |= retry.is_some();
     let theirs = match (&retry, &known) {
         (Some(spared), _) => theirs_still(agent, spared, &pending.rooted, tree),
         // Archon's earlier pause holds whatever else is paused.
@@ -518,10 +552,8 @@ fn took(entry: &mut Entry, step: &Step, moved: &[AetherAgentId]) {
     entry.adopted |= step.adopted;
     entry.foreign = (!spared.is_empty()).then(archon_core::now);
     if step.recheck {
-        // Only now is it known whether the retry paused a member its read
-        // found running, or replayed an ask that member outlived.
-        let due = archon_core::now() - chrono::Duration::seconds(REFUSED_RETRY_SECS);
-        entry.foreign = Some(due);
+        // A member it may not have taken runs: the pause is asked anew at once.
+        entry.foreign = Some(archon_core::now());
     }
     entry.rooted = (step.rooted.iter().filter(|member| spared.contains(member)))
         .cloned()
@@ -744,25 +776,29 @@ fn answered(
 ) -> Result<Answer, ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
+    // A pause asked anew under one already held: a lost answer leaves unknown what it took.
+    let refresh =
+        step.op == Op::Pause && !step.adopted && (entry.paused || entry.foreign.is_some());
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     pending.asked = archon_core::now();
     pending.tries += 1;
     // As stored: a pause step has what it spares since it was planned.
     let asked = pending.clone();
+    let mut serial = None;
     let said = match answer {
         Ok(moved) => {
             entry.pending = None;
-            match step.op {
-                Op::Pause => took(&mut entry, &asked, &moved),
-                Op::Release => released(&mut entry),
-            }
+            serial = confirmed(store, &mut entry, &asked, &moved)?;
             Answer::Settled
         }
         Err(error) if error.is_store() => return Err(error),
-        Err(error) if unclear(&error) => Answer::Unanswered(format!(
-            "Aether gave no answer it could read ({error}); archond asks again under the same key"
-        )),
+        Err(error) if unclear(&error) => {
+            pending.recheck |= refresh;
+            Answer::Unanswered(format!(
+                "Aether gave no answer it could read ({error}); archond asks again under the same key"
+            ))
+        }
         // Nothing is left to resume of an agent Aether no longer knows.
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
             entry.pending = None;
@@ -792,6 +828,30 @@ fn answered(
     if !entry.pause_held() {
         let_go(store, &mut entry)?;
     }
-    save(store, &entry, None)?;
+    save(store, &entry, serial)?;
     Ok(said)
+}
+
+/// Record that Aether applied `step`, which `moved` these. A pause in doubt
+/// that left a member running is asked anew in this same write, so no state
+/// in between shows it held: the serial its new step took is returned.
+fn confirmed(
+    store: &Store,
+    entry: &mut Entry,
+    step: &Step,
+    moved: &[AetherAgentId],
+) -> Result<Option<u64>, ArchonError> {
+    assert!(entry.pending.is_none(), "the step is answered");
+    if step.op == Op::Release {
+        released(entry);
+        return Ok(None);
+    }
+    took(entry, step, moved);
+    if !step.recheck || entry.scopes.is_empty() {
+        return Ok(None);
+    }
+    assert!(entry.foreign.is_some(), "a pause asked anew is a refresh");
+    let next = next_serial(store)?;
+    entry.pending = Some(Step::new(Op::Pause, &entry.agent, next));
+    Ok(Some(next))
 }

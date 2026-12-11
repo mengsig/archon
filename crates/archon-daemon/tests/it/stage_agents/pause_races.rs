@@ -9,6 +9,7 @@ use super::{ended_in_text, fail_stage, shift_hold, stage_now, unavailable};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::ports::AgentTurn;
+use archon_core::protocol::AgentHoldState;
 use archon_core::run::StageState;
 use common::Harness;
 use serde_json::json;
@@ -529,4 +530,91 @@ async fn an_undelivered_refresh_retry_owns_a_helper_resumed_meanwhile() {
     lift(&h, item_of(&item.id)).await.expect("item resume");
     assert!(h.backend.paused().is_empty(), "nothing is left paused");
     assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// Archon's first pause found the whole tree under another's, so it holds
+/// nothing of its own. Once that pause is lifted, Archon's pause asked again
+/// takes the tree and its answer is lost; the operator then resumes the
+/// helper. The replayed answer is asked anew at once, which takes the helper.
+#[tokio::test]
+async fn a_lost_refresh_of_a_tree_held_by_another_never_claims_a_whole_hold() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "all of it was another's").await;
+    let busy = helper(&h, &lead, "busy");
+    h.backend.pause_outside(&lead, true);
+    h.backend.pause_outside(&busy, true);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    let stored = entry(&h, &lead).await.expect("held");
+    assert_eq!(
+        stored["paused"],
+        json!(false),
+        "none of it Archon's: {stored}"
+    );
+    h.backend.pause_outside(&lead, false);
+    h.backend.pause_outside(&busy, false);
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    h.backend.pause_outside(&busy, false);
+
+    pause(&h, pipeline()).await.expect("pipeline pause");
+    assert_eq!(h.backend.paused().len(), 2, "the helper is paused again");
+    let stored = entry(&h, &lead).await.expect("held");
+    assert!(stored["pending"].is_null(), "answered: {stored}");
+    assert!(stored["foreign"].is_null(), "the whole tree: {stored}");
+}
+
+/// Archon's pause asked again is applied and its answer lost; the retry
+/// replays it with every member that can act paused. Nothing is asked anew,
+/// so no fresh pause can write over one the operator makes meanwhile.
+#[tokio::test]
+async fn a_replayed_refresh_with_nothing_running_asks_nothing_anew() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its replay holds it all").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    h.dispatch().await;
+
+    let mut keys = h.backend.pause_keys(&lead);
+    keys.dedup();
+    assert_eq!(keys.len(), 2, "the first pause and its refresh: {keys:?}");
+    let stored = entry(&h, &lead).await.expect("held");
+    assert!(stored["pending"].is_null(), "answered: {stored}");
+    assert_eq!(stored["spared"], json!([theirs.to_string()]), "{stored}");
+}
+
+/// The replay of Archon's lost refresh leaves the helper the operator resumed
+/// running, and the pause asked anew for it gets no answer either. The answer
+/// to the replay stored that new step with it: status shows the lead being
+/// paused, never paused, until a sweep takes the helper.
+#[tokio::test]
+async fn a_pause_asked_anew_for_a_running_helper_shows_as_being_paused() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its recheck is lost too").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    h.backend.pause_outside(&theirs, false);
+
+    // A replay keeps this for the fresh ask that follows it.
+    h.backend.lose_next_pause_reply();
+    pause(&h, pipeline())
+        .await
+        .expect_err("the recheck is unanswered");
+    let (state, _) = held(&h, &lead).await.expect("held");
+    assert_eq!(state, AgentHoldState::Pausing);
+    let mut keys = h.backend.pause_keys(&lead);
+    keys.dedup();
+    assert_eq!(keys.len(), 3, "first, refresh, asked anew: {keys:?}");
+    let stored = entry(&h, &lead).await.expect("held");
+    assert_eq!(stored["pending"]["key"], json!(keys[2]), "{stored}");
+    h.dispatch().await;
+    assert_eq!(h.backend.paused().len(), 2, "the helper is paused again");
 }

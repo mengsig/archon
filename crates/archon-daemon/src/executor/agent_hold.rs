@@ -33,9 +33,10 @@
 //!    step: those are *spared*, never resumed by Archon, and while the pause
 //!    holds it is asked anew every minute for what the other let go of. Such
 //!    an ask retried may have applied over what its own read spared: the
-//!    retry reads the tree again against that read, not the entry's, and once
-//!    answered is asked anew at once, as only then does the tree show what it
-//!    took. A tree the retry cannot read keeps the step pending.
+//!    retry reads the tree again against that read, not the entry's. Only
+//!    once such an ask is answered does the tree show what it took: a member
+//!    then running has the pause asked anew at once. A tree the retry cannot
+//!    read keeps the step pending.
 //!
 //!    A member that ended keeps the stamp of a subtree pause, never a pause
 //!    of it alone. Its stamp is another's, and it is spared, only when that
@@ -183,8 +184,9 @@ struct Step {
     /// tree that then shows none of Archon's pause has had it applied.
     #[serde(default)]
     sent_tree: bool,
-    /// A pause read again on a retry under Archon's own pause: once answered
-    /// it is asked anew at once, as what that retry took shows only then.
+    /// A pause asked anew under one already held whose answer was lost, or
+    /// read again on a retry: once answered, a member the tree then shows
+    /// running has the pause asked anew at once.
     #[serde(default)]
     recheck: bool,
 }

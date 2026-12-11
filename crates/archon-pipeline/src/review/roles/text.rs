@@ -4,6 +4,7 @@
 
 use archon_core::run::{
     LineKind, markdown_lines, message_object, strip_label, strip_list_marker, strip_nested_label,
+    strip_nesting,
 };
 use serde_json::Value;
 
@@ -99,38 +100,107 @@ fn is_bare_label(line: &str) -> bool {
 }
 
 /// Whether a summary or its structured result claims a blocker anywhere: a blocking verdict
-/// line at any depth, or a blocking verdict or finding in any readable record or structured.
+/// line at any depth, or a blocking verdict, finding or open ID in any readable record or
+/// structured. A reviewer unable to run claims none: that is an outage.
 pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
+    if crate::review::unable_to_run(summary, structured).is_some() {
+        return false;
+    }
     let blocks = |record: &Value| {
-        // Any stated word but an acceptance claims a blocker: `REJECTED` does too.
-        let stated = ["outcome", "verdict"].iter().any(|key| {
-            record[*key]
-                .as_str()
-                .is_some_and(|said| !leading_verdict(said).is_some_and(RoleOutcome::is_accepted))
-        });
-        let flagged = |f: &Value| f["blocking"] == Value::Bool(true) || f["blocking"] == "true";
-        let listed = record["findings"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(flagged));
-        let open = record["unresolved_findings"]
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty())
-            || record["resolved_findings"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|r| r["resolved"] == Value::Bool(false)));
-        stated || listed || open
+        stated_blocks(record) || lists_blocker(record) || !open_ids(record).is_empty()
     };
     let said = every_verdict(summary)
         .iter()
         .any(|said| !said.is_accepted());
     // An unreadable record beside a blocking one hides no claim: each is read alone.
-    let recorded = summary
-        .lines()
-        .filter_map(|line| strip_nested_label(line, "review result"))
-        .filter_map(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
-        .chain(message_object(summary))
-        .any(|record| blocks(&record));
+    let recorded = nested_records(summary).iter().any(blocks);
     said || recorded || structured.is_some_and(blocks)
+}
+
+/// Whether a record states any word but an acceptance: `REJECTED` blocks too.
+fn stated_blocks(record: &Value) -> bool {
+    ["outcome", "verdict"].iter().any(|key| {
+        record[*key]
+            .as_str()
+            .is_some_and(|said| !leading_verdict(said).is_some_and(RoleOutcome::is_accepted))
+    })
+}
+
+/// Whether a record lists a finding flagged blocking, as a boolean or the string `"true"`.
+fn lists_blocker(record: &Value) -> bool {
+    let flagged = |f: &Value| f["blocking"] == Value::Bool(true) || f["blocking"] == "true";
+    record["findings"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(flagged))
+}
+
+/// The finding IDs a record leaves open: its `unresolved_findings` and its resolutions
+/// marked unresolved.
+fn open_ids(record: &Value) -> Vec<String> {
+    let listed = record["unresolved_findings"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let mut open: Vec<String> = listed
+        .filter_map(|id| id.as_str().or_else(|| id["id"].as_str()))
+        .map(str::to_owned)
+        .collect();
+    if let Ok((_, unresolved)) = super::parse_resolutions(Some(record)) {
+        open.extend(unresolved);
+    }
+    open
+}
+
+/// Every record the summary holds at any depth: a `Review result:` line or a bare object
+/// line under any quote, indent or list marker, a fenced block's object, or the whole message.
+fn nested_records(summary: &str) -> Vec<Value> {
+    let object = |raw: &str| {
+        serde_json::from_str::<Value>(raw.trim())
+            .ok()
+            .filter(Value::is_object)
+    };
+    let mut found: Vec<Value> = summary
+        .lines()
+        .map(strip_nesting)
+        .filter_map(|line| {
+            strip_label(line, "review result").or_else(|| line.starts_with('{').then_some(line))
+        })
+        .filter_map(object)
+        .collect();
+    let mut block = String::new();
+    for (kind, line) in markdown_lines(summary) {
+        if kind == LineKind::Fenced {
+            block.push_str(line);
+            block.push('\n');
+            continue;
+        }
+        found.extend(object(&block));
+        block.clear();
+    }
+    found.extend(object(&block));
+    found.extend(message_object(summary));
+    found
+}
+
+/// `Err` when a record at any depth contradicts an acceptance: it states another verdict,
+/// lists a blocking finding, or leaves open an ID the result resolves.
+fn nested_records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), String> {
+    if !settled.outcome.is_accepted() {
+        return Ok(());
+    }
+    for record in nested_records(summary) {
+        assert!(record.is_object(), "a nested record is an object");
+        if stated_blocks(&record) || lists_blocker(&record) {
+            return Err("a review record in its summary blocks what its result accepts".into());
+        }
+        let reopened = open_ids(&record);
+        if let Some(id) = reopened.iter().find(|id| settled.resolved.contains(id)) {
+            return Err(format!(
+                "a review record in its summary leaves {id} open, its result resolves it"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether every verdict line agrees with `outcome` on accepting or blocking.
@@ -158,7 +228,8 @@ pub(super) struct Settled<'a> {
 }
 
 /// `Err` when a review record the summary holds at top level (a `Review result:` line or
-/// the whole message) names another role, outcome, head or base than `settled`.
+/// the whole message) names another role, outcome, head or base than `settled`, or one
+/// at any depth contradicts its acceptance.
 pub(super) fn records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), String> {
     assert!(
         settled.head.is_none_or(|head| !head.is_empty()),
@@ -168,7 +239,7 @@ pub(super) fn records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), 
         assert!(record.is_object(), "a review record is an object");
         record_agrees(&record, settled)?;
     }
-    Ok(())
+    nested_records_agree(summary, settled)
 }
 
 fn records(summary: &str) -> Result<Vec<Value>, String> {

@@ -913,17 +913,21 @@ pub fn strip_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 /// [`strip_label`] for a line at any depth: under `>` quotes, indentation and list
 /// markers (`-`, `*`, `+`, `1.` or `1)`), so an example's label is found too.
 pub fn strip_nested_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    strip_label(strip_nesting(line), label)
+}
+
+/// `line` without the `>` quotes, indentation and list markers it is nested under.
+pub fn strip_nesting(line: &str) -> &str {
     let mut rest = line;
     loop {
         let start = rest.trim_start_matches([' ', '\t', '>']);
         let unmarked = strip_list_marker(start).unwrap_or(start);
         if unmarked.len() == rest.len() {
-            break;
+            return rest;
         }
         assert!(unmarked.len() < rest.len(), "each pass strips a prefix");
         rest = unmarked;
     }
-    strip_label(rest, label)
 }
 
 /// `line` after the marker opening a list item (a `-`, `*` or `+` bullet, or a `1.` or

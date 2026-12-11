@@ -135,6 +135,15 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
         "+ Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
         "1. Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
         format!("1. Verdict: BLOCKED\n\nReview result: {data}\nVERDICT: ACCEPTED"),
+        // A blocking record at any depth contradicts the acceptance too.
+        format!("Reviewed.\n```json\nReview result: {blocking}\n```\nVERDICT: ACCEPTED"),
+        format!("Notes:\n  - Review result: {listed_blocker}\n\nVERDICT: ACCEPTED"),
+        format!("> Review result: {blocking}\n\nVERDICT: ACCEPTED"),
+        format!("Notes:\n\n    Review result: {blocking}\n\nVERDICT: ACCEPTED"),
+        format!(
+            "Reviewed.\n```json\n{}\n```\nVERDICT: ACCEPTED",
+            serde_json::to_string_pretty(&listed_blocker).unwrap()
+        ),
     ] {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
         assert!(read.is_err(), "must be unreadable: {summary}\n{read:?}");
@@ -208,6 +217,37 @@ fn a_text_record_states_the_resolutions_and_range_its_result_does() {
     let summary = format!("Reviewed.\nReview result: {whole}\nVERDICT: ACCEPTED");
     let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&whole));
     assert!(read.is_ok_and(|v| v.base.is_none()));
+}
+
+/// A record at any depth may not reopen a finding the result resolves; one that agrees
+/// with the acceptance, or leaves open only what the result leaves open, is no conflict.
+#[test]
+fn a_nested_record_never_reopens_what_the_result_resolves() {
+    let mut data = accepted();
+    data["resolved_findings"] = json!(["R1"]);
+    let mut reopened = accepted();
+    reopened["resolved_findings"] = json!([{"id": "R1", "resolved": false}]);
+    let mut open = accepted();
+    open["unresolved_findings"] = json!(["R1"]);
+    for record in [&reopened, &open] {
+        let summary = format!("> Review result: {record}\n\nVERDICT: ACCEPTED");
+        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+        assert!(read.is_err(), "a reopened finding: {summary}");
+    }
+    let mut other = data.clone();
+    other["unresolved_findings"] = json!(["R2"]);
+    for summary in [
+        format!("> Review result: {data}\n\nVERDICT: ACCEPTED"),
+        format!("```json\n{other}\n```\nVERDICT: ACCEPTED"),
+    ] {
+        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+        assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
+    }
+    let unable = json!({"verdict": "unable", "reason": "the sandbox failed"});
+    assert!(
+        !super::claims_blocker("", Some(&unable)),
+        "unable is an outage"
+    );
 }
 
 /// A list item's verdict must agree with the outcome, but a list never states one.

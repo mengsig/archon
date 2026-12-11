@@ -48,7 +48,10 @@ fn record(head: &str, findings: Vec<RoleFinding>, resolved: &[&str]) -> RoleRevi
         head: Some(head.into()),
         base: None,
         kind: RoleRecordKind::Verdict {
-            outcome: RoleOutcome::Blocked,
+            outcome: match findings.iter().any(|f| f.blocking) {
+                true => RoleOutcome::Blocked,
+                false => RoleOutcome::Accepted,
+            },
             findings,
             resolved_findings: resolved.iter().map(|id| (*id).to_owned()).collect(),
             unresolved_findings: Vec::new(),
@@ -281,4 +284,188 @@ fn the_reviewer_rule_names_the_baseline_the_exceptions_and_carried_ids() {
     assert!(text.contains(&"6".repeat(40)));
     assert!(text.contains("`\"blocking\": false`") && text.contains("`security`"));
     assert!(text.contains("agt_old:1"));
+}
+
+mod gathered {
+    use archon_core::id::{PipelineRunId, QueueItemId};
+    use archon_core::pull_request::{OntoPullRequest, OntoTarget, PullRequestRef};
+    use archon_core::queue::{QueueItem, QueueState};
+    use archon_core::run::{PipelineRun, RunState};
+    use archon_queue::{RunReview, Store};
+
+    use super::super::{budget, carried};
+    use super::{finding, record};
+
+    fn pr() -> PullRequestRef {
+        PullRequestRef::from_url("https://github.com/o/r/pull/621").unwrap()
+    }
+
+    fn enqueue(store: &mut Store, onto: Option<OntoPullRequest>) -> QueueItemId {
+        let now = chrono::Utc::now();
+        let item = QueueItem {
+            intent: None,
+            onto: onto.map(Box::new),
+            id: QueueItemId::new(),
+            repo: None,
+            pipeline: "adaptive".into(),
+            title: "t".into(),
+            brief: "b".into(),
+            priority: archon_core::queue::Priority::Normal,
+            dependencies: vec![],
+            tags: vec![],
+            model_plan: Default::default(),
+            model_reasons: None,
+            budget_usd: None,
+            autonomy: archon_core::autonomy::Autonomy::default(),
+            origin: None,
+            stage_timeouts: Default::default(),
+            deadline: None,
+            fresh_retries: 0,
+            routed_provider: None,
+            provider_switch: None,
+            initiative: None,
+            risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
+            supersedes: None,
+            state: QueueState::Queued,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_item(&item, None).unwrap().id
+    }
+
+    fn start(store: &mut Store, item: &QueueItemId, branch: &str) -> PipelineRun {
+        let now = chrono::Utc::now();
+        store
+            .transition_item(item, QueueState::Dispatching, now)
+            .unwrap();
+        let run = PipelineRun {
+            id: PipelineRunId::new(),
+            item: item.clone(),
+            pipeline: "adaptive".into(),
+            shipped: false,
+            aether_run: None,
+            workspace: format!("/tmp/{branch}").into(),
+            team_root: None,
+            branch: branch.into(),
+            state: RunState::Running {
+                stage_id: "build".into(),
+                attempt: 1,
+            },
+            cost_usd: 0.0,
+            started_at: now,
+            finished_at: None,
+        };
+        store.insert_run(&run).unwrap();
+        run
+    }
+
+    #[test]
+    fn an_onto_item_carries_the_pull_requests_heads_and_open_blockers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let earlier = enqueue(&mut store, None);
+        let earlier_run = start(&mut store, &earlier, "archon/part-1");
+        store
+            .record_run_pull_request(&earlier_run.id, &pr(), None)
+            .unwrap();
+        let (read, fixed) = ("1".repeat(40), "2".repeat(40));
+        let mut ledger = budget::load(&store, &earlier).unwrap();
+        let raised = vec![
+            finding("agt_a:1", "src/a.rs:3", None),
+            finding("agt_a:2", "src/b.rs", None),
+        ];
+        ledger.record_outcome(record(&read, raised, &[]));
+        ledger.record_outcome(super::RoleReviewRecord {
+            agent: "agt_b".into(),
+            ..record(&fixed, Vec::new(), &["agt_a:1"])
+        });
+        budget::save(&mut store, &earlier, &ledger).unwrap();
+        let onto = OntoPullRequest {
+            target: OntoTarget::Pr(621),
+            pr: pr(),
+            node_id: None,
+            head_repository: "o/r".into(),
+            head_ref: "archon/part-1".into(),
+            base_ref: "next".into(),
+            head_sha: fixed.clone(),
+            review_only: false,
+        };
+        let later = enqueue(&mut store, Some(onto));
+        let later_run = start(&mut store, &later, "archon/part-1");
+
+        let found = carried(&store, &later_run)
+            .unwrap()
+            .expect("a reviewed change carries");
+        assert_eq!(
+            found.heads,
+            [fixed.clone(), read.clone()],
+            "newest read first"
+        );
+        assert_eq!(found.handed.keys().collect::<Vec<_>>(), ["agt_a:2"]);
+        assert!(found.own_open.is_empty(), "the item has no earlier run");
+
+        let verified = RunReview {
+            head: fixed.clone(),
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&earlier_run.id, &verified).unwrap();
+        let found = carried(&store, &later_run).unwrap().unwrap();
+        assert!(
+            found.handed.is_empty(),
+            "a verified pass hands nothing over"
+        );
+        assert_eq!(found.heads[0], fixed);
+    }
+
+    fn finish(store: &mut Store, run: &mut PipelineRun) {
+        let now = chrono::Utc::now();
+        run.finish(
+            RunState::Failed {
+                stage_id: "build".into(),
+                error: "retry".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let failed = QueueState::Failed {
+            run: Some(run.id.clone()),
+            error: "retry".into(),
+        };
+        store.finish_run(run, failed, now).unwrap();
+        store
+            .transition_item(&run.item, QueueState::Queued, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_plain_retry_carries_its_earlier_runs_head_and_a_fresh_one_does_not() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = enqueue(&mut store, None);
+        let mut first = start(&mut store, &item, "archon/branch");
+        let verified = RunReview {
+            head: "4".repeat(40),
+            tree: "5".repeat(40),
+        };
+        store.record_run_review(&first.id, &verified).unwrap();
+        finish(&mut store, &mut first);
+        let mut retry = start(&mut store, &item, "archon/branch");
+        let found = carried(&store, &retry).unwrap().expect("a retry carries");
+        assert_eq!(found.heads, ["4".repeat(40)]);
+        finish(&mut store, &mut retry);
+        let fresh = start(&mut store, &item, "archon/branch-fresh-1");
+        assert_eq!(
+            carried(&store, &fresh).unwrap(),
+            None,
+            "a fresh branch carries nothing"
+        );
+    }
+
+    #[test]
+    fn an_item_with_no_earlier_review_carries_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = enqueue(&mut store, None);
+        let run = start(&mut store, &item, "archon/new");
+        assert_eq!(carried(&store, &run).unwrap(), None);
+    }
 }

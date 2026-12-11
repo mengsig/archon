@@ -93,16 +93,25 @@ fn handed_from(
     let ledger: ReviewBudgetLedger = budget::load(store, source)?;
     let records: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
     let heads_before = found.heads.len();
-    for run in store.runs_for_item(source)?.iter().rev() {
-        found
-            .heads
-            .extend(store.run_review(&run.id)?.map(|r| r.head));
+    let runs = store.runs_for_item(source)?;
+    let mut verified = Vec::new();
+    for run in runs.iter().rev() {
+        verified.push(store.run_review(&run.id)?.map(|r| r.head));
     }
+    // A verified pass of its newest run leaves nothing open, however its IDs were settled.
+    let passed = verified.first().is_some_and(Option::is_some);
+    found.heads.extend(verified.into_iter().flatten());
     found.heads.extend(reviewed_heads(None, &records));
-    for (id, finding) in open_in(records.into_iter()) {
-        found.handed.entry(id).or_insert(finding);
+    if !passed {
+        for (id, finding) in open_in(records.into_iter()) {
+            found.handed.entry(id).or_insert(finding);
+        }
     }
     assert!(found.heads.len() >= heads_before, "heads are only added");
+    assert!(
+        !passed || found.heads.len() > heads_before,
+        "a verified pass names its head"
+    );
     Ok(())
 }
 

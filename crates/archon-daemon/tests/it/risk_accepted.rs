@@ -623,3 +623,66 @@ async fn a_steer_kept_at_preflight_whose_risk_changed_before_the_build_started_d
     assert!(h.item(&queued.id).await.risk_accepted, "the build keeps it");
     nothing_steered(&h, &queued, NOTE).await;
 }
+
+#[tokio::test]
+async fn a_steer_that_retunes_and_restages_with_escalate_off_lands_whole() {
+    const NOTE: &str = "Size the build down and report with the PR";
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let steer = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            note: Some(NOTE.into()),
+            stage: Some("implement".into()),
+            effort: Some(archon_core::model::Effort::Low),
+            autonomy: Some(knobs("report=with-pr,escalate=off")),
+            ..Steer::default()
+        },
+    };
+    // The update's restaging is checked on the plan the steer retunes.
+    let steered = h.cli(steer).await;
+    assert!(matches!(steered, Ok(Reply::Item(_))), "{steered:?}");
+    let stored = h.item(&queued.id).await;
+    assert!(stored.risk_accepted, "the risk change is stored");
+    assert!(stored.brief.contains(NOTE), "the note is stored");
+    assert_eq!(
+        stored.autonomy.report,
+        archon_core::autonomy::ReportMode::WithPr
+    );
+    let implement = &stored.model_plan.0["implement"][0];
+    assert_eq!(implement.effort, archon_core::model::Effort::Low);
+}
+
+#[tokio::test]
+async fn a_steer_whose_restaging_is_refused_once_the_build_started_delivers_nothing() {
+    const NOTE: &str = "This note must not reach a build whose restaging was refused";
+    let h = harness(AetherMode::Dedicated).await;
+    let twin = queued(&h).await;
+    h.dispatch().await;
+    let twin = h.run(&twin.id).await;
+    let queued = queued(&h).await;
+    // Both knobs pass on the queued item; the report change cannot restage a build.
+    let steer = Request::SteerItem {
+        item: queued.id.clone(),
+        steer: Steer {
+            note: Some(NOTE.into()),
+            autonomy: Some(knobs("escalate=on,report=with-pr")),
+            ..Steer::default()
+        },
+    };
+    tokio::time::pause();
+    let table = h.ctx.runs.lock().await;
+    let mut steering = std::pin::pin!(h.cli(steer));
+    park(steering.as_mut()).await;
+    start_like(&h, &queued, &twin).await;
+    drop(table);
+    let steered = tokio::time::timeout(std::time::Duration::from_secs(60), steering).await;
+    tokio::time::resume();
+    let refused = steered
+        .expect("the steer ends")
+        .expect_err("a started build keeps its stages");
+    assert!(refused.to_string().contains("is running"), "{refused}");
+    let after = h.item(&queued.id).await;
+    assert_eq!(after.autonomy.report, queued.autonomy.report);
+    nothing_steered(&h, &queued, NOTE).await;
+}

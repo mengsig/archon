@@ -1,7 +1,8 @@
 //! A steer that also sets an item's accepted risk (`autonomy.escalate`).
 //! That change lands only before the build starts, so the whole update is
-//! checked on the item as read under the run table, before the steer is
-//! stored in the same hold: a refused update leaves nothing of the steer.
+//! checked on the item as the steer would leave it, read under the run
+//! table, before the steer is stored in the same hold: a refused update
+//! leaves nothing of the steer.
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
@@ -10,6 +11,7 @@ use archon_core::queue::QueueState;
 use archon_core::steer::{Steer, SteeredBy};
 
 use super::super::items;
+use super::super::revise::{self, Ceiling};
 use crate::context::DaemonContext;
 use crate::executor::steer::{Asked, Erased, Sources};
 use crate::resolve::RepoEnv;
@@ -47,13 +49,17 @@ pub(super) async fn steer_then_update(
         // checked here, on the item as read here, still holds once stored.
         let loaded = ctx.store.lock().await.item(id)?;
         if matches!(loaded.state, QueueState::Running { .. }) {
-            // A running build's accepted risk stays as it is while it runs.
+            // A running build's accepted risk stays as it is while it runs;
+            // its knobs are checked on its run before its live steer.
             super::check_risk_first(ctx, &loaded, &knobs, by).await?;
+            revise::prepare(ctx, &loaded, &knobs, Ceiling::Enforced).await?;
             return Ok(None);
         }
-        super::check_steerable(&loaded, &steer)?;
-        let prepared = items::prepare_held(ctx, &loaded, (patch, by.into())).await?;
-        let steered = super::steer_loaded(ctx, &asked, &loaded).await?;
+        // The update is checked on the item as the steer leaves it, so its
+        // knobs are read on the retuned plan the steer stores.
+        let changed = super::changed_loaded(ctx, &asked, &loaded).await?;
+        let prepared = items::prepare_held(ctx, &changed.item, (patch, by.into())).await?;
+        let steered = super::store_steer(ctx, &asked, &loaded, changed).await?;
         let storing: Erased<'_, _> = Box::pin(items::store_prepared(ctx, &mut table, id, prepared));
         (steered, storing.await)
     };

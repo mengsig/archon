@@ -3,7 +3,7 @@
 //! work for an instruction to build it and list every risk it takes. Every
 //! other reason to escalate stays, and an item without it is untouched.
 
-use archon_core::catalog::StageKind;
+use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_core::error::ArchonError;
 
 use crate::spec::PipelineSpec;
@@ -39,8 +39,9 @@ fn accepted(citation: &str) -> String {
     )
 }
 
-/// The prompt file of `spec`'s build: its one stage that can commit, a
-/// work stage bound to no other stage, whatever its file is named.
+/// The prompt file of `spec`'s build: in a pipeline that ships commits from
+/// a worktree, its one stage that can commit, a work stage bound to no other
+/// stage, whatever its file is named.
 fn build_prompt(spec: &PipelineSpec) -> Result<&str, ArchonError> {
     let refuse = |why: String| {
         Err(ArchonError::Pipeline(format!(
@@ -48,6 +49,12 @@ fn build_prompt(spec: &PipelineSpec) -> Result<&str, ArchonError> {
             spec.name()
         )))
     };
+    if spec.file.pipeline.ship.is_none() {
+        return refuse("ships no commits ([pipeline.ship] is missing)".into());
+    }
+    if spec.file.pipeline.workspace != WorkspaceMode::Worktree {
+        return refuse("builds in no worktree".into());
+    }
     let committing: Vec<_> = (spec.file.stages.iter())
         .filter(|stage| matches!(stage.kind, StageKind::Work | StageKind::Team))
         .collect();
@@ -201,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_committing_stage_or_a_shared_build_prompt_is_refused() {
+    fn an_ambiguous_or_read_only_build_is_refused() {
         // The later work stage is the one shipped, yet the build is the first.
         let (_repo, two) = overridden("work", "implement.md", "report");
         let refused = accept_risk(&two, "inbox 9").unwrap_err();
@@ -216,6 +223,17 @@ mod tests {
             "{refused}"
         );
         assert!(refused.to_string().contains("\"build.md\""), "{refused}");
+        let mut unshipped = direct();
+        unshipped.file.pipeline.ship = None;
+        let refused = accept_risk(&unshipped, "inbox 9").unwrap_err();
+        assert!(
+            refused.to_string().contains("ships no commits"),
+            "{refused}"
+        );
+        let mut readonly = direct();
+        readonly.file.pipeline.workspace = WorkspaceMode::RepoReadonly;
+        let refused = accept_risk(&readonly, "inbox 9").unwrap_err();
+        assert!(refused.to_string().contains("no worktree"), "{refused}");
     }
 
     #[test]

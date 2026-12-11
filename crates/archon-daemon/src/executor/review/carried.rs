@@ -81,6 +81,10 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     }
     found.heads = dedupe(found.heads);
     found.heads.truncate(MAX_BASELINES);
+    assert!(
+        found.handed.values().all(|f| f.blocking),
+        "only blockers are handed over"
+    );
     Ok((!found.heads.is_empty()).then_some(found))
 }
 
@@ -208,6 +212,7 @@ pub(super) async fn freeze(
     verdict: &mut RoleVerdict,
     head: &str,
 ) -> Result<Vec<String>, ArchonError> {
+    assert!(!head.is_empty(), "a verdict names the head it read");
     if !verdict.findings.iter().any(|f| f.blocking) {
         return Ok(Vec::new());
     }
@@ -224,6 +229,12 @@ pub(super) async fn freeze(
         return Ok(Vec::new());
     };
     let freed = verdict.freeze(&scope);
+    assert!(
+        freed
+            .iter()
+            .all(|id| verdict.findings.iter().any(|f| f.id == *id && !f.blocking)),
+        "each freed finding is listed as a follow-up"
+    );
     if !freed.is_empty() {
         tracing::info!(run = %run.id, baseline = %scope.baseline, ?freed, "findings outside the carried review scope are follow-ups");
     }

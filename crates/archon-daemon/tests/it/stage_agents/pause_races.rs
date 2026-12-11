@@ -216,8 +216,8 @@ async fn a_refused_tree_read_of_a_stopped_lead_keeps_the_release() {
     assert_eq!(stored["pending"]["op"], "release", "{stored}");
 }
 
-/// Aether applied the pause and its answer did not decode: the pause stays
-/// Archon's, asked again under its key, and the lift resumes the tree.
+/// Aether applied the pause and always replays the same unreadable answer.
+/// After a bounded replay, the tree shows what the lift must resume.
 #[tokio::test]
 async fn a_pause_with_a_garbled_answer_is_still_released() {
     let h = Harness::new().await;
@@ -230,8 +230,62 @@ async fn a_pause_with_a_garbled_answer_is_still_released() {
     let keys = h.backend.pause_keys(&lead);
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert_eq!(keys[0], keys[1], "asked again under its key");
+    h.dispatch().await;
+    assert_eq!(h.backend.pause_keys(&lead), keys);
     assert!(h.backend.paused().is_empty(), "resumed");
     assert_eq!(entry(&h, &lead).await, None);
+}
+
+#[tokio::test]
+async fn a_garbled_pause_receipt_switches_to_tree_reads_even_when_a_read_fails() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its garbled pause spared a helper").await;
+    let helper = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&helper, None);
+    h.backend.garble_next_pause_reply();
+    pause(&h, item_of(&item.id)).await.expect_err("unreadable");
+
+    h.backend.fail_next_tree_read(unavailable());
+    let blocked = lift(&h, item_of(&item.id)).await.expect_err("tree unread");
+    assert!(blocked.to_string().contains("cannot check the tree"));
+    assert_eq!(h.backend.pause_keys(&lead).len(), 2);
+
+    h.dispatch().await;
+    assert_eq!(
+        h.backend.pause_keys(&lead).len(),
+        2,
+        "only the tree is read"
+    );
+    assert_eq!(h.backend.paused(), vec![helper], "the other pause stays");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_garbled_release_surfaces_without_more_replays() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its release stays unreadable").await;
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    for _ in 0..2 {
+        h.backend
+            .fail_next_tree_resume(ArchonError::Protocol("unreadable release".into()));
+    }
+    lift(&h, item_of(&item.id)).await.expect_err("unreadable");
+    let error = lift(&h, item_of(&item.id))
+        .await
+        .expect_err("pause still present");
+    assert!(error.to_string().contains("operator action is needed"));
+    h.dispatch().await;
+    assert_eq!(h.backend.resume_keys(&lead).len(), 2);
+    assert_eq!(h.backend.paused(), vec![lead.clone()]);
+
+    h.backend.pause_outside(&lead, false);
+    h.dispatch().await;
+    assert_eq!(
+        entry(&h, &lead).await,
+        None,
+        "the operator lifted the pause"
+    );
+    assert_eq!(h.backend.resume_keys(&lead).len(), 2);
 }
 
 /// A resume whose release Aether left unanswered is retried by the next

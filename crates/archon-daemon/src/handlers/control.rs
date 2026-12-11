@@ -679,7 +679,7 @@ fn agents_settled(
     let verb = if paused { "paused" } else { "resumed" };
     Err(ArchonError::Unavailable(format!(
         "{what} is {verb}, but {} of {} held stage agent(s) did not follow in Aether yet: {}. \
-         The pause is on record and archond asks Aether again under the same keys.",
+         The pause ledger keeps track of what remains to be settled.",
         tally.failures.len(),
         tally.agents,
         tally.failures.join("; ")

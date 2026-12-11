@@ -1050,6 +1050,7 @@ struct FakeState {
     tree_read_failures: VecDeque<ArchonError>,
     /// The next pause is applied but its answer does not decode.
     pause_reply_garbled: bool,
+    garbled_pause_keys: BTreeSet<String>,
     /// Each failure, and whether another client resumed the agent just before.
     inspection_failures: VecDeque<(ArchonError, bool)>,
     /// Runs once, after the next `update_agent` is recorded: what else
@@ -2012,7 +2013,7 @@ impl FakeBackend {
         self.state().tree_read_failures.push_back(error);
     }
 
-    /// The next `pause_tree` pauses the tree, and its answer does not decode.
+    /// The next `pause_tree` pauses the tree, and its keyed answer does not decode.
     pub fn garble_next_pause_reply(&self) {
         self.state().pause_reply_garbled = true;
     }
@@ -2076,6 +2077,10 @@ pub fn enqueue_request(
         autonomy: Default::default(),
         origin: None,
     }
+}
+
+fn garbled_pause_reply() -> ArchonError {
+    ArchonError::Protocol("`pause_tree` reply did not decode: missing field `paused`".into())
 }
 
 #[async_trait]
@@ -2667,7 +2672,11 @@ impl AgentBackend for FakeBackend {
             return Err(error);
         }
         if let Some(moved) = state.pause_receipts.get(key) {
-            return Ok(moved.clone());
+            return if state.garbled_pause_keys.contains(key) {
+                Err(garbled_pause_reply())
+            } else {
+                Ok(moved.clone())
+            };
         }
         if state.agent_turn(agent) != AgentTurn::Running {
             return Err(ArchonError::Invalid(format!(
@@ -2686,9 +2695,8 @@ impl AgentBackend for FakeBackend {
         }
         state.pause_receipts.insert(key.to_owned(), moved.clone());
         if std::mem::take(&mut state.pause_reply_garbled) {
-            return Err(ArchonError::Protocol(
-                "`pause_tree` reply did not decode: missing field `paused`".into(),
-            ));
+            state.garbled_pause_keys.insert(key.to_owned());
+            return Err(garbled_pause_reply());
         }
         match std::mem::take(&mut state.pause_reply_lost) {
             true => Err(ArchonError::Unavailable(

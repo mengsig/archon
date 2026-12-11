@@ -4,13 +4,17 @@
 
 use crate::common;
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use archon_aether::AetherEvent;
 use archon_aether::events::parse_event;
 use archon_core::config::{AetherMode, Config};
 use archon_core::notify::FeedEntry;
 use archon_core::protocol::{ClientKind, Request};
+use archon_daemon::ops::{self, Program, RestartPlan};
 use archon_daemon::triggers::{self, TriggerEvent};
-use archon_daemon::{handlers, ops, pump};
+use archon_daemon::{handlers, pump};
 use archon_queue::store::keys;
 use common::{Harness, REPO_NAME};
 use serde_json::{Value, json};
@@ -105,6 +109,33 @@ async fn the_operator_starts_a_drained_restart_from_the_chat() {
 
 async fn super_news_len(h: &Harness) -> usize {
     news(h).await.len()
+}
+
+#[tokio::test]
+async fn an_aether_upgrade_posts_migration_notes_to_the_chat_feed() {
+    let h = harness(AetherMode::Dedicated).await;
+    let notes = "Before updating to 1.5.5:\n\nThe store migrates one way. The backup goes in migration-backups/.";
+    {
+        let mut fake = h.ops.state.lock().unwrap();
+        fake.binaries
+            .insert(Program::Aether, PathBuf::from("/opt/aether/bin/aether"));
+        fake.install_notes = Some(notes.into());
+    }
+    let worker = tokio::spawn(ops::run(h.ctx.clone()));
+    deliver(&h, 1, operator("/upgrade aether 1.5.5")).await;
+    tokio::time::timeout(Duration::from_secs(5), h.ctx.ops.stopping())
+        .await
+        .expect("the upgrade reached the restart handoff");
+
+    let lines = system_notes(&h).await;
+    assert!(lines.iter().any(|line| line == notes), "{lines:?}");
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: true
+        }]
+    );
+    worker.abort();
 }
 
 #[tokio::test]

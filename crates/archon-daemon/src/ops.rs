@@ -44,7 +44,8 @@ pub trait OpsPort: Send + Sync + 'static {
     fn locate(&self, program: Program) -> Option<PathBuf>;
     /// cargo's bin directory, canonical; `None` when there is none.
     fn cargo_bin(&self) -> Option<PathBuf>;
-    async fn install(&self, step: &InstallStep) -> Result<(), ArchonError>;
+    /// Install the program, returning its migration notes when present.
+    async fn install(&self, step: &InstallStep) -> Result<Option<String>, ArchonError>;
     /// What the binary on disk says it is; `None` when there is none.
     async fn installed_version(&self, program: Program) -> Result<Option<String>, ArchonError>;
     /// The latest published release, asked of the network.
@@ -428,7 +429,7 @@ async fn upgrade(ctx: &DaemonContext, request: &UpgradeRequest) -> Result<bool, 
         Ok(()) => {}
         Err(error) if error.is_store() => return Err(error),
         Err(error) => {
-            let why = format!("{what} stopped: {error}. Nothing was restarted.");
+            let why = format!("{what} stopped: {error}. Archon did not hand off a restart.");
             return give_up(ctx, why).await.map(|()| false);
         }
     }
@@ -539,7 +540,9 @@ async fn install_all(
             format!("Installing {} with {}.", step.program, step.describe()),
         )
         .await?;
-        ctx.ops.port.install(step).await?;
+        if let Some(notes) = ctx.ops.port.install(step).await? {
+            feed::system(ctx, notes).await?;
+        }
     }
     Ok(())
 }

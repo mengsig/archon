@@ -39,8 +39,8 @@ fn accepted(citation: &str) -> String {
     )
 }
 
-/// The prompt file of `spec`'s build: the work stage archond ships
-/// (`[pipeline.ship]`), bound to no other stage, whatever its file is named.
+/// The prompt file of `spec`'s build: its one stage that can commit, a
+/// work stage bound to no other stage, whatever its file is named.
 fn build_prompt(spec: &PipelineSpec) -> Result<&str, ArchonError> {
     let refuse = |why: String| {
         Err(ArchonError::Pipeline(format!(
@@ -48,25 +48,20 @@ fn build_prompt(spec: &PipelineSpec) -> Result<&str, ArchonError> {
             spec.name()
         )))
     };
-    let Some(ship) = &spec.file.pipeline.ship else {
-        return refuse("names no build stage in [pipeline.ship]".into());
-    };
-    let Some(build) = spec.stage(&ship.stage) else {
+    let committing: Vec<_> = (spec.file.stages.iter())
+        .filter(|stage| matches!(stage.kind, StageKind::Work | StageKind::Team))
+        .collect();
+    let [build] = committing.as_slice() else {
+        let ids: Vec<_> = committing.iter().map(|stage| stage.id.as_str()).collect();
         return refuse(format!(
-            "ships stage {:?}, which it does not have",
-            ship.stage
+            "has {} stages that can commit ({ids:?}) where its build must be the one",
+            ids.len()
         ));
     };
     if build.kind != StageKind::Work {
-        return refuse(format!(
-            "ships stage {:?}, which is no work stage",
-            build.id
-        ));
+        return refuse(format!("builds in team stage {:?}", build.id));
     }
-    let sharing = spec
-        .file
-        .stages
-        .iter()
+    let sharing = (spec.file.stages.iter())
         .find(|stage| stage.id != build.id && stage.prompt == build.prompt);
     if let Some(other) = sharing {
         return refuse(format!(
@@ -161,8 +156,8 @@ mod tests {
     }
 
     /// A repository override of `direct` whose build reads `build.md` and
-    /// whose report stage, before it, reads `report_prompt`.
-    fn overridden(report_prompt: &str) -> (tempfile::TempDir, PipelineSpec) {
+    /// whose stage after it, of `kind`, reads `prompt`; `ship` is shipped.
+    fn overridden(kind: &str, prompt: &str, ship: &str) -> (tempfile::TempDir, PipelineSpec) {
         let repo = tempfile::tempdir().unwrap();
         let dir = archon_core::paths::repo_archon_dir(repo.path())
             .join("pipelines")
@@ -171,9 +166,9 @@ mod tests {
         let manifest = format!(
             "[pipeline]\nname = \"direct\"\ndescription = \"override\"\nversion = 1\n\
              workspace = \"worktree\"\nrequires_repo = true\n\n[pipeline.ship]\n\
-             stage = \"build\"\n\n[[stage]]\nid = \"report\"\nkind = \"work\"\n\
-             prompt = \"{report_prompt}\"\n\n[[stage]]\nid = \"build\"\nkind = \"work\"\n\
-             prompt = \"build.md\"\n"
+             stage = \"{ship}\"\n\n[[stage]]\nid = \"build\"\nkind = \"work\"\n\
+             prompt = \"build.md\"\n\n[[stage]]\nid = \"report\"\nkind = \"{kind}\"\n\
+             prompt = \"{prompt}\"\n"
         );
         std::fs::write(dir.join(crate::catalog::PIPELINE_FILE), manifest).unwrap();
         let builtin = &direct().prompts[DIRECT_PROMPT];
@@ -194,7 +189,7 @@ mod tests {
 
     #[test]
     fn an_override_has_the_risk_accepted_in_its_build_prompt_not_by_file_name() {
-        let (_repo, spec) = overridden("implement.md");
+        let (_repo, spec) = overridden("report", "implement.md", "build");
         let accepted = accept_risk(&spec, "inbox 9").unwrap();
         assert!(!accepted.prompts["build.md"].contains(RISK_ESCALATION));
         assert!(accepted.prompts["build.md"].contains("The operator accepted the risk"));
@@ -206,18 +201,21 @@ mod tests {
     }
 
     #[test]
-    fn a_build_prompt_another_stage_shares_or_no_ship_stage_is_refused() {
-        let (_repo, shared) = overridden("build.md");
+    fn a_second_committing_stage_or_a_shared_build_prompt_is_refused() {
+        // The later work stage is the one shipped, yet the build is the first.
+        let (_repo, two) = overridden("work", "implement.md", "report");
+        let refused = accept_risk(&two, "inbox 9").unwrap_err();
+        assert!(
+            refused.to_string().contains("2 stages that can commit"),
+            "{refused}"
+        );
+        let (_repo, shared) = overridden("report", "build.md", "build");
         let refused = accept_risk(&shared, "inbox 9").unwrap_err();
         assert!(
             refused.to_string().contains("stage \"report\" too"),
             "{refused}"
         );
         assert!(refused.to_string().contains("\"build.md\""), "{refused}");
-        let mut unshipped = direct();
-        unshipped.file.pipeline.ship = None;
-        let refused = accept_risk(&unshipped, "inbox 9").unwrap_err();
-        assert!(refused.to_string().contains("no build stage"), "{refused}");
     }
 
     #[test]

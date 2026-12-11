@@ -16,7 +16,6 @@ use archon_pipeline::PipelineSpec;
 
 use super::items;
 use super::revise::{self, Ceiling};
-use super::risk_accept::RiskChange;
 use crate::context::DaemonContext;
 use crate::executor::steer::{self as live, Asked, Current, Erased, Sources};
 use crate::executor::{frozen, revived};
@@ -85,18 +84,17 @@ fn check_live_reshape(item: &QueueItem, steer: &Steer) -> Result<(), ArchonError
 }
 
 /// Refuse an `autonomy.escalate` change `knobs` asks of `item` before any
-/// live effect of the same request reaches its run; the change it makes.
+/// live effect of the same request reaches its run.
 async fn check_risk_first(
     ctx: &DaemonContext,
     item: &QueueItem,
     knobs: &archon_core::autonomy::AutonomyPatch,
     by: SteeredBy,
-) -> Result<RiskChange, ArchonError> {
+) -> Result<(), ArchonError> {
     use super::risk_accept::{Provenance, check_unstarted, decide_for};
     let provenance = Provenance::of(by.into());
     let change = decide_for(ctx, item, knobs.escalate, &provenance).await?;
-    check_unstarted(item, &change)?;
-    Ok(change)
+    check_unstarted(item, &change)
 }
 
 async fn steer_knobs(
@@ -117,7 +115,7 @@ async fn steer_knobs(
         return items::update(ctx, id, patch, by.into()).await;
     }
     let item = ctx.store.lock().await.item(id)?;
-    let risk = check_risk_first(ctx, &item, &knobs, by).await?;
+    check_risk_first(ctx, &item, &knobs, by).await?;
     if item.state.is_active() {
         check_live_reshape(&item, &steer)?;
     }
@@ -127,16 +125,19 @@ async fn steer_knobs(
     } else {
         revise::prepare(ctx, &item, &knobs, Ceiling::Enforced).await?;
     }
-    if risk != RiskChange::Keep {
+    // An escalate change can be refused by what lands before the run table
+    // is held, so it is checked again there, before the steer is stored.
+    if knobs.escalate.is_some() {
         // Boxed: the handlers' dispatch future holds this one inline.
-        return Box::pin(unstarted::steer_then_update(
+        let held = Box::pin(unstarted::steer_then_update(
             ctx,
             (by, id),
-            steer,
-            patch,
-            &risk,
-        ))
-        .await;
+            &steer,
+            patch.clone(),
+        ));
+        if let Some(reply) = held.await? {
+            return Ok(reply);
+        }
     }
     // With sizing off, the steer is delivered before the update is stored, as in 1.6.3.
     if ctx.config.models.effort_sizing() && matches!(item.state, QueueState::Running { .. }) {

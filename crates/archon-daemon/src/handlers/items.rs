@@ -734,25 +734,31 @@ pub(super) async fn update_steered(
     Ok(SteeredUpdate::Stored(Box::new(stored)))
 }
 
-/// [`update`] of a waiting item the caller just steered, with the run table
-/// it still holds: the dispatcher starts nothing between the two.
-pub(super) async fn update_held(
+/// Check `patch` of `current`, a waiting item read under the run table the
+/// caller holds, so a steer stored after it is not left behind by a refusal.
+pub(super) async fn prepare_held(
     ctx: &DaemonContext,
-    table: &mut executor::RunTable,
-    id: &QueueItemId,
+    current: &QueueItem,
     (patch, by): (ItemPatch, Authority),
-) -> Result<Stored, ArchonError> {
+) -> Result<Prepared, ArchonError> {
     check_patch_values(&patch)?;
-    let current = ctx.store.lock().await.item(id)?;
-    assert_eq!(&current.id, id, "the store returns the item asked for");
     assert!(
         !current.state.is_active(),
         "the held run table keeps a waiting item from starting"
     );
+    assert!(
+        !matches!(current.state, QueueState::Succeeded { .. }),
+        "a succeeded item takes its autonomy through after_success"
+    );
     let provenance = risk_accept::Provenance::of(by);
-    let prepared =
-        prepare_update(ctx, current, patch, (Ceiling::Enforced, by), &provenance).await?;
-    Box::pin(store_prepared(ctx, table, id, prepared)).await
+    prepare_update(
+        ctx,
+        current.clone(),
+        patch,
+        (Ceiling::Enforced, by),
+        &provenance,
+    )
+    .await
 }
 
 fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
@@ -768,7 +774,7 @@ fn check_patch_values(patch: &ItemPatch) -> Result<(), ArchonError> {
 }
 
 /// A checked update of an item, owning what it was checked with.
-struct Prepared {
+pub(super) struct Prepared {
     patch: ItemPatch,
     plan: Option<PlannedPlan>,
     revision: Option<revise::Revision>,
@@ -871,7 +877,7 @@ pub(super) struct Stored {
     risk_note: Option<risk_accept::RiskNote>,
 }
 
-async fn store_prepared(
+pub(super) async fn store_prepared(
     ctx: &DaemonContext,
     table: &mut executor::RunTable,
     id: &QueueItemId,

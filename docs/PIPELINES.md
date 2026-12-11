@@ -1615,10 +1615,11 @@ or `/archon item qi_… escalate=off`). The lead then builds risky work
 (security, concurrency, migration, public API) and lists each such risk under
 "Risks accepted by the operator" in the PR body and its summary; it still
 escalates for scope beyond the task, missing access, blocked dependencies or
-a contract it cannot meet. The prompt rewritten is the one the
-`[pipeline.ship]` stage reads, whatever its file is named: a repository
-override of `direct` with no ship stage, or whose build shares its prompt file
-with another stage, refuses to start an item holding it. Only the operator
+a contract it cannot meet. The prompt rewritten is the build's, whatever its
+file is named: the one stage that can commit, a `work` stage. A repository
+override of `direct` with more than one `work` or `team` stage, a `team`
+build, or a build sharing its prompt file with another stage refuses to start
+an item holding it. Only the operator
 can turn it off: their CLI, an `/archon` command, or `request_authority` with
 their citation; anyone can turn
 it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),

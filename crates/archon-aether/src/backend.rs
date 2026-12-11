@@ -321,10 +321,11 @@ fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
 
-/// Whether `agent` waits on a person, a quota or a dependency: paused,
-/// `blocked` for anything but inspection, or `waiting` on an approval.
+/// Whether `agent` waits on a person, a quota or a dependency: paused while
+/// it can still act, `blocked` for anything but inspection, or `waiting` on an
+/// approval. An ended agent's pause stamp holds nothing of the tree's work.
 fn is_held(agent: &Agent) -> bool {
-    if agent.paused {
+    if agent.paused && !agent_is_stopped(agent) {
         return true;
     }
     match agent_state(agent).as_str() {
@@ -1102,7 +1103,15 @@ impl AgentBackend for AetherBackend {
         let client = self.link.client()?;
         // An archived helper still links what it delegated: Aether's subtree
         // pause and resume reach through it, so this read does too.
-        let Some((lead, beneath)) = tree_of(&client, root, true).await? else {
+        let read = match tree_of(&client, root, true).await {
+            // Only the lead's own read says it is gone; the listing of its
+            // helpers failing says nothing of what is paused beneath it.
+            Err(ArchonError::NotFound(what)) => Err(ArchonError::Aether(format!(
+                "the agents beneath {root} could not be listed: {what} not found"
+            ))),
+            read => read,
+        };
+        let Some((lead, beneath)) = read? else {
             return Err(ArchonError::NotFound(format!("aether agent {root}")));
         };
         assert_eq!(lead.id, *root, "the tree read is of the agent asked about");
@@ -1715,6 +1724,17 @@ mod tests {
             !inspected.held && inspected.inspection,
             "an agent blocked for inspection waits for nothing: {inspected:?}"
         );
+
+        child.status = serde_json::json!({"state": "completed"});
+        child.paused = true;
+        child.paused_via = Some(lead.id.clone());
+        let stamped = tree_pulse(&lead, std::slice::from_ref(&child));
+        assert!(
+            !stamped.held,
+            "an ended helper's pause stamp holds no running lead: {stamped:?}"
+        );
+        child.status = serde_json::json!({"state": "running"});
+        assert!(tree_pulse(&lead, std::slice::from_ref(&child)).held);
     }
 
     #[test]

@@ -429,9 +429,13 @@ fn failing_error(
         return Ok(Err(waits));
     }
     // A decision after the window closed is too late: the stage fails as unattended.
+    // A pause stops the window's clock, so a decision taken under it is in time.
     let timed_out = match by {
         FailedBy::Timeout(_) => true,
-        FailedBy::Decision(_) => archon_core::now() >= hold.decide_by,
+        FailedBy::Decision(_) => {
+            archon_core::now() >= hold.decide_by
+                && super::agent_hold::held_by(store, &current)?.is_none()
+        }
     };
     let why = if timed_out {
         timeout_why()

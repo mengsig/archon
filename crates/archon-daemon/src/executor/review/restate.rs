@@ -141,7 +141,7 @@ async fn ask_for_record(
     let task = child.task.as_ref().expect("a settled reviewer has a task");
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let reader = roles.as_ref().map(|r| r as _);
-    let read = ctx.backend.review_outcome(&child.agent, task, reader).await;
+    let read = super::review_outcome(ctx, &child.agent, task, reader).await;
     let (summary, structured) = match read {
         Ok(Some(StageOutcome::Completed {
             summary,

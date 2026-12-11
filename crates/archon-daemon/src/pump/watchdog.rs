@@ -67,6 +67,48 @@ fn clamp_key(agent: &AetherAgentId) -> String {
     format!("link_clamp_{agent}")
 }
 
+/// `kv`: `"<from>:<cap>"` for a reviewer that ended before its effort clamp took hold,
+/// so its review ran above the policy cap and never counts toward the gate.
+fn over_cap_key(agent: &AetherAgentId) -> String {
+    format!("link_over_cap_{agent}")
+}
+
+/// Why `agent`'s review never counts toward the gate: it ran above the policy effort
+/// cap, its clamp has not finished, or Archon's policy cancelled it (maybe after it completed).
+pub(crate) fn ineligible_review(
+    store: &Store,
+    agent: &AetherAgentId,
+) -> Result<Option<String>, ArchonError> {
+    if store.kv_get(&cancelled_key(agent))?.is_some() {
+        return Ok(Some(
+            "Archon's policy cancelled this reviewer; its review does not count. \
+             Delegate a fresh reviewer that meets the policy"
+                .into(),
+        ));
+    }
+    let pending = pending_clamp(store, agent)?.map(|(from, cap, _)| (from, cap));
+    let over_cap = match store.kv_get(&over_cap_key(agent))? {
+        Some(raw) => Some(parse_over_cap(&raw)?),
+        None => pending,
+    };
+    let Some((from, cap)) = over_cap else {
+        return Ok(None);
+    };
+    assert!(from > cap, "only an over-cap effort is ineligible");
+    Ok(Some(format!(
+        "reviewer ran at effort {from}, above the policy cap {cap}, before its clamp took \
+         hold; its review does not count. Delegate a fresh reviewer at effort {cap} or lower"
+    )))
+}
+
+fn parse_over_cap(raw: &str) -> Result<(Effort, Effort), ArchonError> {
+    let corrupt = || ArchonError::Corrupt(format!("kv over-cap = {raw:?}"));
+    let (from, cap) = raw.split_once(':').ok_or_else(corrupt)?;
+    let from = Effort::from_str(from).map_err(|_| corrupt())?;
+    let cap = Effort::from_str(cap).map_err(|_| corrupt())?;
+    Ok((from, cap))
+}
+
 /// `kv`: how many delegations a watched child is below a stage agent or the
 /// orchestrator, neither of which has an entry.
 fn depth_key(agent: &AetherAgentId) -> String {
@@ -460,9 +502,12 @@ async fn clamp_reviewer_effort(
                 .await
                 .kv_set(&key, &format!("{from}:{cap}:patch"))?;
             let Some(was_running) = patch_and_interrupt(&client, agent, from, cap).await? else {
-                ctx.store.lock().await.kv_delete(&key)?;
-                return Ok(());
+                return mark_over_cap(ctx, agent, from, cap).await;
             };
+            // An idle reviewer may have finished its whole review before the patch landed.
+            if !was_running && ctx.backend.is_stopped(agent).await? {
+                return mark_over_cap(ctx, agent, from, cap).await;
+            }
             was_running || step == ClampStep::ReplayPatch
         }
     };
@@ -472,14 +517,28 @@ async fn clamp_reviewer_effort(
             .await
             .kv_set(&key, &format!("{from}:{cap}:resume"))?;
         if !send_clamp_resume(&client, agent, from, cap).await? {
-            ctx.store.lock().await.kv_delete(&key)?;
-            return Ok(());
+            return mark_over_cap(ctx, agent, from, cap).await;
         }
     }
     let mut store = ctx.store.lock().await;
     store.record_delegated(agent, parent, model, Some(cap))?;
     store.kv_delete(&key)?;
     tracing::info!(%agent, %from, to = %cap, need_resume, "clamped over-cap reviewer effort");
+    Ok(())
+}
+
+/// The reviewer ended before its clamp took hold: whatever it reviewed ran above `cap`.
+async fn mark_over_cap(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    from: Effort,
+    cap: Effort,
+) -> Result<(), ArchonError> {
+    assert!(from > cap, "only an over-cap effort is marked");
+    let mut store = ctx.store.lock().await;
+    store.kv_set(&over_cap_key(agent), &format!("{from}:{cap}"))?;
+    store.kv_delete(&clamp_key(agent))?;
+    tracing::warn!(%agent, %from, %cap, "reviewer ended above the effort cap; its review is ineligible");
     Ok(())
 }
 
@@ -959,6 +1018,7 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     store.kv_delete(&unchecked_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
     store.kv_delete(&clamp_key(agent))?;
+    store.kv_delete(&over_cap_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
     store.kv_delete(&ended_key(agent))
 }

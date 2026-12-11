@@ -30,10 +30,10 @@ mod trivial;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
-use archon_core::ports::{Descendant, DescendantState};
+use archon_core::ports::{Descendant, DescendantState, RoleResultReader};
 use archon_core::protocol::Reply;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
@@ -1237,6 +1237,10 @@ async fn left_out_fails(
             }
             continue;
         };
+        if voided(ctx, child).await? {
+            tracing::debug!(%agent, "a voided review's fail does not stand");
+            continue;
+        }
         // A fail Aether could not show may be the one that stands.
         let outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
@@ -1634,6 +1638,10 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
+        if voided(ctx, child).await? {
+            tracing::debug!(agent = %child.agent, "a voided review anchors nothing");
+            continue;
+        }
         // A fail Aether could not show may be the one that stands.
         let mut outcome = match result_of(ctx, child).await? {
             Ok(outcome) => outcome,
@@ -1710,6 +1718,22 @@ fn earlier_reviewers<'a>(
 }
 
 /// An Aether failure the pump retries, not a verdict on the review.
+/// A settled reviewer's result as the gate reads it. One whose review is ineligible (run
+/// above the policy effort cap, or cancelled by policy) reads as an infrastructure failure.
+async fn review_outcome(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    let ineligible = crate::pump::ineligible_review(&*ctx.store.lock().await, agent)?;
+    if let Some(error) = ineligible {
+        assert!(!error.is_empty(), "an ineligible review says why");
+        return Ok(Some(StageOutcome::Failed { error, infra: true }));
+    }
+    ctx.backend.review_outcome(agent, task, roles).await
+}
+
 fn transient(error: &ArchonError) -> bool {
     matches!(
         error,
@@ -1818,11 +1842,20 @@ impl ReviewResult {
     }
 }
 
+/// Whether Archon's policy voided `reviewer`'s review, so it counts for nothing.
+async fn voided(ctx: &DaemonContext, reviewer: &Descendant) -> Result<bool, ArchonError> {
+    let store = ctx.store.lock().await;
+    Ok(crate::pump::ineligible_review(&store, &reviewer.agent)?.is_some())
+}
+
 async fn result_of(
     ctx: &DaemonContext,
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
     let task = reviewer.task.as_ref().expect("picked with a task");
+    if let Some(why) = crate::pump::ineligible_review(&*ctx.store.lock().await, &reviewer.agent)? {
+        return Ok(Err(why));
+    }
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
         let stage = store.stage_run_by_agent(&reviewer.parent)?;

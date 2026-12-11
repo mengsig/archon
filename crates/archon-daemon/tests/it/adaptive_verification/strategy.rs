@@ -52,6 +52,53 @@ async fn legacy_knob_and_inflight_legacy_runs_settle_under_old_gate() {
     assert_eq!(gh.count("pr create"), 1);
 }
 
+/// An earlier reviewer the watchdog found over the effort cap anchors nothing in the
+/// settled pick: the fresh reviewer that replaced it still carries the review.
+#[tokio::test]
+async fn an_over_cap_earlier_reviewer_does_not_strand_its_replacement() {
+    let mut legacy_cfg = Config::default();
+    legacy_cfg.review.strategy = ReviewStrategy::Legacy;
+    legacy_cfg.review.auto_repair = false;
+    legacy_cfg.learning.explore_rate = 0.0;
+    let h = Harness::with_config(legacy_cfg).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let h1 = commit_file(&run.workspace, "src/lib.rs", "pub fn v() {}\n", "change");
+    let pass = json!({"verdict": "pass", "head": h1["commit"], "findings": []});
+    let over_cap = h.backend.delegate(&lead, REVIEW_MODEL);
+    let marker = format!("link_over_cap_{over_cap}");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&marker, "x_high:high")
+        .unwrap();
+    h.backend.complete_delegated(&over_cap, pass.clone());
+    let fresh = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.complete_delegated(&fresh, pass);
+    let mut ship = h1.clone();
+    ship["review"] = json!({"verdict": "pass", "reviewers": [fresh.as_str()]});
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Pass by the replacement.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+    assert_eq!(gh.count("pr create"), 1);
+    let settled = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+    let review = &settled.structured.as_ref().unwrap()["review"];
+    assert!(
+        review["unverified"].is_null(),
+        "the replacement was refused: {review}"
+    );
+    assert_eq!(review["reviewers"], json!([fresh.as_str()]));
+}
+
 #[tokio::test]
 async fn a_pre_strategy_manifest_keeps_the_legacy_gate_after_restart() {
     // Simulate a run whose frozen manifest and stored spawn predate review strategies.

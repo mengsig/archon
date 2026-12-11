@@ -191,6 +191,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_voided_verdict_no_longer_passes_and_frees_only_its_own_head() {
+        let mut ledger = ReviewBudgetLedger::default();
+        let accepted = verdict(RoleOutcome::Accepted, &[], &[]);
+        ledger.record_outcome(read_at("agt_over", HEAD, FORK, accepted));
+        assert!(evaluate(&ledger).passed);
+        assert!(ledger.void_verdicts("agt_over"));
+        let reason = "ran above the effort cap".to_owned();
+        ledger.record_outcome(record("agt_over", None, RoleRecordKind::Infra { reason }));
+        assert!(!evaluate(&ledger).passed);
+        assert!(ledger.reviewed_heads.is_empty() && ledger.fix_batches == 0);
+        assert_eq!(ledger.validate(), Ok(()));
+        assert!(!ledger.void_verdicts("agt_over"), "nothing left to void");
+    }
+
     /// A review of `head` from `base` with `kind`.
     fn read_at(agent: &str, head: &str, base: &str, kind: RoleRecordKind) -> RoleReviewRecord {
         RoleReviewRecord {

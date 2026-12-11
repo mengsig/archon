@@ -296,46 +296,141 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     if keep_existing {
         return result;
     }
-    if let Some(mut record) = record_in_text(summary) {
-        assert!(record.is_object(), "a review record is a JSON object");
-        assert!(
-            record["findings"].is_array(),
-            "a review record lists findings"
-        );
-        carry_assignment(structured.as_ref(), &mut record);
-        tracing::info!(%agent, "reading the review record from the reviewer's final text");
-        *structured = Some(record);
+    let Some(mut record) = record_in_text(summary) else {
+        return result;
+    };
+    assert!(record.is_object(), "a review record is a JSON object");
+    assert!(
+        record["findings"].is_array(),
+        "a review record lists findings"
+    );
+    // A structured statement the text contradicts stays, unreadable, and is asked again.
+    if let Err(key) = carry_existing(structured.as_ref(), &mut record) {
+        tracing::warn!(%agent, key, "the reviewer's text contradicts its structured result");
+        return result;
     }
+    tracing::info!(%agent, "reading the review record from the reviewer's final text");
+    *structured = Some(record);
     result
 }
 
-/// Preserves any daemon-bound assignment fields from `existing` onto `record`.
-fn carry_assignment(existing: Option<&Value>, record: &mut Value) {
-    let Some(existing) = existing.and_then(Value::as_object) else {
-        return;
+/// Carries `existing` onto the text `record`: daemon-bound assignment fields and every
+/// statement the text leaves out. `Err` names a statement the two make differently.
+fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), String> {
+    let Some(existing) = existing.filter(|data| data.is_object()) else {
+        return Ok(());
     };
+    let fields = existing.as_object().expect("checked to be an object");
+    assert!(record.is_object(), "a review record is a JSON object");
+    let (stated_role, said_role) = (role_label(existing), role_label(record));
+    if let (Some(stated), Some(said)) = (&stated_role, &said_role)
+        && stated != said
+    {
+        return Err("role".into());
+    }
     for key in ["assigned_role", "assigned_range"] {
-        if let Some(value) = existing.get(key) {
+        if let Some(value) = fields.get(key) {
             record[key] = value.clone();
         }
     }
-    for key in ["head", "base"] {
-        let Some(kept) = existing.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        if record[key].as_str() != Some(kept) && record["assigned_range"][key].is_null() {
-            if !record["assigned_range"].is_object() {
-                record["assigned_range"] = json!({});
-            }
-            record["assigned_range"][key] = kept.into();
+    let stated = fields.iter().filter(|(key, value)| {
+        !value.is_null() && !["assigned_role", "assigned_range"].contains(&key.as_str())
+    });
+    for (key, value) in stated {
+        let said = &record[key.as_str()];
+        if said.is_null() || more_precise_commit(key, value, said) {
+            record[key.as_str()] = value.clone();
+        } else if !same_statement(key, value, said) {
+            return Err(key.clone());
         }
     }
+    if stated_role.is_some() && role_label(record) != stated_role {
+        return Err("role".into());
+    }
+    assert!(
+        record["findings"].is_array(),
+        "only a text record's own findings array is kept"
+    );
+    Ok(())
+}
+
+/// Whether `stated` names the same commit as `said`, only more precisely.
+fn more_precise_commit(key: &str, stated: &Value, said: &Value) -> bool {
+    let longer = match (stated.as_str(), said.as_str()) {
+        (Some(stated), Some(said)) => stated.trim().len() > said.trim().len(),
+        _ => false,
+    };
+    longer && same_statement(key, stated, said) && ["head", "base"].contains(&key)
+}
+
+/// The verification role a result names: the first of `role`, `review.role` and
+/// `verification_role` that names a known role, as the gate's role reader takes it.
+fn role_label(data: &Value) -> Option<&'static str> {
+    let review_role = &data["review"]["role"];
+    [&data["role"], review_role, &data["verification_role"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find_map(known_role)
+}
+
+/// Mirrors archon-pipeline's `VerificationRole::parse`, which this crate cannot depend on;
+/// a test pins the two together.
+fn known_role(raw: &str) -> Option<&'static str> {
+    fn unquoted(text: &str) -> &str {
+        text.trim().trim_matches(['`', '*', '"', '\'']).trim()
+    }
+    let cleaned = unquoted(raw);
+    role_name(cleaned).or_else(|| {
+        let name = cleaned.split(['(', ',', ';', '\u{2014}']).next()?;
+        role_name(unquoted(name))
+    })
+}
+
+fn role_name(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "code_reviewer" | "code" | "code_review" => Some("code_reviewer"),
+        "tester" | "test" => Some("tester"),
+        "qa" | "quality_assurance" => Some("qa"),
+        _ => None,
+    }
+}
+
+/// Whether two statements of `key` agree: commits when one abbreviates the other,
+/// words without case or padding.
+fn same_statement(key: &str, a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
+        return a == b;
+    };
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    if ["head", "base"].contains(&key) {
+        let (short, long) = if a.len() <= b.len() {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        return short.len() >= 7 && long.starts_with(short.as_str());
+    }
+    a == b
+}
+
+/// Whether `text` holds more than one `Review result:` or `VERDICT:` line, so no
+/// single verdict can be read from it, wherever it is parsed.
+fn ambiguous_verdict(text: &str) -> bool {
+    let count = |prefix: &str| {
+        text.lines()
+            .filter(|line| line.trim_start().starts_with(prefix))
+            .count()
+    };
+    count(RESULT_LINE) > 1 || count("VERDICT:") > 1
 }
 
 /// The review record `text` holds: a two-line `Review result: <JSON>` / `VERDICT:`
 /// tail, or a labelled/fenced [whole-message object](message_object), each with a
 /// `findings` array. Bare unlabelled JSON and loose/ambiguous JSON are refused.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
+    if ambiguous_verdict(text) {
+        return None;
+    }
     let has_header = text
         .find('{')
         .is_some_and(|at| !text[..at].trim().is_empty());
@@ -543,11 +638,7 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
         .and_then(unindented)
         .and_then(|line| line.strip_prefix("Review result: "))
         .map(str::trim);
-    let ambiguous = lines.any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with(RESULT_LINE) || trimmed.starts_with("VERDICT:")
-    });
-    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous) else {
+    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous_verdict(summary)) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
         ));

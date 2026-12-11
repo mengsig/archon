@@ -20,7 +20,7 @@ pub(super) async fn result(
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);
-    let read = ctx.backend.review_outcome(&reviewer.agent, task, reader);
+    let read = super::review_outcome(ctx, &reviewer.agent, task, reader);
     let (summary, structured) = match read.await {
         Ok(Some(StageOutcome::Completed {
             summary,

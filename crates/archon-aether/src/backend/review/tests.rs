@@ -921,3 +921,73 @@ fn bare_json_without_label_and_loose_json_are_still_refused() {
     let err = parsed(with_assignment(kept, BENCH_OBJECTIVE)).unwrap_err();
     assert!(err.contains("checkout failed"), "unable stays infra: {err}");
 }
+
+/// The bench record with its `outcome` replaced by `outcome`.
+fn bench_record(outcome: &str) -> Value {
+    let (line, _) = BENCH_TEXT_END.split_once('\n').unwrap();
+    let raw = line.strip_prefix("Review result: ").unwrap();
+    let mut record: Value = serde_json::from_str(raw).unwrap();
+    record["outcome"] = outcome.into();
+    record
+}
+
+#[test]
+fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let accepted = bench_record("ACCEPTED");
+    let text = format!("Reviewed.\nReview result: {accepted}\nVERDICT: ACCEPTED");
+    for structured in [
+        json!({"outcome": "BLOCKED"}),
+        json!({"verdict": "BLOCKED"}),
+        json!({"outcome": "BLOCKED", "role": "code_reviewer"}),
+    ] {
+        let initial = StageOutcome::Completed {
+            summary: text.clone(),
+            structured: Some(structured.clone()),
+        };
+        let read = with_text_record(initial, &agent);
+        let verdict = parsed(with_assignment(read, BENCH_OBJECTIVE));
+        assert!(verdict.is_err(), "{structured} must stay unreadable: {verdict:?}");
+    }
+    let agreeing = StageOutcome::Completed {
+        summary: text,
+        structured: Some(json!({"outcome": "accepted", "risk": {"level": "low"}})),
+    };
+    let StageOutcome::Completed {
+        structured: Some(data),
+        ..
+    } = with_text_record(agreeing, &agent)
+    else {
+        panic!("a completed review")
+    };
+    assert_eq!(data["risk"]["level"], "low", "statements the text omits carry");
+    let verdict = parsed(with_assignment(
+        StageOutcome::Completed {
+            summary: "VERDICT: ACCEPTED".into(),
+            structured: Some(data),
+        },
+        BENCH_OBJECTIVE,
+    ))
+    .expect("an agreeing text record is read");
+    assert!(verdict.outcome.is_accepted());
+}
+
+#[test]
+fn an_ambiguous_verdict_is_unreadable_on_every_text_path() {
+    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+    let accepted = bench_record("ACCEPTED");
+    for summary in [
+        format!("VERDICT: BLOCKED\nReview result: {accepted}\nVERDICT: ACCEPTED"),
+        format!("VERDICT: BLOCKED\n\nReview result: {accepted}\n\nVERDICT: ACCEPTED"),
+        format!("Review result: {accepted}\nReview result: {accepted}\nVERDICT: ACCEPTED"),
+        format!("Summary:\nVERDICT: BLOCKED\n```json\n{accepted}\n```\nVERDICT: ACCEPTED"),
+    ] {
+        assert!(warm_role_result(&summary, None).is_err(), "{summary}");
+        assert_eq!(record_in_text(&summary), None, "must refuse: {summary}");
+        let read = with_text_record(text_only(&summary), &agent);
+        assert!(
+            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
+            "must fail parse: {summary}"
+        );
+    }
+}

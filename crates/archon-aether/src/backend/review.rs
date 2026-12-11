@@ -296,24 +296,31 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     if keep_existing {
         return result;
     }
-    if let Some(mut record) = record_in_text(summary) {
-        assert!(record.is_object(), "a review record is a JSON object");
-        assert!(
-            record["findings"].is_array(),
-            "a review record lists findings"
-        );
-        carry_assignment(structured.as_ref(), &mut record);
-        tracing::info!(%agent, "reading the review record from the reviewer's final text");
-        *structured = Some(record);
+    let Some(mut record) = record_in_text(summary) else {
+        return result;
+    };
+    assert!(record.is_object(), "a review record is a JSON object");
+    assert!(
+        record["findings"].is_array(),
+        "a review record lists findings"
+    );
+    // A structured statement the text contradicts stays, unreadable, and is asked again.
+    if let Err(key) = carry_existing(structured.as_ref(), &mut record) {
+        tracing::warn!(%agent, key, "the reviewer's text contradicts its structured result");
+        return result;
     }
+    tracing::info!(%agent, "reading the review record from the reviewer's final text");
+    *structured = Some(record);
     result
 }
 
-/// Preserves any daemon-bound assignment fields from `existing` onto `record`.
-fn carry_assignment(existing: Option<&Value>, record: &mut Value) {
+/// Carries `existing` onto the text `record`: daemon-bound assignment fields, the reviewed
+/// range, and every statement the text leaves out. `Err` names a key the two state differently.
+fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), String> {
     let Some(existing) = existing.and_then(Value::as_object) else {
-        return;
+        return Ok(());
     };
+    assert!(record.is_object(), "a review record is a JSON object");
     for key in ["assigned_role", "assigned_range"] {
         if let Some(value) = existing.get(key) {
             record[key] = value.clone();
@@ -330,12 +337,51 @@ fn carry_assignment(existing: Option<&Value>, record: &mut Value) {
             record["assigned_range"][key] = kept.into();
         }
     }
+    let stated = existing.iter().filter(|(key, value)| {
+        !value.is_null()
+            && !["assigned_role", "assigned_range", "head", "base"].contains(&key.as_str())
+    });
+    for (key, value) in stated {
+        let said = &record[key.as_str()];
+        if said.is_null() {
+            record[key.as_str()] = value.clone();
+        } else if !same_statement(value, said) {
+            return Err(key.clone());
+        }
+    }
+    assert!(
+        record["findings"].is_array(),
+        "only a text record's own findings array is kept"
+    );
+    Ok(())
+}
+
+/// Whether two statements of one key agree; words compare without case or padding.
+fn same_statement(a: &Value, b: &Value) -> bool {
+    match (a.as_str(), b.as_str()) {
+        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => a == b,
+    }
+}
+
+/// Whether `text` holds more than one `Review result:` or `VERDICT:` line, so no
+/// single verdict can be read from it, wherever it is parsed.
+fn ambiguous_verdict(text: &str) -> bool {
+    let count = |prefix: &str| {
+        text.lines()
+            .filter(|line| line.trim_start().starts_with(prefix))
+            .count()
+    };
+    count(RESULT_LINE) > 1 || count("VERDICT:") > 1
 }
 
 /// The review record `text` holds: a two-line `Review result: <JSON>` / `VERDICT:`
 /// tail, or a labelled/fenced [whole-message object](message_object), each with a
 /// `findings` array. Bare unlabelled JSON and loose/ambiguous JSON are refused.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
+    if ambiguous_verdict(text) {
+        return None;
+    }
     let has_header = text
         .find('{')
         .is_some_and(|at| !text[..at].trim().is_empty());
@@ -543,11 +589,7 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
         .and_then(unindented)
         .and_then(|line| line.strip_prefix("Review result: "))
         .map(str::trim);
-    let ambiguous = lines.any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with(RESULT_LINE) || trimmed.starts_with("VERDICT:")
-    });
-    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous) else {
+    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous_verdict(summary)) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
         ));

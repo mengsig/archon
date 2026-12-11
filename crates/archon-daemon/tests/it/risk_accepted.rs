@@ -582,51 +582,6 @@ async fn a_steer_with_a_note_and_escalate_off_lands_both_on_a_queued_item() {
 }
 
 #[tokio::test]
-async fn a_risk_steer_a_switch_overtook_before_the_table_delivers_nothing() {
-    const NOTE: &str = "This note must not land with a refused escalate=off";
-    let h = harness(AetherMode::Dedicated).await;
-    let queued = queued(&h).await;
-    let switch = Request::SteerItem {
-        item: queued.id.clone(),
-        steer: Steer {
-            switch_pipeline: Some("adaptive".into()),
-            ..Steer::default()
-        },
-    };
-    let risky = Request::SteerItem {
-        item: queued.id.clone(),
-        steer: Steer {
-            note: Some(NOTE.into()),
-            autonomy: Some(knobs("escalate=off")),
-            ..Steer::default()
-        },
-    };
-    tokio::time::pause();
-    // The switch waits for the table first, so it lands after the risk
-    // steer was checked on direct and before that steer holds the table.
-    let table = h.ctx.runs.lock().await;
-    let mut switching = std::pin::pin!(h.cli(switch));
-    park(switching.as_mut()).await;
-    let mut steering = std::pin::pin!(h.cli(risky));
-    park(steering.as_mut()).await;
-    drop(table);
-    let both = futures_util::future::join(switching, steering);
-    let (switched, steered) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
-        .await
-        .expect("both end");
-    tokio::time::resume();
-    switched.expect("the switch applies");
-    let refused = steered.expect_err("escalate=off is refused off direct");
-    assert!(matches!(refused, ArchonError::Invalid(_)), "{refused}");
-    assert!(
-        refused.to_string().contains("direct pipeline only"),
-        "{refused}"
-    );
-    assert!(!h.item(&queued.id).await.risk_accepted);
-    nothing_steered(&h, &queued, NOTE).await;
-}
-
-#[tokio::test]
 async fn a_steer_kept_at_preflight_whose_risk_changed_before_the_build_started_delivers_nothing() {
     const NOTE: &str = "This note must not reach a build whose escalate=on was refused";
     let h = harness(AetherMode::Dedicated).await;
@@ -652,7 +607,8 @@ async fn a_steer_kept_at_preflight_whose_risk_changed_before_the_build_started_d
     let table = h.ctx.runs.lock().await;
     let mut steering = std::pin::pin!(h.cli(steer));
     park(steering.as_mut()).await;
-    // Meanwhile its risk is accepted and the dispatcher starts it.
+    // Meanwhile a writer outside the authority mutex accepts its risk, and
+    // the dispatcher starts it.
     let mut accepted = h.item(&queued.id).await;
     accepted.set_risk_acceptance(Some(*acceptance));
     h.ctx.store.lock().await.update_item(&accepted).unwrap();

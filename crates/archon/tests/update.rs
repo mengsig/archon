@@ -510,7 +510,7 @@ fn wait_until(condition: impl Fn() -> bool, problem: &str) {
 
 fn blocking_aether(installed: &Installed) {
     let script = aether_script(16, 17)
-        .replace("aether 0.9.0", "aether 1.5.1")
+        .replace("aether 0.9.0", "aether 1.5.4")
         .replace(
             "*) exit 64",
             r#"update)
@@ -1141,7 +1141,7 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
         &archon_script(CURRENT),
         true,
     );
-    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.1");
+    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.4");
     write_script(&installed.path("tools/aether"), &old);
     let out = installed.update(&["--yes"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");

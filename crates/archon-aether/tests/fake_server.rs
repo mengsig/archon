@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use archon_aether::fake::{self, Scripted};
-use archon_aether::wire::EventQuery;
+use archon_aether::wire::{self, EventQuery};
 use archon_aether::{AetherBackend, AetherLink};
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::ModelsConfig;
@@ -505,6 +505,52 @@ async fn is_live_reads_the_agent_state_and_treats_unknown_as_dead() {
     assert!(!backend.is_live(&node).await.unwrap(), "unknown is dead");
     let error = backend.is_live(&node).await.unwrap_err();
     assert!(!matches!(error, ArchonError::NotFound(_)), "{error}");
+}
+
+/// Only Aether's `running` is a turn in progress; waiting and ready agents
+/// take a message, and a read that fails or names an unknown state is no answer.
+#[tokio::test]
+async fn agent_turn_reads_aethers_state_and_a_failed_read_refuses() {
+    let (_dir, fake) = fake_aether().await;
+    let states = [
+        "running",
+        "waiting",
+        "ready",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    for (at, state) in states.iter().enumerate() {
+        let mut agent = fake::agent(NODE, None);
+        agent["status"] = json!({ "state": state });
+        if at % 2 == 0 {
+            agent["engine_session"] = json!("ses_1");
+        }
+        fake.script("get_agent", Scripted::reply("agent", agent));
+    }
+    let mut unknown = fake::agent(NODE, None);
+    unknown["status"] = json!({ "state": "hibernating" });
+    fake.script("get_agent", Scripted::reply("agent", unknown));
+    fake.script("get_agent", Scripted::refuse("not_found", "no such agent"));
+    let backend = backend(&fake, any_model()).await;
+    let node = AetherAgentId::parse(NODE).unwrap();
+    let mut read = Vec::new();
+    for _ in states {
+        let state = backend.agent_turn(&node).await.unwrap();
+        read.push((state.turn, state.session));
+    }
+    use archon_core::ports::AgentTurn::{Ended, Gone, Idle, Running};
+    let want = [(Running, true), (Idle, false), (Idle, true), (Ended, false)];
+    assert_eq!(read[..4], want);
+    assert_eq!(read[4..], [(Ended, true), (Gone, false)]);
+    // A state Archon does not know says nothing of the turn: never guessed.
+    let error = backend.agent_turn(&node).await.unwrap_err();
+    assert!(
+        matches!(&error, ArchonError::Protocol(why) if why.contains("hibernating")),
+        "{error}"
+    );
+    let error = backend.agent_turn(&node).await.unwrap_err();
+    assert!(matches!(error, ArchonError::NotFound(_)), "{error}");
 }
 
 #[tokio::test]
@@ -2011,4 +2057,43 @@ async fn the_children_before_a_settled_task_are_those_created_before_its_event()
         .created_before_settled(&ids[0], &unsettled, &ids)
         .await;
     assert_eq!(unknown.unwrap(), None, "no event settled it");
+}
+
+/// A wake is refused, never retried, when Aether cannot carry its message or
+/// answers naming no task: a keyed replay would only repeat that answer.
+#[tokio::test]
+async fn a_wake_aether_cannot_serve_or_that_names_no_task_is_a_refusal() {
+    let (_dir, fake) = fake_aether().await;
+    let node = AetherAgentId::parse(NODE).unwrap();
+    let old = backend(&fake, any_model()).await;
+    let error = old
+        .reopen(&node, "Hand in the record.", "k:1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ArchonError::Aether(why) if why.contains("1.5.4")),
+        "{error}"
+    );
+
+    let wake = [wire::WAKE_MESSAGE_FEATURE, wire::WAKE_KEY_FEATURE];
+    fake.set_features(wake.map(str::to_owned).to_vec());
+    fake.script("wake", Scripted::reply("agent", fake::agent(NODE, None)));
+    fake.script(
+        "wake",
+        Scripted::reply("agent", fake::agent(NODE, Some(TASK))),
+    );
+    let current = backend(&fake, any_model()).await;
+    let error = current
+        .reopen(&node, "Hand in the record.", "k:2")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ArchonError::Aether(why) if why.contains("on no task")),
+        "{error}"
+    );
+    let woken = current
+        .reopen(&node, "Hand in the record.", "k:3")
+        .await
+        .unwrap();
+    assert_eq!(woken.task.as_str(), TASK);
 }

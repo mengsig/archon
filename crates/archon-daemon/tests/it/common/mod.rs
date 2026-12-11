@@ -27,8 +27,8 @@ use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
 use archon_core::model::{Effort, ModelChoice, ModelPlan};
 use archon_core::notify::{FeedEntry, NotificationKind};
 use archon_core::ports::{
-    AgentBackend, AgentUpdate, CreatedNode, Descendant, DescendantState, NetworkPolicy,
-    OpenToolCall, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
+    AgentBackend, AgentTurn, AgentTurnState, AgentUpdate, CreatedNode, Descendant, DescendantState,
+    NetworkPolicy, OpenToolCall, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
 };
 use archon_core::protocol::{ClientKind, EnqueueRequest, Reply, RepoAdd, RepoRef, Request};
 use archon_core::queue::{QueueItem, QueueState};
@@ -941,6 +941,35 @@ struct FakeState {
     unknown_state: BTreeSet<AetherAgentId>,
     /// Agents `wake` revived, in order; live until cancelled or killed.
     woken: Vec<AetherAgentId>,
+    /// What `review_assignment` reads off a task's objective; Null otherwise.
+    assignments: BTreeMap<AetherTaskId, serde_json::Value>,
+    /// Tasks whose agent ended its turn in text (`ended_without_completion`).
+    text_ends: BTreeSet<AetherTaskId>,
+    text_end_failures: VecDeque<ArchonError>,
+    /// What `agent_turn` reports of an agent, over what its tasks show.
+    turn_status: BTreeMap<AetherAgentId, AgentTurn>,
+    turn_failures: VecDeque<ArchonError>,
+    /// Every `reopen` that reached Aether, replays included: its key.
+    reopen_keys: Vec<String>,
+    /// The next `reopen` calls fail with these errors, applying nothing.
+    reopen_failures: VecDeque<ArchonError>,
+    /// Every accepted `reopen`: the agent, its message and its key.
+    reopens: Vec<(AetherAgentId, String, String)>,
+    /// The task each reopen key opened: a repeat returns it.
+    reopened_by_key: BTreeMap<String, AetherTaskId>,
+    /// `reopen` reports a restart from the checkpoint.
+    reopen_from_checkpoint: bool,
+    /// Whether Aether shows every agent with no engine session.
+    sessionless: bool,
+    /// Agents `agent_turn` shows on no task.
+    on_no_task: BTreeSet<AetherAgentId>,
+    /// `reopen` refuses as an Aether older than 1.5.4 does.
+    reopen_unsupported: bool,
+    /// The next `reopen` is applied but its answer is lost.
+    reopen_reply_lost: bool,
+    /// The next `reopen` waits for its gate, and how many calls reached one.
+    reopen_hold: Option<Arc<tokio::sync::Semaphore>>,
+    calls_held: u32,
     /// Engines whose login fails, with what `engine_login` says of each.
     logged_out: BTreeMap<String, String>,
     /// Every `engine_login` probe, in order.
@@ -998,6 +1027,41 @@ struct FakeState {
 }
 
 impl FakeState {
+    /// Where `agent`'s turn stands: as a test set it, else running while
+    /// its latest task, reopened or first, is open and did not end in text.
+    /// The task Aether holds `agent` on: the latest a wake opened, else its first.
+    fn current_task(&self, agent: &AetherAgentId) -> Option<AetherTaskId> {
+        let reopened = self.reopens.iter().rev().find(|(a, _, _)| a == agent);
+        match reopened {
+            Some((_, _, key)) => self.reopened_by_key.get(key).cloned(),
+            None => self
+                .by_key
+                .values()
+                .find(|s| s.agent == *agent)
+                .map(|s| s.task.clone()),
+        }
+    }
+
+    fn agent_turn(&self, agent: &AetherAgentId) -> AgentTurn {
+        if let Some(turn) = self.turn_status.get(agent) {
+            return *turn;
+        }
+        if self.dead.contains(agent) {
+            return AgentTurn::Gone;
+        }
+        if self.in_turn.contains(agent) {
+            return AgentTurn::Running;
+        }
+        let task = self.current_task(agent);
+        let open = |task: &AetherTaskId| {
+            !self.outcomes.contains_key(task) && !self.text_ends.contains(task)
+        };
+        match task {
+            Some(task) if open(&task) => AgentTurn::Running,
+            _ => AgentTurn::Ended,
+        }
+    }
+
     fn knows(&self, agent: &AetherAgentId) -> bool {
         self.is_stage_agent(agent) || self.is_node(agent) || self.orchestrators.contains(agent)
     }
@@ -1225,6 +1289,83 @@ impl FakeBackend {
     /// Every agent `interrupt` was asked to stop, in order.
     pub fn interrupts(&self) -> Vec<AetherAgentId> {
         self.state().interrupts.clone()
+    }
+
+    /// `task`'s objective assigns `assignment` (`role`, `head`, `base`).
+    pub fn set_review_assignment(&self, task: &AetherTaskId, assignment: serde_json::Value) {
+        assert!(assignment.is_object(), "an assignment maps its labels");
+        self.state().assignments.insert(task.clone(), assignment);
+    }
+
+    /// `task`'s agent ended its turn in text, without `complete_task`.
+    pub fn end_in_text(&self, task: &AetherTaskId) {
+        self.state().text_ends.insert(task.clone());
+    }
+
+    /// The next `ended_in_text` read fails with `error`.
+    pub fn fail_next_text_end_read(&self, error: ArchonError) {
+        self.state().text_end_failures.push_back(error);
+    }
+
+    /// `agent_turn` reports `turn` for `agent` from now on.
+    pub fn set_turn(&self, agent: &AetherAgentId, turn: AgentTurn) {
+        self.state().turn_status.insert(agent.clone(), turn);
+    }
+
+    /// The next `agent_turn` fails with `error`.
+    pub fn fail_next_turn_read(&self, error: ArchonError) {
+        self.state().turn_failures.push_back(error);
+    }
+
+    /// The next `reopen` fails with `error` and wakes nothing.
+    pub fn fail_next_reopen(&self, error: ArchonError) {
+        self.state().reopen_failures.push_back(error);
+    }
+
+    /// The key of every `reopen` that reached Aether, replays included.
+    pub fn reopen_keys(&self) -> Vec<String> {
+        self.state().reopen_keys.clone()
+    }
+
+    /// Every accepted `reopen`: agent, message and key.
+    pub fn reopens(&self) -> Vec<(AetherAgentId, String, String)> {
+        self.state().reopens.clone()
+    }
+
+    /// `reopen` restarts from the checkpoint (past the resume window), or
+    /// refuses as an Aether older than 1.5.4.
+    pub fn reopen_as(&self, from_checkpoint: bool, unsupported: bool) {
+        let mut state = self.state();
+        state.reopen_from_checkpoint = from_checkpoint;
+        state.reopen_unsupported = unsupported;
+    }
+
+    /// `agent_turn` shows `agent` on no task, as a kept agent between attempts.
+    pub fn on_no_task(&self, agent: &AetherAgentId) {
+        self.state().on_no_task.insert(agent.clone());
+    }
+
+    /// Aether shows every agent with no engine session, as past its resume window.
+    pub fn sessionless(&self) {
+        self.state().sessionless = true;
+    }
+
+    /// The next `reopen` wakes the agent, but the caller hears only an error.
+    pub fn lose_next_reopen_reply(&self) {
+        self.state().reopen_reply_lost = true;
+    }
+
+    /// Hold the next `reopen` until the returned gate gets a permit.
+    pub fn hold_next_reopen(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let earlier = self.state().reopen_hold.replace(gate.clone());
+        assert!(earlier.is_none(), "one reopen hold at a time");
+        gate
+    }
+
+    /// How many `reopen` calls have reached a hold's gate.
+    pub fn calls_held(&self) -> u32 {
+        self.state().calls_held
     }
 
     /// `task_outcome` reports this for `task` from now on.
@@ -1907,6 +2048,82 @@ impl AgentBackend for FakeBackend {
         Ok(())
     }
 
+    async fn reopen(
+        &self,
+        agent: &AetherAgentId,
+        message: &str,
+        key: &str,
+    ) -> Result<archon_core::ports::Reopened, ArchonError> {
+        let hold = {
+            let mut state = self.state();
+            let hold = state.reopen_hold.take();
+            state.calls_held += u32::from(hold.is_some());
+            hold
+        };
+        if let Some(gate) = hold {
+            let _open = gate.acquire().await.expect("the hold's gate stays open");
+        }
+        let mut state = self.state();
+        if state.reopen_unsupported {
+            return Err(ArchonError::Aether(
+                "resuming an agent needs Aether 1.5.4 or later; aetherd 1.5.3 does not serve a \
+                 wake with a message"
+                    .into(),
+            ));
+        }
+        if let Some(error) = state.reopen_failures.pop_front() {
+            return Err(error);
+        }
+        assert!(
+            !message.is_empty() && !key.is_empty(),
+            "a reopen is keyed and says something"
+        );
+        state.reopen_keys.push(key.to_owned());
+        let task = match state.reopened_by_key.get(key) {
+            Some(task) => task.clone(),
+            None => {
+                state.next += 1;
+                let task =
+                    AetherTaskId::parse(&format!("tsk_reopen{:04}", state.next)).expect("task id");
+                state.reopened_by_key.insert(key.to_owned(), task.clone());
+                state
+                    .reopens
+                    .push((agent.clone(), message.to_owned(), key.to_owned()));
+                // A finished child reopens live on the new task, as Aether lists it.
+                if let Some(child) = state.delegated.iter_mut().find(|d| d.agent == *agent) {
+                    child.state = DescendantState::Live;
+                    child.task = Some(task.clone());
+                }
+                task
+            }
+        };
+        if std::mem::take(&mut state.reopen_reply_lost) {
+            return Err(ArchonError::Unavailable(
+                "aetherd closed the connection".into(),
+            ));
+        }
+        Ok(archon_core::ports::Reopened {
+            task,
+            session: !state.reopen_from_checkpoint && !state.sessionless,
+        })
+    }
+
+    async fn ended_in_text(&self, task: &AetherTaskId) -> Result<bool, ArchonError> {
+        let mut state = self.state();
+        if let Some(error) = state.text_end_failures.pop_front() {
+            return Err(error);
+        }
+        Ok(state.text_ends.contains(task))
+    }
+
+    async fn review_assignment(
+        &self,
+        task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        let assigned = self.state().assignments.get(task).cloned();
+        Ok(assigned.unwrap_or_default())
+    }
+
     async fn archive(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
         let (hold, delay) = {
             let mut state = self.state();
@@ -2164,6 +2381,22 @@ impl AgentBackend for FakeBackend {
             .inspections_cleared
             .push((lead.clone(), note.to_owned()));
         Ok(vec![lead.clone()])
+    }
+
+    async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
+        let mut state = self.state();
+        if let Some(error) = state.turn_failures.pop_front() {
+            return Err(error);
+        }
+        assert!(state.knows(agent), "read an agent Aether never made");
+        let turn = state.agent_turn(agent);
+        Ok(AgentTurnState {
+            turn,
+            session: !state.sessionless,
+            task: (!state.on_no_task.contains(agent))
+                .then(|| state.current_task(agent))
+                .flatten(),
+        })
     }
 
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {

@@ -76,6 +76,9 @@ fn label(event: &TriggerEvent) -> String {
         } => format!("initiative finished: {initiative} {state}"),
         TriggerEvent::ItemBlocked { item, .. } => format!("item blocked: {item}"),
         TriggerEvent::StageOverrun { item, stage, .. } => format!("stage overrun: {item} {stage}"),
+        TriggerEvent::StageEndedInText { item, stage, .. } => {
+            format!("stage ended in text: {item} {stage}")
+        }
         TriggerEvent::MessageCapReached { cap } => {
             format!("message cap reached: {} ({})", cap.agent, cap.item)
         }

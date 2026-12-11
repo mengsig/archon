@@ -322,6 +322,7 @@ fn relevance_of(
         | TriggerEvent::AgentMessage { .. }
         | TriggerEvent::MessageCapReached { .. }
         | TriggerEvent::StageOverrun { .. }
+        | TriggerEvent::StageEndedInText { .. }
         | TriggerEvent::ChatAnswer { .. }
         | TriggerEvent::ChatCommand { .. }
         | TriggerEvent::ChatMergeRefused { .. }

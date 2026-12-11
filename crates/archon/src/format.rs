@@ -1031,16 +1031,16 @@ pub(crate) mod tests {
             instance_id: "test".into(),
         };
         let old = aether_link(&link("1.5.0"), None, None);
-        assert!(old.contains("1.5.0") && old.contains("1.5.1"), "{old}");
+        assert!(old.contains("1.5.0") && old.contains("1.5.4"), "{old}");
         assert!(old.contains("archon doctor"), "{old}");
-        let binary = "1.5.1".parse().unwrap();
+        let binary = "1.5.4".parse().unwrap();
         let installed = aether_link(&link("1.5.0"), Some(&binary), Some(true));
         assert!(installed.contains("archon daemon restart"), "{installed}");
         assert!(
             !installed.contains("aether update --version"),
             "{installed}"
         );
-        let current = aether_link(&link("1.5.1"), None, None);
+        let current = aether_link(&link("1.5.4"), None, None);
         assert!(current.contains("connected"), "{current}");
         assert!(!current.contains("below required"), "{current}");
     }
@@ -1288,13 +1288,13 @@ pub(crate) mod tests {
             aether: ProgramVersions {
                 running: Some("1.5.0".into()),
                 installed: Some("1.5.0".into()),
-                latest: Some("1.5.1".into()),
+                latest: Some("1.5.4".into()),
             },
             ..Versions::default()
         });
-        let installed = "1.5.1".parse().unwrap();
+        let installed = "1.5.4".parse().unwrap();
         let text = status_with_aether(&up, &RepoNames::new(), false, Some(&installed), Some(true));
-        assert!(text.contains("running 1.5.0, installed 1.5.1"), "{text}");
+        assert!(text.contains("running 1.5.0, installed 1.5.4"), "{text}");
         assert!(
             text.contains("restart Archon's aetherd with `archon daemon restart`"),
             "{text}"

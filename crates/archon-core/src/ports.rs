@@ -241,6 +241,39 @@ pub enum DescendantState {
     Stopped,
 }
 
+/// What a reopening wake did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reopened {
+    /// The task the woken agent works on now.
+    pub task: AetherTaskId,
+    /// Whether the woken agent still holds its engine session. Aether drops
+    /// it past its resume window: the agent restarts from its checkpoint.
+    pub session: bool,
+}
+
+/// Where an agent's turn stands in Aether, as a resume decides by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTurn {
+    /// `running`: mid-turn, so nothing may wake it.
+    Running,
+    /// `completed` or `failed`: a keyed wake reopens it on a new task.
+    Ended,
+    /// Between turns (`ready`, `waiting`, `blocked`, `created`): a kept
+    /// agent a keyed message reaches on its own task.
+    Idle,
+    /// `cancelled` or imported: it cannot go on.
+    Gone,
+}
+
+/// [`AgentTurn`] with whether the agent holds an engine session now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurnState {
+    pub turn: AgentTurn,
+    pub session: bool,
+    /// The task Aether holds the agent on, if any.
+    pub task: Option<crate::aether_ids::AetherTaskId>,
+}
+
 /// An agent beneath another in Aether's tree, as Aether holds it now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Descendant {
@@ -543,6 +576,34 @@ pub trait AgentBackend: Send + Sync {
 
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
+
+    /// Where `agent`'s turn stands now, from Aether's agent state. `Err`
+    /// when it cannot be read: a resume then refuses rather than guess.
+    async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
+        Err(ArchonError::Aether(format!(
+            "this backend cannot read whether agent {agent} is in its turn"
+        )))
+    }
+
+    /// Wake `agent` with `message` under `key`: a finished agent reopens on a
+    /// new task in its own conversation (Aether 1.5.4), and a repeat under
+    /// `key` replays the first answer. A refusal from an older runtime.
+    async fn reopen(
+        &self,
+        _agent: &AetherAgentId,
+        _message: &str,
+        _key: &str,
+    ) -> Result<Reopened, ArchonError> {
+        Err(ArchonError::Aether(
+            "resuming an agent needs Aether 1.5.4 or later".into(),
+        ))
+    }
+
+    /// Whether the settled `task` ended in plain text, its agent never calling
+    /// `complete_task` (Aether 1.5.4); `false` from a runtime that does not say.
+    async fn ended_in_text(&self, _task: &AetherTaskId) -> Result<bool, ArchonError> {
+        Ok(false)
+    }
 
     /// The final text of a settled reviewer, using task-scoped history when available.
     /// `roles` reads role results under the role strategy; `None` keeps the latest text.

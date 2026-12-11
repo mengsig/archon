@@ -80,6 +80,23 @@ pub enum TriggerEvent {
         elapsed_seconds: u64,
         p90_seconds: u64,
     },
+    /// A stage agent ended its turn in plain text while its stage still owes
+    /// a record; the stage waits for `resume_agent` or `fail_stage` until
+    /// `decide_by`, then fails with that reason.
+    StageEndedInText {
+        item: QueueItemId,
+        stage: String,
+        stage_run: StageRunId,
+        run: archon_core::id::PipelineRunId,
+        agent: AetherAgentId,
+        /// The agent's last message, clipped.
+        last_message: String,
+        /// What the stage still owes, e.g. `ship record`.
+        owed: Vec<String>,
+        decide_by: Timestamp,
+        /// How to decide.
+        note: String,
+    },
     ItemFinished {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acceptance: Option<Box<archon_core::acceptance::AcceptanceReadiness>>,
@@ -299,6 +316,7 @@ impl TriggerEvent {
             Self::AgentMessage { .. } => "agent_message",
             Self::MessageCapReached { .. } => "message_cap_reached",
             Self::StageOverrun { .. } => "stage_overrun",
+            Self::StageEndedInText { .. } => "stage_ended_in_text",
             Self::ItemFinished { .. } => "item_finished",
             Self::InitiativeFinished { .. } => "initiative_finished",
             Self::ItemBlocked { .. } => "item_blocked",
@@ -336,6 +354,7 @@ impl TriggerEvent {
             | Self::ItemBlocked { .. }
             | Self::LavishFeedback { .. }
             | Self::MessageCapReached { .. }
+            | Self::StageEndedInText { .. }
             | Self::Budget { .. } => true,
             Self::AgentMessage { message } => matches!(
                 message.kind,
@@ -517,6 +536,20 @@ pub async fn push(ctx: &DaemonContext, event: TriggerEvent) -> Result<(), Archon
     // Stores a permit when delivery is busy, so no wake-up is lost.
     ctx.triggers.news.notify_one();
     Ok(())
+}
+
+/// Save a text-only stage end under the caller's store lock, in one write
+/// with the stage's hold record; the caller then calls [`wake`].
+pub(crate) fn hold_text_end(
+    store: &mut Store,
+    event: TriggerEvent,
+    receipt: (&str, &str),
+) -> Result<(), ArchonError> {
+    assert!(matches!(event, TriggerEvent::StageEndedInText { .. }));
+    assert!(receipt.0 != OUTBOX_KEY && !receipt.0.is_empty());
+    let outbox = with_held(store, Held::new(event, archon_core::now(), false))?;
+    let raw = serde_json::to_string(&outbox)?;
+    store.kv_update(&[(OUTBOX_KEY, &raw), receipt], &[])
 }
 
 /// Save routine `event`, durably, without waking the orchestrator: it joins the

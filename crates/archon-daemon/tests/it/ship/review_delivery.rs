@@ -28,7 +28,7 @@ async fn deadline_waits_for_the_settlement_claim_and_honors_a_late_blocker() {
         .unwrap();
 
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        executor::stage_deadline_stopped(&h.ctx, lead)
+        executor::stage_deadline_stopped(&h.ctx, lead, None)
             .await
             .unwrap();
         let pending = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
@@ -48,7 +48,7 @@ async fn deadline_waits_for_the_settlement_claim_and_honors_a_late_blocker() {
             .await
             .unwrap();
         drop(guard);
-        executor::stage_deadline_stopped(&h.ctx, lead)
+        executor::stage_deadline_stopped(&h.ctx, lead, None)
             .await
             .unwrap();
         h.dispatch().await;

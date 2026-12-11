@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.7.2
+
+Released YYYY-MM-DD.
+
+Archon 1.7.2 stops a stage agent's text-only end from passing or failing a
+stage silently, and lets the orchestrator resume a stage agent. It requires
+**Aether 1.5.4**. Archon protocol is 29. There is no store migration.
+
+### Added
+
+- **A stage that ends in text waits for a decision.** When a stage agent ends
+  its turn in plain text (Aether's `ended_without_completion`) while its stage
+  still owes a ship record, review record or verdict, the stage stays live.
+  The orchestrator gets an urgent `stage_ended_in_text` trigger with the
+  item, stage, run, agent, last message and what is owed. It resumes the agent
+  or fails the stage; with no decision within 30 minutes the stage fails with
+  `TEXT-ONLY END: … no resume or fail decision came within 30 minutes`.
+- **`resume_agent` and `fail_stage`.** New MCP tools, and `archon
+  resume-agent <agt_…> "<message>"` and `archon fail-stage <agt_…> "<reason>"`.
+  `resume_agent` wakes a running stage's agent with a message (Aether's keyed
+  wake). It continues the same stage attempt on a new task in its worktree and
+  conversation; a kept agent between turns gets the message on its own task.
+  Past Aether's resume window the reply says the agent `restarted from its
+  checkpoint`. An agent Aether shows `running` is refused. An Aether older
+  than 1.5.4 is refused with `resuming an agent needs Aether 1.5.4 or later`.
+  archond stores each resume before it asks Aether, so one whose answer was
+  lost, or that a restart cut short, is asked again under the same key and
+  applied once; the held stage does not time out meanwhile. A decision is
+  bound to the task its caller saw: a second resume of the same end, or one
+  after the 30-minute window, is refused. While a stage is held or its resume
+  is pending, no late event, deadline, stall or timeout settles it; only the
+  decision does. An agent state Aether reports that Archon does not know is
+  refused, never guessed. A kept agent whose attempt recorded no task gets
+  the message on the task Aether holds it on, or with no task named when
+  Aether holds it on none; a resumed attempt then settles on the answer to
+  that message. A resume whose stage or run ended meanwhile stops any agent
+  it may have woken before it is dropped.
+
+### Fixed
+
+- **A reviewer's record written in its final text is read.** A reviewer that
+  ended its turn in text with its JSON review record in the message (bare,
+  fenced, or after `Review result:`) was refused with "include a findings
+  array, empty for zero findings". When the result carries no structured
+  record, the text is read as one only when the record is the whole message:
+  one JSON object, bare or fenced, labelled at most `Review result:` and
+  followed at most by a `VERDICT:` line (fences of backticks or tildes). A record quoted among prose, such as
+  an example, is never read. A structured record always wins. A reviewer
+  with no record is asked once more, with its role, head and base, and its
+  lead is told to replace it only if that answer has none either.
+
 ## 1.7.1
 
 Released YYYY-MM-DD.

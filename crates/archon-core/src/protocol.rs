@@ -83,7 +83,8 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// `withdraw_question`, which an older archond does not know.
 /// 28: `retry_item` may confirm the item's autonomy; an older archond
 /// would drop the field and retry even if the requested settings differed.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// 29: `resume_agent` and `fail_stage`; an older archond knows neither.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -473,6 +474,17 @@ pub enum Request {
     },
     Pause(PauseTarget),
     Resume(PauseTarget),
+    /// Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with
+    /// its stage attempt in its own worktree and conversation.
+    ResumeAgent {
+        agent: AetherAgentId,
+        message: String,
+    },
+    /// Fail the stage whose agent ended in text while it still owed a record.
+    FailStage {
+        agent: AetherAgentId,
+        reason: String,
+    },
     /// Operator only; persisted in the global settings overlay.
     SetCaps {
         caps: Caps,
@@ -1369,6 +1381,8 @@ impl Request {
             | Self::RetryInitiative { .. }
             | Self::UpdateInitiative { .. }
             | Self::SteerItem { .. }
+            | Self::ResumeAgent { .. }
+            | Self::FailStage { .. }
             | Self::RecordLesson(_)
             | Self::RequestAuthority { .. }
             | Self::Promote { .. }
@@ -1691,6 +1705,8 @@ pub enum Reply {
     },
     Welcome(Welcome),
     Ok,
+    /// A stage agent `resume_agent` woke, on `task`.
+    AgentResumed(AgentResumed),
     Status(Box<DaemonStatus>),
     Repo(Repo),
     Repos(Vec<Repo>),
@@ -2171,6 +2187,53 @@ pub struct DaemonStatus {
     /// one, and its stages wait until a probe finds it logged in again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_holds: Vec<EngineHoldStatus>,
+}
+
+/// What `resume_agent` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentResumed {
+    pub agent: AetherAgentId,
+    pub item: QueueItemId,
+    pub stage: String,
+    /// The task the agent now works on: a new one after a wake, its own
+    /// after a message to a kept agent, none for a kept agent Aether holds on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::aether_ids::AetherTaskId>,
+    pub how: ResumedHow,
+}
+
+/// How `resume_agent` reached the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumedHow {
+    /// Woken on a new task in its own engine session.
+    InSession,
+    /// Woken past Aether's resume window: its session is new, rebuilt from
+    /// its checkpoint and history.
+    FromCheckpoint,
+    /// A kept agent between turns, messaged on its own task.
+    Messaged,
+}
+
+impl AgentResumed {
+    /// One line, as the CLI and the MCP tool show it.
+    pub fn describe(&self) -> String {
+        let how = match self.how {
+            ResumedHow::InSession => "resumed in its own session",
+            ResumedHow::FromCheckpoint => {
+                "restarted from its checkpoint: it ended past Aether's resume window, so its session is new"
+            }
+            ResumedHow::Messaged => "messaged between turns",
+        };
+        let on = self
+            .task
+            .as_ref()
+            .map_or_else(String::new, |task| format!(", on task {task}"));
+        format!(
+            "Agent {} of stage {} ({}) is {how}{on}.",
+            self.agent, self.stage, self.item
+        )
+    }
 }
 
 /// `DaemonStatus::engine_holds`: one engine paused on its refused login.

@@ -932,6 +932,7 @@ fn settle_text_blames_the_harness_only_for_unexplained_cancels() {
             summary: "Fixed window.".into(),
             artifacts: Vec::new(),
             structured: None,
+            ended_without_completion: false,
         },
     };
     let (answer, error) = aether::settle_text(&done, &messages, false);

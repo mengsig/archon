@@ -307,11 +307,15 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
     let original = h.backend.delegate(parent, REVIEW_MODEL);
     let parallel = h.backend.delegate(parent, REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
-    h.backend
-        .complete_delegated_with(&original, crate::common::completed("Done."));
-    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
-        .await
-        .unwrap();
+    // Its first recordless end is asked again; the second asks for a replacement.
+    for _ask in 0..2 {
+        h.backend
+            .complete_delegated_with(&original, crate::common::completed("Done."));
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+    }
+    assert_eq!(h.backend.reopens().len(), 1, "asked once");
     h.backend
         .complete_delegated(&parallel, verdict_on(&built, "pass"));
     let mut proposed = record(built.clone());

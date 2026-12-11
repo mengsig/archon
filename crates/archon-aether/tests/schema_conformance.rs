@@ -258,7 +258,11 @@ fn message_samples() -> Vec<Command> {
 
 fn control_samples() -> Vec<Command> {
     vec![
-        Command::Wake { agent: agent() },
+        Command::Wake {
+            agent: agent(),
+            message: None,
+            idempotency_key: None,
+        },
         Command::Restart { agent: agent() },
         Command::Compact { agent: agent() },
         Command::Archive {
@@ -892,4 +896,29 @@ fn posts_and_conversation_reads_match_aethers_published_schema() {
     assert_eq!(check(&schema, def, &entry, "entry"), Vec::<String>::new());
     let decoded: ConversationEntry = serde_json::from_value(entry).unwrap();
     assert_eq!((decoded.seq, decoded.part), (42, 1));
+}
+
+/// A subset of Aether 1.5.4's published schema: `wake` with the message that
+/// reopens a finished agent and the key that makes it retryable.
+#[test]
+fn a_reopening_wake_matches_aethers_published_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("fixtures/aether-wake-message.schema.json")).unwrap();
+    let bare = Command::Wake {
+        agent: agent(),
+        message: None,
+        idempotency_key: None,
+    };
+    let reopening = Command::Wake {
+        agent: agent(),
+        message: Some("Your record is missing; call complete_task.".into()),
+        idempotency_key: Some("resume:stg_1:1".into()),
+    };
+    for command in [&bare, &reopening] {
+        assert_eq!(violations(&schema, command), Vec::<String>::new());
+    }
+    let bare = serde_json::to_value(&bare).unwrap();
+    assert!(bare.get("message").is_none() && bare.get("idempotency_key").is_none());
+    let reopening = serde_json::to_value(&reopening).unwrap();
+    assert_eq!(reopening["idempotency_key"], "resume:stg_1:1");
 }

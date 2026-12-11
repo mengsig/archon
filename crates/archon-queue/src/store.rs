@@ -579,6 +579,29 @@ impl Store {
     ) -> Result<(), ArchonError> {
         runs::upsert_stage(&mut self.conn, stage, updates, None)
     }
+    /// Move running stage `id` from Aether task `from` to `to`, the task its
+    /// agent was reopened on by a resume, writing `set` and removing `delete`
+    /// in the same transaction; the stage as stored now. Refused when the
+    /// stage no longer runs on `from`.
+    pub fn reopen_stage_task(
+        &mut self,
+        id: &StageRunId,
+        (from, to): (
+            &archon_core::aether_ids::AetherTaskId,
+            archon_core::aether_ids::AetherTaskId,
+        ),
+        set: &[(&str, &str)],
+        delete: &[&str],
+    ) -> Result<StageRun, ArchonError> {
+        for key in set
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(delete.iter().copied())
+        {
+            intent::check_public_key(key)?;
+        }
+        runs::reopen_task(&mut self.conn, id, (from, to), (set, delete))
+    }
     /// Settle a review and record what its first round resolved on the preceding stage.
     pub fn upsert_stage_with_previous_review(
         &mut self,

@@ -1052,7 +1052,7 @@ mod tests {
 
     fn welcome(protocol_version: u32) -> Welcome {
         serde_json::from_value(serde_json::json!({
-            "protocol_version": protocol_version, "daemon_version": "1.5.1",
+            "protocol_version": protocol_version, "daemon_version": "1.5.4",
             "instance_id": "i-1", "schema_version": 1, "pid": 7,
         }))
         .unwrap()
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(
             lacking
                 .detail
-                .contains("Aether version 1.5.1 lacks host_context")
+                .contains("Aether version 1.5.4 lacks host_context")
         );
         assert!(lacking.detail.contains("effective full"));
         welcome.features.push("host_context".into());
@@ -1112,9 +1112,9 @@ mod tests {
         daemon.daemon_version = "1.5.0".into();
         let old = aether_ok(&daemon, None, true);
         assert_eq!(old.level, Level::Fail, "{}", old.detail);
-        assert!(old.detail.contains("1.5.0") && old.detail.contains("1.5.1"));
+        assert!(old.detail.contains("1.5.0") && old.detail.contains("1.5.4"));
         assert!(old.detail.contains("aether update"));
-        let installed = "1.5.1".parse().unwrap();
+        let installed = "1.5.4".parse().unwrap();
         let dedicated = aether_ok(&daemon, Some(&installed), true);
         assert!(
             dedicated.detail.contains("archon daemon restart"),
@@ -1137,14 +1137,14 @@ mod tests {
             "{}",
             shared.detail
         );
-        daemon.daemon_version = "1.5.1".into();
+        daemon.daemon_version = "1.5.4".into();
         assert_eq!(aether_ok(&daemon, None, true).level, Level::Ok);
     }
 
     #[test]
     fn doctor_warns_when_archons_aetherd_has_a_newer_binary_available() {
         let daemon = welcome(PROTOCOL_VERSION);
-        let installed = "1.5.2".parse().unwrap();
+        let installed = "1.5.5".parse().unwrap();
         let aether = aether_ok(&daemon, Some(&installed), true);
         assert_eq!(aether.level, Level::Warn, "{}", aether.detail);
         assert!(

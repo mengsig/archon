@@ -142,6 +142,14 @@ fn action_request(tool: &str, args: &mut Args) -> Result<Request, ToolError> {
         },
         "pause" => Request::Pause(pause_target(args)?),
         "resume" => Request::Resume(pause_target(args)?),
+        "resume_agent" => Request::ResumeAgent {
+            agent: args.required("agent")?,
+            message: args.required_text("message")?,
+        },
+        "fail_stage" => Request::FailStage {
+            agent: args.required("agent")?,
+            reason: args.required_text("reason")?,
+        },
         "notify" => Request::Notify {
             kind: args.required("kind")?,
             text: args.required_text("text")?,

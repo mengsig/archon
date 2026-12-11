@@ -81,11 +81,12 @@ aether schema | grep -E '^  "(min_)?protocol_version"'
 
 Update an Aether that is too old with `aether update`.
 
-Archon 1.7.1 requires **Aether 1.5.1**, including its worker policy,
-reference attachment support and the Antigravity engine. The installer selects Aether `v1.5.1`
-when no `aether` is installed; it preserves an existing installation.
-Upgrade an older existing Aether with `aether update --version v1.5.1`
-and restart aetherd before using Archon 1.7.1.
+Archon 1.7.2 requires **Aether 1.5.4**, including its wake with a message
+(`resume_agent`), its record of a turn that ended without `complete_task`, its
+worker policy, reference attachment support and the Antigravity engine. The
+installer selects Aether `v1.5.4` when no `aether` is installed; it preserves
+an existing installation. Upgrade an older existing Aether with
+`aether update --version v1.5.4` and restart aetherd before using Archon 1.7.2.
 A confirmed `archon update` reads the target Archon release's Aether
 requirement. It pins `aether update` to that release if the installed Aether
 is older. At or above the requirement it runs `aether update --yes` to look

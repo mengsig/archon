@@ -33,6 +33,7 @@ pub(crate) use settings::{overlay, settings_change};
 mod retry_autonomy;
 mod revise;
 mod settings;
+mod stage_agents;
 mod stages;
 mod steer;
 mod timing_report;
@@ -533,6 +534,13 @@ pub(crate) async fn route(
         Request::RepoUpdate { repo, patch } => repos::update(ctx, &repo, patch).await,
         Request::Pause(target) => control::pause(ctx, client, target, true).await,
         Request::Resume(target) => control::pause(ctx, client, target, false).await,
+        // Boxed: settling a stage would otherwise grow every request's future.
+        Request::ResumeAgent { agent, message } => {
+            Box::pin(stage_agents::resume_agent(ctx, &agent, &message)).await
+        }
+        Request::FailStage { agent, reason } => {
+            Box::pin(stage_agents::fail_stage(ctx, &agent, &reason)).await
+        }
         Request::Autonomy { repo } => autonomy::view(ctx, repo.as_ref()).await,
         Request::SetDirective {
             text,

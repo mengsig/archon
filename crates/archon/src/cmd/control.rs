@@ -1,8 +1,10 @@
-//! `status`, `pause`, `resume` and `orchestrator status|restart`.
+//! `status`, `pause`, `resume`, `resume-agent`, `fail-stage` and
+//! `orchestrator status|restart`.
 
 use std::process::ExitCode;
 use std::time::Duration;
 
+use archon_core::aether_ids::AetherAgentId;
 use archon_core::protocol::{ErrorCode, PauseTarget, Reply, RepoRef, Request};
 use archon_core::update_progress::{self, Phase, Snapshot};
 
@@ -206,6 +208,39 @@ pub async fn pause(args: PauseArgs, pause: bool, json: bool) -> anyhow::Result<E
         true => format!("{verb} {what}."),
         false => format!("Nothing was paused: {what} was running."),
     };
+    emit(json, || Ok(serde_json::json!({"ok": true})), &line)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `archon resume-agent`: wake a stage agent with `message`.
+pub async fn resume_agent(agent: &str, message: String, json: bool) -> anyhow::Result<ExitCode> {
+    let agent = AetherAgentId::parse(agent)?;
+    let client = connect_running().await?;
+    let resumed = match client.call(Request::ResumeAgent { agent, message }).await? {
+        Ok(Reply::AgentResumed(resumed)) => resumed,
+        Ok(other) => return Err(unexpected(&other, "agent_resumed")),
+        Err(refusal) => return Err(archon_client::refusal_error(refusal).into()),
+    };
+    emit(json, || to_json(&resumed), &resumed.describe())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `archon fail-stage`: fail the stage of an agent that ended in text.
+pub async fn fail_stage(agent: &str, reason: String, json: bool) -> anyhow::Result<ExitCode> {
+    let agent = AetherAgentId::parse(agent)?;
+    let client = connect_running().await?;
+    match client
+        .call(Request::FailStage {
+            agent: agent.clone(),
+            reason,
+        })
+        .await?
+    {
+        Ok(Reply::Ok) => {}
+        Ok(other) => return Err(unexpected(&other, "ok")),
+        Err(refusal) => return Err(archon_client::refusal_error(refusal).into()),
+    }
+    let line = format!("Failed the stage of agent {agent}.");
     emit(json, || Ok(serde_json::json!({"ok": true})), &line)?;
     Ok(ExitCode::SUCCESS)
 }

@@ -105,6 +105,14 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
         ("pause", json!({"scope": "repo", "name": "web"})),
         ("resume", json!({"scope": "pipeline", "name": "direct"})),
         (
+            "resume_agent",
+            json!({"agent": "agt_1", "message": "Hand in the ship record."}),
+        ),
+        (
+            "fail_stage",
+            json!({"agent": "agt_1", "reason": "No record is coming."}),
+        ),
+        (
             "notify",
             json!({"kind": "decision", "text": "Split the work in two.", "item": qi(), "idempotency_key": "split-1"}),
         ),
@@ -1625,7 +1633,10 @@ fn the_tool_list_stays_within_its_budget() {
     const WITHDRAW_QUESTION_BYTES: usize = 768;
     // `deadline` on `enqueue` and `update_item`, the caller's wall limit (1.6.8).
     const ITEM_DEADLINE_BYTES: usize = 256;
+    // `resume_agent` and `fail_stage` (1.7.2).
+    const STAGE_AGENT_BYTES: usize = 1024;
     const BUDGET_BYTES: usize = 33 * 1024
+        + STAGE_AGENT_BYTES
         + ITEM_DEADLINE_BYTES
         + WITHDRAW_QUESTION_BYTES
         + DESIGN_TOOLS_BYTES
@@ -1663,6 +1674,14 @@ fn the_tool_list_stays_within_its_budget() {
     assert!(
         timing_report <= TIMING_REPORT_BYTES,
         "timing_report exceeds its allocation at {timing_report} bytes"
+    );
+    let stage_agent: usize = (definitions.iter())
+        .filter(|d| matches!(d.name, "resume_agent" | "fail_stage"))
+        .map(shown_bytes)
+        .sum();
+    assert!(
+        stage_agent <= STAGE_AGENT_BYTES - 128,
+        "resume_agent and fail_stage exceed their allocation at {stage_agent} bytes"
     );
     assert!(
         all - timing_report <= BUDGET_BYTES,

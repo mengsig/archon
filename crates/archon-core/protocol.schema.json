@@ -249,6 +249,41 @@
         }
       ]
     },
+    "AgentResumed": {
+      "description": "What `resume_agent` did.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AetherAgentId"
+        },
+        "how": {
+          "$ref": "#/$defs/ResumedHow"
+        },
+        "item": {
+          "$ref": "#/$defs/QueueItemId"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AetherTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The task the agent now works on: a new one after a wake, its own\nafter a message to a kept agent, none for a kept agent Aether holds on none."
+        }
+      },
+      "required": [
+        "agent",
+        "item",
+        "stage",
+        "how"
+      ],
+      "type": "object"
+    },
     "AllowedUsers": {
       "description": "The GitHub logins that alone may dispatch for one repository: non-empty,\nat most [`MAX_ALLOWED_USERS`], lowercased and de-duplicated in first-seen\norder, as Aether stores them.",
       "items": {
@@ -2231,6 +2266,48 @@
           },
           "required": [
             "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with\nits stage attempt in its own worktree and conversation.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "resume_agent",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fail the stage whose agent ended in text while it still owed a record.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "fail_stage",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "reason"
           ],
           "type": "object"
         },
@@ -14592,6 +14669,23 @@
           "type": "object"
         },
         {
+          "description": "A stage agent `resume_agent` woke, on `task`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentResumed"
+            },
+            "reply": {
+              "const": "agent_resumed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "data": {
               "$ref": "#/$defs/DaemonStatus"
@@ -17342,6 +17436,48 @@
           },
           "required": [
             "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with\nits stage attempt in its own worktree and conversation.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "resume_agent",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fail the stage whose agent ended in text while it still owed a record.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "fail_stage",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "reason"
           ],
           "type": "object"
         },
@@ -20324,6 +20460,26 @@
             "Err"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "ResumedHow": {
+      "description": "How `resume_agent` reached the agent.",
+      "oneOf": [
+        {
+          "const": "in_session",
+          "description": "Woken on a new task in its own engine session.",
+          "type": "string"
+        },
+        {
+          "const": "from_checkpoint",
+          "description": "Woken past Aether's resume window: its session is new, rebuilt from\nits checkpoint and history.",
+          "type": "string"
+        },
+        {
+          "const": "messaged",
+          "description": "A kept agent between turns, messaged on its own task.",
+          "type": "string"
         }
       ]
     },
@@ -23772,7 +23928,7 @@
     "item_status"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 28,
+  "protocol_version": 29,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

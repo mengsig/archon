@@ -459,13 +459,28 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
                                           UNION SELECT 'run_review:' || id FROM temp.prune_runs
                                           UNION SELECT ?1 || id FROM temp.prune_runs
                                           UNION SELECT ?2 || id FROM stage_runs
-                                                WHERE run IN (SELECT id FROM temp.prune_runs))",
+                                                WHERE run IN (SELECT id FROM temp.prune_runs)
+                                          UNION SELECT p.prefix || s.id FROM stage_runs s,
+                                                (SELECT 'text_end:' AS prefix UNION SELECT 'wake:'
+                                                 UNION SELECT 'wake_decisions:'
+                                                 UNION SELECT 'reopened:') p
+                                                WHERE s.run IN (SELECT id FROM temp.prune_runs))",
             [
                 super::run_plans::PREFIX,
                 super::keys::STAGE_DEFERRED_UNTIL_PREFIX,
             ],
         )
         .ctx("prune steer histories, finished run plans and stage timing metadata")?;
+    let review_again = tx
+        .execute(
+            "DELETE FROM kv WHERE key >= 'review_again:' AND key < 'review_again;'
+             AND EXISTS (SELECT 1 FROM stage_runs s
+                 WHERE s.run IN (SELECT id FROM temp.prune_runs)
+                   AND kv.key >= 'review_again:' || s.id || ':'
+                   AND kv.key < 'review_again:' || s.id || ';')",
+            [],
+        )
+        .ctx("prune reviewer re-asks")?;
     let settled = tx
         .execute(
             "DELETE FROM kv WHERE key IN (
@@ -503,7 +518,7 @@ fn prune_item_kv(tx: &Transaction<'_>) -> Result<usize, ArchonError> {
             [],
         )
         .ctx("prune verdict restatements and carried swarm slots")?;
-    Ok(steers + settled + restack + fixes + stage_records)
+    Ok(steers + review_again + settled + restack + fixes + stage_records)
 }
 
 /// Operator confirmations whose question closed and was asked before the

@@ -190,7 +190,8 @@ async fn task_settled(
     if !same_task || stage.state.is_terminal() {
         return Ok(());
     }
-    executor::stage_settled(ctx, agent, outcome).await
+    let task = event.task.as_ref().expect("the same task is named");
+    executor::stage_task_settled(ctx, agent, task, outcome).await
 }
 
 /// A completed task of an agent a stage agent delegated to may be a reviewer's
@@ -243,6 +244,14 @@ async fn agent_died(
         tracing::info!(stage = %stage.id, %agent, at = %event.at, "an earlier run's end replayed; ignored");
         return Ok(());
     }
+    let left = {
+        let store = ctx.store.lock().await;
+        executor::wake::left_task(&store, &stage, event.task.as_ref())?
+    };
+    if left {
+        tracing::info!(stage = %stage.id, %agent, at = %event.at, "an end of the task a resume left; ignored");
+        return Ok(());
+    }
     let outcome = match &event.kind {
         // Aether's own refused login waits on its engine, at the deadline too; an agent's words do not.
         EventKind::AgentFailed { error } if aether_refused_login(error) => {
@@ -250,7 +259,7 @@ async fn agent_died(
         }
         EventKind::AgentFailed { .. } if failed_past_deadline(ctx, &stage, event.at).await? => {
             tracing::info!(stage = %stage.id, at = %event.at, "agent failed at its deadline; timed out");
-            return executor::stage_deadline_stopped(ctx, agent).await;
+            return executor::stage_deadline_stopped(ctx, agent, event.task.as_ref()).await;
         }
         EventKind::AgentFailed { error } => agent_failed(error, None),
         EventKind::AgentCancelled { reason } => StageOutcome::Cancelled {
@@ -261,7 +270,7 @@ async fn agent_died(
             return Ok(());
         }
     };
-    executor::stage_settled(ctx, agent, outcome).await
+    executor::stage_agent_ended(ctx, agent, event.task.as_ref(), outcome).await
 }
 
 /// Whether an agent's end at `at` came before resumed or woken `stage` took it

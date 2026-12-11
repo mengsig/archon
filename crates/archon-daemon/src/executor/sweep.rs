@@ -58,8 +58,12 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
     };
     clear_settled_blockers(ctx).await?;
     follow.time_out = held::sweep(ctx, stages.expired, &stages.nearing, now).await?;
+    // Pending wakes first: a hold whose wake Aether applied never times out.
+    follow.merge(Box::pin(super::wake::sweep(ctx)).await?);
+    follow.merge(Box::pin(super::text_end::sweep(ctx, now)).await?);
     forewarn::sweep(ctx, &stages.running, now).await?;
-    let stalled = settle_stalled(ctx, &stages.running, now, &mut follow).await;
+    let watched = (stages.running.as_slice(), &stages.decisions);
+    let stalled = settle_stalled(ctx, watched, now, &mut follow).await;
     run_follow_up(ctx, follow).await?;
     let due = reviews_due(
         &mut *ctx.runs.lock().await,
@@ -125,6 +129,9 @@ async fn sweep_reviews(ctx: &DaemonContext, stages: &[StageRun]) -> Result<(), A
 #[derive(Default)]
 struct LiveStages {
     running: Vec<StageRun>,
+    /// How many wakes each running stage had when it was read: a stop
+    /// judged on that reading is of a turn a later wake ended.
+    decisions: BTreeMap<StageRunId, u32>,
     expired: Vec<StageRun>,
     nearing: Vec<StageRun>,
     waiting_on_review: BTreeSet<StageRunId>,
@@ -160,7 +167,10 @@ fn scan_stages(
             follow.stop.push(stage.run.clone());
             continue;
         }
-        if super::acceptance::pending(store, &stage.id)? {
+        // Waiting on a decision or a wake, a held stage neither times out nor stalls.
+        let decision = super::text_end::held(store, &stage.id)?.is_some()
+            || super::wake::pending_on(store, &stage)?.is_some();
+        if decision || super::acceptance::pending(store, &stage.id)? {
             continue;
         }
         follow.roster.push(stage.run.clone());
@@ -193,6 +203,8 @@ fn scan_stages(
             if review::review_fix_waiting(store, &stage.id)? {
                 stages.waiting_on_review.insert(stage.id.clone());
             }
+            let decided = super::wake::decisions(store, &stage.id)?;
+            stages.decisions.insert(stage.id.clone(), decided);
             stages.running.push(stage);
         }
     }
@@ -259,15 +271,30 @@ fn stored_spawn(
     }
 }
 
+/// A running stage as a sweep read it, with the wakes decided for it then.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    stage: &'a StageRun,
+    decided: u32,
+}
+
 /// Settle the stages of `running` the watchdog finds stalled, adding what
 /// each owes to `follow`. One that fails leaves the others to settle; the
 /// first error is kept, as a follow-up round keeps it.
 async fn settle_stalled(
     ctx: &DaemonContext,
-    running: &[StageRun],
+    (running, decisions): (&[StageRun], &BTreeMap<StageRunId, u32>),
     now: Timestamp,
     follow: &mut FollowUp,
 ) -> Result<(), ArchonError> {
+    let seen_as = |id: &StageRunId| {
+        let stage = running.iter().find(|s| s.id == *id)?;
+        let decided = decisions.get(id).copied();
+        Some(Seen {
+            stage,
+            decided: decided.expect("a running stage's wakes were counted"),
+        })
+    };
     let mut first_error = None;
     let escalations = stall::owed_escalations(&*ctx.store.lock().await, running)?;
     let watched: Vec<StageRun> = running
@@ -276,7 +303,8 @@ async fn settle_stalled(
         .cloned()
         .collect();
     for (stage, reason) in escalations {
-        match stop_marked(ctx, &stage, &reason).await {
+        let seen = seen_as(&stage);
+        match stop_marked(ctx, &stage, &reason, seen).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
                 tracing::error!(stage = %stage, %error, "stopping an escalated stage failed");
@@ -285,7 +313,12 @@ async fn settle_stalled(
         }
     }
     for (stage, reason) in stall::scan(ctx, &watched, now).await? {
-        match stall(ctx, &stage, &reason).await {
+        assert!(
+            watched.iter().any(|s| s.id == stage),
+            "a stall is of a watched stage"
+        );
+        let seen = seen_as(&stage);
+        match stall(ctx, &stage, &reason, seen).await {
             Ok(more) => follow.merge(more),
             Err(error) => {
                 tracing::error!(stage = %stage, %error, "settling a stalled stage failed");
@@ -303,15 +336,40 @@ pub(super) async fn check_outcome(
     stage: &StageRunId,
     task: &AetherTaskId,
 ) -> Result<FollowUp, ArchonError> {
-    match ctx.backend.task_outcome(task).await {
-        Ok(Some(outcome)) => settle::settle(ctx, stage, outcome).await,
-        Ok(None) => Ok(FollowUp::default()),
+    let _turn = super::turn_lock(ctx, stage).await;
+    check_outcome_in_turn(ctx, stage, task).await
+}
+
+/// [`check_outcome`] for a caller holding `stage`'s turn lock. The outcome
+/// settles the stage only while it still waits on `task`.
+pub(super) async fn check_outcome_in_turn(
+    ctx: &DaemonContext,
+    stage: &StageRunId,
+    task: &AetherTaskId,
+) -> Result<FollowUp, ArchonError> {
+    let outcome = match ctx.backend.task_outcome(task).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(FollowUp::default()),
         Err(error) => {
             // The event pump's reconciliation covers this task on reconnect.
             tracing::warn!(%stage, %task, %error, "could not check a new stage task");
-            Ok(FollowUp::default())
+            return Ok(FollowUp::default());
         }
+    };
+    {
+        let store = ctx.store.lock().await;
+        let current = store.stage_run(stage)?;
+        if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+            tracing::debug!(%stage, %task, "checked task is no longer the stage's own");
+            return Ok(FollowUp::default());
+        }
+        let completion = matches!(outcome, StageOutcome::Completed { .. });
+        if super::wake::settled_by_decision(&store, &current, completion)?.is_some() {
+            return Ok(FollowUp::default());
+        }
+        assert_eq!(&current.id, stage, "the stage asked about");
     }
+    settle::settle(ctx, stage, outcome).await
 }
 
 /// Stop every live stage agent of a finished run, then retire its run node
@@ -368,17 +426,30 @@ async fn live_stages_of_finished(
 }
 
 /// Cancel a `running` stage agent that outlived its deadline and settle it
-/// `timed_out`.
+/// `timed_out`, unless a decision settles it or a resume moved its deadline.
 pub(super) async fn time_out(
     ctx: &DaemonContext,
     id: &StageRunId,
 ) -> Result<FollowUp, ArchonError> {
-    let stage = ctx.store.lock().await.stage_run(id)?;
-    if stage.state != StageState::Running {
-        return Ok(FollowUp::default());
-    }
+    let _turn = super::turn_lock(ctx, id).await;
+    let stage = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_run(id)?;
+        if stage.state != StageState::Running || waits_on_decision(&store, &stage)? {
+            return Ok(FollowUp::default());
+        }
+        if !held::deadline_passed(&store, id, archon_core::now())? {
+            tracing::info!(stage = %id, "deadline moved since the sweep read it; not timed out");
+            return Ok(FollowUp::default());
+        }
+        stage
+    };
     if let Some(capped) = review::capped_on_failure(ctx, id).await? {
-        return stop_review_loop(ctx, id, &capped.reason).await;
+        assert!(
+            StageOutcome::ends_run(&capped.reason),
+            "a capped review escalates"
+        );
+        return stop_marked_in_turn(ctx, id, &capped.reason, None).await;
     }
     let reason = "stage deadline passed";
     match (&stage.aether_agent, &stage.aether_task) {
@@ -390,15 +461,27 @@ pub(super) async fn time_out(
     }
 }
 
-/// Fail a `running` stage whose agents the watchdog found stalled: an
-/// infrastructure failure, which the stage's retry budget may re-spawn.
+/// Whether only a resume or fail decision may settle `stage` now; told to
+/// the log when so.
+fn waits_on_decision(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let Some(why) = super::wake::settled_by_decision(store, stage, false)? else {
+        return Ok(false);
+    };
+    assert!(!why.is_empty(), "a wait says why");
+    tracing::info!(stage = %stage.id, why, "left to a decision");
+    Ok(true)
+}
+
+/// Fail a `running` stage whose agents the watchdog found stalled, as it
+/// `seen` them: an infrastructure failure, which the stage's retry budget may re-spawn.
 async fn stall(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
+    seen: Option<Seen<'_>>,
 ) -> Result<FollowUp, ArchonError> {
     tracing::warn!(stage = %id, reason, "stage watchdog fired");
-    stop_marked(ctx, id, reason).await
+    stop_marked(ctx, id, reason, seen).await
 }
 
 /// Fail a `running` stage whose review failed too many rounds with the
@@ -413,25 +496,50 @@ pub(super) async fn stop_review_loop(
         "a stopped review loop escalates"
     );
     tracing::warn!(stage = %id, reason, "review round cap reached; stopping the stage");
-    stop_marked(ctx, id, reason).await
+    stop_marked(ctx, id, reason, None).await
+}
+
+/// [`stop_marked_in_turn`] under `id`'s turn lock.
+async fn stop_marked(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    reason: &str,
+    seen: Option<Seen<'_>>,
+) -> Result<FollowUp, ArchonError> {
+    let _turn = super::turn_lock(ctx, id).await;
+    stop_marked_in_turn(ctx, id, reason, seen).await
 }
 
 /// Cancel a `running` stage's agent and settle it failed with `reason`, or
 /// with the escalation it is already marked with, which outlasts a stall.
 /// Marked first so the cancel's own events cannot settle it as cancelled,
 /// and under the run table, so a settle in flight sees the mark or the
-/// stage is already settled.
-async fn stop_marked(
+/// stage is already settled. A stage only a decision settles is left to it,
+/// and one resumed since it was `seen` (a new task or a later wake) is judged anew.
+/// The caller holds `id`'s turn lock.
+async fn stop_marked_in_turn(
     ctx: &DaemonContext,
     id: &StageRunId,
     reason: &str,
+    seen: Option<Seen<'_>>,
 ) -> Result<FollowUp, ArchonError> {
     assert!(!reason.trim().is_empty(), "a stop names its reason");
+    assert!(
+        seen.is_none_or(|seen| seen.stage.id == *id),
+        "seen is this stage"
+    );
     let (stage, reason) = {
         let _table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let stage = store.stage_run(id)?;
-        if stage.state != StageState::Running {
+        if stage.state != StageState::Running || waits_on_decision(&store, &stage)? {
+            return Ok(FollowUp::default());
+        }
+        if let Some(seen) = seen
+            && (seen.stage.aether_task != stage.aether_task
+                || seen.decided != super::wake::decisions(&store, id)?)
+        {
+            tracing::info!(stage = %id, reason, "the stage was resumed since it was seen; not stopped");
             return Ok(FollowUp::default());
         }
         let reason = stall::prevailing(&store, id, reason)?;

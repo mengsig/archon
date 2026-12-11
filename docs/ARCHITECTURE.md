@@ -181,6 +181,7 @@ Aether restarted, which triggers reconciliation (§16).
 | Inspect agents | `get_agent {id}`, `list_agents {query}` | Supervisor and reconciliation. |
 | Stop work | `cancel {agent, reason}` | Cancels the agent and its live descendants. |
 | Revive orchestrator | `wake {agent}`, then `restart {agent}` as fallback | §16. |
+| Resume a stage agent | `wake {agent, message, idempotency_key}` (features `wake_message`, `wake_key`, Aether 1.5.4) | `resume_agent`: the agent's `current_task` becomes the stage's task. An `engine_session` lost across the wake means a restart from the checkpoint. The hold and wake state machine is described in `executor/wake.rs`: the wake (`wake:<stage run>`, key `archon:resume:<stage run>:<task>:<n>`) is stored before Aether is asked, so the sweep repeats one whose answer was lost under the same key instead of timing the hold out; applying it moves the stage's task, drops the hold and records `reopened:<stage run>` in one transaction, and the sweep reads the new task's outcome until one read succeeds (`checked`). A decision is bound to the task its caller saw; one whose stage or run ended or moved on meanwhile is dropped, and a reopened agent is stopped. While a wake is pending or the stage is held, no event, deadline, stall or timeout settles it (`wake::settled_by_decision`). A kept agent Aether shows `ready` or `waiting` gets the message as a keyed note on its own task, Aether's `current_task` when the attempt recorded none; a `running` one, or a state Archon does not know, is refused. |
 | Tune a live agent | `update_agent {id, patch}` | Deadline extension, cost budget top-up. |
 | GitHub watcher | `get_github_watcher`, `configure_github_watcher {config, expected_revision}` | Dedicated mode only: the operator's `archon github-watcher` edits, and repointing Archon's `fixed` repositories at the orchestrator (`docs/github-watcher.md`). Every write sends back the `operator_users` it read; only `archon github-watcher operators` changes them. |
 | Pause fleet | `pause {agent, subtree}`, `resume` | `archon pause --hard` also pauses running stage agents in Aether. |
@@ -789,6 +790,8 @@ notify = "mutation"
 ask_operator = "mutation"
 record_chat_answer = "mutation"
 withdraw_question = "mutation"
+resume_agent = "mutation"
+fail_stage = "mutation"
 publish_report = "mutation"
 set_directive = "mutation"
 clear_directive = "mutation"
@@ -2962,6 +2965,12 @@ item's deadline. A lead that completes first meets the record precheck, which
 refuses the same reviewer. A replayed event resends only the keyed note; a
 stage attempt gets at most `MAX_NOTES` (two) and a resumed one (§6.7) none.
 The note reads nothing as a verdict: the gate judges the record unchanged.
+A reviewer whose result holds no verdict record at all (`NO_RECORD`) is first
+reopened once (`restate/again.rs`, Aether 1.5.4 wake keyed
+`archon:review-again:<stage run>:<reviewer>`) with the exact shape, recorded
+under `review_again:<stage run>:<reviewer>` before the wake (a lost answer is
+asked again, or the lead told once the reviewer is seen live), and the lead is
+told to wait for its new task; the note above follows only if that answer is unreadable too.
 
 A reviewer whose tools could not run (a sandbox or mount failure) completes
 with `"verdict": "unable"` and a `reason`, never a fail: it read nothing, so
@@ -4251,6 +4260,8 @@ can reach the socket (§5.5).
 | `update_initiative` | `{initiative, contract_append \| contract}` | `UpdateInitiative` (§8.9) |
 | `cancel_item` | `{item, reason?}` | `CancelItem` |
 | `retry_item` | `{item, model_plan?, model_reasons?, fresh?, brief_append?}` | `RetryItem` (§13: `fresh` starts again from the base branch) |
+| `resume_agent` | `{agent, message}` | `ResumeAgent` (wakes a running stage's agent held on a text-only end on a new task, or sends a kept agent between turns a keyed note; a `running` agent is refused; at most 8000 characters; the wake is described in `executor/wake.rs`) |
+| `fail_stage` | `{agent, reason}` | `FailStage` (fails a stage held on a text-only end, saying `reason`; refused while a resume of it is pending) |
 | `refresh_item` | `{item, model_plan?, model_reasons?, stage_timeouts?}` | `RefreshItem` (§13: a finished item's base, fetched from `origin`, merged into the same branch and pull request) |
 | `queue_status` | `{}` | `Status` |
 | `model_evidence` | `{repo?, pipeline?, stage?, since?}` | `ModelEvidence` (30 local days by default; stage attempt observations, at most 60 groups) |

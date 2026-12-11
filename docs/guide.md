@@ -413,7 +413,8 @@ that tool, and Aether then classes it as `external`. Run
 `record_chat_answer = "mutation"` to the shared registration's `classes`
 table. The `/answer` chat command does not depend on it. The same applies to
 `withdraw_question = "mutation"`, the orchestrator's tool for closing its own
-stale questions.
+stale questions, and to `resume_agent = "mutation"` and
+`fail_stage = "mutation"`, its decisions on a stage that ended in text.
 
 ## Pipelines
 
@@ -895,7 +896,7 @@ with `/`.
 ### Images
 
 The orchestrator sees the images you send it when aetherd speaks protocol 19
-or later. Archon 1.7.1 requires Aether 1.5.1, which supports image paste
+or later. Archon 1.7.2 requires Aether 1.5.4, which supports image paste
 and reference attachments. An older aetherd without image support refuses
 a message with images and says so.
 In `archon chat`:
@@ -950,6 +951,7 @@ reference, `[image: shot.png, 14.2 KB]`, not the image. In the terminal UI
 | `archon reports` / `archon reports reopen <rpt_…>` | list published reports with their state and URL, or show a closed one again |
 | `archon github-watcher …` | route `@archon` on GitHub issues and PRs to the orchestrator. `operators <LOGIN>...` lets the GitHub accounts you list instruct it with your authority (off by default); see [`docs/github-watcher.md`](github-watcher.md) |
 | `archon pause` / `archon resume` | hold dispatch globally, per repo or per pipeline; `--hard` also pauses running agents |
+| `archon resume-agent <agt_…> "…"` / `archon fail-stage <agt_…> "…"` | wake a running stage's agent with a message, or fail a stage whose agent ended in text; see [a stage that ends in text](#a-stage-that-ends-in-text) |
 | `archon gc [--offline]` | delete finished runs' build caches and remove their old worktrees now, then have Aether clean up the workspaces it delegated and prune git's stale worktree entries; `--offline` works without archond, e.g. on a full disk, and only prunes git. See [disk use](configuration.md#disk-use) |
 | `archon aether …` | Aether's CLI on Archon's own Aether |
 | `archon daemon status` / `archon daemon stop [--keep-aether]` | both daemons' state; stop archond and, in dedicated mode, Archon's aetherd unless `--keep-aether` |
@@ -1102,6 +1104,52 @@ lock shared: they are refused while archond runs, and archond does not
 start while they hold it. `archon lessons`, which reads the store
 directly while archond is not running, opens it read-only and takes no
 lock.
+
+### A stage that ends in text
+
+A stage agent should finish with Aether's `complete_task`. One that ends its
+turn in plain text instead (Aether 1.5.4 marks the result
+`ended_without_completion`) while its stage still owes a ship record, a review
+record or a verdict is neither passed nor failed on that text. The stage stays
+live and the orchestrator gets a `stage_ended_in_text` trigger with the item,
+stage, run, agent, the agent's last message and what is owed. It then:
+
+- resumes the agent with `resume_agent` (`archon resume-agent agt_… "Hand in
+  the ship record for your commit."`): the agent continues the same stage
+  attempt on a new Aether task, in its own worktree and conversation; or
+- fails the stage with `fail_stage` (`archon fail-stage agt_… "why"`).
+
+With no decision within 30 minutes, the stage fails with
+`TEXT-ONLY END: … no resume or fail decision came within 30 minutes`; when
+the owed record is a ship or review record, that refusal leads the error, so
+the usual record repair still runs. The window does not run out while a
+resume is being applied.
+
+`resume_agent` wakes a held stage's agent, or messages a kept agent Aether
+shows between turns (`ready` or `waiting`) on its own task, the task Aether
+holds it on when its attempt recorded none. An agent still in its turn
+(`running`), an agent state Archon does not know, a decision after the
+30-minute window, and a second decision on a task an earlier one already
+moved the stage from are refused, and nothing about its stage changes. While
+a stage is held, or its resume is being applied, no late event of the old
+task, deadline, stall or timeout settles it: only the decision does. archond stores
+the resume before it asks Aether, under a key of its own, so one whose answer
+was lost, or that a restart cut short, is asked again and applied once.
+Within Aether's resume window (`[retention] resume_window_days`, 30 days by
+default) the agent resumes in its own engine session. Past it, Aether starts a
+new session from the agent's checkpoint, and the reply says `restarted from
+its checkpoint`. An ended stage is not resumed: use `archon queue retry`.
+An Aether older than 1.5.4 refuses with `resuming an agent needs Aether 1.5.4
+or later`.
+
+A reviewer that ends in text with its review record as its whole message (one
+JSON object, fenced or not, labelled at most `Review result:` and followed at
+most by a `VERDICT:` line) has that record read as its result. A structured
+result always wins over the text, and a record quoted among prose is not read. A reviewer whose result holds no verdict record at all (under the role
+strategy, no outcome) is asked once more, in its own conversation, for the
+record in the exact shape (a role reviewer's names its role), and its lead
+is told to wait for that answer; only if that answer is unreadable too is the
+lead told to replace the reviewer.
 
 ### Steering an item
 

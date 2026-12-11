@@ -71,6 +71,8 @@ pub(crate) mod steer;
 pub(crate) mod swarm;
 mod sweep;
 mod team;
+pub(crate) mod text_end;
+pub(crate) mod wake;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -137,6 +139,38 @@ pub struct RunTable {
     pub review_counts: BTreeMap<StageRunId, std::time::Instant>,
     /// Per-stage verification claims, weak so cancelled attempts release them.
     pub settle_claims: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    /// Per-stage turn locks: a task's settlement and a resume to a new task
+    /// never interleave. Weak, so an idle stage keeps none.
+    pub turn_locks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+}
+
+/// Wait for stage `id`'s turn lock, held by whoever settles one of its tasks
+/// or moves it to another. Taken before, never under, the store lock.
+pub(crate) async fn turn_lock(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut table = ctx.runs.lock().await;
+        table.turn_locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = match table.turn_locks.get(id).and_then(std::sync::Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                table
+                    .turn_locks
+                    .insert(id.clone(), std::sync::Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let kept = table.turn_locks.get(id).and_then(std::sync::Weak::upgrade);
+        assert!(
+            kept.is_some_and(|kept| std::sync::Arc::ptr_eq(&kept, &lock)),
+            "one turn lock per stage"
+        );
+        lock
+    };
+    lock.lock_owned().await
 }
 
 /// The failed verifications of one completed stage run.
@@ -408,11 +442,129 @@ pub async fn stage_settled(
     run_follow_up(ctx, follow).await
 }
 
-/// Called by the event pump when Aether stopped `agent`, a stage agent, at its
-/// stage deadline: it is woken once to commit and report, or its stage times out.
+/// [`stage_settled`] for the event of `task`, which settles the stage only
+/// while it still waits on that task: a resume may have moved it on since.
+pub async fn stage_task_settled(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    outcome: StageOutcome,
+) -> Result<(), ArchonError> {
+    let Some(stage) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
+        return Ok(());
+    };
+    // Checked under the turn lock: a resume cannot move the stage meanwhile.
+    let turn = turn_lock(ctx, &stage.id).await;
+    let current = ctx.store.lock().await.stage_run(&stage.id)?;
+    if current.aether_task.as_ref() != Some(task) || current.state.is_terminal() {
+        tracing::debug!(%agent, %task, "settled task is no stage's current task");
+        return Ok(());
+    }
+    // A held or resuming stage settles on its decision; settle checks that.
+    assert_eq!(
+        current.aether_agent.as_ref(),
+        Some(agent),
+        "the agent's own stage"
+    );
+    let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
+    drop(turn);
+    run_follow_up(ctx, follow).await
+}
+
+/// [`stage_settled`] for `agent`'s end, naming `task` when Aether did: an
+/// end of a task a resume moved the stage away from never settles it.
+pub async fn stage_agent_ended(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    task: Option<&AetherTaskId>,
+    outcome: StageOutcome,
+) -> Result<(), ArchonError> {
+    let Some(stage) = ctx.store.lock().await.stage_run_by_agent(agent)? else {
+        return Ok(());
+    };
+    assert!(
+        !matches!(outcome, StageOutcome::Completed { .. }),
+        "an agent's end is no completion"
+    );
+    let turn = turn_lock(ctx, &stage.id).await;
+    let outcome = match read_end(ctx, &stage.id, agent, task).await? {
+        EndReading::Stale => {
+            tracing::info!(%agent, ?task, "an end the stage does not settle on; ignored");
+            return Ok(());
+        }
+        EndReading::Event => outcome,
+        EndReading::Outcome(current) => current,
+    };
+    let follow = Box::pin(settle::settle(ctx, &stage.id, outcome)).await?;
+    drop(turn);
+    run_follow_up(ctx, follow).await
+}
+
+/// What an end of a stage's agent settles the stage with.
+enum EndReading {
+    /// Nothing: see [`read_end`].
+    Stale,
+    /// The event's own outcome.
+    Event,
+    /// The outcome of the task a wake moved the stage to, which ended too.
+    Outcome(StageOutcome),
+}
+
+/// How an end of `agent`, naming `task` when Aether did, settles stage `id`:
+/// not at all when it ended, a resume moved it from that task, or only a
+/// decision settles it. An end naming no task after a resume may be the old
+/// task's: it settles the stage only with the new task's own outcome, once
+/// Aether shows the agent out of its turn. The caller holds the turn lock.
+async fn read_end(
+    ctx: &DaemonContext,
+    id: &StageRunId,
+    agent: &AetherAgentId,
+    task: Option<&AetherTaskId>,
+) -> Result<EndReading, ArchonError> {
+    let (unscoped, current) = {
+        let store = ctx.store.lock().await;
+        let current = store.stage_run(id)?;
+        assert_eq!(
+            current.aether_agent.as_ref(),
+            Some(agent),
+            "the agent's own stage"
+        );
+        if current.state.is_terminal()
+            || wake::left_task(&store, &current, task)?
+            || wake::settled_by_decision(&store, &current, false)?.is_some()
+        {
+            return Ok(EndReading::Stale);
+        }
+        (wake::unscoped_after_wake(&store, &current, task)?, current)
+    };
+    if !unscoped {
+        return Ok(EndReading::Event);
+    }
+    let state = ctx.backend.agent_turn(agent).await?;
+    if matches!(
+        state.turn,
+        archon_core::ports::AgentTurn::Running | archon_core::ports::AgentTurn::Idle
+    ) {
+        return Ok(EndReading::Stale);
+    }
+    let moved_to = current.aether_task.as_ref();
+    let moved_to = moved_to.expect("a stage a wake moved is on the new task");
+    // An end naming no task is never taken for the new task's: until Aether
+    // shows that task's outcome, its own event or the sweep's read settles it.
+    if let Some(outcome) = ctx.backend.task_outcome(moved_to).await? {
+        return Ok(EndReading::Outcome(outcome));
+    }
+    wake::end_unread(&mut *ctx.store.lock().await, &current)?;
+    Ok(EndReading::Stale)
+}
+
+/// Called by the event pump when Aether stopped `agent`, a stage agent, on
+/// `task` when it named one, at its stage deadline: it is woken once to
+/// commit and report, or its stage times out.
 pub async fn stage_deadline_stopped(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
+    task: Option<&AetherTaskId>,
 ) -> Result<(), ArchonError> {
     let stage = ctx.store.lock().await.stage_run_by_agent(agent)?;
     let Some(stage) = stage else {
@@ -424,7 +576,16 @@ pub async fn stage_deadline_stopped(
         Some(agent),
         "the stage the agent holds"
     );
-    let follow = settle::deadline_stopped(ctx, &stage.id).await?;
+    let turn = turn_lock(ctx, &stage.id).await;
+    let follow = match read_end(ctx, &stage.id, agent, task).await? {
+        EndReading::Stale => {
+            tracing::info!(%agent, ?task, "a deadline stop the stage does not settle on; ignored");
+            return Ok(());
+        }
+        EndReading::Event => settle::deadline_stopped(ctx, &stage.id).await?,
+        EndReading::Outcome(outcome) => Box::pin(settle::settle(ctx, &stage.id, outcome)).await?,
+    };
+    drop(turn);
     run_follow_up(ctx, follow).await
 }
 

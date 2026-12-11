@@ -242,14 +242,11 @@ pub(crate) fn check_unstarted(item: &QueueItem, change: &RiskChange) -> Result<(
     )))
 }
 
-/// What a change of an item's acceptance tells: the note for its history,
-/// the acceptance whose `escalate=off` entry must exist (the one set or the
-/// one cleared), and for a clear its own `escalate=on` entry.
+/// What a change of an item's acceptance tells in its history. The Authority
+/// entries are written by the store, with the item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RiskNote {
     pub text: String,
-    pub granted: RiskAcceptance,
-    pub cleared: Option<FeedEntry>,
 }
 
 /// Apply `change` to `item`; what it tells when it changed.
@@ -258,17 +255,13 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
         RiskChange::Keep => return None,
         RiskChange::Clear => {
             // A concurrent change may have cleared it already: nothing to tell.
-            let cleared = item.risk_acceptance.as_deref()?.clone();
+            item.risk_acceptance.as_deref()?;
             item.set_risk_acceptance(None);
-            let text = format!(
-                "escalate of {} turned back on: risky work escalates again.",
-                item.id
-            );
-            let entry = audit_clear(&item.id, &cleared, "escalate=on asked");
             RiskNote {
-                text,
-                granted: cleared,
-                cleared: Some(entry),
+                text: format!(
+                    "escalate of {} turned back on: risky work escalates again.",
+                    item.id
+                ),
             }
         }
         RiskChange::Set(cited) => {
@@ -279,11 +272,7 @@ pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNot
                 item.id,
                 cited.line()
             );
-            RiskNote {
-                text,
-                granted: cited.clone(),
-                cleared: None,
-            }
+            RiskNote { text }
         }
     };
     assert_eq!(
@@ -304,162 +293,89 @@ pub(crate) fn clear_on_reshape(item: &mut QueueItem, why: &str) -> Option<RiskNo
         "{why}, so its {} no longer applies: escalate is on again and risky work escalates.",
         cleared.line()
     );
-    let entry = audit_clear(&item.id, &cleared, why);
-    Some(RiskNote {
-        text,
-        granted: cleared,
-        cleared: Some(entry),
-    })
+    Some(RiskNote { text })
 }
 
-/// Post `note` to the item's history and write its Authority feed entries.
-/// The change is already stored: a failed entry is logged, and a build start
-/// or daemon start restores a missing set entry ([`ensure_audited`]).
+/// Post `note` to the item's history and publish the Authority entries the
+/// item's write appended.
 pub(crate) async fn announce(ctx: &DaemonContext, id: &QueueItemId, note: &RiskNote) {
     super::items::post_note(ctx, id, &note.text).await;
-    let mut written = Vec::new();
-    let result = {
-        let mut store = ctx.store.lock().await;
-        write_note(&mut store, id, note, &mut written)
-    };
-    crate::feed::publish(ctx, written);
-    if let Err(error) = result {
-        tracing::error!(item = %id, %error, "escalate change not written to the Authority feed");
+    publish_audits(ctx, id).await;
+}
+
+async fn publish_audits(ctx: &DaemonContext, id: &QueueItemId) {
+    let taken = ctx.store.lock().await.take_risk_audits(id);
+    match taken {
+        Ok(written) => crate::feed::publish(ctx, written),
+        Err(error) => {
+            tracing::error!(item = %id, %error, "risk audit entries are stored but not published");
+        }
     }
 }
 
-/// Write `note`'s entries: the set's once, then any clear's, which cites it.
-fn write_note(
-    store: &mut archon_queue::Store,
-    id: &QueueItemId,
-    note: &RiskNote,
-    written: &mut Vec<archon_core::notify::FeedItem>,
-) -> Result<(), ArchonError> {
-    written.extend(record_set(store, id, &note.granted)?);
-    let Some(entry) = &note.cleared else {
-        return Ok(());
-    };
-    assert!(
-        matches!(entry, FeedEntry::Authority { action, .. } if action == "escalate=on"),
-        "a clear's own entry"
-    );
-    written.push(store.append_feed(entry.clone(), archon_core::now())?);
-    Ok(())
-}
-
-/// Append the `escalate=off` entry of `set` on item `id` with its marker, in
-/// one transaction, unless the marker says it is there: so never twice.
-fn record_set(
-    store: &mut archon_queue::Store,
-    id: &QueueItemId,
-    set: &RiskAcceptance,
-) -> Result<Option<archon_core::notify::FeedItem>, ArchonError> {
-    let (key, marker) = (audit_key(id), marker(set));
-    if store.kv_get(&key)?.as_deref() == Some(marker.as_str()) {
-        return Ok(None);
-    }
-    let entry = audit_set(id, set);
-    let written = store.append_feed_with_kv(entry, archon_core::now(), &[(&key, &marker)])?;
-    assert!(
-        matches!(written.entry, FeedEntry::Authority { .. }),
-        "an Authority entry"
-    );
-    Ok(Some(written))
-}
-
-/// Make sure the acceptance `item` holds has its Authority entry before its
-/// build takes the risk: restore a missing one, or refuse to start.
+/// Make sure the grant `item` holds is one it may hold and has its Authority
+/// entry, before its build takes the risk: or refuse to start.
 pub(crate) async fn ensure_audited(
     ctx: &DaemonContext,
     item: &QueueItem,
 ) -> Result<(), ArchonError> {
-    let Some(set) = item.risk_acceptance.as_deref() else {
+    if item.risk_acceptance.is_none() {
         return Ok(());
-    };
-    assert!(item.risk_accepted, "the flag follows the citation");
-    let restored = record_set(&mut *ctx.store.lock().await, &item.id, set).map_err(|error| {
-        error.with_detail(&format!(
-            "item {} holds {} with no Authority entry, so its build does not start",
-            item.id,
-            set.line()
-        ))
-    })?;
-    if let Some(restored) = restored {
-        tracing::warn!(item = %item.id, "restored the Authority entry of an accepted risk");
-        crate::feed::publish(ctx, vec![restored]);
     }
+    assert!(item.risk_accepted, "the flag follows the citation");
+    {
+        let mut store = ctx.store.lock().await;
+        check_eligible(&store, item)?;
+        store.ensure_risk_audit(item)?;
+    }
+    publish_audits(ctx, &item.id).await;
     Ok(())
 }
 
-/// At daemon start, restore the entry of every acceptance stored without
-/// one, as a crash between the item's write and its entry leaves it. One
-/// that fails is logged and never stops recovery: its build start refuses.
+/// A stored grant is checked again when used: one stored by an earlier build
+/// on a fix, an imported item or an initiative member authorizes nothing.
+fn check_eligible(store: &archon_queue::Store, item: &QueueItem) -> Result<(), ArchonError> {
+    let linked = imported_link(store, item)?;
+    let key = store.import_key_of(&item.id)?;
+    let target = Target {
+        pipeline: &item.pipeline,
+        origin: item.origin.as_ref(),
+        imported: item.imported_from.as_deref().or(linked.as_ref()),
+        import_key: key.as_deref(),
+        derived: generated_fix(store, &item.id)?,
+        initiative: item.initiative.as_ref(),
+        current: item.risk_acceptance.as_deref(),
+        reshaped: false,
+    };
+    refuse_external(target).map_err(|error| {
+        error.with_detail(&format!(
+            "item {} holds a grant it may not use, so set escalate=on and retry it",
+            item.id
+        ))
+    })
+}
+
+/// At daemon start, restore the entry of every usable grant stored without
+/// one. One that fails is logged and never stops recovery.
 pub(crate) async fn restore_audits(ctx: &DaemonContext) -> Result<(), ArchonError> {
     let accepted = ctx.store.lock().await.risk_accepted_items()?;
     for id in accepted {
-        let item = ctx.store.lock().await.item(&id);
-        let restored = match item {
-            Ok(item) => {
-                assert_eq!(item.id, id, "the item asked for");
-                ensure_audited(ctx, &item).await
+        let restored = match id {
+            Ok(id) => {
+                let item = ctx.store.lock().await.item(&id);
+                match item {
+                    Ok(item) => ensure_audited(ctx, &item).await,
+                    Err(error) => Err(error),
+                }
+                .map_err(|error| error.with_detail(&format!("item {id}")))
             }
             Err(error) => Err(error),
         };
         if let Err(error) = restored {
-            tracing::error!(item = %id, %error, "accepted risk's Authority entry not restored; its build will not start without it");
+            tracing::error!(%error, "accepted risk's Authority entry not restored");
         }
     }
     Ok(())
-}
-
-/// The kv key marking which acceptance of item `id` has its Authority entry.
-fn audit_key(id: &QueueItemId) -> String {
-    format!("risk_audit:{id}")
-}
-
-/// The marker of `set`: the moment it was set, which a later grant changes.
-fn marker(set: &RiskAcceptance) -> String {
-    set.set_at
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-}
-
-/// The operator message `accepted` cites, as the Authority feed shows it.
-fn evidence(accepted: &RiskAcceptance) -> OperatorMessage {
-    OperatorMessage {
-        agent: None,
-        seq: accepted.inbox.unwrap_or(0),
-        channel: accepted.channel.clone(),
-        text: accepted.quote.clone(),
-        at: accepted.said_at,
-    }
-}
-
-/// The feed entry for a set as stored on item `id`, whichever way the
-/// operator asked: the authority request's own entry names no new item.
-fn audit_set(id: &QueueItemId, set: &RiskAcceptance) -> FeedEntry {
-    assert!(
-        !set.quote.trim().is_empty(),
-        "a set cites the operator's words"
-    );
-    FeedEntry::Authority {
-        evidence: evidence(set),
-        action: "escalate=off".into(),
-        result: format!("applied to {id}: {}", set.line()),
-        before: json!({"item": id, "risk_acceptance": null}),
-        after: json!({"item": id, "risk_acceptance": set}),
-    }
-}
-
-/// The feed entry for clearing `cleared`, citing the acceptance it ends.
-fn audit_clear(id: &QueueItemId, cleared: &RiskAcceptance, why: &str) -> FeedEntry {
-    assert!(!why.trim().is_empty(), "a clear says why");
-    FeedEntry::Authority {
-        evidence: evidence(cleared),
-        action: "escalate=on".into(),
-        result: format!("applied to {id}: {} cleared ({why})", cleared.line()),
-        before: json!({"item": id, "risk_acceptance": cleared}),
-        after: json!({"item": id, "risk_acceptance": null}),
-    }
 }
 
 #[cfg(test)]

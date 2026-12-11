@@ -41,6 +41,7 @@ mod pull_requests;
 mod queue_timing;
 mod repos;
 mod retention;
+mod risk_audit;
 mod routing;
 mod work_units;
 pub use retention::HistoryPruned;

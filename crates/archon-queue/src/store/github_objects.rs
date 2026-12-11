@@ -493,7 +493,9 @@ impl Store {
 impl Store {
     /// Every readable item holding the operator's acceptance of risk; a
     /// malformed row is left to the reads that report it.
-    pub fn risk_accepted_items(&self) -> Result<Vec<QueueItemId>, ArchonError> {
+    pub fn risk_accepted_items(
+        &self,
+    ) -> Result<Vec<Result<QueueItemId, ArchonError>>, ArchonError> {
         let mut statement = self
             .conn
             .prepare(
@@ -506,7 +508,7 @@ impl Store {
             .query_map([], |row| row.get::<_, String>(0))
             .ctx("list risk-accepted items")?
             .map(|id| QueueItemId::parse(&id.ctx("read a risk-accepted item")?))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         Ok(ids)
     }
 }

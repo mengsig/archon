@@ -852,15 +852,20 @@ async fn a_build_never_takes_an_unaudited_risk() {
     );
 }
 
-/// Store `accepted` on `item` with no Authority entry, as a crash between
-/// the item's write and its entry leaves it.
+/// Store a grant on `item` with no Authority entry, past the store, as an
+/// earlier build of Archon left one.
 async fn crash_after_storing(h: &Harness, item: &QueueItem) {
-    let mut crashed = h.item(&item.id).await;
-    crashed.set_risk_acceptance(Some(
-        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
-    ));
-    h.ctx.store.lock().await.update_item(&crashed).unwrap();
-    assert!(escalate_off_audits(h).await.is_empty(), "no entry yet");
+    let grant = archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now());
+    let _store = h.ctx.store.lock().await;
+    let db = rusqlite::Connection::open(h.ctx.paths.data_dir.join("archon.db")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE items SET data = json_set(data, '$.risk_accepted', json('true'), \
+             '$.risk_acceptance', json(?2)) WHERE id = ?1",
+            [item.id.as_str(), &serde_json::to_string(&grant).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "one item");
 }
 
 /// A grant never used still gets its entry: a daemon start restores it for
@@ -886,11 +891,7 @@ async fn every_stored_grant_gets_its_entry_once_used_or_not() {
     assert_eq!(audits[0].0, cancelled.id.as_str());
 
     let cleared = queued(&h).await;
-    let mut crashed = h.item(&cleared.id).await;
-    crashed.set_risk_acceptance(Some(
-        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
-    ));
-    h.ctx.store.lock().await.update_item(&crashed).unwrap();
+    crash_after_storing(&h, &cleared).await;
     h.cli(update(&cleared, "escalate=on"))
         .await
         .expect("cleared");
@@ -1073,4 +1074,44 @@ async fn a_steer_whose_restaging_is_refused_once_the_build_started_delivers_noth
     let after = h.item(&queued.id).await;
     assert_eq!(after.autonomy.report, queued.autonomy.report);
     nothing_steered(&h, &queued, NOTE).await;
+}
+
+/// A grant an earlier build stored on an imported item never builds on it,
+/// and gets no entry naming it as the operator's grant.
+#[tokio::test]
+async fn a_stored_grant_on_an_imported_item_never_authorizes_its_build() {
+    let h = harness(AetherMode::Dedicated).await;
+    let imported = queued(&h).await;
+    crash_after_storing(&h, &imported).await;
+    {
+        let _store = h.ctx.store.lock().await;
+        let db = rusqlite::Connection::open(h.ctx.paths.data_dir.join("archon.db")).unwrap();
+        db.execute(
+            "UPDATE items SET data = json_set(data, '$.imported_from', json(?2)) WHERE id = ?1",
+            [
+                imported.id.as_str(),
+                r#"{"host":"github.com","repo":"o/r","number":1,"kind":"issue"}"#,
+            ],
+        )
+        .unwrap();
+    }
+    h.dispatch().await;
+    let state = h.item(&imported.id).await.state;
+    assert!(format!("{state:?}").contains("may not use"), "{state:?}");
+    assert!(escalate_off_audits(&h).await.is_empty(), "never audited");
+}
+
+/// A "yes" followed by more than the evidence keeps is not a bare answer.
+#[tokio::test]
+async fn a_clipped_reply_confirms_nothing() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    deliver(&h, 1, user(SAID)).await;
+    let asked = h
+        .orchestrator(cited(update(&queued, "escalate=off"), 1, SAID))
+        .await;
+    assert!(matches!(asked, Ok(Reply::Question(_))), "{asked:?}");
+    let long = format!("yes{}but not this one", " ".repeat(4_000));
+    deliver(&h, 2, user(&long)).await;
+    assert!(!h.item(&queued.id).await.risk_accepted);
 }

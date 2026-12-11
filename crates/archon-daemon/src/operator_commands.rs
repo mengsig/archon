@@ -105,7 +105,9 @@ async fn execute(
 ) -> Result<(), ArchonError> {
     let channel = &evidence.channel;
     let github = channel.is_github();
-    if crate::authority::bare_reply(ctx, &evidence).await? {
+    // Only a whole, unclipped message can answer; a clipped one leaves it open.
+    let whole = text.chars().count() <= evidence::MAX_MESSAGE_CHARS;
+    if whole && crate::authority::bare_reply(ctx, &evidence).await? {
         return Ok(());
     }
     let command = command_text(text, github);

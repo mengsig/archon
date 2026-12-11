@@ -345,6 +345,61 @@ async fn a_garbled_release_can_replan_when_a_helper_is_born() {
     assert_eq!(entry(&h, &lead).await, None);
 }
 
+#[tokio::test]
+async fn a_garbled_release_keeps_its_replay_when_the_tree_cannot_be_listed() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its release tree cannot be listed").await;
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend
+        .fail_next_tree_resume(ArchonError::Protocol("unreadable release".into()));
+    lift(&h, item_of(&item.id)).await.expect_err("unreadable");
+
+    h.backend.fail_next_tree_read(ArchonError::Aether(
+        "the agents beneath the lead could not be listed".into(),
+    ));
+    h.dispatch().await;
+    let pending = entry(&h, &lead).await.expect("the release is owed");
+    assert_eq!(pending["pending"]["receipt_recovery"], "replay");
+    assert_eq!(pending["pending"]["refused"], json!(null), "{pending}");
+    let keys = h.backend.resume_keys(&lead);
+    assert_eq!(keys.len(), 1, "the failed read sent no resume");
+
+    h.dispatch().await;
+    assert_eq!(h.backend.resume_keys(&lead), vec![keys[0].clone(); 2]);
+    assert!(h.backend.paused().is_empty(), "the tree read recovered");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+#[tokio::test]
+async fn a_garbled_pause_refresh_keeps_its_replay_when_the_tree_is_unread() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its pause refresh tree cannot be found").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.garble_next_pause_reply();
+    h.dispatch().await;
+
+    h.backend
+        .fail_next_tree_read(ArchonError::NotFound("the lead".into()));
+    h.dispatch().await;
+    let pending = entry(&h, &lead).await.expect("the refresh is owed");
+    assert_eq!(pending["pending"]["receipt_recovery"], "replay");
+    assert_eq!(pending["pending"]["refused"], json!(null), "{pending}");
+    assert_eq!(
+        h.backend.pause_keys(&lead).len(),
+        2,
+        "the failed read sent no pause"
+    );
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    let keys = h.backend.pause_keys(&lead);
+    assert_eq!(keys.len(), 3, "the lift replays the refresh only once");
+    assert_eq!(keys[1], keys[2], "the refresh keeps its key");
+    assert_eq!(h.backend.paused(), vec![theirs], "the helper stays spared");
+}
+
 /// A resume whose release Aether left unanswered is retried by the next
 /// resume of the same scope, which reports it until Aether answers.
 #[tokio::test]

@@ -973,8 +973,8 @@ fn answered(
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     pending.asked = archon_core::now();
     pending.tries = pending.tries.saturating_add(1);
-    // As stored: a pause step has what it spares since it was planned.
     let asked = pending.clone();
+    let replay_pending = asked.receipt_recovery == Some(ReceiptRecovery::Replay);
     let mut serial = None;
     let said = match answer {
         Ok(moved) => {
@@ -994,15 +994,15 @@ fn answered(
                 step.key
             ))
         }
-        Err(error) if wake::unanswered(&error) => Answer::Unanswered(format!(
-            "Aether gave no answer ({error}); archond asks again under the same key"
-        )),
-        // Nothing is left to resume of an agent Aether no longer knows.
         Err(ArchonError::NotFound(_)) if step.op == Op::Release => {
             entry.pending = None;
             released(&mut entry);
             Answer::Settled
         }
+        // Before the replay is reserved, a failed read cannot refuse the mutation.
+        Err(error) if replay_pending || wake::unanswered(&error) => Answer::Unanswered(format!(
+            "Aether gave no answer ({error}); archond asks again under the same key"
+        )),
         // What the older archond paused stays Archon's to lift, whatever this came to.
         Err(_) if asked.adopted && asked.spared.is_some() => {
             entry.pending = None;

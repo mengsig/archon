@@ -1,6 +1,7 @@
-//! What never goes into an issue or a review note: local paths and credential-shaped words.
-//! Any absolute path outside the repository is a local path, under a known root or not.
-//! The repository's own `gh` token is redacted before this.
+//! What never goes into an issue or a review note: any absolute local path and
+//! credential-shaped words. The repository's own `gh` token is redacted before this.
+
+use std::ops::Range;
 
 use archon_core::repo::Repo;
 use archon_core::run::PipelineRun;
@@ -27,6 +28,10 @@ const SECRET_KEYS: [&str; 5] = ["password=", "passwd=", "secret=", "api_key=", "
 const LOCAL_ROOTS: [&str; 10] = [
     "/home/", "/Users/", "/root/", "/tmp/", "/var/", "/opt/", "/srv/", "/mnt/", "/run/", "~/",
 ];
+/// The characters after which an absolute path may start inside a word.
+const PATH_OPENERS: &str = "([{<>\"'`=,;:|";
+/// The characters that end a URL inside a word.
+const URL_ENDS: &str = "<>\"'`{}|\\^";
 const SECRET: &str = "[redacted]";
 const PATH: &str = "<local path>";
 
@@ -54,7 +59,7 @@ impl Roots {
             text = text.replace(&format!("{root}/"), "");
         }
         assert!(self.data.starts_with('/'), "an absolute directory");
-        text = text.replace(&self.data, PATH);
+        text = with_paths_under(&text, &self.data);
         let mut after_bearer = false;
         let words = text.split_inclusive(char::is_whitespace).map(|piece| {
             let word = piece.trim_end();
@@ -69,6 +74,22 @@ impl Roots {
         });
         words.collect()
     }
+}
+
+/// `text` with each path under `dir` replaced whole, to the next whitespace.
+fn with_paths_under(text: &str, dir: &str) -> String {
+    assert!(!dir.is_empty(), "a directory to replace");
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(dir) {
+        kept.push_str(&rest[..at]);
+        kept.push_str(PATH);
+        let tail = &rest[at + dir.len()..];
+        rest = &tail[tail.find(char::is_whitespace).unwrap_or(tail.len())..];
+    }
+    kept.push_str(rest);
+    assert!(!kept.contains(dir), "no path under the directory is left");
+    kept
 }
 
 /// `text` with every PEM private key block replaced, to the end if unclosed.
@@ -111,32 +132,75 @@ fn is_jwt(text: &str) -> bool {
     token.starts_with("eyJ") && parts.len() >= 3 && parts[..3].iter().all(|p| !p.is_empty())
 }
 
-/// The earliest offset in `word` where an absolute local path starts, wherever
-/// it points: `/a`, `~/a`, `~user/a`, `C:\a`, `C:/a`, `\\host\a` or a `file://` URL.
+/// The earliest offset in `word` where an absolute local path starts, outside
+/// a URL: `/a`, `//a`, `~/a`, `~user/a`, `C:\a`, `C:/a`, `\\host\a` or `file://`.
 fn local_path_at(word: &str) -> Option<usize> {
+    let urls = url_spans(word);
     let found = word.char_indices().map(|(at, _)| at).find(|&at| {
-        let before = &word[..at];
-        opens_path(before) && is_local_path(&word[at..])
+        let (before, rest) = word.split_at(at);
+        let tag = before.ends_with('<') && is_closing_tag(rest);
+        !urls.iter().any(|url| url.contains(&at))
+            && !tag
+            && opens_path(before)
+            && is_local_path(rest)
     });
     assert!(found.is_none_or(|at| at < word.len()), "a path has a start");
     assert!(
-        found.is_none_or(|at| word.is_char_boundary(at)),
-        "a path starts on a character"
+        found.is_none_or(|at| urls.iter().all(|url| !url.contains(&at))),
+        "a URL is never a local path"
     );
     found
 }
 
-/// Whether a path may start after `before`: not inside a word, a relative path
-/// (`./a`, `src/a`), a closing tag (`</a>`), or the tail of a redacted path.
-fn opens_path(before: &str) -> bool {
-    let (_, marker_end) = PATH.rsplit_once(' ').expect("the marker is two words");
-    if before.ends_with(marker_end) {
-        return false;
+/// Where each URL of `word` but a `file://` one lies: from its scheme to the
+/// first character no URL has unescaped.
+fn url_spans(word: &str) -> Vec<Range<usize>> {
+    let scheme_char = |c: &char| c.is_ascii_alphanumeric() || "+.-".contains(*c);
+    let mut spans = Vec::new();
+    for (separator, _) in word.match_indices("://") {
+        let scheme_len = word[..separator]
+            .chars()
+            .rev()
+            .take_while(scheme_char)
+            .count();
+        let start = separator - scheme_len;
+        let scheme = &word[start..separator];
+        if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            || scheme.eq_ignore_ascii_case("file")
+        {
+            continue;
+        }
+        let body = separator + "://".len();
+        let end = word[body..]
+            .find(|c: char| URL_ENDS.contains(c))
+            .map_or(word.len(), |n| body + n);
+        assert!(
+            start < end && end <= word.len(),
+            "a URL is a part of its word"
+        );
+        spans.push(start..end);
     }
-    before
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_alphanumeric() && !"_-./\\<".contains(c))
+    spans
+}
+
+/// Whether `rest`, after a `<`, closes a markup tag such as `</div>`.
+fn is_closing_tag(rest: &str) -> bool {
+    let Some((name, _)) = rest.strip_prefix('/').and_then(|tag| tag.split_once('>')) else {
+        return false;
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Whether a path may start after `before`: at the start of the word, after a
+/// delimiter or emphasis, or glued to a flag (`-I/a`, `+/a`); never inside a
+/// relative path such as `src/a`, `./a`, `app/[id]/a` or `c++/a`.
+fn opens_path(before: &str) -> bool {
+    let flag = !before.is_empty()
+        && (before.trim_start_matches(['-', '+']).chars()).all(|c| c.is_ascii_alphabetic())
+        && before.starts_with(['-', '+']);
+    let unemphasized = before.trim_end_matches(['*', '_', '~']);
+    flag || (unemphasized.chars().next_back()).is_none_or(|c| PATH_OPENERS.contains(c))
 }
 
 /// Whether `rest` starts with an absolute local path.
@@ -157,7 +221,7 @@ fn is_local_path(rest: &str) -> bool {
                 && !user.starts_with(|c: char| c.is_ascii_digit())
         });
     let unc = rest.starts_with("\\\\") && segment(rest.chars().nth(2));
-    let rooted = first == Some('/') && segment(second);
+    let rooted = first == Some('/') && segment(rest.trim_start_matches('/').chars().next());
     let file_url = rest
         .get(..7)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
@@ -231,7 +295,7 @@ mod tests {
         assert_eq!(
             said,
             "see src/a.rs and <local path> token [redacted]\n\
-             Bearer [redacted] https://[redacted]@host/x (<local path>/db) src/home/page.rs risk-free"
+             Bearer [redacted] https://[redacted]@host/x (<local path> src/home/page.rs risk-free"
         );
     }
 
@@ -243,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn any_absolute_local_path_is_replaced_outside_the_known_roots() {
+    fn any_absolute_local_path_is_replaced_and_relative_paths_and_urls_kept() {
         for (text, shown) in [
             ("/private/var/folders/ab/xyz/T/f.txt", "<local path>"),
             ("at /opt/secret/x:3", "at <local path>"),
@@ -257,20 +321,26 @@ mod tests {
             ("host:/srv2/data", "host:<local path>"),
             ("file:///Volumes/x", "<local path>"),
             ("/w/tree", "<local path>"),
+            ("</private/build/input.txt>", "<<local path>"),
+            ("realpath>/private/build/f", "realpath><local path>"),
+            ("<path>/private/var/f</path>", "<path><local path>"),
+            ("-I/private/var/include", "-I<local path>"),
+            ("//private/var/folders/ab/f", "<local path>"),
+            ("_/opt2/secret_", "_<local path>"),
+            ("**/opt/secret**", "**<local path>"),
+            ("(/w/data/db/x)", "(<local path>"),
+            ("/w/tree/app/[id]/page.tsx", "app/[id]/page.tsx"),
         ] {
             assert_eq!(roots().scrub(text), shown, "{text}");
         }
-    }
-
-    #[test]
-    fn repository_paths_urls_and_prose_slashes_are_kept() {
         for text in [
-            "crates/x/y.rs:12",
-            "./src/a.rs:1 ../b/c.rs",
-            "https://github.com/o/r/blob/main/src/a.rs#L3",
-            "http://localhost:8080/api",
+            "crates/x/y.rs:12 ./src/a.rs:1 ../b/c.rs",
+            "app/[id]/page.tsx:3 app/(auth)/login/page.tsx pages/{locale}/index.js",
+            "src/**/mod.rs crates/c++/src/lib.rs:12",
+            "https://github.com/o/r/blob/main/app/(auth)/page.tsx#L3",
+            "https://example.com/#/settings https://host/login?next=/dashboard",
+            "http://localhost:8080/api https://[::1]/guides/start",
             "and/or I/O N/A 50/50 ~5/10 </div> /* note */ // why",
-            "(<local path>/db)",
         ] {
             assert_eq!(roots().scrub(text), text, "{text}");
         }

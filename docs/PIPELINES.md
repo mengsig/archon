@@ -1630,9 +1630,18 @@ no prompt rewritten. Only the operator
 can turn it off: their CLI, an `/archon` command, or `request_authority` with
 their citation; anyone can turn
 it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),
-and `archon queue show`, the outcome post and the PR body say so. An item
-queued for an external GitHub request refuses it from every caller: enqueue the
-work afresh without that origin. It applies
+and `archon queue show`, the outcome post (a failed one too) and the PR body
+say so. The build prompt names only where the operator said it (`inbox 14,
+Aether operator chat`, a GitHub thread or `operator CLI`); the quote stays in
+the item's citation and the Authority feed, whose `escalate=off` entry names
+the item it was stored on. An item queued for an external GitHub request, an
+item imported from a GitHub issue (`import_issue` records the issue as
+`imported_from`; an earlier import is known by its `imported` link or its
+`github:` import key, a prefix reserved for `import_issue`), an initiative
+member, and a restack fix or refresh archond queued refuse it from every
+caller: enqueue the work afresh as a standalone item. A set stored without
+its Authority entry gets it at daemon start, before its build starts (or the
+build does not start) and before a clear's own entry. It applies
 to `direct` only: any switch (to `direct` too) or inserted stage clears it in
 the steer's own write, and such a steer sets no `escalate` of its own; an item
 a steer reshaped refuses it. A build keeps the prompt it started with, so
@@ -1640,7 +1649,8 @@ a steer reshaped refuses it. A build keeps the prompt it started with, so
 steer that changes it lands whole or not at all, so a build that started
 meanwhile gets none of it (no note, no model or effort); a running item that
 holds it is not reshaped. Retries
-keep it; new, dependent and `onto` items never inherit it.
+keep it; new, dependent and `onto` items, restack fixes and refreshes never
+inherit it.
 
 ### `adaptive`
 

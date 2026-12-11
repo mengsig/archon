@@ -1426,6 +1426,7 @@ impl Request {
                 | Self::ResetSettings { .. }
                 | Self::UpdateItem { .. }
                 | Self::SteerItem { .. }
+                | Self::RetryItem { .. }
                 | Self::RepoUpdate { .. }
                 | Self::RepoRemove { .. }
                 | Self::RepoAdd(_)
@@ -3475,6 +3476,7 @@ mod tests {
             risk: None,
             risk_accepted: false,
             risk_acceptance: None,
+            imported_from: None,
             state: crate::queue::QueueState::Queued,
             created_at: crate::now(),
             updated_at: crate::now(),
@@ -3948,5 +3950,19 @@ mod tests {
             item: QueueItemId::new(),
         };
         assert!(!Request::Pause(item).is_operator_only());
+    }
+}
+
+#[cfg(test)]
+mod authority_lock_tests {
+    use super::Request;
+
+    #[test]
+    fn a_retry_is_serialized_with_the_other_item_changes() {
+        let retry: Request = serde_json::from_value(serde_json::json!({
+            "cmd": "retry_item", "item": crate::id::QueueItemId::new(),
+        }))
+        .unwrap();
+        assert!(retry.changes_authority_state());
     }
 }

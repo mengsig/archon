@@ -10,6 +10,7 @@ use archon_core::initiative::InitiativeState;
 use archon_core::model::{Effort, ModelPlan, ModelPlanDraft, ModelReasons, check_reason_lengths};
 use archon_core::notify::NotificationKind;
 use archon_core::plan_origin::{Authority, PlanSource, PlanWriter, PlannedPlan};
+use archon_core::protocol::github_links::GithubRef;
 use archon_core::protocol::{EnqueueRequest, ItemDetail, ItemPatch, ItemQuery, Reply};
 use archon_core::pull_request::{OntoPullRequest, OntoTarget};
 use archon_core::queue::{
@@ -70,10 +71,60 @@ pub(super) async fn enqueue_item(
     enqueue_item_as(ctx, req, (by, &risk_accept::Provenance::of(by))).await
 }
 
+/// [`enqueue_item`] of the work `import_issue` read from `issue`, recorded on the item.
+pub(super) async fn enqueue_imported(
+    ctx: &DaemonContext,
+    req: EnqueueRequest,
+    issue: &GithubRef,
+) -> Result<QueueItem, ArchonError> {
+    assert!(
+        req.origin.is_none(),
+        "an import is no request from its thread"
+    );
+    let by = Authority::Daemon;
+    let provenance = risk_accept::Provenance::of(by);
+    let item = enqueue_from(ctx, req, (by, &provenance), Some(issue)).await?;
+    if item.risk_accepted {
+        return Err(ArchonError::Forbidden(format!(
+            "the import key of https://{}/{}/issues/{} names item {}, which holds the \
+             operator's acceptance of risk: an import never resumes an item queued another way",
+            issue.host, issue.repo, issue.number, item.id
+        )));
+    }
+    Ok(item)
+}
+
+/// Refuse a key in the import namespace from anything but `import_issue`,
+/// so an import's replay never returns an item queued another way.
+fn check_import_key(key: Option<&str>, imported: Option<&GithubRef>) -> Result<(), ArchonError> {
+    let reserved = key.is_some_and(|key| key.starts_with(archon_queue::store::IMPORT_KEY_PREFIX));
+    assert!(
+        imported.is_none() || reserved,
+        "import_issue keys its items in the import namespace"
+    );
+    if reserved && imported.is_none() {
+        return Err(ArchonError::Invalid(format!(
+            "idempotency keys starting {:?} are reserved for import_issue",
+            archon_queue::store::IMPORT_KEY_PREFIX
+        )));
+    }
+    Ok(())
+}
+
 async fn enqueue_item_as(
+    ctx: &DaemonContext,
+    req: EnqueueRequest,
+    asker: (Authority, &risk_accept::Provenance),
+) -> Result<QueueItem, ArchonError> {
+    enqueue_from(ctx, req, asker, None).await
+}
+
+/// Enqueue `req`; `imported` is the GitHub issue it was read from, if any.
+async fn enqueue_from(
     ctx: &DaemonContext,
     mut req: EnqueueRequest,
     (by, provenance): (Authority, &risk_accept::Provenance),
+    imported: Option<&GithubRef>,
 ) -> Result<QueueItem, ArchonError> {
     req.intent = resolve_intent(ctx, req.intent.as_ref(), req.onto.as_ref()).await?;
     check_enqueue(&req.title, &req.brief, &req.tags, req.budget_usd)?;
@@ -81,6 +132,10 @@ async fn enqueue_item_as(
     let target = risk_accept::Target {
         pipeline: &resolved.pipeline,
         origin: req.origin.as_ref(),
+        imported,
+        import_key: None,
+        derived: false,
+        initiative: None,
         current: None,
         reshaped: false,
     };
@@ -89,6 +144,7 @@ async fn enqueue_item_as(
         .idempotency_key
         .as_deref()
         .filter(|k| !k.trim().is_empty());
+    check_import_key(key, imported)?;
     let target = (req.onto.as_ref(), !req.depends_on.is_empty());
     let onto = enqueue_onto(ctx, &env, &resolved.spec, target, key).await?;
     req.intent = resolve_pull_request_intent(ctx, req.intent.as_ref(), onto.as_ref()).await?;
@@ -105,6 +161,7 @@ async fn enqueue_item_as(
         model_plan: req.model_plan.clone(),
     };
     let mut item = unplanned_item(&req, (&env, &resolved), onto);
+    item.imported_from = imported.cloned().map(Box::new);
     let mut legacy = None;
     if let Some(key) = key {
         let local = local_onto(&env, target.0);
@@ -181,6 +238,7 @@ fn unplanned_item(
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: now,
         updated_at: now,

@@ -85,6 +85,7 @@ pub fn item(repo: Option<&Repo>, title: &str) -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: t(1),
         updated_at: t(1),

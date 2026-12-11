@@ -91,6 +91,22 @@ async fn confirmed(h: &Harness, request: Request, seq: u64) {
     deliver(h, seq + 1, user("yes")).await;
 }
 
+/// The `escalate=off` entries of the Authority feed: the item each names, and its result.
+async fn escalate_off_audits(h: &Harness) -> Vec<(String, String)> {
+    let feed = h.ctx.store.lock().await.feed_after(0, 1000).unwrap();
+    feed.into_iter()
+        .filter_map(|row| match row.entry {
+            FeedEntry::Authority {
+                action,
+                result,
+                after,
+                ..
+            } if action == "escalate=off" => Some((after["item"].as_str()?.to_owned(), result)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The operator actions the Authority feed says were applied.
 async fn authority_feed(h: &Harness) -> Vec<String> {
     let feed = h.ctx.store.lock().await.feed_after(0, 1000).unwrap();
@@ -161,10 +177,19 @@ async fn escalate_off_needs_a_fresh_verbatim_operator_citation() {
     confirmed(&h, update(&queued, "escalate=off"), 13).await;
     assert!(h.item(&queued.id).await.risk_accepted);
     assert_eq!(
-        authority_feed(&h).await.len(),
-        2,
-        "the feed records both sets"
+        authority_feed(&h).await,
+        ["escalate=off", "enqueue", "escalate=off", "update_item"],
+        "the feed records both requests and both stored sets"
     );
+    // Each stored set names its item, the new enqueued one included.
+    let audits = escalate_off_audits(&h).await;
+    let items: Vec<_> = audits.iter().map(|(item, _)| item.as_str()).collect();
+    assert_eq!(items, [stored.id.as_str(), queued.id.as_str()]);
+    let applied = format!(
+        "applied to {}: risk accepted by operator (inbox 11)",
+        stored.id
+    );
+    assert_eq!(audits[0].1, applied);
 }
 
 #[tokio::test]
@@ -180,7 +205,82 @@ async fn a_whole_message_operator_command_turns_it_off() {
     let stored = h.item(&queued.id).await;
     assert!(stored.risk_accepted, "{:?}", stored.risk_acceptance);
     assert_eq!(stored.risk_acceptance.unwrap().inbox, Some(1));
-    assert_eq!(authority_feed(&h).await.len(), 1);
+    assert_eq!(authority_feed(&h).await, ["escalate=off", "update_item"]);
+    let [(audited, result)] = escalate_off_audits(&h).await.try_into().unwrap();
+    assert_eq!(audited, queued.id.as_str());
+    assert!(result.contains("(inbox 1)"), "{result}");
+}
+
+/// A command after enough leading whitespace to fill the evidence window
+/// once panicked on a blank quote; now the words parsed are the words quoted.
+#[tokio::test]
+async fn a_command_after_leading_whitespace_quotes_its_own_words() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", queued.id);
+    let padded = format!("{}\n\t{command}", " ".repeat(4_000));
+    deliver(&h, 1, user(&padded)).await;
+    let stored = h.item(&queued.id).await;
+    let citation = stored.risk_acceptance.expect("the command applied");
+    assert_eq!(
+        (citation.inbox, citation.quote.as_str()),
+        (Some(1), command.as_str())
+    );
+}
+
+/// Connect `h` to a fake Aether whose GitHub watcher serves `o/r`; the
+/// returned guard keeps it running.
+async fn github_watcher(h: &Harness) -> (tempfile::TempDir, archon_aether::fake::FakeAether) {
+    use archon_aether::{AetherClient, fake::FakeAether};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeAether::start(&dir.path().join("authority.sock"))
+        .await
+        .unwrap();
+    let status = json!({"revision": 1, "repositories": [], "config": {
+        "enabled": true, "mention_regex": "m", "label_regex": "l", "poll_interval_secs": 120,
+        "repositories": [{"repository": "o/r", "enabled": true, "agent": common::ORCHESTRATOR,
+            "dispatch": {"mode": "fixed"}, "allowed_users": null}]}});
+    fake.set_default(
+        "get_github_watcher",
+        archon_aether::fake::Scripted::reply("github_watcher", status),
+    );
+    let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
+    h.ctx
+        .aether
+        .replace(Some(std::sync::Arc::new(client)))
+        .unwrap();
+    (dir, fake)
+}
+
+fn github_comment(text: &str) -> serde_json::Value {
+    json!({"kind":"external_trigger", "source":"github", "operator":true,
+        "payload":{"repository":"o/r", "number":12,"requester":"octocat","operator":true,"text":text}})
+}
+
+#[tokio::test]
+async fn a_github_command_past_its_cited_words_never_applies() {
+    let h = harness(AetherMode::Dedicated).await;
+    let _aether = github_watcher(&h).await;
+    let padded = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", padded.id);
+    let text = format!("@archon{}{command}", " ".repeat(4_000));
+    deliver(&h, 1, github_comment(&text)).await;
+    deliver(&h, 2, github_comment("@archon yes")).await;
+    let stored = h.item(&padded.id).await;
+    assert!(
+        !stored.risk_accepted && stored.risk_acceptance.is_none(),
+        "a command its citation cannot quote never applies: {stored:?}"
+    );
+    let feed =
+        serde_json::to_string(&h.ctx.store.lock().await.feed_after(0, 1000).unwrap()).unwrap();
+    assert!(feed.contains("Operator command ignored"), "{feed}");
+    let plain = queued(&h).await;
+    let command = format!("/archon item {} escalate=off", plain.id);
+    deliver(&h, 3, github_comment(&format!("@archon {command}"))).await;
+    deliver(&h, 4, github_comment("@archon yes")).await;
+    let citation = h.item(&plain.id).await.risk_acceptance;
+    let citation = citation.expect("a command at the start of a comment applies, confirmed");
+    assert!(citation.quote.contains(&command), "{citation:?}");
 }
 
 #[tokio::test]
@@ -582,6 +682,295 @@ async fn a_steer_with_a_note_and_escalate_off_lands_both_on_a_queued_item() {
 }
 
 #[tokio::test]
+async fn an_initiative_member_never_gets_escalate_off() {
+    use archon_core::initiative::{EnqueueInitiative, InitiativeMember};
+    let h = harness(AetherMode::Dedicated).await;
+    let planned = InitiativeMember {
+        intent: None,
+        onto: None,
+        repo: RepoRef(REPO_NAME.into()),
+        brief: "open the socket to the group".into(),
+        title: None,
+        pipeline: Some("direct".into()),
+        model_plan: None,
+        model_reasons: None,
+        autonomy: Default::default(),
+        after: Vec::new(),
+    };
+    let request = EnqueueInitiative {
+        title: "Open the sockets".into(),
+        contract: "Both sockets open to the group.".into(),
+        atomic: false,
+        idempotency_key: None,
+        members: vec![planned.clone(), planned],
+    };
+    let Ok(Reply::Initiative(detail)) = h.cli(Request::EnqueueInitiative(request)).await else {
+        panic!("the initiative is queued");
+    };
+    let member = detail.members[0].clone();
+    assert!(member.initiative.is_some() && member.pipeline == "direct");
+    let refused = h.cli(update(&member, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    deliver(&h, 1, user(SAID)).await;
+    let asked = h.orchestrator(cited(update(&member, "escalate=off"), 1, SAID));
+    let refused = asked.await.expect_err("refused before asking");
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    let steer = Request::SteerItem {
+        item: member.id.clone(),
+        steer: Steer {
+            autonomy: Some(knobs("escalate=off")),
+            ..Steer::default()
+        },
+    };
+    let refused = h.cli(steer).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    let cancelled = QueueState::Cancelled { reason: None };
+    let now = archon_core::now();
+    let store = &h.ctx.store;
+    store
+        .lock()
+        .await
+        .transition_item(&member.id, cancelled, now)
+        .unwrap();
+    let retry = Request::RetryItem {
+        item: member.id.clone(),
+        autonomy: Some(knobs("escalate=off")),
+        model_plan: None,
+        model_reasons: None,
+        fresh: false,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    };
+    let refused = h.cli(retry).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("member of initiative"),
+        "{refused}"
+    );
+    assert!(accepted_items(&h).await.is_empty());
+}
+
+/// A refresh is work archond wrote for another item, so it is never granted.
+#[tokio::test]
+async fn a_refresh_never_gets_escalate_off() {
+    let h = harness(AetherMode::Dedicated).await;
+    let owner = queued(&h).await;
+    h.dispatch().await;
+    let refreshed = {
+        let mut store = h.ctx.store.lock().await;
+        let run = store.runs_for_item(&owner.id).unwrap().pop();
+        let refresh = archon_queue::store::stacks::Refresh {
+            base: "main".into(),
+            sha: "c".repeat(40),
+            from: None,
+        };
+        let owner = store.item(&owner.id).unwrap();
+        let run = run.expect("the owner's run");
+        store.enqueue_refresh(&owner, &run, &refresh).unwrap()
+    };
+    assert_eq!(refreshed.pipeline, "direct");
+    let refused = h.cli(update(&refreshed, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("restack fix or refresh"),
+        "{refused}"
+    );
+    assert!(!h.item(&refreshed.id).await.risk_accepted);
+}
+
+/// Work the operator queued onto another item's branch is their own, so
+/// unlike a refresh it may be granted.
+#[tokio::test]
+async fn an_item_queued_onto_a_branch_is_still_the_callers_own() {
+    let h = harness(AetherMode::Dedicated).await;
+    let owner = queued(&h).await;
+    let model = queued(&h).await;
+    let mut onto = model.clone();
+    onto.id = archon_core::id::QueueItemId::new();
+    onto.model_plan = model.model_plan.copy_for(&model.id, &onto.id, None);
+    let fix = archon_queue::store::stacks::StackFix {
+        owner: owner.id.clone(),
+        branch: "archon/owner".into(),
+        team: false,
+        refresh: None,
+    };
+    let target = archon_core::pull_request::OntoTarget::Item(owner.id.clone());
+    let asked = archon_queue::store::Asked::everything(&onto);
+    let onto = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .enqueue_onto_branch(&onto, (None, &asked), &target, Some(&fix))
+        .unwrap();
+    let granted = item(h.cli(update(&onto, "escalate=off")).await);
+    assert!(granted.risk_accepted, "{granted:?}");
+}
+
+/// A grant stored without its Authority entry, as a crash between the two
+/// writes leaves it, gets the entry before its build starts; once only.
+#[tokio::test]
+async fn a_build_never_takes_an_unaudited_risk() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    crash_after_storing(&h, &queued).await;
+    h.dispatch().await;
+    assert!(
+        h.item(&queued.id).await.state.is_active(),
+        "its build started"
+    );
+    let audits = escalate_off_audits(&h).await;
+    let [(named, result)] = audits.as_slice() else {
+        panic!("one entry restored: {audits:?}");
+    };
+    assert_eq!(named, queued.id.as_str());
+    assert!(
+        result.starts_with(&format!("applied to {}", queued.id)),
+        "{result}"
+    );
+
+    let h = harness(AetherMode::Dedicated).await;
+    let accepted = item(h.cli(enqueue("direct", "escalate=off")).await);
+    h.dispatch().await;
+    assert!(
+        h.item(&accepted.id).await.state.is_active(),
+        "its build started"
+    );
+    assert_eq!(
+        escalate_off_audits(&h).await.len(),
+        1,
+        "an audited grant is not audited again"
+    );
+}
+
+/// Store a grant on `item` with no Authority entry, past the store, as an
+/// earlier build of Archon left one.
+async fn crash_after_storing(h: &Harness, item: &QueueItem) {
+    let grant = archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now());
+    let _store = h.ctx.store.lock().await;
+    let db = rusqlite::Connection::open(h.ctx.paths.data_dir.join("archon.db")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE items SET data = json_set(data, '$.risk_accepted', json('true'), \
+             '$.risk_acceptance', json(?2)) WHERE id = ?1",
+            [item.id.as_str(), &serde_json::to_string(&grant).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "one item");
+}
+
+/// A grant never used still gets its entry: a daemon start restores it for
+/// a cancelled item, and a clear writes the grant's entry before its own.
+#[tokio::test]
+async fn every_stored_grant_gets_its_entry_once_used_or_not() {
+    let h = harness(AetherMode::Dedicated).await;
+    let cancelled = queued(&h).await;
+    crash_after_storing(&h, &cancelled).await;
+    let cancel = Request::CancelItem {
+        item: cancelled.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel).await.expect("cancelled");
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover");
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover again");
+    let audits = escalate_off_audits(&h).await;
+    assert_eq!(audits.len(), 1, "restored once: {audits:?}");
+    assert_eq!(audits[0].0, cancelled.id.as_str());
+
+    let cleared = queued(&h).await;
+    crash_after_storing(&h, &cleared).await;
+    h.cli(update(&cleared, "escalate=on"))
+        .await
+        .expect("cleared");
+    let audits = escalate_off_audits(&h).await;
+    assert_eq!(audits.len(), 2, "the cleared grant's entry: {audits:?}");
+    assert_eq!(audits[1].0, cleared.id.as_str());
+    let actions = authority_feed(&h).await;
+    assert!(
+        actions.ends_with(&["escalate=off".into(), "escalate=on".into()]),
+        "{actions:?}"
+    );
+}
+
+/// A key a caller gave before `github:` was reserved, even the bare prefix,
+/// refuses escalate=off like an import and never stops archond.
+#[tokio::test]
+async fn a_bare_import_prefix_key_refuses_escalate_off_without_a_panic() {
+    let h = harness(AetherMode::Dedicated).await;
+    let model = queued(&h).await;
+    let mut legacy = model.clone();
+    legacy.id = archon_core::id::QueueItemId::new();
+    legacy.model_plan = model.model_plan.copy_for(&model.id, &legacy.id, None);
+    let legacy = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .insert_item(&legacy, Some("github:"))
+        .unwrap();
+    let refused = h.cli(update(&legacy, "escalate=off")).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("import key \"github:\""),
+        "{refused}"
+    );
+    h.cli(update(&legacy, "escalate=on"))
+        .await
+        .expect("a tightening still applies");
+    assert!(!h.item(&legacy.id).await.risk_accepted);
+}
+
+/// The post of a failed build keeps the acceptance, however long its title.
+#[tokio::test]
+async fn a_failed_builds_post_says_the_operator_accepted_the_risk() {
+    let h = harness(AetherMode::Dedicated).await;
+    let mut request = enqueue("direct", "escalate=off");
+    let Request::Enqueue(enqueue_request) = &mut request else {
+        unreachable!("built as an enqueue")
+    };
+    enqueue_request.title = format!("a risky change {}", "with a long title ".repeat(9));
+    let accepted = item(h.cli(request).await);
+    assert!(accepted.risk_accepted);
+    h.dispatch().await;
+    h.settle_running(|_| archon_core::run::StageOutcome::Failed {
+        error: "the socket would not open".into(),
+        infra: false,
+    })
+    .await;
+    assert!(matches!(
+        h.item(&accepted.id).await.state,
+        QueueState::Failed { .. }
+    ));
+    let kinds = [
+        archon_core::notify::NotificationKind::Outcome,
+        archon_core::notify::NotificationKind::Blocker,
+    ];
+    let mut posts = Vec::new();
+    for kind in kinds {
+        posts.extend(h.notices(kind).await);
+    }
+    let [post] = posts.try_into().expect("one failure post");
+    assert!(post.starts_with("Failed: a risky change"), "{post}");
+    assert!(
+        post.contains("… [risk accepted by operator (operator CLI)] — "),
+        "{post}"
+    );
+}
+
+#[tokio::test]
 async fn a_steer_kept_at_preflight_whose_risk_changed_before_the_build_started_delivers_nothing() {
     const NOTE: &str = "This note must not reach a build whose escalate=on was refused";
     let h = harness(AetherMode::Dedicated).await;
@@ -685,4 +1074,44 @@ async fn a_steer_whose_restaging_is_refused_once_the_build_started_delivers_noth
     let after = h.item(&queued.id).await;
     assert_eq!(after.autonomy.report, queued.autonomy.report);
     nothing_steered(&h, &queued, NOTE).await;
+}
+
+/// A grant an earlier build stored on an imported item never builds on it,
+/// and gets no entry naming it as the operator's grant.
+#[tokio::test]
+async fn a_stored_grant_on_an_imported_item_never_authorizes_its_build() {
+    let h = harness(AetherMode::Dedicated).await;
+    let imported = queued(&h).await;
+    crash_after_storing(&h, &imported).await;
+    {
+        let _store = h.ctx.store.lock().await;
+        let db = rusqlite::Connection::open(h.ctx.paths.data_dir.join("archon.db")).unwrap();
+        db.execute(
+            "UPDATE items SET data = json_set(data, '$.imported_from', json(?2)) WHERE id = ?1",
+            [
+                imported.id.as_str(),
+                r#"{"host":"github.com","repo":"o/r","number":1,"kind":"issue"}"#,
+            ],
+        )
+        .unwrap();
+    }
+    h.dispatch().await;
+    let state = h.item(&imported.id).await.state;
+    assert!(format!("{state:?}").contains("may not use"), "{state:?}");
+    assert!(escalate_off_audits(&h).await.is_empty(), "never audited");
+}
+
+/// A "yes" followed by more than the evidence keeps is not a bare answer.
+#[tokio::test]
+async fn a_clipped_reply_confirms_nothing() {
+    let h = harness(AetherMode::Dedicated).await;
+    let queued = queued(&h).await;
+    deliver(&h, 1, user(SAID)).await;
+    let asked = h
+        .orchestrator(cited(update(&queued, "escalate=off"), 1, SAID))
+        .await;
+    assert!(matches!(asked, Ok(Reply::Question(_))), "{asked:?}");
+    let long = format!("yes{}but not this one", " ".repeat(4_000));
+    deliver(&h, 2, user(&long)).await;
+    assert!(!h.item(&queued.id).await.risk_accepted);
 }

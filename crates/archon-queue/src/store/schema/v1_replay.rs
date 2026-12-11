@@ -69,6 +69,7 @@ fn item(repo: &Repo, pipeline: &str) -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: v1_time(),
         updated_at: v1_time(),

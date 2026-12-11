@@ -61,6 +61,7 @@ fn critical_item() -> QueueItem {
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: archon_core::queue::QueueState::Queued,
         created_at: at,
         updated_at: at,

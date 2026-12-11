@@ -268,6 +268,10 @@ pub struct QueueItem {
     /// The initiative it is a member of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiative: Option<InitiativeId>,
+    /// The GitHub issue `import_issue` made it from, whose title and body
+    /// are its brief: like an external origin, it never gets escalate=off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<Box<crate::protocol::github_links::GithubRef>>,
     /// The existing pull request it delivers into, frozen at enqueue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onto: Option<Box<OntoPullRequest>>,
@@ -526,6 +530,7 @@ mod tests {
             risk: None,
             risk_accepted: false,
             risk_acceptance: None,
+            imported_from: None,
             state: QueueState::Queued,
             created_at: crate::now(),
             updated_at: crate::now(),

@@ -129,6 +129,7 @@ async fn prepare_member(
         risk: None,
         risk_accepted: false,
         risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: initiative.created_at,
         updated_at: initiative.created_at,

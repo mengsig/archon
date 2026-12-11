@@ -5968,8 +5968,16 @@ knob: `[autonomy] default`/`max` and the registry refuse it. `off` applies to
 `request_authority`). The item records it as `risk_acceptance` (shown with the
 derived `risk_accepted`), and its build prompt then lists security,
 concurrency, migration and public-API risks instead of escalating for them.
-Retries keep it; new and dependent items do not inherit it, and a steer that
-switches pipeline or inserts a stage clears it.
+The prompt names only where the operator said it; the quote stays in the
+citation and the Authority feed. An item queued for an external request,
+imported from a GitHub issue (`imported_from`, its `imported` link or its
+`github:` import key), in an initiative, or a restack fix or refresh
+archond queued (not an item queued onto a branch) refuses it. Each set's
+Authority entry is written once, with a `risk_audit:<item>` marker in one
+transaction; daemon start, build start (or it fails) and a clear restore a
+missing one. Retries keep it; new and dependent items,
+restack fixes and refreshes do not inherit it, and a steer that switches
+pipeline or inserts a stage clears it.
 
 The defaults are `review = standard`, `proposal = off`, `report = off`,
 `merge = manual` and `tools = guarded`. `[autonomy] default` in either

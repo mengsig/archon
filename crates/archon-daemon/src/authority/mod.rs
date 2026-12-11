@@ -171,6 +171,8 @@ pub(crate) async fn apply_audited(
     before: Value,
 ) -> Result<Reply, ArchonError> {
     let label = crate::handlers::command_name(&action);
+    let cited =
+        archon_core::risk_acceptance::RiskAcceptance::cited(message, quote, archon_core::now())?;
     audit(
         ctx,
         message,
@@ -180,8 +182,6 @@ pub(crate) async fn apply_audited(
         serde_json::to_value(&action)?,
     )
     .await?;
-    let cited =
-        archon_core::risk_acceptance::RiskAcceptance::cited(message, quote, archon_core::now());
     match actions::apply(ctx, action.clone(), cited).await {
         Ok(reply) => {
             let after = actions::snapshot(ctx, &action).await?;

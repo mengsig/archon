@@ -395,8 +395,11 @@ fn issue_number(url: &str, slug: &str) -> Option<u64> {
     if !host.eq_ignore_ascii_case(GH_HOST) || !named.eq_ignore_ascii_case(slug) {
         return None;
     }
-    let digits = !number.is_empty() && !number.starts_with('0');
-    let number: u64 = number.parse().ok().filter(|_| digits)?;
+    let digits = number.bytes().all(|b| b.is_ascii_digit());
+    if number.is_empty() || !digits || number.starts_with('0') {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
     assert!(number > 0, "an issue number is positive");
     Some(number)
 }
@@ -523,6 +526,12 @@ mod tests {
             "https://github.com/mengsig/archon/issues/07",
             "https://github.com/mengsig/archon/issues/",
             "https://github.com/mengsig/archon/issues/7x",
+            "https://github.com/mengsig/archon/issues/+0",
+            "https://github.com/mengsig/archon/issues/+00",
+            "https://github.com/mengsig/archon/issues/+7",
+            "https://github.com/mengsig/archon/issues/-7",
+            "https://github.com/mengsig/archon/issues/0",
+            "https://github.com/mengsig/archon/issues/99999999999999999999",
             "https://gitlab.com/mengsig/archon/issues/7",
             "http://github.com/mengsig/archon/issues/7",
             "https://github.com/mengsig/archon/extra/issues/7",

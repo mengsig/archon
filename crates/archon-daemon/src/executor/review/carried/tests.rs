@@ -336,6 +336,8 @@ mod gathered {
     use archon_core::run::{PipelineRun, RunState};
     use archon_queue::{RunReview, Store};
 
+    use archon_pipeline::review::roles::VerificationRole;
+
     use super::super::{budget, carried};
     use super::{finding, record};
 
@@ -564,6 +566,77 @@ mod gathered {
             "agt_a:1 was settled by the second item"
         );
         assert!(found.heads.contains(&fixed) && found.heads.contains(&read));
+    }
+
+    #[test]
+    fn an_item_settling_its_own_id_keeps_another_items_blocker_of_that_id_open() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (read, fixed) = ("1".repeat(40), "2".repeat(40));
+        let first = enqueue(&mut store, None);
+        delivered(
+            &mut store,
+            &first,
+            vec![record(
+                &read,
+                vec![finding("CR-1", "src/a.rs:3", Some("crash"))],
+                &[],
+            )],
+        );
+        let second = enqueue(&mut store, Some(onto_pr(&read)));
+        delivered(
+            &mut store,
+            &second,
+            vec![
+                record(&fixed, vec![finding("CR-1", "src/b.rs:1", None)], &[]),
+                super::RoleReviewRecord {
+                    agent: "agt_b".into(),
+                    ..record(&fixed, Vec::new(), &["CR-1"])
+                },
+            ],
+        );
+        let third = enqueue(&mut store, Some(onto_pr(&fixed)));
+        let run = start(&mut store, &third, "archon/part-1");
+        let found = carried(&store, &run)
+            .unwrap()
+            .expect("a reviewed change carries");
+        let open = found
+            .handed
+            .get("CR-1")
+            .expect("the first item's CR-1 stays open");
+        assert_eq!(open.location.as_deref(), Some("src/a.rs:3"));
+    }
+
+    #[test]
+    fn a_resolution_by_another_role_settles_no_handed_blocker() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (read, fixed) = ("1".repeat(40), "2".repeat(40));
+        let first = enqueue(&mut store, None);
+        delivered(
+            &mut store,
+            &first,
+            vec![record(
+                &read,
+                vec![finding("CR-1", "src/a.rs:3", None)],
+                &[],
+            )],
+        );
+        let second = enqueue(&mut store, Some(onto_pr(&read)));
+        delivered(
+            &mut store,
+            &second,
+            vec![super::RoleReviewRecord {
+                agent: "agt_b".into(),
+                role: Some(VerificationRole::Qa),
+                ..record(&fixed, Vec::new(), &["CR-1"])
+            }],
+        );
+        let third = enqueue(&mut store, Some(onto_pr(&fixed)));
+        let run = start(&mut store, &third, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        assert!(
+            found.handed.contains_key("CR-1"),
+            "only code_reviewer settles CR-1"
+        );
     }
 
     #[test]

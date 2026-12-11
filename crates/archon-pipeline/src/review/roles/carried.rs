@@ -89,11 +89,9 @@ impl CarriedScope {
         if always_blocks(finding.category.as_deref()) || always_blocks(Some(&finding.summary)) {
             return false;
         }
-        let Some(path) = finding.path().map(normalize_path) else {
-            return false;
-        };
+        let path = finding.path().map(normalize_path).unwrap_or_default();
         let outside = self.tracked_paths.contains(&path) && !self.delta_paths.contains(&path);
-        assert!(!path.is_empty(), "a finding's path names a file");
+        assert!(!outside || !path.is_empty(), "a freed finding names a file");
         outside
     }
 }
@@ -237,6 +235,8 @@ mod tests {
             "src/new.rs:1, src/old.rs:1",
             "new.rs:1",
             "fn new in the parser",
+            "././:1",
+            "./",
         ] {
             let mut read = verdict(vec![finding("agt_r:1", Some(location), None)]);
             assert!(read.freeze(&scope(&[])).is_empty(), "{location} blocks");

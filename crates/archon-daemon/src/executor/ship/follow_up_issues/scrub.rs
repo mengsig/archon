@@ -137,8 +137,9 @@ fn scrubbed_word(word: &str) -> String {
         .map(|(at, _)| (at, SECRET));
     let lower = word.to_ascii_lowercase();
     let keyed = SECRET_KEYS.iter().filter_map(|key| {
-        let value = lower.find(key)? + key.len();
-        (value < word.len() && !word[value..].starts_with(SECRET)).then_some((value, SECRET))
+        let mut values = lower.match_indices(key).map(|(at, _)| at + key.len());
+        let value = values.find(|v| *v < word.len() && !word[*v..].starts_with(SECRET))?;
+        Some((value, SECRET))
     });
     let local = LOCAL_ROOTS.iter().filter_map(|root| {
         let (at, _) = word.match_indices(root).find(|(at, _)| starts(*at))?;
@@ -190,6 +191,12 @@ mod tests {
     fn a_url_with_userinfo_still_has_its_other_credentials_replaced() {
         let said = roots().scrub("https://u:pw@host/x?k=ghp_abcdefgh12345678");
         assert_eq!(said, "https://[redacted]@host/x?k=[redacted]");
+    }
+
+    #[test]
+    fn a_repeated_key_has_each_value_replaced() {
+        let said = roots().scrub("https://token=a@host/x?token=opaque123");
+        assert!(!said.contains("opaque123"), "{said}");
     }
 
     #[test]

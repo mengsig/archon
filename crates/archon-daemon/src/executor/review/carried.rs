@@ -63,18 +63,27 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     found.own_open = open_in(own_records.into_iter()).into_keys().collect();
     // A fresh retry starts again from the base branch: it carries no other item's review.
     if let Some(onto) = item.onto.as_ref().filter(|_| item.fresh_retries == 0) {
-        let mut sources = Vec::new();
+        // Oldest first: an item target not yet delivered to the pull request is the newest.
+        let mut sources = store.items_delivered_to(&onto.pr)?;
         if let OntoTarget::Item(target) = &onto.target {
             sources.push(target.clone());
         }
-        sources.extend(store.items_delivered_to(&onto.pr)?);
         sources.retain(|source| *source != item.id);
-        let mut resolved = BTreeSet::new();
-        for source in dedupe(sources).into_iter().rev() {
-            handed_from(store, &source, &mut found, &mut resolved)?;
+        let read = (dedupe(sources).iter())
+            .map(|id| Source::read(store, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut open = BTreeMap::new();
+        for (at, source) in read.iter().enumerate() {
+            source.settle(at, &mut open);
         }
-        // A blocker one source raised and another settled is not handed over.
-        found.handed.retain(|id, _| !resolved.contains(id));
+        found.handed = (open.into_iter())
+            .filter_map(|(id, raised): (String, Vec<(usize, RoleFinding)>)| {
+                Some((id, raised.last()?.1.clone()))
+            })
+            .collect();
+        for source in read.into_iter().rev() {
+            found.heads.extend(source.heads);
+        }
     }
     found.heads = dedupe(found.heads);
     found.heads.truncate(MAX_BASELINES);
@@ -105,45 +114,75 @@ fn run_heads<'a>(
     Ok((heads, records))
 }
 
-/// Add what item `source`'s reviews left: the heads they read, run by run from
-/// the newest, its open blockers, and every ID it resolved to `resolved`.
-fn handed_from(
-    store: &Store,
-    source: &QueueItemId,
-    found: &mut Carried,
-    resolved: &mut BTreeSet<String>,
-) -> Result<(), ArchonError> {
-    let ledger: ReviewBudgetLedger = budget::load(store, source)?;
-    let heads_before = found.heads.len();
-    let runs = store.runs_for_item(source)?;
-    let mut passed = None;
-    for run in runs.iter().rev() {
-        let (heads, _) = run_heads(store, run, &ledger)?;
-        // A verified pass of its newest run leaves nothing open, however its IDs were settled.
-        passed.get_or_insert(store.run_review(&run.id)?.is_some());
-        found.heads.extend(heads);
-    }
-    let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
-    found.heads.extend(reviewed_heads(None, &all));
-    for record in &ledger.records {
-        if let RoleRecordKind::Verdict {
-            resolved_findings, ..
-        } = &record.kind
-        {
-            resolved.extend(resolved_findings.iter().cloned());
+/// What one item's reviews left a change that continues it.
+struct Source {
+    /// The heads they read, run by run from the newest.
+    heads: Vec<String>,
+    ledger: ReviewBudgetLedger,
+    /// Whether its newest run passed a verified review.
+    passed: bool,
+}
+
+impl Source {
+    fn read(store: &Store, id: &QueueItemId) -> Result<Self, ArchonError> {
+        let ledger: ReviewBudgetLedger = budget::load(store, id)?;
+        let runs = store.runs_for_item(id)?;
+        let mut heads = Vec::new();
+        let mut passed = None;
+        for run in runs.iter().rev() {
+            let (read, _) = run_heads(store, run, &ledger)?;
+            passed.get_or_insert(store.run_review(&run.id)?.is_some());
+            heads.extend(read);
         }
+        let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
+        heads.extend(reviewed_heads(None, &all));
+        let passed = passed == Some(true);
+        assert!(
+            !passed || !heads.is_empty(),
+            "a verified pass names its head"
+        );
+        assert!(heads.iter().all(|h| !h.is_empty()), "a head names a commit");
+        Ok(Self {
+            heads,
+            ledger,
+            passed,
+        })
     }
-    if passed != Some(true) {
-        for (id, finding) in open_in(ledger.records.iter()) {
-            found.handed.entry(id).or_insert(finding);
+
+    /// Replay this item's (source `at`'s) verdicts in order over `open`, each ID's
+    /// blockers by source: a resolution by the blocker's role settles this item's
+    /// own, else those older items handed it. A verified pass raises nothing.
+    fn settle(&self, at: usize, open: &mut BTreeMap<String, Vec<(usize, RoleFinding)>>) {
+        for record in &self.ledger.records {
+            let RoleRecordKind::Verdict {
+                findings,
+                resolved_findings,
+                ..
+            } = &record.kind
+            else {
+                continue;
+            };
+            let by_role = |f: &RoleFinding| record.role.is_none_or(|role| role == f.role);
+            for id in resolved_findings {
+                let Some(raised) = open.get_mut(id) else {
+                    continue;
+                };
+                let own = raised.iter().any(|(from, f)| *from == at && by_role(f));
+                raised.retain(|(from, f)| !by_role(f) || (own && *from != at));
+            }
+            for finding in findings.iter().filter(|f| f.blocking && !self.passed) {
+                let raised = open.entry(finding.id.clone()).or_default();
+                raised.retain(|(from, _)| *from != at);
+                raised.push((at, finding.clone()));
+            }
         }
+        assert!(
+            open.values()
+                .flatten()
+                .all(|(from, f)| *from <= at && f.blocking),
+            "only blockers raised so far are open"
+        );
     }
-    assert!(found.heads.len() >= heads_before, "heads are only added");
-    assert!(
-        passed != Some(true) || found.heads.len() > heads_before,
-        "a verified pass names its head"
-    );
-    Ok(())
 }
 
 /// The heads a run's reviews read, newest first: the one archond verified, then
@@ -241,13 +280,18 @@ pub(super) fn scope_in(
     Ok(None)
 }
 
-/// The NUL-separated paths a git command lists, unquoted.
+/// The NUL-separated paths a git command lists, unquoted. A path that is not
+/// UTF-8 is left out: no finding's location can name it.
 fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError> {
     assert!(args.contains(&"-z"), "paths are read NUL-separated");
-    let out = crate::worktree::daemon_git::DaemonGit::sealed_in(workspace)
+    let ran = crate::worktree::daemon_git::DaemonGit::sealed_in(workspace)
         .args(args.iter().copied())
-        .text()?;
-    let paths: Vec<String> = (out.split('\0'))
+        .output()?;
+    if !ran.status.success() {
+        return Err(ran.failure());
+    }
+    let paths: Vec<String> = (ran.stdout.split(|b| *b == 0))
+        .filter_map(|p| std::str::from_utf8(p).ok())
         .map(|p| p.trim_matches('\n'))
         .filter(|p| !p.is_empty())
         .map(str::to_owned)

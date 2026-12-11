@@ -157,6 +157,31 @@ async fn a_path_outside_every_known_root_reaches_neither_the_issue_nor_the_pr_no
 }
 
 #[tokio::test]
+async fn a_path_after_any_prefix_reaches_neither_the_issue_nor_the_pr_note() {
+    let (h, gh) = filing_harness(FollowUpIssues::On).await;
+    let leaky = "[INFO]C:\\build\\compiler.log [1/4]D:\\ci\\checkout\\src\\main.rs:22 \
+                 (/opt/x) \"/opt/x\" =C:\\x [x]/private/var/y rustc[1/4]/private/var/z \
+                 [INFO]buildC://ci/checkout/src/lib.rs";
+    ship_with(&h, json!([finding("REC-1", leaky)])).await;
+
+    let issue = serde_json::to_string(&gh.follow_up_issues()).unwrap();
+    let (_, pr) = gh.pr_labels(1);
+    for (payload, text) in [("issue", &issue), ("pull request note", &pr)] {
+        for leak in [
+            "compiler.log",
+            "checkout",
+            "main.rs",
+            "/opt/",
+            "C:",
+            "/private",
+        ] {
+            assert!(!text.contains(leak), "{payload} leaks {leak}: {text}");
+        }
+        assert!(text.contains("[INFO]<local path>"), "{payload}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn a_marked_issue_of_another_repository_is_refused() {
     let (h, gh) = filing_harness(FollowUpIssues::On).await;
     ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;

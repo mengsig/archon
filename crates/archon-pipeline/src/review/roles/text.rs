@@ -34,15 +34,17 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
         let Some(value) = strip_nested_label(line, "verdict") else {
             continue;
         };
-        let outcome = verdict_word(value);
-        if strip_list_marker(line.trim_start()).is_some() {
-            lines.extend(outcome);
-            continue;
-        }
+        let listed = strip_list_marker(line.trim_start()).is_some();
+        // A listed line may explain its verdict; it never states the outcome either way.
+        let outcome = if listed {
+            leading_verdict(value)
+        } else {
+            verdict_word(value)
+        };
         let outcome =
             outcome.ok_or_else(|| format!("unreadable verdict line `{}`", quoted(line)))?;
         lines.push(outcome);
-        if is_bare_label(line) {
+        if !listed && is_bare_label(line) {
             last = Some(outcome);
         }
     }
@@ -62,13 +64,25 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
     })
 }
 
-/// Every readable `Verdict:` line's outcome at any depth: fenced, quoted, indented or listed.
+/// Every `Verdict:` line's outcome at any depth (fenced, quoted, indented or listed), read
+/// by its leading word so an explained verdict counts; a line naming none is skipped.
 fn every_verdict(summary: &str) -> Vec<RoleOutcome> {
     summary
         .lines()
         .filter_map(|line| strip_nested_label(line, "verdict"))
-        .filter_map(verdict_word)
+        .filter_map(leading_verdict)
         .collect()
+}
+
+/// The verdict a value names whole, else its leading word's: `BLOCKED (data loss)` blocks.
+fn leading_verdict(value: &str) -> Option<RoleOutcome> {
+    verdict_word(value).or_else(|| {
+        let word = value.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let end = word
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(word.len());
+        RoleOutcome::parse_word(&word[..end])
+    })
 }
 
 /// The verdict a `Verdict:` label's value names, light markdown and end punctuation aside.
@@ -88,16 +102,23 @@ fn is_bare_label(line: &str) -> bool {
 /// line at any depth, or a blocking verdict or finding in any readable record or structured.
 pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
     let blocks = |record: &Value| {
+        // Any stated word but an acceptance claims a blocker: `REJECTED` does too.
         let stated = ["outcome", "verdict"].iter().any(|key| {
             record[*key]
                 .as_str()
-                .and_then(RoleOutcome::parse_word)
-                .is_some_and(|said| !said.is_accepted())
+                .is_some_and(|said| !leading_verdict(said).is_some_and(RoleOutcome::is_accepted))
         });
+        let flagged = |f: &Value| f["blocking"] == Value::Bool(true) || f["blocking"] == "true";
         let listed = record["findings"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|f| f["blocking"] == Value::Bool(true)));
-        stated || listed
+            .is_some_and(|list| list.iter().any(flagged));
+        let open = record["unresolved_findings"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+            || record["resolved_findings"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|r| r["resolved"] == Value::Bool(false)));
+        stated || listed || open
     };
     let said = every_verdict(summary)
         .iter()

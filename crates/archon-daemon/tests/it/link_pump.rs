@@ -2420,8 +2420,14 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
     let panics = Arc::new(AtomicUsize::new(0));
     let counted = panics.clone();
     let previous = std::panic::take_hook();
+    // The hook is process-wide: count only the watchdog's panics, not another test's.
     std::panic::set_hook(Box::new(move |info| {
-        counted.fetch_add(1, Ordering::SeqCst);
+        if info
+            .location()
+            .is_some_and(|at| at.file().ends_with("pump/watchdog.rs"))
+        {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
         previous(info);
     }));
     let malformed = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2457,6 +2463,7 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
                 .is_some_and(|s| s >= seq)
         })
         .await;
+    drop(std::panic::take_hook());
     assert_eq!(
         panics.load(Ordering::SeqCst),
         0,

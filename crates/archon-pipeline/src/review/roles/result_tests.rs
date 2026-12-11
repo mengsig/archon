@@ -130,6 +130,7 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
         "A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED".to_owned(),
         format!("```json\n{data}\nVERDICT: BLOCKED\n```\nDone."),
         "> VERDICT: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
+        "> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED".to_owned(),
         "    VERDICT: FAIL\n\nVERDICT: ACCEPTED".to_owned(),
         "+ Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
         "1. Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
@@ -146,7 +147,6 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
             "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
             edited("head", json!(&HEAD[..12]))
         ),
-        "> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED".to_owned(),
     ] {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
         assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
@@ -217,6 +217,12 @@ fn a_listed_verdict_must_agree_but_states_nothing() {
     for summary in [
         "- Verdict: BLOCKED\n\nVERDICT: ACCEPTED",
         "Notes:\n* VERDICT: BLOCKED\nVERDICT: ACCEPTED",
+        "- Verdict: BLOCKED because of data loss\nVERDICT: ACCEPTED",
+        "- Verdict: BLOCKED (1 blocking finding)\n\nVERDICT: ACCEPTED",
+        "* **Verdict:** **BLOCKED** - data loss",
+        "## Review\n- Role: code_reviewer\n- Verdict: BLOCKED — the migration drops the index\n",
+        "* Verdict: FAIL, tests do not pass\n\nVERDICT: PASS",
+        "- Verdict: not accepted\nVERDICT: ACCEPTED",
     ] {
         let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
         assert!(read.is_err(), "a listed blocker disagrees: {summary}");
@@ -254,6 +260,14 @@ fn a_blocker_is_claimed_by_a_verdict_a_finding_or_a_record() {
     ] {
         assert!(claims_blocker(&summary, None), "{summary}");
     }
+    let mut open = accepted();
+    open["unresolved_findings"] = json!(["R1"]);
+    let mut flagged = accepted();
+    flagged["findings"] = json!([{"id": "B3", "blocking": "true"}]);
+    for structured in [json!({"outcome": "REJECTED"}), open, flagged] {
+        assert!(claims_blocker("", Some(&structured)), "{structured}");
+    }
+    assert!(claims_blocker("VERDICT: BLOCKED - data loss", None));
     assert!(!claims_blocker(
         "- Verdict: PASS or FAIL\nVERDICT: ACCEPTED",
         Some(&accepted())

@@ -348,7 +348,7 @@ fn parse_role(structured: Option<&Value>) -> Result<VerificationRole, String> {
 }
 
 /// The outcome a result states: its final top-level `VERDICT:` line and its structured
-/// `outcome`/`verdict`, which must agree, as must every other verdict line its summary states.
+/// `outcome`/`verdict`, which must agree, as must every other verdict line its summary holds.
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
     let said = text::verdicts(summary)?;
     let from_data = RoleOutcome::from_structured(structured);
@@ -374,6 +374,8 @@ fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcom
         }
     };
     text::lines_agree(&said.lines, outcome)?;
+    // An example verdict that disagrees leaves the result ambiguous: it is restated.
+    text::lines_agree(&said.anywhere, outcome)?;
     Ok(outcome)
 }
 

@@ -1110,6 +1110,8 @@ async fn a_quoted_result_tail_is_no_record_and_replaces_nothing() {
         format!("```json\n{accepted}\n```\n  VERDICT: BLOCKED"),
         format!("```\nVERDICT: BLOCKED\n{accepted}\n```"),
         format!("> VERDICT: BLOCKED\n\n{accepted}"),
+        format!("+ Verdict: BLOCKED\n\n{accepted}"),
+        format!("1. Verdict: BLOCKED\n\n```json\n{accepted}\n```"),
     ] {
         assert_eq!(
             record_in_text(&beside),

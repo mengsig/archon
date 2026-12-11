@@ -126,6 +126,14 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
         "Review result: see the structured record\nVERDICT: ACCEPTED".to_owned(),
         format!("VERDICT: BLOCKED\n```json\n{data}\n```"),
         format!("VERDICT: BLOCKED\n\n{data}\n"),
+        // A blocking verdict at any depth leaves an acceptance ambiguous, examples too.
+        "A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED".to_owned(),
+        format!("```json\n{data}\nVERDICT: BLOCKED\n```\nDone."),
+        "> VERDICT: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
+        "    VERDICT: FAIL\n\nVERDICT: ACCEPTED".to_owned(),
+        "+ Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
+        "1. Verdict: BLOCKED\n\nVERDICT: ACCEPTED".to_owned(),
+        format!("1. Verdict: BLOCKED\n\nReview result: {data}\nVERDICT: ACCEPTED"),
     ] {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
         assert!(read.is_err(), "must be unreadable: {summary}\n{read:?}");
@@ -138,7 +146,6 @@ fn a_structured_acceptance_never_outvotes_its_own_summary() {
             "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
             edited("head", json!(&HEAD[..12]))
         ),
-        "A quoted example:\n```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED".to_owned(),
         "> VERDICT: BLOCKED was the old call\n\nVERDICT: ACCEPTED".to_owned(),
     ] {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
@@ -239,12 +246,16 @@ fn a_blocker_is_claimed_by_a_verdict_a_finding_or_a_record() {
     assert!(claims_blocker(&summary, None));
     assert!(claims_blocker("", Some(&json!({"verdict": "fail"}))));
     assert!(!claims_blocker("VERDICT: ACCEPTED", Some(&accepted())));
+    for summary in [
+        "> VERDICT: BLOCKED\nVERDICT: ACCEPTED".to_owned(),
+        "```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED".to_owned(),
+        "+ Verdict: BLOCKED\nVERDICT: ACCEPTED".to_owned(),
+        format!("Review result: {{not json\nReview result: {listed}\nVERDICT: ACCEPTED"),
+    ] {
+        assert!(claims_blocker(&summary, None), "{summary}");
+    }
     assert!(!claims_blocker(
-        "> VERDICT: BLOCKED\nVERDICT: ACCEPTED",
-        None
-    ));
-    assert!(!claims_blocker(
-        "```\nVERDICT: BLOCKED\n```\nVERDICT: ACCEPTED",
-        None
+        "- Verdict: PASS or FAIL\nVERDICT: ACCEPTED",
+        Some(&accepted())
     ));
 }

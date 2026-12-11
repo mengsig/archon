@@ -1,7 +1,10 @@
 //! What a role reviewer's summary states at top level, held against its structured result.
-//! Only top-level prose counts: fenced, quoted and indented lines are examples.
+//! Only top-level prose states a verdict: fenced, quoted and indented lines are examples,
+//! but every verdict line, at any depth, must agree with the outcome.
 
-use archon_core::run::{LineKind, markdown_lines, message_object, strip_label};
+use archon_core::run::{
+    LineKind, markdown_lines, message_object, strip_label, strip_list_marker, strip_nested_label,
+};
 use serde_json::Value;
 
 use super::{RoleOutcome, VerificationRole, commit_of, same_commit_id};
@@ -13,9 +16,11 @@ const MAX_QUOTED_CHARS: usize = 120;
 /// and the final line's when it is one. `Err` for a labelled line naming no one verdict.
 /// A list item's verdict must agree, but never states the outcome: a list may be examples.
 /// Nor does a decorated line (bold, heading): only a bare `Verdict:` line states it.
+/// `anywhere` holds every readable verdict line's at any depth, examples included.
 pub(super) struct SummaryVerdicts {
     pub lines: Vec<RoleOutcome>,
     pub last: Option<RoleOutcome>,
+    pub anywhere: Vec<RoleOutcome>,
 }
 
 pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
@@ -26,15 +31,11 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
         if kind != LineKind::Prose {
             continue;
         }
-        let Some(value) = strip_label(line, "verdict") else {
+        let Some(value) = strip_nested_label(line, "verdict") else {
             continue;
         };
-        let value = value
-            .trim()
-            .trim_matches(['*', '_', '`'])
-            .trim_end_matches(['.', '!']);
-        let outcome = RoleOutcome::parse_word(value);
-        if is_list_item(line) {
+        let outcome = verdict_word(value);
+        if strip_list_marker(line.trim_start()).is_some() {
             lines.extend(outcome);
             continue;
         }
@@ -49,7 +50,31 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
         last.is_none_or(|last| lines.last() == Some(&last)),
         "the final verdict is one of the lines"
     );
-    Ok(SummaryVerdicts { lines, last })
+    let anywhere = every_verdict(summary);
+    assert!(
+        anywhere.len() >= lines.len(),
+        "every top-level verdict line is one at some depth"
+    );
+    Ok(SummaryVerdicts {
+        lines,
+        last,
+        anywhere,
+    })
+}
+
+/// Every readable `Verdict:` line's outcome at any depth: fenced, quoted, indented or listed.
+fn every_verdict(summary: &str) -> Vec<RoleOutcome> {
+    summary
+        .lines()
+        .filter_map(|line| strip_nested_label(line, "verdict"))
+        .filter_map(verdict_word)
+        .collect()
+}
+
+/// The verdict a `Verdict:` label's value names, light markdown and end punctuation aside.
+fn verdict_word(value: &str) -> Option<RoleOutcome> {
+    let value = value.trim().trim_matches(['*', '_', '`']);
+    RoleOutcome::parse_word(value.trim_end_matches(['.', '!']))
 }
 
 /// Whether `line` opens with the `Verdict` label itself, undecorated.
@@ -59,18 +84,8 @@ fn is_bare_label(line: &str) -> bool {
         .is_some_and(|label| label.eq_ignore_ascii_case("verdict"))
 }
 
-/// A top-level list item: a `-`, `*` or `+` bullet or a numbered item.
-fn is_list_item(line: &str) -> bool {
-    let line = line.trim_start();
-    if let Some(rest) = line.strip_prefix(['-', '*', '+']) {
-        return rest.starts_with([' ', '\t']);
-    }
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    digits > 0 && line[digits..].starts_with(['.', ')'])
-}
-
-/// Whether a summary or its structured result claims a blocker anywhere a reader takes as
-/// meant: a blocking verdict or blocking finding at top level, in a record, or structured.
+/// Whether a summary or its structured result claims a blocker anywhere: a blocking verdict
+/// line at any depth, or a blocking verdict or finding in any readable record or structured.
 pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
     let blocks = |record: &Value| {
         let stated = ["outcome", "verdict"].iter().any(|key| {
@@ -84,15 +99,16 @@ pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
             .is_some_and(|list| list.iter().any(|f| f["blocking"] == Value::Bool(true)));
         stated || listed
     };
-    let said = markdown_lines(summary)
-        .filter(|(kind, _)| *kind == LineKind::Prose)
-        .filter_map(|(_, line)| strip_label(line, "verdict"))
-        .any(|value| {
-            let value = value.trim().trim_matches(['*', '_', '`']);
-            let value = value.trim_end_matches(['.', '!']);
-            RoleOutcome::parse_word(value).is_some_and(|said| !said.is_accepted())
-        });
-    let recorded = records(summary).is_ok_and(|found| found.iter().any(blocks));
+    let said = every_verdict(summary)
+        .iter()
+        .any(|said| !said.is_accepted());
+    // An unreadable record beside a blocking one hides no claim: each is read alone.
+    let recorded = summary
+        .lines()
+        .filter_map(|line| strip_nested_label(line, "review result"))
+        .filter_map(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
+        .chain(message_object(summary))
+        .any(|record| blocks(&record));
     said || recorded || structured.is_some_and(blocks)
 }
 

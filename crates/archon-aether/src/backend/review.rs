@@ -4,7 +4,9 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::{LineKind, StageOutcome, markdown_lines, message_object, strip_label};
+use archon_core::run::{
+    LineKind, StageOutcome, markdown_lines, message_object, strip_nested_label,
+};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -458,8 +460,7 @@ fn verdict_lines_agree(text: &str, record: &Value) -> bool {
         .filter_map(|key| record[*key].as_str())
         .find_map(accepts);
     text.lines()
-        .map(|line| line.trim_start().trim_start_matches(['>', ' ', '\t']))
-        .filter_map(|line| strip_label(line, "verdict"))
+        .filter_map(|line| strip_nested_label(line, "verdict"))
         .all(|value| {
             let value = value.trim().trim_matches(['*', '_', '`']);
             accepts(value.trim_end_matches(['.', '!']))

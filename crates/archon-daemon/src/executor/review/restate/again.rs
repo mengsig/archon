@@ -127,6 +127,21 @@ pub(super) async fn was_asked(
     Ok(state.is_some_and(|state| state != ASKING))
 }
 
+/// Whether Archon ever began asking `reviewer` of `stage` again, even if Aether's
+/// answer was lost: it begins only after receiving a result it could not read.
+pub(super) async fn was_ever_asked(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+) -> Result<bool, ArchonError> {
+    let state = ctx.store.lock().await.kv_get(&key(stage, reviewer))?;
+    assert!(
+        state.as_deref().is_none_or(|s| !s.is_empty()),
+        "a re-ask state says something"
+    );
+    Ok(state.is_some())
+}
+
 /// Tell the lead of the live `reviewer` asked again on its current task, if
 /// that note did not go out yet: Aether's answer to the ask or the note was lost.
 pub(super) async fn told_late(

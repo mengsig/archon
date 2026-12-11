@@ -4522,14 +4522,26 @@ async fn a_lead_that_names_the_unreadable_reviewer_fails_without_a_pass() {
 /// a lead reporting reviewer infrastructure fails instead of shipping unreviewed.
 #[tokio::test]
 async fn an_unreadable_result_whose_restate_crashes_never_ships_unreviewed() {
+    restate_crashes(false).await;
+}
+
+/// The same holds when Aether's answer to the ask was lost before the crash.
+#[tokio::test]
+async fn an_unreadable_result_whose_lost_restate_crashes_never_ships_unreviewed() {
+    restate_crashes(true).await;
+}
+
+async fn restate_crashes(reply_lost: bool) {
     let h = Harness::new().await;
     let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
-    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
-        .await
-        .unwrap();
+    if reply_lost {
+        h.backend.lose_next_reopen_reply();
+    }
+    let settled = executor::reviewer_settled(&h.ctx, &lead_id, &unreadable).await;
+    assert_eq!(settled.is_err(), reply_lost, "{settled:?}");
     assert!(
         h.backend
             .reopens()
@@ -4542,9 +4554,6 @@ async fn an_unreadable_result_whose_restate_crashes_never_ships_unreviewed() {
         infra: true,
     };
     h.backend.stop_delegated(&unreadable, crashed);
-    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
-        .await
-        .unwrap();
     shipped_by(&h, &lead, "Reviewed", pass_by(&[])).await;
     h.settle_running(|_| StageOutcome::Failed {
         error: "REVIEWER INFRASTRUCTURE: my reviewer crashed".into(),

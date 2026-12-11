@@ -428,8 +428,8 @@ async fn outage(
     Ok(reason.map(Delivery::Note))
 }
 
-/// The first read whose head names no commit in `workspace`: its verdict reviewed
-/// nothing Archon can find, so it cannot vouch for an outage delivery.
+/// The first read whose head or base names no commit in `workspace`, or whose
+/// diff could not be established: it cannot vouch for an outage delivery.
 fn unresolved_head(
     workspace: &std::path::Path,
     reads: &[Read],
@@ -440,15 +440,21 @@ fn unresolved_head(
     );
     for (agent, verdict) in reads {
         assert!(!verdict.head.is_empty(), "a read verdict names its head");
-        let spec = format!("{}^{{commit}}", verdict.head);
-        let ran = DaemonGit::sealed_in(workspace)
-            .args(["rev-parse", "--verify", "--quiet", spec.as_str()])
-            .output()?;
-        if !ran.status.success() {
-            return Ok(Some(format!(
-                "reviewer {agent}: head {} does not resolve to a commit",
-                verdict.head
-            )));
+        if let Some(error) = &verdict.coverage_error {
+            return Ok(Some(format!("reviewer {agent}: {error}")));
+        }
+        let commits = std::iter::once(("head", &verdict.head))
+            .chain(verdict.base.iter().map(|base| ("base", base)));
+        for (what, commit) in commits {
+            let spec = format!("{commit}^{{commit}}");
+            let ran = DaemonGit::sealed_in(workspace)
+                .args(["rev-parse", "--verify", "--quiet", spec.as_str()])
+                .output()?;
+            if !ran.status.success() {
+                return Ok(Some(format!(
+                    "reviewer {agent}: {what} {commit} does not resolve to a commit"
+                )));
+            }
         }
     }
     Ok(None)

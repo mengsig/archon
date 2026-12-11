@@ -61,8 +61,9 @@ stage silently, and lets the orchestrator resume a stage agent. It requires
   replaces it, the stage fails with `Review record unreadable: reviewer
   <agt_…>: <why>`, under the role and legacy gates alike; it no longer ships
   as an outage note, a draft, or a pass another role's accept carried. A
-  restate that then crashes leaves the result unread, and a legacy verdict
-  whose head names no commit cannot vouch for an outage delivery. A ledger
+  restate that then crashes leaves the result unread, even when Aether lost
+  the answer to the ask, and a legacy verdict whose head or base names no
+  commit cannot vouch for an outage delivery. A ledger
   outage recorded for the same result, including one an earlier archond kept,
   is upgraded when the result is read again. Genuine outages (a reviewer that crashed, timed out, was cancelled,
   had no task, said `"verdict": "unable"`, or whose result Aether could not

@@ -193,7 +193,7 @@ pub(super) async fn asked_for_record(
     stage: &StageRun,
     reviewer: &Descendant,
 ) -> Result<bool, ArchonError> {
-    again::was_asked(ctx, stage, reviewer).await
+    again::was_ever_asked(ctx, stage, reviewer).await
 }
 
 /// Whether the completed `reviewer` of an explicit review is still owed its

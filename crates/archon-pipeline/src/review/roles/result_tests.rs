@@ -219,8 +219,7 @@ fn a_text_record_states_the_resolutions_and_range_its_result_does() {
     assert!(read.is_ok_and(|v| v.base.is_none()));
 }
 
-/// A record at any depth may not reopen a finding the result resolves; one that agrees
-/// with the acceptance, or leaves open only what the result leaves open, is no conflict.
+/// A record at any depth may not reopen a finding the result resolves.
 #[test]
 fn a_nested_record_never_reopens_what_the_result_resolves() {
     let mut data = accepted();
@@ -234,19 +233,95 @@ fn a_nested_record_never_reopens_what_the_result_resolves() {
         let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
         assert!(read.is_err(), "a reopened finding: {summary}");
     }
-    let mut other = data.clone();
-    other["unresolved_findings"] = json!(["R2"]);
-    for summary in [
-        format!("> Review result: {data}\n\nVERDICT: ACCEPTED"),
-        format!("```json\n{other}\n```\nVERDICT: ACCEPTED"),
-    ] {
-        let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
-        assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
-    }
+    let summary = format!("> Review result: {data}\n\nVERDICT: ACCEPTED");
+    let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data));
+    assert!(read.is_ok_and(|v| v.outcome.is_accepted()), "{summary}");
     let unable = json!({"verdict": "unable", "reason": "the sandbox failed"});
     assert!(
         !super::claims_blocker("", Some(&unable)),
         "unable is an outage"
+    );
+}
+
+#[test]
+fn blocking_records_at_depth_keep_the_review_owed() {
+    let mut record = accepted();
+    record["outcome"] = json!("BLOCKED");
+    record["findings"] = json!([{"id": "B1", "blocking": true, "summary": "a bug"}]);
+    assert_blocking_records([
+        (
+            "A",
+            format!("Reviewed.\n```json\nReview result: {record}\n```"),
+        ),
+        ("B", format!("Reviewed.\n```json\n{record}\n```")),
+        ("C", format!("Reviewed.\n  - Review result: {record}")),
+        ("E/3", format!("> Review result: {record}")),
+        ("4", format!("Reviewed.\n\n    Review result: {record}")),
+    ]);
+
+    let pretty = serde_json::to_string_pretty(&record).unwrap();
+    let quoted = format!("> {}", pretty.replace('\n', "\n> "));
+    let indented = format!("    {}", pretty.replace('\n', "\n    "));
+    assert_blocking_records([
+        ("CR4-2 quoted fence", format!("> ```json\n{quoted}\n> ```")),
+        ("CR4-2 indent", format!("Reviewed.\n\n{indented}")),
+        (
+            "CR4-2 fenced label",
+            format!("```json\nReview result:\n{pretty}\n```"),
+        ),
+        ("CR4-2 quoted label", format!("> Review result:\n{quoted}")),
+    ]);
+
+    let mut data = accepted();
+    data["findings"] = json!([{"id": "N1", "blocking": false, "summary": "an advisory"}]);
+    let pretty = serde_json::to_string_pretty(&data).unwrap();
+    let quoted = format!("> {}", pretty.replace('\n', "\n> "));
+    let summary = format!("> Review result:\n{quoted}\n\nVERDICT: ACCEPTED");
+    assert!(!super::claims_blocker(&summary, Some(&data)));
+    let read = RoleVerdict::parse("agt_reviewer", &summary, Some(&data)).unwrap();
+    assert!(read.outcome.is_accepted());
+    assert_eq!(read.findings.len(), 1);
+}
+
+#[test]
+fn an_open_id_cannot_be_overruled_by_an_acceptance() {
+    let mut open = accepted();
+    open["unresolved_findings"] = json!(["X1"]);
+    let mut unresolved = accepted();
+    unresolved["resolved_findings"] = json!([{"id": "X1", "resolved": false}]);
+    assert_blocking_records([
+        ("26 / CR4-1 top level", format!("Review result: {open}")),
+        ("27 / CR4-1 quote", format!("> Review result: {unresolved}")),
+        ("CR4-1 fenced", format!("```json\n{open}\n```")),
+    ]);
+}
+
+#[test]
+fn a_structured_open_id_cannot_be_overruled_by_an_acceptance() {
+    let mut data = accepted();
+    data["unresolved_findings"] = json!(["X1"]);
+    let summary = "VERDICT: ACCEPTED";
+    assert!(super::claims_blocker(summary, Some(&data)));
+    let read = RoleVerdict::parse("agt_reviewer", summary, Some(&data));
+    assert!(read.is_err(), "the open ID keeps the review owed: {read:?}");
+}
+
+fn assert_blocking_records(cases: impl IntoIterator<Item = (&'static str, String)>) {
+    let data = accepted();
+    let mut readable = Vec::new();
+    let mut not_claimed = Vec::new();
+    for (probe, record) in cases {
+        let summary = format!("{record}\n\nVERDICT: ACCEPTED");
+        if RoleVerdict::parse("agt_reviewer", &summary, Some(&data)).is_ok() {
+            readable.push(probe);
+        }
+        if !super::claims_blocker(&summary, Some(&data)) {
+            not_claimed.push(probe);
+        }
+    }
+    assert!(
+        readable.is_empty() && not_claimed.is_empty(),
+        "readable despite a blocker: {readable:?}; missing blocker claim: {not_claimed:?}"
     );
 }
 

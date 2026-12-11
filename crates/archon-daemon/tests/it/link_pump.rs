@@ -2417,13 +2417,22 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
     held["role"] = json!("reviewer");
     held["config"] = json!({"effort": "high"});
     agents.0.lock().unwrap().insert("agt_0131".into(), held);
-    let malformed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let table = agents.clone();
+    let panics = Arc::new(AtomicUsize::new(0));
+    let counted = panics.clone();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        previous(info);
+    }));
+    let malformed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let nulls = Arc::new(AtomicUsize::new(0));
+    let (serving, served, table) = (malformed.clone(), nulls.clone(), agents.clone());
     harness.fake.set_responder(
         "get_agent",
         Arc::new(move |cmd| {
             let id = cmd["id"].as_str().unwrap_or_default();
-            if id == "agt_0131" && !malformed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if id == "agt_0131" && serving.load(Ordering::SeqCst) {
+                served.fetch_add(1, Ordering::SeqCst);
                 return Scripted::reply("agent", Value::Null);
             }
             match table.get(id) {
@@ -2432,12 +2441,27 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
             }
         }),
     );
-    push(
-        &harness,
-        created("agt_0131", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
+    let seq = harness.fake.push_event(created("agt_0131", STAGE, ALLOWED));
+    // Every check of the child reads the reply, so a retry is a second null read.
+    harness
+        .eventually("the malformed reply was read and retried", || async {
+            nulls.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+    malformed.store(false, Ordering::SeqCst);
+    harness
+        .eventually("the pump handled the event", || async {
+            let saved = harness.kv(keys::CURSOR_FLEET).await;
+            saved
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|s| s >= seq)
+        })
+        .await;
+    assert_eq!(
+        panics.load(Ordering::SeqCst),
+        0,
+        "a malformed reply is no panic"
+    );
     assert!(!pump.is_finished(), "the pump survives a malformed reply");
     pump.abort();
     assert!(harness.fake.received_named("cancel").is_empty());

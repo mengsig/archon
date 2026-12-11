@@ -404,3 +404,129 @@ async fn a_pause_confirmed_under_a_new_scope_owes_no_earlier_lift() {
     assert_eq!(holds, vec![format!("pipeline {}", common::PIPELINE)]);
     assert_eq!(h.backend.paused(), vec![lead.clone()]);
 }
+
+/// A helper another's subtree pause held is paused alone instead; Archon's
+/// pause asked again stamps it and its answer is lost. Once lead and helper
+/// ended, the retry keeps no root of another's on the helper, so the tree is
+/// resumed whole and no stamp is left on the lead.
+#[tokio::test]
+async fn a_lost_refresh_answer_restores_no_stale_root() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its refresh answer is lost").await;
+    let moved = helper(&h, &lead, "moved");
+    let above = AetherAgentId::parse("agt_above").expect("an agent id");
+    h.backend.pause_outside_via(&moved, Some(&above));
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside_via(&moved, None);
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    let stored = entry(&h, &lead).await.expect("held");
+    assert_eq!(stored["pending"]["rooted"], json!([]), "{stored}");
+
+    h.backend.set_turn(&moved, AgentTurn::Ended);
+    h.backend.set_turn(&lead, AgentTurn::Ended);
+    lift(&h, item_of(&item.id))
+        .await
+        .expect("the tree is resumed whole");
+    assert_eq!(entry(&h, &lead).await, None);
+    assert_eq!(h.backend.resume_keys(&lead).len(), 1, "the stamp is lifted");
+}
+
+/// The operator resumes a helper Archon spared; Archon's pause asked again
+/// takes it and its answer is lost. The retry keeps it Archon's, so the lift
+/// resumes it instead of leaving it paused.
+#[tokio::test]
+async fn a_lost_refresh_answer_keeps_a_helper_it_took() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its refresh takes the helper").await;
+    let former = helper(&h, &lead, "former");
+    h.backend.pause_outside_via(&former, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside(&former, false);
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    assert_eq!(h.backend.paused().len(), 2, "the refresh was applied");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    assert!(h.backend.paused().is_empty(), "nothing is left paused");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// The operator pauses the lead alone; Archon's pause asked again spares it,
+/// is applied, and its answer is lost. The lift's retry cannot read the tree:
+/// the step stays pending and the operator's pause is never lifted.
+#[tokio::test]
+async fn an_unread_tree_on_a_refresh_retry_keeps_the_operator_pause() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its retry cannot read the tree").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    h.backend.pause_outside_via(&lead, None);
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+
+    h.backend.fail_next_tree_read(refused());
+    lift(&h, item_of(&item.id))
+        .await
+        .expect_err("the retry is not settled");
+    let stored = entry(&h, &lead).await.expect("still held");
+    assert!(stored["pending"]["spared"].is_array(), "kept: {stored}");
+    h.dispatch().await;
+    let mut paused = h.backend.paused();
+    paused.sort();
+    assert_eq!(paused, vec![lead.clone(), theirs], "neither is Archon's");
+    assert!(h.backend.resume_keys(&lead).is_empty(), "never resumed");
+    assert_eq!(entry(&h, &lead).await, None);
+}
+
+/// Archon's pause asked again stamps the spared helper and its answer is
+/// lost; the operator then resumes that helper. The retry replays an ask the
+/// helper outlived, so the pause is asked anew at once and takes it before
+/// Archon claims the whole tree.
+#[tokio::test]
+async fn a_lost_refresh_answer_never_claims_a_whole_hold() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its helper is resumed meanwhile").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.lose_next_pause_reply();
+    h.dispatch().await;
+    h.backend.pause_outside(&theirs, false);
+
+    pause(&h, pipeline()).await.expect("pipeline pause");
+    assert_eq!(h.backend.paused().len(), 2, "the helper is paused again");
+    let stored = entry(&h, &lead).await.expect("held");
+    assert!(stored["pending"].is_null(), "answered: {stored}");
+    assert!(stored["foreign"].is_null(), "the whole tree: {stored}");
+    lift(&h, pipeline()).await.expect("pipeline resume");
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    assert!(h.backend.paused().is_empty(), "all of it was Archon's");
+}
+
+/// Archon's pause asked again never reaches Aether; the operator then resumes
+/// the helper it spared. The retry is applied afresh and takes the helper, so
+/// the lift resumes it instead of leaving it paused as another's.
+#[tokio::test]
+async fn an_undelivered_refresh_retry_owns_a_helper_resumed_meanwhile() {
+    let h = Harness::new().await;
+    let (item, _, lead) = running_item(&h, "its refresh never arrives").await;
+    let theirs = helper(&h, &lead, "theirs");
+    h.backend.pause_outside_via(&theirs, None);
+    pause(&h, item_of(&item.id)).await.expect("item pause");
+    age_foreign(&h, &lead).await;
+    h.backend.fail_next_pause(unavailable());
+    h.dispatch().await;
+    h.backend.pause_outside(&theirs, false);
+    h.dispatch().await;
+    assert_eq!(h.backend.paused().len(), 2, "the retry took the helper");
+
+    lift(&h, item_of(&item.id)).await.expect("item resume");
+    assert!(h.backend.paused().is_empty(), "nothing is left paused");
+    assert_eq!(entry(&h, &lead).await, None);
+}

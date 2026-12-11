@@ -76,6 +76,7 @@ impl Step {
             rooted: Vec::new(),
             adopted: false,
             sent_tree: false,
+            recheck: false,
         }
     }
 }
@@ -223,9 +224,9 @@ async fn settle(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Settled, A
     ))
 }
 
-/// Ask the pause `step`. Before its first ask, again after a refusal, which
-/// applied nothing, and before each ask under Archon's own earlier pause,
-/// what another's pause holds is read and stored.
+/// Ask the pause `step`. Before its first ask, and again after a refusal,
+/// which applied nothing, what another's pause holds is read and stored; a
+/// retry under Archon's own earlier pause reads what another paused since.
 async fn pause(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
@@ -233,10 +234,20 @@ async fn pause(
 ) -> Result<Vec<AetherAgentId>, ArchonError> {
     assert_eq!(step.op, Op::Pause, "only a pause is asked here");
     assert!(!step.key.is_empty(), "a step is keyed before it is asked");
+    let first = step.spared.is_none() || step.refused.is_some();
     let entry = load(&*ctx.store.lock().await, agent)?;
     let under_own = entry.is_some_and(|entry| entry.paused && !step.adopted);
-    if step.spared.is_none() || step.refused.is_some() || under_own {
-        let tree = ctx.backend.tree_pause(agent).await?;
+    if first || under_own {
+        let tree = match ctx.backend.tree_pause(agent).await {
+            Ok(tree) => tree,
+            // An earlier ask may have applied: a read that failed refuses nothing.
+            Err(error) if !first && !matches!(error, ArchonError::NotFound(_)) => {
+                return Err(ArchonError::Unavailable(format!(
+                    "the tree of {agent} could not be read before its pause was asked again: {error}"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
         spare(&mut *ctx.store.lock().await, agent, step, &tree)?;
     }
     ctx.backend.pause_tree(agent, &step.key).await
@@ -252,19 +263,24 @@ fn spare(
 ) -> Result<(), ArchonError> {
     let mut entry = load(store, agent)?
         .ok_or_else(|| ArchonError::Corrupt(format!("agent hold of {agent} went mid-step")))?;
-    let mut known = (entry.paused).then(|| (entry.spared.clone(), entry.rooted.clone()));
+    let known = (entry.paused).then(|| (entry.spared.clone(), entry.rooted.clone()));
     let pending = entry.pending.as_mut().expect("the step asked is stored");
     assert_eq!(pending.key, step.key, "one pass at a time settles an agent");
     assert_eq!(pending.op, Op::Pause, "only a pause spares");
-    // What an earlier read of this step spared stays spared: its ask may have
-    // applied, stamping Archon's pause over it.
-    if let (Some((spared, rooted)), Some(read)) = (known.as_mut(), pending.spared.as_ref()) {
-        union(spared, read);
-        union(rooted, &pending.rooted);
-    }
-    let theirs = match &known {
+    // A retry's earlier ask may have applied over what its own read spared:
+    // that read, not the entry's, says what is another's.
+    let retry = pending.spared.clone().filter(|_| pending.refused.is_none());
+    assert!(
+        retry.is_none() || (known.is_some() && !pending.adopted),
+        "only a pause under Archon's own is read again on a retry"
+    );
+    pending.recheck = retry.is_some();
+    let theirs = match (&retry, &known) {
+        (Some(spared), _) => theirs_still(agent, spared, &pending.rooted, tree),
         // Archon's earlier pause holds whatever else is paused.
-        Some((spared, rooted)) if !pending.adopted => theirs_still(agent, spared, rooted, tree),
+        (None, Some((spared, rooted))) if !pending.adopted => {
+            theirs_still(agent, spared, rooted, tree)
+        }
         _ => theirs_at_first(agent, pending.adopted, tree),
     };
     pending.rooted = theirs.rooted;
@@ -340,15 +356,6 @@ fn theirs_still(
     Theirs {
         rooted: named(still.iter().copied().filter(is_rooted)),
         spared: named(still.iter().copied()),
-    }
-}
-
-/// Add to `into` each of `more` it lacks.
-fn union(into: &mut Vec<AetherAgentId>, more: &[AetherAgentId]) {
-    for agent in more {
-        if !into.contains(agent) {
-            into.push(agent.clone());
-        }
     }
 }
 
@@ -510,6 +517,12 @@ fn took(entry: &mut Entry, step: &Step, moved: &[AetherAgentId]) {
     entry.paused = holds;
     entry.adopted |= step.adopted;
     entry.foreign = (!spared.is_empty()).then(archon_core::now);
+    if step.recheck {
+        // Only now is it known whether the retry paused a member its read
+        // found running, or replayed an ask that member outlived.
+        let due = archon_core::now() - chrono::Duration::seconds(REFUSED_RETRY_SECS);
+        entry.foreign = Some(due);
+    }
     entry.rooted = (step.rooted.iter().filter(|member| spared.contains(member)))
         .cloned()
         .collect();

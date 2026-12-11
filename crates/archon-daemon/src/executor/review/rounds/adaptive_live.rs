@@ -383,6 +383,7 @@ mod tests {
                     summary: "fails".into(),
                     location: None,
                     evidence: None,
+                    category: None,
                 }],
                 resolved_findings: Vec::new(),
                 unresolved_findings: Vec::new(),

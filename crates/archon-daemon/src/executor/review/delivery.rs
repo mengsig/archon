@@ -692,6 +692,7 @@ mod tests {
                             summary: "empty input panics".into(),
                             location: Some("src/lib.rs:3".into()),
                             evidence: Some("repro".into()),
+                            category: None,
                         })
                         .into_iter()
                         .collect(),

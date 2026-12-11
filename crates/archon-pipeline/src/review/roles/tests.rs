@@ -55,6 +55,7 @@ fn finding(id: &str, role: VerificationRole, blocking: bool, loc: &str) -> RoleF
         summary: format!("issue {id}"),
         location: Some(loc.into()),
         evidence: Some("repro".into()),
+        category: None,
     }
 }
 

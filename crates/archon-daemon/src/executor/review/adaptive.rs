@@ -41,7 +41,9 @@ pub(super) async fn result(
     };
     if let Some(summary) = summary {
         if is_roles {
-            return Ok(Some(role_round(reviewer, summary, structured)));
+            return role_round(ctx, stage, reviewer, (summary, structured))
+                .await
+                .map(Some);
         }
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
@@ -75,24 +77,35 @@ pub(super) async fn result(
         .map(Some)
 }
 
-/// A role reviewer's result as a verified round, or the ask for a readable one.
-fn role_round(
+/// A role reviewer's result as a verified round, its findings outside the run's
+/// carried review scope made follow-ups, or the ask for a readable one.
+async fn role_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
     reviewer: &Descendant,
-    summary: String,
-    structured: Option<serde_json::Value>,
-) -> ReviewResult {
-    match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
-        Ok(parsed) if parsed.coverage_error.is_none() => {
-            let verdict = parsed.to_verdict();
-            let outcome = StageOutcome::Completed {
-                summary,
-                structured,
-            };
-            ReviewResult::VerifiedRound(outcome, verdict, false)
-        }
-        Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
-        Err(why) => reask::unreadable(&why),
-    }
+    (summary, structured): (String, Option<serde_json::Value>),
+) -> Result<ReviewResult, ArchonError> {
+    let mut parsed =
+        match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
+            Ok(parsed) if parsed.coverage_error.is_none() => parsed,
+            Ok(parsed) => {
+                return Ok(reask::unreadable(
+                    &parsed.coverage_error.unwrap_or_default(),
+                ));
+            }
+            Err(why) => return Ok(reask::unreadable(&why)),
+        };
+    assert!(!parsed.head.is_empty(), "a readable verdict names its head");
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    let head = parsed.head.clone();
+    super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
+    let verdict = parsed.to_verdict();
+    assert_eq!(verdict.head, head, "freezing keeps the head read");
+    let outcome = StageOutcome::Completed {
+        summary,
+        structured,
+    };
+    Ok(ReviewResult::VerifiedRound(outcome, verdict, false))
 }
 
 /// The range a reviewer stated, with its assignment's head and base taking precedence.

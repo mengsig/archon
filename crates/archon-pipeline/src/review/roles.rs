@@ -1,6 +1,7 @@
 //! Role-based adaptive verification: roles, outcomes, selection rules,
 //! scope-aware re-check invalidation, and durable item review budgets.
 
+mod carried;
 mod evaluate;
 mod ledger;
 mod refusal;
@@ -9,6 +10,7 @@ mod result_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
+pub use carried::{CARRIED_SCOPE_NOTE, CarriedScope, always_blocks};
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
 pub use refusal::refusal_reason;
@@ -188,6 +190,9 @@ pub struct RoleFinding {
     pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// The reviewer's `category`; [`always_blocks`] names those the carried scope never frees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 impl RoleFinding {
@@ -205,14 +210,20 @@ impl RoleFinding {
     }
 
     /// Repository-relative path portion of `location` (`path:line` -> `path`), if any.
+    /// A `path:line:column` or `path:start-end` location gives its path.
     pub fn path(&self) -> Option<&str> {
         let loc = self.location.as_deref()?.trim();
-        let path = loc
-            .rsplit_once(':')
-            .filter(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit()))
-            .map_or(loc, |(p, _)| p)
-            .strip_prefix("./")
-            .unwrap_or(loc);
+        let mut path = loc;
+        for _ in 0..2 {
+            path = path
+                .rsplit_once(':')
+                .filter(|(_, tail)| {
+                    !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+                })
+                .map_or(path, |(p, _)| p);
+        }
+        let path = path.strip_prefix("./").unwrap_or(path);
+        assert!(path.len() <= loc.len(), "a path is part of its location");
         (!path.is_empty()).then_some(path)
     }
 }
@@ -469,6 +480,7 @@ fn parse_one_finding(
         summary,
         location,
         evidence,
+        category: str_field("category"),
     })
 }
 

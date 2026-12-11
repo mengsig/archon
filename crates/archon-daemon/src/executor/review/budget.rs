@@ -315,15 +315,15 @@ async fn read_role_child(
     else {
         return Ok(infra(None, outcome_infra_reason(outcome)));
     };
-    parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await
+    parse_role_verdict(ctx, run, stage, child, (&summary, structured.as_ref())).await
 }
 
 async fn parse_role_verdict(
+    ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     child: &Descendant,
-    summary: &str,
-    structured: Option<&serde_json::Value>,
+    (summary, structured): (&str, Option<&serde_json::Value>),
 ) -> Result<RoleReviewRecord, ArchonError> {
     let infra = |role, reason| {
         make_record(
@@ -343,7 +343,8 @@ async fn parse_role_verdict(
             Ok(found) => found,
             Err((role, why)) => return Ok(infra(role, why)),
         };
-    let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
+    let (mut parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
+    super::carried::freeze(ctx, run, &mut parsed, &full_head).await?;
     Ok(make_record(
         child,
         stage,
@@ -385,7 +386,8 @@ async fn evaluate_at_head_with_selection(
     let workspace = run.workspace.clone();
     let head_owned = head.to_owned();
     let ledger_cloned = ledger.clone();
-    let eval = tokio::task::spawn_blocking(move || {
+    let handed = super::carried::handed_to(&*ctx.store.lock().await, run)?;
+    let mut eval = tokio::task::spawn_blocking(move || {
         let mut history = super::History::new(&workspace);
         evaluate_role_rounds(
             &ledger_cloned,
@@ -399,6 +401,7 @@ async fn evaluate_at_head_with_selection(
     })
     .await
     .map_err(|e| ArchonError::io("evaluate role reviews", std::io::Error::other(e)))??;
+    super::carried::hold_handed(&handed, ledger, &mut eval);
     Ok((eval, selection))
 }
 
@@ -514,7 +517,11 @@ fn multiple_vendors(
     Ok(vendors.len() >= 2)
 }
 
-fn diff_names(workspace: &Path, from: &str, to: &str) -> Result<Vec<String>, ArchonError> {
+pub(super) fn diff_names(
+    workspace: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, ArchonError> {
     let range = format!("{from}..{to}");
     let out = DaemonGit::sealed_in(workspace)
         .args(["diff", "--name-only", &range, "--"])
@@ -578,6 +585,7 @@ mod tests {
                 summary: format!("issue {id}"),
                 location: Some("src/lib.rs:1".into()),
                 evidence: None,
+                category: None,
             })
             .collect();
         RoleReviewRecord {

@@ -160,7 +160,8 @@ async fn a_path_outside_every_known_root_reaches_neither_the_issue_nor_the_pr_no
 async fn a_path_after_any_prefix_reaches_neither_the_issue_nor_the_pr_note() {
     let (h, gh) = filing_harness(FollowUpIssues::On).await;
     let leaky = "[INFO]C:\\build\\compiler.log [1/4]D:\\ci\\checkout\\src\\main.rs:22 \
-                 (/opt/x) \"/opt/x\" =C:\\x [x]/private/var/y";
+                 (/opt/x) \"/opt/x\" =C:\\x [x]/private/var/y rustc[1/4]/private/var/z \
+                 [INFO]buildC://ci/checkout/src/lib.rs";
     ship_with(&h, json!([finding("REC-1", leaky)])).await;
 
     let issue = serde_json::to_string(&gh.follow_up_issues()).unwrap();

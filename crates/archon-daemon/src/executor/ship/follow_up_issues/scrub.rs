@@ -34,6 +34,10 @@ const PATH_CONTINUES: &str = "_-.+/";
 const URL_ENDS: &str = "<>\"'`{}|\\^,;";
 /// The characters that end a local path a word goes on after.
 const PATH_ENDS: &str = ",;\"'`<>|)]}";
+/// The URL schemes kept whole; any other `x://` may be a drive path such as `C://a`.
+const URL_SCHEMES: [&str; 11] = [
+    "http", "https", "ftp", "ftps", "sftp", "ssh", "git", "git+ssh", "ws", "wss", "s3",
+];
 const SECRET: &str = "[redacted]";
 const PATH: &str = "<local path>";
 
@@ -156,8 +160,8 @@ fn local_path_at(word: &str) -> Option<usize> {
     found
 }
 
-/// Where each URL of `word` but a `file://` one lies: from a scheme of two or
-/// more characters to its end (see [`url_end`]).
+/// Where each URL of `word` with one of [`URL_SCHEMES`] lies: from its scheme
+/// to its end (see [`url_end`]).
 fn url_spans(word: &str) -> Vec<Range<usize>> {
     let scheme_char = |c: &char| c.is_ascii_alphanumeric() || "+.-".contains(*c);
     let mut spans = Vec::new();
@@ -169,8 +173,10 @@ fn url_spans(word: &str) -> Vec<Range<usize>> {
             .count();
         let start = separator - scheme_len;
         let scheme = &word[start..separator];
-        let named = scheme.len() >= 2 && scheme.starts_with(|c: char| c.is_ascii_alphabetic());
-        if !named || scheme.eq_ignore_ascii_case("file") {
+        if !URL_SCHEMES
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+        {
             continue;
         }
         let end = url_end(word, separator + "://".len());
@@ -228,8 +234,8 @@ fn opens_path(before: &str) -> bool {
     flag || !continues
 }
 
-/// Whether `before` ends with a `)`, `]` or `}` whose opener follows a path
-/// segment, as in `app/(auth)` or `f(x)`; not a log prefix `[x]` or `[d](url)`.
+/// Whether `before` ends with a `)`, `]` or `}` whose opener follows a `/`, as
+/// in `app/(auth)`; not a log prefix `[x]`, `rustc[1/4]` or `[d](url)`.
 fn closes_path_group(before: &str) -> bool {
     if !before.ends_with([')', ']', '}']) {
         return false;
@@ -243,7 +249,7 @@ fn closes_path_group(before: &str) -> bool {
         }
         if depth == 0 {
             let prior = before[..at].chars().next_back();
-            return prior.is_some_and(|p| p.is_alphanumeric() || p == '/');
+            return prior == Some('/');
         }
     }
     false
@@ -421,6 +427,12 @@ mod tests {
             ("[x]/private/var/y", "[x]<local path>"),
             ("build1C:/ci/x", "build1<local path>"),
             ("(a+b)/2", "(a+b)<local path>"),
+            ("f(x)/2", "f(x)<local path>"),
+            ("rustc[1/4]/private/var/y", "rustc[1/4]<local path>"),
+            (
+                "[INFO]buildC://ci/checkout/src/main.rs:22",
+                "[INFO]build<local path>",
+            ),
         ] {
             assert_eq!(roots().scrub(text), shown, "{text}");
         }
@@ -431,7 +443,7 @@ mod tests {
             "https://github.com/o/r/blob/main/app/(auth)/page.tsx#L3",
             "https://example.com/#/settings https://host/login?next=/dashboard",
             "http://localhost:8080/api https://[::1]/guides/start",
-            "and/or I/O N/A 50/50 ~5/10 </div> /* note */ // why f(x)/2 (/)",
+            "and/or I/O N/A 50/50 ~5/10 </div> /* note */ // why (/)",
             "[docs](https://example.com/a_(b)/c) https://de.wikipedia.org/wiki/Stra\u{df}e/x",
         ] {
             assert_eq!(roots().scrub(text), text, "{text}");

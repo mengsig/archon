@@ -446,7 +446,8 @@ async fn open_for_delivery(
     let against = format!("`{base}`");
     let risk = label(ctx, claimed, repo, &url, checked, against, false).await?;
     if let Some(cap) = &claimed.cap {
-        pr = review_cap::publish(ctx, repo, run, &pr, cap, draft, &commit).await?;
+        let shown = follow_up_issues::scrubbed(ctx, repo, run, cap).await?;
+        pr = review_cap::publish(ctx, repo, run, &pr, &shown, draft, &commit).await?;
         pr = follow_up_issues::file(ctx, repo, run, pr, cap).await?;
     }
     let outcome = ShipOutcome::Shipped {
@@ -488,7 +489,9 @@ async fn into_existing(
             );
             let risk = label(ctx, claimed, repo, &url, &checked, against, true).await?;
             if let Some(cap) = &claimed.cap {
-                pr = review_cap::publish(ctx, repo, &claimed.run, &pr, cap, false, &commit).await?;
+                let run = &claimed.run;
+                let shown = follow_up_issues::scrubbed(ctx, repo, run, cap).await?;
+                pr = review_cap::publish(ctx, repo, run, &pr, &shown, false, &commit).await?;
                 pr = follow_up_issues::file(ctx, repo, &claimed.run, pr, cap).await?;
             }
             let outcome = ShipOutcome::Shipped {

@@ -13,7 +13,6 @@ use archon_pipeline::review::CapFindings;
 use archon_pipeline::review::roles::{CARRIED_SCOPE_NOTE, ReviewBudgetLedger, RoleRecordKind};
 use archon_pipeline::ship::MAX_BODY_CHARS;
 use archon_queue::Store;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::super::gh::{self, PullRequest};
@@ -24,8 +23,11 @@ use crate::gh_account::Token;
 mod scrub;
 
 const LABEL: &str = "archon-follow-up";
-/// `kv`: `follow_up_issue:<repo>:<fingerprint>` → the JSON [`Filed`].
+/// `kv`: `follow_up_issue:<repo>:<fingerprint>` → the URL of its latest issue.
 const ISSUE_PREFIX: &str = "follow_up_issue:";
+/// `kv`: `follow_up_issue_pr:<repo>:<number>:<fingerprint>` → the issue a pull
+/// request links, which it keeps when shipped again, open or closed.
+const PR_ISSUE_PREFIX: &str = "follow_up_issue_pr:";
 /// `kv`: `follow_up_issue_error:<item>` → why its last filing fell short.
 const ERROR_PREFIX: &str = "follow_up_issue_error:";
 /// `kv`: `follow_up_issue_told:<run>`, set with the notification.
@@ -40,14 +42,6 @@ struct Finding {
     line: Option<u32>,
     summary: String,
     verdict: String,
-}
-
-/// The issue standing for a fingerprint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Filed {
-    url: String,
-    /// The pull request that filed it: shipped again, it files no second one.
-    pr: String,
 }
 
 /// Whether `repo`'s follow-ups are filed as issues.
@@ -110,6 +104,31 @@ pub(super) async fn file(
     }
     record(ctx, run, &pr.url, cap.follow_ups.len(), &failures).await?;
     Ok(pr)
+}
+
+/// `cap` as it may be published: every review line redacted and scrubbed.
+pub(super) async fn scrubbed(
+    ctx: &DaemonContext,
+    repo: &Repo,
+    run: &PipelineRun,
+    cap: &CapFindings,
+) -> Result<CapFindings, ArchonError> {
+    let token = gh::token(&ctx.config.github.binary, repo).await?;
+    let roots = scrub::Roots::new(ctx, repo, run);
+    let clean = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| roots.scrub(&redacted(token.as_ref(), line)))
+            .collect()
+    };
+    let shown = CapFindings {
+        blockers: clean(&cap.blockers),
+        follow_ups: clean(&cap.follow_ups),
+        ..*cap
+    };
+    assert_eq!(shown.blockers.len(), cap.blockers.len(), "no blocker lost");
+    assert_eq!(shown.follow_ups.len(), cap.follow_ups.len(), "none lost");
+    Ok(shown)
 }
 
 fn redacted(token: Option<&Token>, text: &str) -> String {
@@ -176,17 +195,29 @@ fn plain_finding(line: &str, clean: &impl Fn(&str) -> String) -> Finding {
     }
 }
 
-/// `path:line` apart; a location without a line number is all path.
+/// The path and first line of `path[:line[-end]][:column]`.
 fn place(location: &str) -> (Option<String>, Option<u32>) {
     let location = location.trim();
-    let (path, line) = match location.rsplit_once(':') {
-        Some((path, line)) => match line.parse() {
-            Ok(line) => (path, Some(line)),
-            Err(_) => (location, None),
-        },
-        None => (location, None),
-    };
+    let mut path = location;
+    let mut line = None;
+    for _ in 0..2 {
+        let Some((head, tail)) = path.rsplit_once(':').filter(|(_, tail)| {
+            !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+        }) else {
+            break;
+        };
+        path = head;
+        line = tail.split('-').next().and_then(|n| n.parse().ok()).or(line);
+    }
     let path = path.strip_prefix("./").unwrap_or(path);
+    assert!(
+        path.len() <= location.len(),
+        "a path is part of its location"
+    );
+    assert!(
+        line.is_none() || path.len() < location.len(),
+        "a line was cut off"
+    );
     ((!path.is_empty()).then(|| path.to_owned()), line)
 }
 
@@ -253,8 +284,8 @@ fn issue_text(
     (title, body.chars().take(MAX_BODY_CHARS).collect())
 }
 
-/// The URL of the issue for `finding`: the one on record or marked on GitHub
-/// while open, else a new one.
+/// The URL of the issue for `finding`: the one `pr` already links, else the one
+/// on record or marked on GitHub while open, else a new one.
 async fn file_one(
     ctx: &DaemonContext,
     repo: &Repo,
@@ -269,16 +300,22 @@ async fn file_one(
         slug: &slug,
     };
     let print = fingerprint(&slug, finding);
-    let key = format!("{ISSUE_PREFIX}{}:{print}", slug.to_lowercase());
-    let recorded = ctx.store.lock().await.kv_get(&key)?;
-    if let Some(raw) = recorded {
-        let filed: Filed = serde_json::from_str(&raw)
-            .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
-        if filed.pr == pr.url || issues.is_open(&filed.url).await? {
-            return Ok(filed.url);
-        }
+    let lower = slug.to_lowercase();
+    let key = format!("{ISSUE_PREFIX}{lower}:{print}");
+    let number = pr.identity().number;
+    let pr_key = format!("{PR_ISSUE_PREFIX}{lower}:{number}:{print}");
+    let (linked, recorded) = {
+        let store = ctx.store.lock().await;
+        (store.kv_get(&pr_key)?, store.kv_get(&key)?)
+    };
+    if let Some(url) = linked {
+        return Ok(url);
     }
-    let url = match issues.marked(&marker(&print)).await? {
+    let open = match recorded {
+        Some(url) if issues.is_open(&url).await? => Some(url),
+        _ => issues.marked(&marker(&print)).await?,
+    };
+    let url = match open {
         Some(url) => url,
         None => {
             let (title, body) = issue_text(finding, &print, &pr.url, &run.item);
@@ -287,11 +324,9 @@ async fn file_one(
         }
     };
     assert!(url.starts_with("https://"), "an issue to link");
-    let filed = serde_json::to_string(&Filed {
-        url: url.clone(),
-        pr: pr.url.clone(),
-    })?;
-    ctx.store.lock().await.kv_set(&key, &filed)?;
+    let mut store = ctx.store.lock().await;
+    store.kv_set(&key, &url)?;
+    store.kv_set(&pr_key, &url)?;
     Ok(url)
 }
 
@@ -489,5 +524,9 @@ mod tests {
         assert_eq!(place("./src/a.rs:12"), (Some("src/a.rs".into()), Some(12)));
         assert_eq!(place("src/a.rs"), (Some("src/a.rs".into()), None));
         assert_eq!(place(" "), (None, None));
+        let a = |line| (Some("src/a.rs".into()), Some(line));
+        assert_eq!(place("src/a.rs:12:5"), a(12));
+        assert_eq!(place("src/a.rs:12-14"), a(12));
+        assert_eq!(place("src/a.rs:12-14:3"), a(12));
     }
 }

@@ -123,6 +123,10 @@ async fn each_follow_up_gets_a_redacted_labelled_issue_the_body_links() {
     assert!(all.contains("docs/a.md"), "{all}");
     assert!(!all.contains(&workspace_file), "{all}");
     let (_, pr) = gh.pr_labels(1);
+    for leak in ["ghp_", "/home/op", FAKE_TOKEN, &workspace_file] {
+        assert!(!pr.contains(leak), "{leak}: {pr}");
+    }
+    assert!(pr.contains("log leaks [redacted]"), "{pr}");
     assert!(pr.contains("### Follow-up issues"), "{pr}");
     assert!(pr.contains("https://github.com/o/r/issues/101"), "{pr}");
     assert!(pr.contains("https://github.com/o/r/issues/102"), "{pr}");
@@ -156,6 +160,23 @@ async fn shipping_into_the_same_pull_request_again_files_no_second_issue() {
     assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
     let (_, pr) = gh.pr_labels(1);
     assert_eq!(pr.matches("### Follow-up issues").count(), 2, "{pr}");
+}
+
+#[tokio::test]
+async fn a_pull_request_keeps_the_issue_it_reused_after_it_closes() {
+    let (h, gh) = filing_harness(FollowUpIssues::On).await;
+    ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+    let second = ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+    gh.close_follow_up(101);
+    let onto = Some(OntoTarget::Item(second.id.clone()));
+    ship_onto(&h, onto, json!([finding("REC-1", "add a doc comment")])).await;
+
+    assert_eq!(gh.follow_up_issues().len(), 1, "{:?}", gh.calls());
+    assert!(
+        gh.pr_labels(2)
+            .1
+            .contains("https://github.com/o/r/issues/101")
+    );
 }
 
 #[tokio::test]

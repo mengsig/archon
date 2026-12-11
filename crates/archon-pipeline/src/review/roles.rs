@@ -271,7 +271,7 @@ pub struct RoleVerdict {
 
 impl RoleVerdict {
     /// Parse a role reviewer's result. Returns `Err` for unreadable, incomplete,
-    /// or contradictory outputs (which Archon treats as infrastructure outcomes).
+    /// or contradictory outputs. Unreadable blocker claims keep the review owed.
     /// An accepted outcome that lists structured blockers counts as BLOCKED.
     pub fn parse(agent: &str, summary: &str, structured: Option<&Value>) -> Result<Self, String> {
         assert!(!agent.is_empty(), "a reviewer agent has an id");
@@ -284,10 +284,12 @@ impl RoleVerdict {
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
         let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
+        if outcome.is_accepted() && claims_blocker(summary, structured) {
+            return Err("the review claims a blocker alongside an acceptance".into());
+        }
         let settled = text::Settled {
             role,
             stated,
-            outcome,
             head: coverage_error.is_none().then_some(head.as_str()),
             base: base.as_deref(),
             resolved: &resolved_findings,

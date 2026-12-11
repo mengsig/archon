@@ -261,6 +261,8 @@ mode=sys.argv[2]
 files=sorted(s.glob("review-issue-*.json"))
 if mode=="--paginate" and "startswith(" in sys.argv[3]:
     marker=json.loads(sys.argv[3].split("startswith(")[1].rsplit("))) |",1)[0])
+    if (s/"foreign-marked-issues").exists():
+        print("https://github.com/evil/r/issues/9")
     for path in sorted(s.glob("follow-*.json")):
         entry=json.loads(path.read_text())
         if entry["state"]=="open" and entry["body"].startswith(marker):
@@ -399,6 +401,11 @@ impl FakeGh {
     /// GitHub names follow-up issues as `O/R`, the case the repository has there.
     pub fn mixed_case_issue_urls(&self) {
         std::fs::write(self.state.join("mixed-case-issues"), "").unwrap();
+    }
+
+    /// The marker lookup lists an issue of another repository first.
+    pub fn foreign_marked_issues(&self) {
+        std::fs::write(self.state.join("foreign-marked-issues"), "").unwrap();
     }
 
     pub fn deny_issue_creation(&self) {

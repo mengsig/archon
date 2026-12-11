@@ -2956,11 +2956,12 @@ whose location names a file tracked at the reviewed head outside that delta
 becomes a follow-up, its summary marked `[outside the carried review scope]`,
 only when its `category` is one of `FOLLOW_UP_CATEGORIES` (`style`, `docs`,
 `documentation`, `naming`, `readability`, `maintainability`,
-`simplification`, `test-coverage`, `test-gap`, `nit`, `performance`; case and
-punctuation aside, matched whole), its summary names no crash, panic, data
-loss, corruption or security defect, and its ID is no carried open blocker.
+`simplification`, `test-coverage`, `test-gap`, `nit`; case and punctuation
+aside, matched whole), its summary names no crash, panic, data loss,
+corruption or security defect, and its ID is no carried open blocker.
 The rule fails closed: a missing, unknown or any other category (such as
-`correctness`, `security`, `data-loss` or `concurrency`) keeps the flag, as
+`correctness`, `security`, `data-loss`, `concurrency` or `performance`, which
+may be memory exhaustion) keeps the flag, as
 does any other location. A BLOCKED verdict
 left with no blocker and no unresolved ID reads as accepted with
 recommendations. This happens when the ledger records the verdict and when
@@ -2982,7 +2983,9 @@ through the same `gh` account as ship. Each issue carries the finding, its
 location when known, the PR, the item and the verdict class, labelled
 `archon-follow-up` (created when missing); the PR body links them. Issue text
 is built only from review findings, never from briefs or operator text, and
-is redacted of the `gh` token, credential-shaped words and local paths.
+is redacted of the `gh` token, credential-shaped words and local paths: any
+absolute path outside the repository (`/…`, `~/…`, `C:\…`, `\\host\…`,
+`file://`), under a known root or not; repository paths and URLs stay.
 Dedupe is a SHA-256 of repository, category, path and normalized summary,
 kept in `kv` and marked in the issue body; an open issue is reused, and
 re-shipping the same PR files nothing new. Filing is serialized per daemon.

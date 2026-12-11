@@ -19,7 +19,8 @@ const ALWAYS_BLOCKING: [&str; 7] = [
 
 /// The only categories a blocking finding outside the carried delta may be made
 /// a follow-up for; any other, unknown or missing category keeps it blocking.
-pub const FOLLOW_UP_CATEGORIES: [&str; 11] = [
+/// Not `performance`: a blocking one may be memory exhaustion or a killed worker.
+pub const FOLLOW_UP_CATEGORIES: [&str; 10] = [
     "style",
     "docs",
     "documentation",
@@ -30,7 +31,6 @@ pub const FOLLOW_UP_CATEGORIES: [&str; 11] = [
     "test-coverage",
     "test-gap",
     "nit",
-    "performance",
 ];
 
 /// Prefix Archon gives the summary of a finding the carried scope made a follow-up.
@@ -256,6 +256,18 @@ mod tests {
             assert!(read.freeze(&scope(&[])).is_empty(), "{category:?} blocks");
             assert_eq!(read.outcome, RoleOutcome::Blocked);
         }
+    }
+
+    #[test]
+    fn a_blocking_performance_finding_in_old_code_stays_blocking() {
+        let mut raised = finding("agt_r:1", Some("src/old.rs:3"), Some("performance"));
+        raised.summary =
+            "Buffering every log line exhausts memory until the OS kills the worker".into();
+        assert!(!always_blocks(Some(&raised.summary)), "no guarded word");
+        let mut read = verdict(vec![raised]);
+        assert!(read.freeze(&scope(&[])).is_empty());
+        assert!(read.findings[0].blocking);
+        assert_eq!(read.outcome, RoleOutcome::Blocked);
     }
 
     #[test]

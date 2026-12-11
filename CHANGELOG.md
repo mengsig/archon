@@ -70,10 +70,10 @@ and pipeline pauses hold running agents with their context. It requires
   on the delta from the newest head an earlier review of the change read. A new
   blocking finding outside that delta is recorded as a follow-up only when its
   `category` is a low-stakes one (style, docs, documentation, naming,
-  readability, maintainability, simplification, test-coverage, test-gap, nit,
-  performance) and its summary names no crash, panic, data loss, corruption or
-  security defect; a missing, unknown or any other category, such as
-  correctness, keeps it blocking. Blockers the
+  readability, maintainability, simplification, test-coverage, test-gap, nit)
+  and its summary names no crash, panic, data loss, corruption or security
+  defect; a missing, unknown or any other category, such as correctness or
+  performance (which may be memory exhaustion), keeps it blocking. Blockers the
   earlier item left open carry over by ID and hold the gate until a review
   resolves them. A fresh retry is reviewed in full. Before, such items could
   restart on findings in old code (PR #621).

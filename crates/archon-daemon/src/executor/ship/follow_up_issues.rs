@@ -341,7 +341,7 @@ impl Issues<'_> {
             .api(&["--paginate", &query, "--jq", &filter], None)
             .await?;
         let listed = gh::succeeded(ran, "gh api list follow-up issues")?;
-        Ok(listed.lines().find(|l| !l.is_empty()).map(str::to_owned))
+        marked_url(&listed, self.slug)
     }
 
     async fn create_label(&self) -> Result<(), ArchonError> {
@@ -382,6 +382,21 @@ impl Issues<'_> {
         }
         Ok(url.to_owned())
     }
+}
+
+/// The first URL the marker lookup `listed`, refused unless it is an issue of
+/// `slug`, as a created or reused one is.
+fn marked_url(listed: &str, slug: &str) -> Result<Option<String>, ArchonError> {
+    let Some(url) = listed.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return Ok(None);
+    };
+    if issue_number(url, slug).is_none() {
+        return Err(ArchonError::Protocol(format!(
+            "GitHub listed a follow-up issue outside {slug}: {url}"
+        )));
+    }
+    assert!(!url.contains(char::is_whitespace), "one URL");
+    Ok(Some(url.to_owned()))
 }
 
 /// The number of `url` when it is an issue of `slug` on github.com. GitHub
@@ -537,6 +552,21 @@ mod tests {
             "https://github.com/mengsig/archon/extra/issues/7",
         ] {
             assert_eq!(issue_number(url, "mengsig/archon"), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_marked_issue_must_be_one_of_the_repository() {
+        assert_eq!(marked_url("\n", "o/r").unwrap(), None);
+        let found = marked_url("https://github.com/O/R/issues/3\n", "o/r").unwrap();
+        assert_eq!(found.as_deref(), Some("https://github.com/O/R/issues/3"));
+        for listed in [
+            "https://github.com/evil/r/issues/3",
+            "https://example.com/o/r/issues/3",
+            "https://github.com/o/r/pull/3",
+            "not a url",
+        ] {
+            assert!(marked_url(listed, "o/r").is_err(), "{listed}");
         }
     }
 

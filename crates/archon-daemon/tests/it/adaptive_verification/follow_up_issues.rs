@@ -133,6 +133,58 @@ async fn each_follow_up_gets_a_redacted_labelled_issue_the_body_links() {
 }
 
 #[tokio::test]
+async fn a_path_outside_every_known_root_reaches_neither_the_issue_nor_the_pr_note() {
+    let (h, gh) = filing_harness(FollowUpIssues::On).await;
+    let leaky = "temp /private/var/folders/ab/xyz/T/f.txt, key /opt/secret/x and ~/foo; \
+                 see crates/x/y.rs:12 and https://example.com/docs/a";
+    let mut raised = finding("REC-1", leaky);
+    raised["location"] = json!("/opt/secret/src/lib.rs:4");
+    ship_with(&h, json!([raised])).await;
+
+    let issues = gh.follow_up_issues();
+    assert_eq!(issues.len(), 1, "{:?}", gh.calls());
+    let issue = serde_json::to_string(&issues).unwrap();
+    let (_, pr) = gh.pr_labels(1);
+    for (payload, text) in [("issue", &issue), ("pull request note", &pr)] {
+        for leak in ["/private/", "/var/folders", "/opt/secret", "~/foo"] {
+            assert!(!text.contains(leak), "{payload} leaks {leak}: {text}");
+        }
+        for kept in ["crates/x/y.rs:12", "https://example.com/docs/a"] {
+            assert!(text.contains(kept), "{payload} keeps {kept}: {text}");
+        }
+    }
+    assert!(issue.contains("<local path>"), "{issue}");
+}
+
+#[tokio::test]
+async fn a_marked_issue_of_another_repository_is_refused() {
+    let (h, gh) = filing_harness(FollowUpIssues::On).await;
+    ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+    {
+        let mut store = h.ctx.store.lock().await;
+        for (key, _) in store.kv_prefix("follow_up_issue:").unwrap() {
+            store.kv_delete(&key).unwrap();
+        }
+    }
+    gh.foreign_marked_issues();
+    let second = ship_with(&h, json!([finding("REC-1", "add a doc comment")])).await;
+
+    let why = filing_error(&h, &second)
+        .await
+        .expect("the lookup is refused");
+    assert!(why.contains("outside o/r"), "{why}");
+    assert!(!gh.pr_labels(2).1.contains("evil/r"), "no foreign link");
+    let store = h.ctx.store.lock().await;
+    for prefix in ["follow_up_issue:", "follow_up_issue_pr:"] {
+        let stored = store.kv_prefix(prefix).unwrap();
+        assert!(
+            stored.iter().all(|(_, url)| !url.contains("evil/r")),
+            "{stored:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn another_item_reuses_the_open_issue_and_refiles_a_closed_one() {
     let (h, gh) = filing_harness(FollowUpIssues::On).await;
     let mut with_column = finding("REC-1", "add a doc comment");

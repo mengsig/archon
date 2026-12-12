@@ -59,6 +59,30 @@ impl Report {
         }
     }
 
+    pub fn refused(child: &Descendant, head: &str, seen: usize) -> Self {
+        assert!(!head.is_empty(), "a readable review identifies its head");
+        assert!(seen > 0, "the child is among those its lead had");
+        Self {
+            coverage_error: None,
+            agent: child.agent.to_string(),
+            model: child.model.to_string(),
+            pass: None,
+            head: Some(head.to_owned()),
+            base: None,
+            finding_count: None,
+            findings: Vec::new(),
+            resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
+            seen: Some(seen),
+        }
+    }
+
+    pub fn reviewed_head(&self) -> Option<&str> {
+        self.head
+            .as_deref()
+            .filter(|_| self.coverage_error.is_none())
+    }
+
     /// The verdict this report keeps, as the gate reads one; `None` for a
     /// report with no verdict or head.
     pub fn verdict(&self) -> Option<Verdict> {

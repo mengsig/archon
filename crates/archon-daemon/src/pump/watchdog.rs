@@ -197,17 +197,28 @@ async fn parent_item(
     Ok(orchestrator.then_some(None))
 }
 
-/// Stage agents were checked when Archon spawned them; a replayed
-/// `agent.created` finds its first verdict. A child still `unchecked` has
-/// none yet: its check failed with Aether unreachable and is retried.
+/// Replayed creation events reuse settled checks, including admissions
+/// saved before the unchecked marker was cleared.
 async fn already_checked(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<bool, ArchonError> {
-    let store = ctx.store.lock().await;
+    let mut store = ctx.store.lock().await;
     if store.stage_run_by_agent(agent)?.is_some() || store.kv_get(&cancelled_key(agent))?.is_some()
     {
         return Ok(true);
     }
-    let owned = store.kv_get(&child_key(agent))?.is_some();
-    Ok(owned && store.kv_get(&unchecked_key(agent))?.is_none())
+    if store.kv_get(&child_key(agent))?.is_none() {
+        return Ok(false);
+    }
+    let unchecked = unchecked_key(agent);
+    if store.kv_get(&unchecked)?.is_none() {
+        return Ok(true);
+    }
+    // Recover an admission written before the unchecked marker was cleared.
+    let key = eligibility_key(agent);
+    if read_eligibility(&store, &key)?.is_some_and(|memo| memo.admitted.is_some()) {
+        store.kv_delete(&unchecked)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Record the child of `parent` as Archon's, pending its verdict. Returns how
@@ -344,11 +355,12 @@ async fn admit_reviewer(
             .filter(|task| !task.is_empty())
             .map(str::to_owned),
         refusal: None,
-        admitted: Some(ReviewerAdmission {
+        admitted: Some(ReviewerConfig {
             model: model.clone(),
             effort,
             reported_aliases,
         }),
+        observed: None,
     };
     judged.save(&mut *ctx.store.lock().await, &eligibility_key(agent))
 }
@@ -399,21 +411,13 @@ pub(crate) async fn review_policy_refusal(
     };
     let aliases = ctx.aether.aliases();
     let observed = (&reviewer.model, effort);
-    let rejected = || Some("reviewer did not pass the delegation policy check".into());
-    let not_admitted = |store: &Store| -> Result<bool, ArchonError> {
-        Ok(store.kv_get(&unchecked_key(&reviewer.agent))?.is_some()
-            || store.kv_get(&cancelled_key(&reviewer.agent))?.is_some())
-    };
     let key = eligibility_key(&reviewer.agent);
     {
-        let mut store = ctx.store.lock().await;
-        if not_admitted(&store)? {
-            return Ok(rejected());
-        }
-        if let Some(judged) = read_eligibility(&mut store, &key, task)?
-            .filter(|memo| memo.applies(task, observed, &aliases))
+        let store = ctx.store.lock().await;
+        if let Some(result) =
+            saved_review_policy(&store, &reviewer.agent, task, observed, &aliases)?
         {
-            return Ok(judged.refusal);
+            return Ok(result);
         }
     }
     let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
@@ -422,21 +426,54 @@ pub(crate) async fn review_policy_refusal(
     let policy = item_policy(ctx, &item, &aliases).await?;
     let model = aliases.get(&reviewer.model).unwrap_or(&reviewer.model);
     let choice = ModelChoice::pinned(model.clone(), effort);
+    let refusal = policy.check(&choice).err().map(|error| error.to_string());
+    let observed_config = refusal.is_none().then(|| ReviewerConfig {
+        model: model.clone(),
+        effort,
+        reported_aliases: (model != &reviewer.model)
+            .then(|| reviewer.model.clone())
+            .into_iter()
+            .collect(),
+    });
     let judged = Eligibility {
         task: Some(task.to_string()),
-        refusal: policy.check(&choice).err().map(|error| error.to_string()),
+        refusal,
         admitted: None,
+        observed: observed_config,
     };
     let mut store = ctx.store.lock().await;
-    if not_admitted(&store)? {
+    if let Some(result) = saved_review_policy(&store, &reviewer.agent, task, observed, &aliases)? {
+        return Ok(result);
+    }
+    judged.save(&mut store, &key)?;
+    Ok(judged.refusal)
+}
+
+/// An outer `None` leaves the observation to the current policy.
+fn saved_review_policy(
+    store: &Store,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    observed: (&ModelRef, Effort),
+    aliases: &Aliases,
+) -> Result<Option<Option<String>>, ArchonError> {
+    let rejected = || {
+        Some(Some(
+            "reviewer did not pass the delegation policy check".into(),
+        ))
+    };
+    if store.kv_get(&cancelled_key(agent))?.is_some() {
         return Ok(rejected());
     }
-    match read_eligibility(&mut store, &key, task)? {
-        Some(saved) if saved.applies(task, observed, &aliases) => return Ok(saved.refusal),
-        Some(_) => (),
-        None => judged.save(&mut store, &key)?,
+    let memo = read_eligibility(store, &eligibility_key(agent))?;
+    let admitted = memo.as_ref().is_some_and(|memo| memo.admitted.is_some());
+    if !admitted && store.kv_get(&unchecked_key(agent))?.is_some() {
+        return Ok(rejected());
     }
-    Ok(judged.refusal)
+    let Some(memo) = memo else {
+        return Ok(None);
+    };
+    Ok(memo.judgment(task, observed, aliases))
 }
 
 /// An admission follows the reviewer's checked configuration through record
@@ -446,11 +483,13 @@ struct Eligibility {
     task: Option<String>,
     refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    admitted: Option<ReviewerAdmission>,
+    admitted: Option<ReviewerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed: Option<ReviewerConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct ReviewerAdmission {
+struct ReviewerConfig {
     model: ModelRef,
     effort: Effort,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -458,24 +497,28 @@ struct ReviewerAdmission {
 }
 
 impl Eligibility {
-    fn applies(
+    fn judgment(
         &self,
         task: &AetherTaskId,
-        (model, effort): (&ModelRef, Effort),
+        observed: (&ModelRef, Effort),
         aliases: &Aliases,
-    ) -> bool {
-        let Some(admitted) = &self.admitted else {
-            return self.task.as_deref() == Some(task.as_str());
-        };
-        assert!(!admitted.reported_aliases.contains(&admitted.model));
-        assert!(
-            self.refusal.is_none(),
-            "admitted configuration passed the check"
-        );
-        let same_model = model == &admitted.model
-            || admitted.reported_aliases.contains(model)
-            || aliases.get(model) == Some(&admitted.model);
-        same_model && effort == admitted.effort
+    ) -> Option<Option<String>> {
+        assert!(self.admitted.is_none() || self.observed.is_none());
+        let same_task = self.task.as_deref() == Some(task.as_str());
+        if let Some(saved) = self
+            .admitted
+            .as_ref()
+            .or(self.observed.as_ref().filter(|_| same_task))
+        {
+            assert!(
+                self.refusal.is_none(),
+                "the saved configuration passed the check"
+            );
+            return Some((!saved.matches(observed, aliases)).then(|| {
+                "reviewer model or effort differs from its checked configuration".into()
+            }));
+        }
+        self.refusal.clone().filter(|_| same_task).map(Some)
     }
 
     fn save(&self, store: &mut Store, key: &str) -> Result<(), ArchonError> {
@@ -486,31 +529,33 @@ impl Eligibility {
     }
 }
 
+impl ReviewerConfig {
+    fn matches(&self, (model, effort): (&ModelRef, Effort), aliases: &Aliases) -> bool {
+        assert!(!self.reported_aliases.contains(&self.model));
+        assert!(
+            self.reported_aliases.len() <= 2,
+            "only observed spellings were saved"
+        );
+        let same_model = model == &self.model
+            || self.reported_aliases.contains(model)
+            || aliases.get(model) == Some(&self.model);
+        same_model && effort == self.effort
+    }
+}
+
 /// `kv`: the [`Eligibility`] a reviewer's task was judged with.
 fn eligibility_key(agent: &AetherAgentId) -> String {
     format!("link_eligible_{agent}")
 }
 
-fn read_eligibility(
-    store: &mut Store,
-    key: &str,
-    task: &AetherTaskId,
-) -> Result<Option<Eligibility>, ArchonError> {
+fn read_eligibility(store: &Store, key: &str) -> Result<Option<Eligibility>, ArchonError> {
     assert!(key.starts_with("link_eligible_"), "an eligibility key");
     let Some(raw) = store.kv_get(key)? else {
         return Ok(None);
     };
-    let mut judged: Eligibility = serde_json::from_str(&raw)
+    let judged: Eligibility = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))?;
     assert!(judged.task.as_deref().is_none_or(|task| !task.is_empty()));
-    if judged.admitted.is_none() && judged.task.is_none() {
-        assert!(
-            judged.refusal.is_none(),
-            "only admission can precede the task"
-        );
-        judged.task = Some(task.to_string());
-        judged.save(store, key)?;
-    }
     Ok(Some(judged))
 }
 
@@ -1006,24 +1051,44 @@ mod reviewer_tests {
         let admission = Eligibility {
             task: None,
             refusal: None,
-            admitted: Some(ReviewerAdmission {
+            admitted: Some(ReviewerConfig {
                 model: model.clone(),
                 effort: Effort::Medium,
                 reported_aliases: vec![reported.clone()],
             }),
+            observed: None,
         };
         let aliases = Aliases::from([
             (reported.clone(), replacement.clone()),
             (new_alias.clone(), model.clone()),
         ]);
 
-        assert!(admission.applies(&task, (&reported, Effort::Medium), &aliases));
-        assert!(admission.applies(&task, (&new_alias, Effort::Medium), &aliases));
-        assert!(!admission.applies(&task, (&replacement, Effort::Medium), &aliases));
-        assert!(!admission.applies(&task, (&reported, Effort::High), &aliases));
+        assert_eq!(
+            admission.judgment(&task, (&reported, Effort::Medium), &aliases),
+            Some(None)
+        );
+        assert_eq!(
+            admission.judgment(&task, (&new_alias, Effort::Medium), &aliases),
+            Some(None)
+        );
+        assert!(
+            admission
+                .judgment(&task, (&replacement, Effort::Medium), &aliases)
+                .flatten()
+                .is_some()
+        );
+        assert!(
+            admission
+                .judgment(&task, (&reported, Effort::High), &aliases)
+                .flatten()
+                .is_some()
+        );
 
         let aliases = Aliases::from([(model.clone(), replacement)]);
-        assert!(admission.applies(&task, (&model, Effort::Medium), &aliases));
+        assert_eq!(
+            admission.judgment(&task, (&model, Effort::Medium), &aliases),
+            Some(None)
+        );
     }
 
     #[test]

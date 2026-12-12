@@ -1,4 +1,5 @@
-use super::super::{Read, adaptive_reads, adaptive_state, budget, seen_when_settled};
+use super::super::adaptive_gate::{ObservedRound, Round};
+use super::super::{adaptive_reads, adaptive_state, budget, seen_when_settled};
 use super::record::{Report, prior_findings};
 use super::{
     Tally, Trigger, handoff, lead_finished, lead_is_fresh, load, remember_named, save, tell_note,
@@ -45,7 +46,14 @@ pub(super) async fn count(
         .iter()
         .filter_map(|r| Some((r.agent.clone(), r.verdict()?)))
         .collect();
-    let state = adaptive_state::decide(&workspace, &head, &reads, REVIEW_ROUND_CAP)?;
+    let reviewed_heads = tally.reports.iter().filter_map(Report::reviewed_head);
+    let state = adaptive_state::decide_with_heads(
+        &workspace,
+        &head,
+        &reads,
+        reviewed_heads,
+        REVIEW_ROUND_CAP,
+    )?;
     let Some(reviewer) = super::owed_note(&tally, trigger)? else {
         return Ok(());
     };
@@ -248,13 +256,13 @@ async fn refresh_reports(
     ctx: &DaemonContext,
     stage: &StageRun,
     (beneath, fresh): (&[Descendant], bool),
-    reads: &[Read],
+    reads: &[ObservedRound],
     tally: &mut Tally,
 ) -> Result<bool, ArchonError> {
     assert!(!stage.state.is_terminal());
     let mut changed = remember_order(tally, stage, beneath);
     changed |= discard_unreadable(tally, beneath, reads);
-    for (agent, verdict) in reads {
+    for (agent, round) in reads {
         let Some(child) = beneath.iter().find(|child| child.agent.as_str() == agent) else {
             continue;
         };
@@ -267,7 +275,7 @@ async fn refresh_reports(
             .iter()
             .position(|report| report.agent == *agent);
         let saved = index.map(|index| &tally.reports[index]);
-        if saved.and_then(Report::verdict).as_ref() == Some(verdict) {
+        if saved.is_some_and(|report| same_round(report, round)) {
             continue;
         }
         let seen = match saved.and_then(|report| report.seen) {
@@ -277,14 +285,24 @@ async fn refresh_reports(
         if tally.reports.is_empty() {
             tally.prior_findings = prior_findings(&*ctx.store.lock().await, stage)?;
         }
-        let report = Report::new(child, verdict, seen);
+        let report = match round {
+            Round::Verified(verdict) => Report::new(child, verdict, seen),
+            Round::PolicyRefused(head) => Report::refused(child, head, seen),
+        };
         match index {
             Some(index) => tally.reports[index] = report,
             None => tally.reports.push(report),
         }
         forget_verdict(tally, agent);
-        tally.record(&child.agent, Some(verdict.clone()));
-        tally.untold.insert(agent.clone());
+        match round {
+            Round::Verified(verdict) => {
+                tally.record(&child.agent, Some(verdict.clone()));
+                tally.untold.insert(agent.clone());
+            }
+            Round::PolicyRefused(_) => {
+                tally.untold.remove(agent);
+            }
+        }
         changed = true;
     }
     if changed {
@@ -293,9 +311,16 @@ async fn refresh_reports(
     Ok(changed)
 }
 
+fn same_round(saved: &Report, round: &Round) -> bool {
+    match round {
+        Round::Verified(verdict) => saved.verdict().as_ref() == Some(verdict),
+        Round::PolicyRefused(head) => saved.pass.is_none() && saved.reviewed_head() == Some(head),
+    }
+}
+
 /// Sorts `reports` as `reads` lists their reviewers; a report no read names,
 /// such as one recovered from a legacy fail, keeps the order it was saved in.
-fn reports_in_read_order(reports: &mut [Report], reads: &[Read]) {
+fn reports_in_read_order(reports: &mut [Report], reads: &[ObservedRound]) {
     let order: std::collections::BTreeMap<_, _> = reads
         .iter()
         .enumerate()
@@ -307,7 +332,7 @@ fn reports_in_read_order(reports: &mut [Report], reads: &[Read]) {
     }
 }
 
-fn discard_unreadable(tally: &mut Tally, beneath: &[Descendant], reads: &[Read]) -> bool {
+fn discard_unreadable(tally: &mut Tally, beneath: &[Descendant], reads: &[ObservedRound]) -> bool {
     let before = tally.reports.len();
     let stale: Vec<_> = tally
         .reports

@@ -317,23 +317,24 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
 }
 
 /// Whether a structured result without findings states nothing the text's record could
-/// hide: only coordinates (role, range, assignment), a risk call, or an accepting verdict.
+/// hide: only coordinates (role, range, assignment), a risk call, or an accepting verdict,
+/// each as text. Anything nested deeper may hold a blocker, so it keeps the result as stated.
 fn states_only_coordinates(existing: Option<&Value>) -> bool {
-    const COORDINATES: [&str; 7] = [
-        "role",
-        "verification_role",
-        "head",
-        "base",
-        "assigned_role",
-        "assigned_range",
-        "risk",
-    ];
+    const WORDS: [&str; 5] = ["role", "verification_role", "head", "base", "assigned_role"];
+    let only_text = |value: &Value, keys: &[&str]| {
+        value.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .all(|(key, said)| keys.contains(&key.as_str()) && said.is_string())
+        })
+    };
     let allowed = |key: &str, value: &Value| match key {
-        _ if value.is_null() || COORDINATES.contains(&key) => true,
+        _ if value.is_null() => true,
+        _ if WORDS.contains(&key) => value.is_string(),
+        "assigned_range" => only_text(value, &["head", "base"]),
+        "risk" => only_text(value, &["level", "why"]),
+        "review" => only_text(value, &["role"]),
         "outcome" | "verdict" => value.as_str().and_then(accepts) == Some(true),
-        "review" => value
-            .as_object()
-            .is_some_and(|review| review.keys().all(|key| key == "role")),
         _ => false,
     };
     match existing {
@@ -571,6 +572,13 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {
         unreachable!("only a completed task contributes review coordinates");
     };
+    // A result that is no object stays as stated, unreadable: nothing may replace it.
+    if structured
+        .as_ref()
+        .is_some_and(|data| !data.is_null() && !data.is_object())
+    {
+        return result;
+    }
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
         data.remove("assigned_range");
         data.remove("assigned_role");

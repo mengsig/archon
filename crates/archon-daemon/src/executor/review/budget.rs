@@ -352,7 +352,8 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    let read = super::review_outcome(ctx, child, task, Some(&roles));
+    // Read whatever its eligibility: `record_observations` voids all but blocker evidence.
+    let read = super::raw_review_outcome(ctx, child, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {

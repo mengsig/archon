@@ -1713,6 +1713,22 @@ async fn review_outcome(
         assert!(!error.is_empty(), "an ineligible review says why");
         return Ok(Some(StageOutcome::Failed { error, infra: true }));
     }
+    raw_review_outcome(ctx, reviewer, task, roles).await
+}
+
+/// A settled reviewer's result whatever its eligibility, for the role ledger, which
+/// voids all but the blocker evidence an ineligible reviewer gives.
+async fn raw_review_outcome(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+    task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    assert_eq!(
+        reviewer.task.as_ref(),
+        Some(task),
+        "the reviewer's own task"
+    );
     ctx.backend
         .review_outcome(&reviewer.agent, task, roles)
         .await

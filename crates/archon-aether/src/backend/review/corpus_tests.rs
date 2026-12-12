@@ -408,6 +408,22 @@ fn review_five() -> Vec<Case> {
         over("QA-1 blocking flag", json!({"blocking": true})),
         over("QA-1 status BLOCKED", json!({"status": "BLOCKED"})),
         over("QA-1 decision REJECT", json!({"decision": "REJECT"})),
+        over(
+            "QA-1 risk carrying a blocker",
+            json!({"risk": {"level": "high", "findings": [{"id": "B1", "blocking": true}]}}),
+        ),
+        over(
+            "QA-1 array result",
+            json!([{"outcome": "BLOCKED", "findings": []}]),
+        ),
+        over(
+            "QA-1 role holding a finding",
+            json!({"verification_role": {"id": "B1", "blocking": true, "summary": "bug"}}),
+        ),
+        over(
+            "QA-1 review role holding a verdict",
+            json!({"review": {"role": {"outcome": "BLOCKED"}}}),
+        ),
         over("QA-1 stated BLOCKED", json!({"outcome": "BLOCKED"})).gates(Refused, Outage),
         case(
             "QA-1 outcome ACCEPTED",
@@ -622,4 +638,31 @@ fn the_lift_claims_a_blocker_wherever_the_gate_does() {
         both >= 8,
         "the table exercises blocker claims, found {both}"
     );
+}
+
+/// Review 5, QA-1: an assignment never turns a result that is no object into an empty one
+/// a text record could then stand in for.
+#[test]
+fn an_assignment_never_erases_a_result_that_is_no_object() {
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let stated = json!([{"outcome": "BLOCKED", "findings": [{"id": "B1", "blocking": true}]}]);
+    let completed = StageOutcome::Completed {
+        summary: format!(
+            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+            accepted()
+        ),
+        structured: Some(stated.clone()),
+    };
+    let objective = format!("Review role: code_reviewer\nReview head: {H}\nReview base: {B}");
+    let assigned = with_assignment(with_text_record(completed, &agent), &objective);
+    let StageOutcome::Completed { structured, .. } = with_text_record(assigned, &agent) else {
+        unreachable!("the lift keeps a completed result completed");
+    };
+    assert_eq!(
+        structured,
+        Some(stated),
+        "the array result stands as stated"
+    );
+    let read = RoleVerdict::parse(AGENT, "VERDICT: ACCEPTED", structured.as_ref());
+    assert!(read.is_err(), "an array result is unreadable: {read:?}");
 }

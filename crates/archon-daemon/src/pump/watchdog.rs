@@ -293,23 +293,22 @@ async fn violation(
         }
         return Ok(refusal);
     };
+    // A replayed clamp is judged again under the policy in force, as base judged every replay.
     let pending = pending_clamp(&*ctx.store.lock().await, agent)?;
-    if let Some((from, cap, resume_only)) = pending {
-        let step = if resume_only {
-            ClampStep::ReplayResume
-        } else {
-            ClampStep::ReplayPatch
-        };
-        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap, step).await?;
-        return Ok(None);
-    }
     let policy = item_policy(ctx, item, aliases).await?;
     if let Some(refusal) = model_refusal(&policy, model) {
         return Ok(Some(refusal.to_string()));
     }
     let Some(mut held) = held_by_aether(ctx, agent).await? else {
+        if let Some((from, cap, _)) = pending {
+            end_clamp(ctx, agent, from, cap).await?;
+        }
         return Ok(None);
     };
+    if let Some((from, _, _)) = pending {
+        // Judge the reviewer at the effort it was created with, whatever a patch applied.
+        held["config"]["effort"] = from.to_string().into();
+    }
     let clamp = match check_or_clamp_reviewer(&policy, model, &mut held) {
         Ok(clamp) => clamp,
         Err(refusal) => return Ok(Some(refusal.to_string())),
@@ -319,10 +318,30 @@ async fn violation(
     {
         return Ok(Some(refusal));
     }
-    if let Some((from, cap)) = clamp {
-        clamp_reviewer_effort(ctx, (agent, parent), model, from, cap, ClampStep::Initial).await?;
-    }
-    Ok(None)
+    let Some((from, cap, step)) = clamp_step(clamp, pending) else {
+        return Ok(None);
+    };
+    clamp_reviewer_effort(ctx, (agent, parent), model, (from, cap), step).await
+}
+
+/// The clamp to run: a fresh one, or a replayed one at the lower of its saved cap and the
+/// policy's cap now. Only a replay at its saved cap may skip straight to the resume note.
+fn clamp_step(
+    clamp: Option<(Effort, Effort)>,
+    pending: Option<(Effort, Effort, bool)>,
+) -> Option<(Effort, Effort, ClampStep)> {
+    let Some((from, saved, resume_only)) = pending else {
+        return clamp.map(|(from, cap)| (from, cap, ClampStep::Initial));
+    };
+    assert!(from > saved, "a saved clamp lowered the effort");
+    let cap = clamp.map_or(saved, |(_, now)| now.min(saved));
+    assert!(cap <= saved, "a replay never raises the saved cap");
+    let step = if resume_only && cap == saved {
+        ClampStep::ReplayResume
+    } else {
+        ClampStep::ReplayPatch
+    };
+    Some((from, cap, step))
 }
 
 /// Check `model` and `held` against `policy`: an over-cap reviewer is clamped
@@ -407,7 +426,8 @@ fn effort_over_cap(policy: &ModelPolicy, role: &str, effort: Effort) -> Option<(
 enum ClampStep {
     /// First attempt: persist `patch`, patch + interrupt, then resume if running.
     Initial,
-    /// Replayed before `resume` was persisted: re-run patch + interrupt, then resume.
+    /// Replayed before `resume` was persisted, or under a lower cap: re-run patch +
+    /// interrupt, then resume.
     ReplayPatch,
     /// Replayed after `interrupt` finished: only send the keyed resume note.
     ReplayResume,
@@ -445,49 +465,60 @@ fn pending_clamp(
 /// Lower an over-cap reviewer's effort in Aether to `cap` and update the recorded effort.
 /// Persists progress in `kv` before `update_agent` and before `trigger` so an `agent.created`
 /// replay after a disconnect finishes `interrupt` and the keyed resume note (ARCHITECTURE §7.1).
+/// `Ok(Some(refusal))` when Aether refused a step: the reviewer is cancelled, as base did.
 async fn clamp_reviewer_effort(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
     model: &ModelRef,
-    from: Effort,
-    cap: Effort,
+    (from, cap): (Effort, Effort),
     step: ClampStep,
-) -> Result<(), ArchonError> {
+) -> Result<Option<String>, ArchonError> {
     assert!(from > cap, "a clamped effort exceeded the policy cap");
     assert_ne!(agent, parent, "an agent is not its own parent");
     let client = ctx.aether.client()?;
     let key = clamp_key(agent);
-    let need_resume = match step {
-        ClampStep::ReplayResume => true,
-        ClampStep::Initial | ClampStep::ReplayPatch => {
-            ctx.store
-                .lock()
-                .await
-                .kv_set(&key, &format!("{from}:{cap}:patch"))?;
-            let Some(was_running) = patch_and_interrupt(&client, agent, from, cap).await? else {
-                return end_clamp(ctx, agent, from, cap).await;
-            };
-            // A review that settled before the clamp held needs no resume note.
-            if settled_before_clamp(ctx, &client, agent).await? {
-                return end_clamp(ctx, agent, from, cap).await;
-            }
-            was_running || step == ClampStep::ReplayPatch
+    // A lost connection replays `agent.created`, which resumes the saved clamp; any other
+    // refusal or error cancels the reviewer, as base did, so none runs on above the cap.
+    let refused = |err: ArchonError| {
+        if matches!(err, ArchonError::Unavailable(_) | ArchonError::Io { .. }) {
+            return Err(err);
         }
+        tracing::warn!(%agent, %from, %cap, %err, "effort clamp failed; cancelling the reviewer");
+        Ok(Some(format!(
+            "reviewer effort {from} is above the policy cap {cap} and could not be clamped: {err}"
+        )))
     };
+    let mut need_resume = step == ClampStep::ReplayResume;
+    if !need_resume {
+        let patch = format!("{from}:{cap}:patch");
+        ctx.store.lock().await.kv_set(&key, &patch)?;
+        let was_running = match patch_and_interrupt(&client, agent, from, cap).await {
+            Ok(Some(was_running)) => was_running,
+            Ok(None) => return end_clamp(ctx, agent, from, cap).await.map(|()| None),
+            Err(err) => return refused(err),
+        };
+        need_resume = was_running || step == ClampStep::ReplayPatch;
+    }
+    // A review that settled before the clamp held needs no resume note.
+    match settled_before_clamp(ctx, &client, agent).await {
+        Ok(true) => return end_clamp(ctx, agent, from, cap).await.map(|()| None),
+        Ok(false) => {}
+        Err(err) => return refused(err),
+    }
     if need_resume {
-        ctx.store
-            .lock()
-            .await
-            .kv_set(&key, &format!("{from}:{cap}:resume"))?;
-        if !send_clamp_resume(&client, agent, from, cap).await? {
-            return end_clamp(ctx, agent, from, cap).await;
+        let resume = format!("{from}:{cap}:resume");
+        ctx.store.lock().await.kv_set(&key, &resume)?;
+        match send_clamp_resume(&client, agent, from, cap).await {
+            Ok(true) => {}
+            Ok(false) => return end_clamp(ctx, agent, from, cap).await.map(|()| None),
+            Err(err) => return refused(err),
         }
     }
     let mut store = ctx.store.lock().await;
     store.record_delegated(agent, parent, model, Some(cap))?;
     store.kv_delete(&key)?;
     tracing::info!(%agent, %from, to = %cap, need_resume, "clamped over-cap reviewer effort");
-    Ok(())
+    Ok(None)
 }
 
 /// Whether `agent`'s review settled before its clamp took hold: the agent ended, or its
@@ -1157,6 +1188,36 @@ mod reviewer_tests {
         assert!(check_or_clamp_reviewer(&policy, &denied, &mut bad_model).is_err());
         let mut bad_effort = json!({"role": "reviewer", "config": {"effort": "bogus"}});
         assert!(check_or_clamp_reviewer(&policy, &allowed, &mut bad_effort).is_err());
+    }
+
+    /// A replayed clamp never resumes above the policy's cap now: a lowered cap patches again.
+    #[test]
+    fn a_replayed_clamp_takes_the_lower_of_its_saved_and_current_cap() {
+        use Effort::{High, Medium, XHigh};
+        assert_eq!(
+            clamp_step(Some((XHigh, High)), None),
+            Some((XHigh, High, ClampStep::Initial))
+        );
+        assert_eq!(clamp_step(None, None), None);
+        let resume = Some((XHigh, High, true));
+        assert_eq!(
+            clamp_step(Some((XHigh, High)), resume),
+            Some((XHigh, High, ClampStep::ReplayResume))
+        );
+        assert_eq!(
+            clamp_step(Some((XHigh, Medium)), resume),
+            Some((XHigh, Medium, ClampStep::ReplayPatch)),
+            "a lowered cap patches again before any resume"
+        );
+        assert_eq!(
+            clamp_step(None, resume),
+            Some((XHigh, High, ClampStep::ReplayResume)),
+            "a lifted cap keeps the saved one"
+        );
+        assert_eq!(
+            clamp_step(Some((XHigh, High)), Some((XHigh, High, false))),
+            Some((XHigh, High, ClampStep::ReplayPatch))
+        );
     }
 
     #[tokio::test]

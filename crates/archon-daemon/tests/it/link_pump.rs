@@ -2419,6 +2419,49 @@ async fn a_reviewer_that_ends_before_its_clamp_holds_ends_the_clamp() {
     );
 }
 
+/// An effort clamp Aether refuses (other than by losing the connection) cancels the
+/// over-cap reviewer, as base did, so it never runs on above the cap.
+#[tokio::test]
+async fn a_refused_effort_clamp_cancels_the_reviewer() {
+    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
+    harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    harness.fake.set_responder(
+        "update_agent",
+        Arc::new(|_| Scripted::refuse("internal", "database is locked")),
+    );
+    let mut a = agents.set("agt_0131", "running");
+    a["role"] = json!("reviewer");
+    a["config"] = json!({"effort": "xhigh"});
+    agents.0.lock().unwrap().insert("agt_0131".to_owned(), a);
+    push(
+        &harness,
+        created("agt_0131", STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    pump.abort();
+    let cancelled: Vec<Value> = harness
+        .fake
+        .received_named("cancel")
+        .into_iter()
+        .map(|cancel| cancel["agent"].clone())
+        .collect();
+    assert_eq!(
+        cancelled,
+        [json!("agt_0131")],
+        "the unclamped reviewer is cancelled"
+    );
+    assert_eq!(harness.kv("link_clamp_agt_0131").await, None);
+    assert!(
+        harness.fake.received_named("trigger").is_empty(),
+        "never resumed"
+    );
+}
+
 /// The #622 merge-review probe: an agent reply that is no object is a protocol error the
 /// pump retries, never a panic, and the retried check then holds the child as usual.
 #[tokio::test]

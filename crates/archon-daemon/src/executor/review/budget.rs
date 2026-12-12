@@ -176,16 +176,6 @@ fn role_capacity(
     live: usize,
 ) -> Option<String> {
     assert!(!head.is_empty(), "role capacity targets a committed head");
-    let readable_here = ledger
-        .records
-        .iter()
-        .filter(|r| {
-            r.head
-                .as_deref()
-                .is_some_and(|h| rounds::same_commit(h, head))
-                && matches!(r.kind, RoleRecordKind::Verdict { .. })
-        })
-        .count();
     let is_initial = ledger.reviewed_heads.is_empty()
         || (ledger.reviewed_heads.len() == 1
             && rounds::same_commit(&ledger.reviewed_heads[0], head))
@@ -203,7 +193,17 @@ fn role_capacity(
                 .into(),
         );
     }
-    let completed = if is_initial { readable_here } else { 0 };
+    // Nobody is left to wait for, so a refusal would deadlock an unmet gate.
+    if live == 0 && !eval.passed {
+        return None;
+    }
+    // Only whole reads of this head fill a selection slot; settled deltas do not.
+    let completed = if is_initial {
+        eval.whole_roles_at_head.len()
+    } else {
+        0
+    };
+    assert!(completed <= MAX_VERIFICATION_ROLES, "one slot per role");
     if live >= allowed.saturating_sub(completed) {
         return Some(format!(
             "This head already has its {allowed} role reviewer(s). Wait for them or submit the ship record."
@@ -649,6 +649,71 @@ mod tests {
                 "{second_vendor}: {third}"
             );
         }
+    }
+
+    fn accepted_record(
+        agent: &str,
+        role: VerificationRole,
+        base: &str,
+        ids: &[&str],
+    ) -> RoleReviewRecord {
+        let mut record = blocked_record(agent, role, "codex", &[]);
+        record.head = Some(H2.into());
+        record.base = Some(base.into());
+        record.kind = RoleRecordKind::Verdict {
+            outcome: RoleOutcome::Accepted,
+            findings: Vec::new(),
+            resolved_findings: ids.iter().map(|id| (*id).to_owned()).collect(),
+            unresolved_findings: Vec::new(),
+            scope_paths: vec!["src/lib.rs".into()],
+        };
+        record
+    }
+
+    #[test]
+    fn settled_deltas_leave_slots_for_the_whole_reads_selection_needs() {
+        let mut ledger = ReviewBudgetLedger::default();
+        let mut unreadable =
+            blocked_record("agt_cr1", VerificationRole::CodeReviewer, "codex", &[]);
+        unreadable.kind = RoleRecordKind::Infra {
+            reason: "unreadable".into(),
+        };
+        ledger.record_outcome(unreadable);
+        ledger.record_outcome(blocked_record(
+            "agt_t1",
+            VerificationRole::Tester,
+            "codex",
+            &["T1"],
+        ));
+        ledger.record_outcome(blocked_record(
+            "agt_q1",
+            VerificationRole::Qa,
+            "claude-code",
+            &["Q1"],
+        ));
+        ledger.record_outcome(accepted_record(
+            "agt_t2",
+            VerificationRole::Tester,
+            H1,
+            &["T1"],
+        ));
+        ledger.record_outcome(accepted_record("agt_q2", VerificationRole::Qa, H1, &["Q1"]));
+        let whole_code = accepted_record("agt_cr2", VerificationRole::CodeReviewer, FORK, &[]);
+        ledger.record_outcome(whole_code);
+        let (eval, check) = eval_on(&ledger, H2, ReviewLevel::Strict);
+        assert!(eval.open_blockers.is_empty(), "{eval:?}");
+        assert!(eval.selection_error.is_some(), "{eval:?}");
+        assert_eq!(
+            eval.whole_roles_at_head,
+            BTreeSet::from([VerificationRole::CodeReviewer])
+        );
+        assert_eq!(role_capacity(&ledger, &eval, check, H2, 0), None);
+        assert_eq!(role_capacity(&ledger, &eval, check, H2, 1), None);
+        let third = role_capacity(&ledger, &eval, check, H2, 2).expect("3rd must be refused");
+        assert!(
+            third.contains("already has its 3 role reviewer(s)"),
+            "{third}"
+        );
     }
 
     #[test]

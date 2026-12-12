@@ -12,7 +12,7 @@ use std::str::FromStr;
 use archon_aether::AetherEvent;
 use archon_aether::wire::Command;
 use archon_core::Timestamp;
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::RepoConfig;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
@@ -23,7 +23,7 @@ use archon_core::policy::ModelPolicy;
 use archon_core::ports::Descendant;
 use archon_core::protocol::RepoRef;
 use archon_queue::Store;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::fleet;
@@ -360,6 +360,13 @@ pub(crate) async fn review_policy_refusal(
             ));
         }
     }
+    let Some(task) = &reviewer.task else {
+        return Ok(Some("reviewer has no task".into()));
+    };
+    let key = eligibility_key(&reviewer.agent);
+    if let Some(judged) = judged_eligibility(&*ctx.store.lock().await, &key, task)? {
+        return Ok(judged.refusal);
+    }
     let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
         return Ok(Some("reviewer's item policy cannot be determined".into()));
     };
@@ -367,7 +374,42 @@ pub(crate) async fn review_policy_refusal(
     let policy = item_policy(ctx, &item, &aliases).await?;
     let model = aliases.get(&reviewer.model).unwrap_or(&reviewer.model);
     let choice = ModelChoice::pinned(model.clone(), effort);
-    Ok(policy.check(&choice).err().map(|error| error.to_string()))
+    let judged = Eligibility {
+        task: task.to_string(),
+        refusal: policy.check(&choice).err().map(|error| error.to_string()),
+    };
+    let raw = serde_json::to_string(&judged).map_err(|e| ArchonError::Store(e.to_string()))?;
+    ctx.store.lock().await.kv_set(&key, &raw)?;
+    Ok(judged.refusal)
+}
+
+/// A reviewer's policy verdict for one task, kept so that a later policy
+/// change cannot drop a review, or the blocker it recorded, once judged.
+#[derive(Serialize, Deserialize)]
+struct Eligibility {
+    task: String,
+    refusal: Option<String>,
+}
+
+/// `kv`: the [`Eligibility`] a reviewer's task was judged with.
+fn eligibility_key(agent: &AetherAgentId) -> String {
+    format!("link_eligible_{agent}")
+}
+
+/// The saved verdict for `task`; `None` when none is saved or it judged another task.
+fn judged_eligibility(
+    store: &Store,
+    key: &str,
+    task: &AetherTaskId,
+) -> Result<Option<Eligibility>, ArchonError> {
+    assert!(key.starts_with("link_eligible_"), "an eligibility key");
+    let Some(raw) = store.kv_get(key)? else {
+        return Ok(None);
+    };
+    let judged: Eligibility = serde_json::from_str(&raw)
+        .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))?;
+    assert!(!judged.task.is_empty(), "a judged reviewer had a task");
+    Ok((judged.task == task.as_str()).then_some(judged))
 }
 
 async fn stage_child_violation(
@@ -818,6 +860,7 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     store.kv_delete(&unchecked_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
+    store.kv_delete(&eligibility_key(agent))?;
     store.kv_delete(&ended_key(agent))
 }
 

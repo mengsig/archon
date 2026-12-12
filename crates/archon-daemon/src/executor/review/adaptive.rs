@@ -1,7 +1,7 @@
 //! Bind an adaptive review's explicit decision to the commit it read.
 
 use archon_core::error::ArchonError;
-use archon_core::ports::Descendant;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::roles::RoleVerdict;
 
@@ -18,11 +18,13 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
-    if let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await? {
-        return Ok(Some(reask::unreadable(&reason)));
-    }
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
+    if let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await? {
+        return refused(ctx, stage, reviewer, is_roles, &reason)
+            .await
+            .map(Some);
+    }
     let reader = roles.as_ref().map(|r| r as _);
     let read = ctx.backend.review_outcome(&reviewer.agent, task, reader);
     let (summary, structured) = match read.await {
@@ -34,7 +36,7 @@ pub(super) async fn result(
         Err(error)
             if error.is_store()
                 || matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. })
-                || reviewer.state != archon_core::ports::DescendantState::Completed =>
+                || reviewer.state != DescendantState::Completed =>
         {
             return Err(error);
         }
@@ -49,6 +51,27 @@ pub(super) async fn result(
             .await
             .map(Some),
     }
+}
+
+/// A refused reviewer's result counts for nothing. A completed plain review
+/// still binds its replacement to the range its task was assigned.
+async fn refused(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    is_roles: bool,
+    reason: &str,
+) -> Result<ReviewResult, ArchonError> {
+    assert!(!reason.is_empty(), "a refusal says why");
+    let task = reviewer
+        .task
+        .as_ref()
+        .expect("a refused reviewer has a task");
+    if is_roles || reviewer.state != DescendantState::Completed {
+        return Ok(reask::unreadable(reason));
+    }
+    let assigned = ctx.backend.review_assignment(task).await?;
+    super::fresh::unreachable(ctx, stage, reviewer, assigned).await
 }
 
 async fn plain_round(

@@ -241,6 +241,7 @@ fn carried_open_blockers_keep_blocking_in_old_code() {
     let carried = Carried {
         heads: vec![repo.reviewed.clone()],
         own_open: BTreeSet::from(["agt_old:1".to_owned()]),
+        own_raised: BTreeSet::new(),
         handed: BTreeMap::from([(
             "agt_other:2".to_owned(),
             finding("agt_other:2", "src/old.rs:1", None),
@@ -387,6 +388,7 @@ fn the_reviewer_rule_names_the_baseline_the_exceptions_and_carried_ids() {
     let carried = Carried {
         heads: vec!["6".repeat(40)],
         own_open: BTreeSet::from(["agt_old:1".to_owned()]),
+        own_raised: BTreeSet::new(),
         handed: BTreeMap::new(),
         settled: BTreeMap::new(),
     };
@@ -407,6 +409,7 @@ fn the_reviewer_rule_describes_each_handed_blocker() {
     let carried = Carried {
         heads: vec!["6".repeat(40)],
         own_open: BTreeSet::new(),
+        own_raised: BTreeSet::new(),
         handed: BTreeMap::from([("agt_a:2".to_owned(), handed)]),
         settled: BTreeMap::new(),
     };
@@ -971,6 +974,100 @@ mod gathered {
             "a raised-again blocker reopens"
         );
         assert!(!found.settled.contains_key(id));
+    }
+
+    #[test]
+    fn another_roles_resolution_never_frees_a_raised_again_own_blocker() {
+        let repo = super::repo();
+        let mut store = Store::open_in_memory().unwrap();
+        let item = enqueue(&mut store, None);
+        let mut first = start(&mut store, &item, "archon/part-1");
+        let failed = StageState::Failed {
+            error: "review blocked".into(),
+        };
+        let mut stage = archon_core::run::StageRun {
+            run: first.id.clone(),
+            stage_id: "build".into(),
+            ..crate::executor::failure_class::tests::stage(failed, Effort::Medium)
+        };
+        stage.finished_at = Some(archon_core::now());
+        store.upsert_stage_run(&stage).unwrap();
+        let blocker = finding("CR-1", "src/old.rs:1", Some("naming"));
+        let mut ledger = budget::load(&store, &item).unwrap();
+        ledger.record_outcome(super::RoleReviewRecord {
+            stage_run: stage.id.to_string(),
+            ..record(&repo.reviewed, vec![blocker.clone()], &[])
+        });
+        ledger.record_outcome(super::RoleReviewRecord {
+            stage_run: stage.id.to_string(),
+            agent: "agt_qa".into(),
+            role: Some(VerificationRole::Qa),
+            ..record(&repo.reviewed, vec![], &["CR-1"])
+        });
+        budget::save(&mut store, &item, &ledger).unwrap();
+        finish(&mut store, &mut first);
+
+        let retry = start(&mut store, &item, "archon/part-1");
+        let found = carried(&store, &retry).unwrap().unwrap();
+        assert!(
+            found.own_open.is_empty(),
+            "QA listed it resolved: {found:?}"
+        );
+        assert!(found.own_raised.contains("CR-1"), "{found:?}");
+        let scope = scope_in(repo.path(), &found, &repo.head).unwrap().unwrap();
+        let mut read = super::blocked(&repo.head, vec![blocker]);
+        assert!(
+            read.freeze(&scope).is_empty(),
+            "a raised own ID stays blocking"
+        );
+        assert!(read.findings.iter().all(|f| f.blocking));
+    }
+
+    #[test]
+    fn an_older_resolution_landing_late_never_settles_a_newer_raise() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (fix, older, newer, next) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        );
+        let source = delivered_crash(&mut store, &fix, "src/old.rs:2").item;
+        let id = &handed_id(&source, VerificationRole::CodeReviewer, "CR-1");
+        let draft = enqueue(&mut store, Some(onto_pr(&fix)));
+        let again = finding(id, "src/old.rs:2", Some("crash"));
+        // The newer head's re-raise is recorded before the older head's resolution.
+        delivered(
+            &mut store,
+            &draft,
+            vec![
+                record(&newer, vec![again], &[]),
+                record(&older, vec![], &[id]),
+            ],
+        );
+
+        let last = enqueue(&mut store, Some(onto_pr(&newer)));
+        let run = start(&mut store, &last, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        let settled = found.settled.get(id).expect("the late resolution is kept");
+        assert_eq!(
+            settled.reraised,
+            std::collections::BTreeSet::from([newer.clone()])
+        );
+        // Heads of one line: each is an ancestor of every later one.
+        let holds = |at: &str, of: &str| Ok(at <= of);
+        let own = budget::load(&store, &last).unwrap();
+        let mut eval = super::evaluation(true);
+        let handoff = (&found.handed, &found.settled);
+        super::hold_handed(handoff, &own, &next, holds, &mut eval).unwrap();
+        assert!(!eval.passed, "the newer raise stays open");
+        assert!(eval.open_blockers.values().any(|f| f.id == *id));
+
+        let mut later = found.settled.clone();
+        later.get_mut(id).unwrap().at.insert(next.clone());
+        let mut eval = super::evaluation(true);
+        super::hold_handed((&found.handed, &later), &own, &next, holds, &mut eval).unwrap();
+        assert!(eval.passed, "a resolution after the raise settles it");
     }
 
     #[test]

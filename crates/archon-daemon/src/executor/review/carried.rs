@@ -32,6 +32,8 @@ const MAX_BASELINES: usize = 16;
 pub(super) struct Carried {
     pub(super) heads: Vec<String>,
     pub(super) own_open: BTreeSet<String>,
+    /// Every blocker ID the item's own earlier reviews raised, resolved or not.
+    pub(super) own_raised: BTreeSet<String>,
     pub(super) handed: BTreeMap<String, RoleFinding>,
     /// Handed blockers a later item resolved, with the heads it resolved them at:
     /// each stays settled only while one of those heads is in the reviewed head.
@@ -43,7 +45,12 @@ pub(super) struct Carried {
 pub(super) struct Settled {
     pub(super) finding: RoleFinding,
     pub(super) at: BTreeSet<String>,
+    /// Heads at which a source raised it again: a resolution holds only when newer.
+    pub(super) reraised: BTreeSet<String>,
 }
+
+/// Each inherited blocker's re-raises by ID, at the head read; `None` for no head.
+type Reraised = BTreeMap<String, BTreeSet<Option<String>>>;
 
 /// The handed blockers still open and those a later item settled, by handed ID.
 pub(super) type Handoff = (BTreeMap<String, RoleFinding>, BTreeMap<String, Settled>);
@@ -53,10 +60,11 @@ type HandoffMut<'a> = (
 );
 
 impl Carried {
-    /// Every carried blocker ID, settled ones too: none of them may become a follow-up.
+    /// Every carried blocker ID, settled and resolved ones too: none may become a follow-up.
     fn carried_open(&self) -> BTreeSet<String> {
         self.own_open
             .iter()
+            .chain(&self.own_raised)
             .chain(self.handed.keys())
             .chain(self.settled.keys())
             .cloned()
@@ -82,7 +90,13 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
         found.heads.extend(heads);
         own_records.extend(records);
     }
-    found.own_open = open_in(own_records.into_iter()).into_keys().collect();
+    found.own_open = open_in(own_records.iter().copied()).into_keys().collect();
+    // Record order and roles cannot show a resolution outlived a later re-raise.
+    found.own_raised = raised_in(own_records.into_iter());
+    assert!(
+        found.own_open.is_subset(&found.own_raised),
+        "an open blocker was raised"
+    );
     // A fresh retry starts again from the base branch: it carries no other item's review.
     if let Some(onto) = item.onto.as_ref().filter(|_| item.fresh_retries == 0) {
         // Oldest first: an item target not yet delivered to the pull request is the newest.
@@ -190,7 +204,12 @@ impl Source {
     /// resolved at, so the gate can check that fix is still in the reviewed head; one
     /// it raises again reopens. A draft hands over every blocker it raised: its own
     /// resolution of one may sit on a line its delivered head does not keep.
-    fn settle(&self, (open, settled_out): HandoffMut<'_>, legacy: &LegacyHandoffs<'_>) {
+    fn settle(
+        &self,
+        (open, settled_out): HandoffMut<'_>,
+        legacy: &LegacyHandoffs<'_>,
+        reraised: &mut Reraised,
+    ) {
         let own_ids: BTreeSet<_> = self.findings().map(|f| (f.role, f.id.as_str())).collect();
         let mut raised = BTreeMap::new();
         let mut settled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -215,6 +234,8 @@ impl Source {
             }
             for finding in findings.iter().filter(|f| f.blocking) {
                 if inherited(open, settled_out, &finding.id).is_some_and(|f| f.role == role) {
+                    let at = reraised.entry(finding.id.clone()).or_default();
+                    at.insert(record.head.clone());
                     settled.remove(&finding.id);
                     if let Some(reopened) = settled_out.remove(&finding.id) {
                         open.insert(finding.id.clone(), reopened.finding);
@@ -307,7 +328,15 @@ fn move_settled(
         }
         let finding = open.remove(&id);
         let finding = finding.expect("a settlement names an inherited blocker");
-        settled_out.insert(id, Settled { finding, at });
+        let reraised = BTreeSet::new();
+        settled_out.insert(
+            id,
+            Settled {
+                finding,
+                at,
+                reraised,
+            },
+        );
     }
 }
 
@@ -315,15 +344,42 @@ fn move_settled(
 fn handed_from(sources: &[Source]) -> Handoff {
     let legacy = legacy_handoffs(sources);
     let (mut open, mut settled) = (BTreeMap::new(), BTreeMap::new());
+    let mut reraised = Reraised::new();
     for source in sources {
-        source.settle((&mut open, &mut settled), &legacy);
+        source.settle((&mut open, &mut settled), &legacy, &mut reraised);
     }
+    attach_reraises(&mut open, &mut settled, reraised);
     let findings = (open.iter_mut()).chain(settled.iter_mut().map(|(id, s)| (id, &mut s.finding)));
     for (id, finding) in findings {
         assert_ne!(id, &finding.id, "a handed blocker has a source-scoped ID");
         finding.id.clone_from(id);
     }
     (open, settled)
+}
+
+/// Give each settled blocker the heads it was raised again at, whatever order the
+/// records landed in. One raised again with no head read cannot be ordered: it reopens.
+fn attach_reraises(
+    open: &mut BTreeMap<String, RoleFinding>,
+    settled: &mut BTreeMap<String, Settled>,
+    reraised: Reraised,
+) {
+    for (id, heads) in reraised {
+        let Some(mut settlement) = settled.remove(&id) else {
+            continue;
+        };
+        assert!(
+            !open.contains_key(&id),
+            "a blocker is either open or settled"
+        );
+        if heads.contains(&None) {
+            open.insert(id, settlement.finding);
+            continue;
+        }
+        settlement.reraised = heads.into_iter().flatten().collect();
+        assert!(!settlement.reraised.is_empty(), "a re-raise names a head");
+        settled.insert(id, settlement);
+    }
 }
 
 /// Judge a bare ID across all source histories so later passes and deliveries
@@ -366,6 +422,22 @@ fn reviewed_heads(review: Option<RunReview>, records: &[&RoleReviewRecord]) -> V
         "a reviewed head names a commit"
     );
     heads
+}
+
+/// Every blocking finding ID `records` raised.
+fn raised_in<'a>(records: impl Iterator<Item = &'a RoleReviewRecord>) -> BTreeSet<String> {
+    let mut raised = BTreeSet::new();
+    for record in records {
+        if let RoleRecordKind::Verdict { findings, .. } = &record.kind {
+            let blocking = findings.iter().filter(|f| f.blocking);
+            raised.extend(blocking.map(|f| f.id.clone()));
+        }
+    }
+    assert!(
+        raised.iter().all(|id| !id.is_empty()),
+        "a raised blocker has an ID"
+    );
+    raised
 }
 
 /// The blocking findings `records` raised that none of them resolved, by ID.
@@ -530,7 +602,8 @@ fn freeze_findings(verdict: &mut RoleVerdict, scope: &CarriedScope) -> Vec<Strin
 
 /// Hold each blocker other items handed over open in `eval` until a review in
 /// `ledger` of its role, at `head` or an ancestor, resolves its ID. A blocker a later
-/// item settled is resolved only while a head it was settled at is `head` or an ancestor.
+/// item settled is resolved only while a head it was settled at is `head` or an
+/// ancestor and is newer than every head in `head` it was raised again at.
 pub(super) fn hold_handed(
     (open, settled): (&BTreeMap<String, RoleFinding>, &BTreeMap<String, Settled>),
     ledger: &ReviewBudgetLedger,
@@ -544,11 +617,8 @@ pub(super) fn hold_handed(
     for (id, settlement) in settled {
         let prior = handed.insert(id.clone(), settlement.finding.clone());
         assert!(prior.is_none(), "a blocker is either open or settled");
-        for at in &settlement.at {
-            if holds(at, head)? {
-                resolved.insert(id);
-                break;
-            }
+        if settlement_holds(settlement, head, &mut holds)? {
+            resolved.insert(id);
         }
     }
     for record in &ledger.records {
@@ -584,6 +654,34 @@ pub(super) fn hold_handed(
         "an open blocker never passes"
     );
     Ok(())
+}
+
+/// Whether a resolution of `settlement` in `head` descends from every re-raise in
+/// `head`. A re-raise at the resolving head itself cannot be ordered, so it holds open.
+fn settlement_holds(
+    settlement: &Settled,
+    head: &str,
+    holds: &mut impl FnMut(&str, &str) -> Result<bool, String>,
+) -> Result<bool, String> {
+    assert!(!settlement.at.is_empty(), "a settlement names a head");
+    let mut raised_here = Vec::new();
+    for raised in &settlement.reraised {
+        if holds(raised, head)? {
+            raised_here.push(raised.as_str());
+        }
+    }
+    'resolutions: for at in &settlement.at {
+        if !holds(at, head)? {
+            continue;
+        }
+        for raised in &raised_here {
+            if super::rounds::same_commit(raised, at) || !holds(raised, at)? {
+                continue 'resolutions;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The handed-over blockers `run` must settle, open and settled by a later item;

@@ -44,6 +44,8 @@ pub struct RoleEvaluation {
     pub open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
     pub recommendations: Vec<RoleFinding>,
     pub selection_error: Option<String>,
+    /// Distinct roles with a readable whole-change read of `head` itself.
+    pub whole_roles_at_head: BTreeSet<VerificationRole>,
     pub has_infra: bool,
     /// True when review history holds only infra outcomes (at least one infra, zero open blockers).
     pub infra_only: bool,
@@ -89,6 +91,18 @@ where
             (!shared && !assignments.is_empty())
                 .then(|| "initial verification roles must review the same committed head".into())
         });
+    let whole_roles_at_head: BTreeSet<VerificationRole> = folded
+        .rounds
+        .iter()
+        .filter(|(round, _)| same_commit_id(round, head))
+        .flat_map(|(_, roles)| roles.iter().copied())
+        .collect();
+    assert!(
+        whole_roles_at_head
+            .iter()
+            .all(|role| folded.role_vendors.contains_key(role)),
+        "a whole read of head is a readable review of its role"
+    );
     let exhausted = ledger.is_exhausted() || ledger.spawns_exhausted();
     let infra_only = ledger.has_only_infra();
     let passed = !ledger.draft_delivered
@@ -114,6 +128,7 @@ where
         open_blockers: folded.open_blockers,
         recommendations: folded.recommendations,
         selection_error,
+        whole_roles_at_head,
         has_infra: folded.has_infra,
         infra_only,
         unanchored: folded.unanchored,

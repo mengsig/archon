@@ -291,6 +291,7 @@ fn evaluation(passed: bool) -> RoleEvaluation {
         open_blockers: BTreeMap::new(),
         recommendations: Vec::new(),
         selection_error: None,
+        whole_roles_at_head: BTreeSet::new(),
         has_infra: false,
         infra_only: false,
         unanchored: Vec::new(),

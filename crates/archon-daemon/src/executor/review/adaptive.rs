@@ -1,7 +1,7 @@
 //! Bind an adaptive review's explicit decision to the commit it read.
 
 use archon_core::error::ArchonError;
-use archon_core::ports::Descendant;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::roles::RoleVerdict;
 
@@ -18,9 +18,8 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
-    if let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await? {
-        return Ok(Some(reask::unreadable(&reason)));
-    }
+    // A refused reviewer's result is read as any other; only its pass does not count.
+    let refusal = crate::pump::review_policy_refusal(ctx, reviewer).await?;
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);
@@ -34,7 +33,7 @@ pub(super) async fn result(
         Err(error)
             if error.is_store()
                 || matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. })
-                || reviewer.state != archon_core::ports::DescendantState::Completed =>
+                || reviewer.state != DescendantState::Completed =>
         {
             return Err(error);
         }
@@ -43,11 +42,14 @@ pub(super) async fn result(
             (None, None)
         }
     };
+    let refusal = refusal.as_deref();
     match summary {
-        Some(summary) if is_roles => role_round(ctx, stage, reviewer, (summary, structured))
-            .await
-            .map(Some),
-        summary => plain_round(ctx, stage, reviewer, (summary, structured))
+        Some(summary) if is_roles => {
+            role_round(ctx, stage, reviewer, (summary, structured), refusal)
+                .await
+                .map(Some)
+        }
+        summary => plain_round(ctx, stage, reviewer, (summary, structured), refusal)
             .await
             .map(Some),
     }
@@ -58,6 +60,7 @@ async fn plain_round(
     stage: &StageRun,
     reviewer: &Descendant,
     (summary, structured): (Option<String>, Option<serde_json::Value>),
+    refusal: Option<&str>,
 ) -> Result<ReviewResult, ArchonError> {
     assert!(reviewer.task.is_some(), "a selected reviewer has a task");
     assert!(
@@ -68,7 +71,19 @@ async fn plain_round(
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
-            if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
+            if verdict.pass && refusal.is_some() {
+                let range = assigned_range(structured.as_ref());
+                return super::fresh::unreachable(ctx, stage, reviewer, range).await;
+            }
+            // A fail counts whatever range it read; only a pass must cover the assigned diff.
+            if verdict.pass
+                && !super::fresh::readable(
+                    ctx,
+                    stage,
+                    reviewer,
+                    &verdict.head,
+                    verdict.base.as_deref(),
+                )
                 .await?
             {
                 return Ok(reask::unreadable(
@@ -100,6 +115,7 @@ async fn role_round(
     stage: &StageRun,
     reviewer: &Descendant,
     (summary, structured): (String, Option<serde_json::Value>),
+    refusal: Option<&str>,
 ) -> Result<ReviewResult, ArchonError> {
     let mut parsed =
         match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
@@ -117,6 +133,10 @@ async fn role_round(
     super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
     let verdict = parsed.to_verdict();
     assert_eq!(verdict.head, head, "freezing keeps the head read");
+    // Judged after freezing: a refused reviewer's pass never counts, its blockers do.
+    if let Some(why) = refusal.filter(|_| verdict.pass) {
+        return Ok(reask::unreadable(why));
+    }
     let outcome = StageOutcome::Completed {
         summary,
         structured,

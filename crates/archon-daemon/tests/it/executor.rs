@@ -2823,7 +2823,10 @@ async fn adaptive_guarded_build_delegates_within_the_stated_policy_and_archond_s
         "no effort sizing when rolled back"
     );
 
-    let (built, reviewer) = reviewed_by_one(&h, "Verified; one reviewer passed it").await;
+    let lead = h.running().await.remove(0);
+    let reviewer = h.backend.delegate(&lead_agent(&lead), MODEL);
+    let summary = "Verified; one reviewer passed it";
+    let built = reviewed_by(&h, &lead, summary, std::slice::from_ref(&reviewer)).await;
     h.settle_running(|_| built.clone()).await;
     h.dispatch().await;
     assert_eq!(stage_labels(&h), ["build"], "no agent ships");
@@ -2831,7 +2834,7 @@ async fn adaptive_guarded_build_delegates_within_the_stated_policy_and_archond_s
     assert_eq!(gh.count("pr create"), 1);
     let (title, body) = gh.created();
     assert_eq!(title, "Change the thing");
-    let review = format!("REVIEW: pass, by {REVIEW_MODEL} (agent {reviewer})");
+    let review = format!("REVIEW: pass, by {MODEL} (agent {reviewer})");
     assert!(body.contains(&review), "{body}");
 }
 

@@ -2969,9 +2969,11 @@ may be memory exhaustion) keeps the flag, as
 does any other location. A BLOCKED verdict
 left with no blocker and no unresolved ID reads as accepted with
 recommendations. This happens when the ledger records the verdict and when
-the lead's round is read, so wording cannot reopen the scope. Blockers the
-earlier items left open (raised, never named in `resolved_findings`) are
-handed over with IDs scoped to the source item and role. The gate holds each
+the lead's round is read, so wording cannot reopen the scope. Every blocker
+an earlier item delivered as a draft raised is handed over with an ID scoped
+to the source item and role, even one its own reviews resolved: without the
+draft's ancestry that resolution may sit on a line its delivered head does not
+keep. A verified pass hands over none of its own. The gate holds each
 open until a review by that role, at the reviewed head or an ancestor, names
 the handed ID resolved, fixed or rejected with a reason. A later source
 item's resolution counts the same way: only while a head it was read at is

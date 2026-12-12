@@ -534,13 +534,13 @@ mod gathered {
             [fixed.clone(), read.clone()],
             "newest read first"
         );
+        let mut expected = ["agt_a:1", "agt_a:2"]
+            .map(|id| handed_id(&earlier, VerificationRole::CodeReviewer, id));
+        expected.sort();
         assert_eq!(
             found.handed.keys().cloned().collect::<Vec<_>>(),
-            [handed_id(
-                &earlier,
-                VerificationRole::CodeReviewer,
-                "agt_a:2"
-            )]
+            expected,
+            "a draft hands over every blocker it raised, resolved or not"
         );
         assert!(found.own_open.is_empty(), "the item has no earlier run");
 
@@ -672,6 +672,42 @@ mod gathered {
         }
         budget::save(store, item, &ledger).unwrap();
         run
+    }
+
+    #[test]
+    fn a_drafts_blocker_fixed_on_one_sibling_line_only_is_handed_over() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (h2, h3, h4) = ("2".repeat(40), "3".repeat(40), "4".repeat(40));
+        let source = enqueue(&mut store, Some(onto_pr(&h2)));
+        let line = |agent: &str, head: &str, resolved: &[&str]| super::RoleReviewRecord {
+            agent: agent.into(),
+            base: Some(h2.clone()),
+            ..record(head, Vec::new(), resolved)
+        };
+        let records = vec![
+            record(&h2, vec![finding("R1", "src/bug.rs:1", None)], &[]),
+            line("agt_right", &h4, &[]),
+            line("agt_left", &h3, &["R1"]),
+        ];
+        delivered(&mut store, &source, records);
+
+        let next = enqueue(&mut store, Some(onto_pr(&h4)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        let id = handed_id(&source, VerificationRole::CodeReviewer, "R1");
+        assert_eq!(found.handed.keys().collect::<Vec<_>>(), [&id]);
+        assert!(
+            found.settled.is_empty(),
+            "a draft's own fix settles nothing"
+        );
+        let mut eval = super::evaluation(true);
+        let ledger = budget::load(&store, &next).unwrap();
+        let handoff = (&found.handed, &found.settled);
+        super::hold_handed(handoff, &ledger, &h4, |_, _| Ok(true), &mut eval).unwrap();
+        assert!(
+            !eval.passed,
+            "the successor must resolve the draft's blocker"
+        );
     }
 
     fn delivered_crash(store: &mut Store, head: &str, location: &str) -> PipelineRun {
@@ -942,8 +978,13 @@ mod gathered {
         let before_pass = carried(&store, &run)
             .unwrap()
             .expect("a reviewed change carries");
-        assert_eq!(before_pass.handed.len(), 1);
-        let open = before_pass.handed.values().next().unwrap();
+        assert_eq!(
+            before_pass.handed.len(),
+            2,
+            "the draft hands its own CR-1 too"
+        );
+        let first_id = handed_id(&first, VerificationRole::CodeReviewer, "CR-1");
+        let open = &before_pass.handed[&first_id];
         assert_eq!(open.location.as_deref(), Some("src/a.rs:3"));
 
         let verified = RunReview {
@@ -953,9 +994,11 @@ mod gathered {
         store.record_run_review(&second_run.id, &verified).unwrap();
         let after_pass = carried(&store, &run).unwrap().unwrap();
         assert_eq!(
-            after_pass.handed, before_pass.handed,
+            after_pass.handed.keys().collect::<Vec<_>>(),
+            [&first_id],
             "a verified pass cannot change which source a resolution belongs to"
         );
+        assert_eq!(after_pass.handed[&first_id], before_pass.handed[&first_id]);
     }
 
     #[test]

@@ -177,7 +177,8 @@ impl Source {
     /// Replay this item's verdicts over the inherited blockers and its own findings.
     /// An inherited blocker it resolved moves to `settled_out` with the heads it was
     /// resolved at, so the gate can check that fix is still in the reviewed head; one
-    /// it raises again reopens.
+    /// it raises again reopens. A draft hands over every blocker it raised: its own
+    /// resolution of one may sit on a line its delivered head does not keep.
     fn settle(&self, (open, settled_out): HandoffMut<'_>, legacy: &LegacyHandoffs<'_>) {
         let own_ids: BTreeSet<_> = self.findings().map(|f| (f.role, f.id.as_str())).collect();
         let mut raised = BTreeMap::new();
@@ -194,7 +195,6 @@ impl Source {
             let role = record.role.expect("a validated verdict has a role");
             for id in resolved_findings {
                 let local = (role, id.as_str());
-                raised.remove(&local);
                 let bare_barred = !self.passed || own_ids.contains(&local);
                 let key = self.inherited_key((open, settled_out), legacy, local, bare_barred);
                 // A resolution with no head read can never be shown to hold.

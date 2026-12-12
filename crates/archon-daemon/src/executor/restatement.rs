@@ -11,6 +11,7 @@ mod records;
 
 use std::time::Duration;
 
+use archon_aether::with_precheck_event_retries;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
@@ -71,9 +72,14 @@ pub(crate) async fn submit(
         };
         match standing {
             Standing::Checked(check) => return Ok(check.map_or(Reply::Ok, Reply::VerdictCheck)),
-            Standing::Records(records) => return records.check(ctx, agent, &sent).await,
+            Standing::Records(records) => {
+                return with_precheck_event_retries(records.check(ctx, agent, &sent)).await;
+            }
             Standing::Reviewer(stage) => {
-                return super::review::check_submission(ctx, &stage, agent, sent).await;
+                return with_precheck_event_retries(super::review::check_submission(
+                    ctx, &stage, agent, sent,
+                ))
+                .await;
             }
             Standing::Unbound if began < deadline => {}
             Standing::Unbound | Standing::Refused => {

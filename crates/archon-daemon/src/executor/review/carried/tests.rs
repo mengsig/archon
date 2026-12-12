@@ -710,6 +710,37 @@ mod gathered {
         );
     }
 
+    #[test]
+    fn a_verified_fresh_retry_on_another_pull_request_keeps_the_drafts_blockers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (draft_head, fresh_head) = ("1".repeat(40), "2".repeat(40));
+        let source = enqueue(&mut store, Some(onto_pr(&draft_head)));
+        let blocker = finding("CR-1", "src/a.rs:3", None);
+        let records = vec![record(&draft_head, vec![blocker], &[])];
+        let mut draft = delivered(&mut store, &source, records);
+        finish(&mut store, &mut draft);
+        let fresh = start(&mut store, &source, "archon/part-1-fresh-1");
+        let other = PullRequestRef::from_url("https://github.com/o/r/pull/622").unwrap();
+        store
+            .record_run_pull_request(&fresh.id, &other, None)
+            .unwrap();
+        let verified = RunReview {
+            head: fresh_head,
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&fresh.id, &verified).unwrap();
+
+        let next = enqueue(&mut store, Some(onto_pr(&draft_head)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        let id = handed_id(&source, VerificationRole::CodeReviewer, "CR-1");
+        assert_eq!(
+            found.handed.keys().collect::<Vec<_>>(),
+            [&id],
+            "a pass on another pull request settles nothing on this one"
+        );
+    }
+
     fn delivered_crash(store: &mut Store, head: &str, location: &str) -> PipelineRun {
         let source = enqueue(store, Some(onto_pr(head)));
         let blocker = finding("CR-1", location, Some("crash"));

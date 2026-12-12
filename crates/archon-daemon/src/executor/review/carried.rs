@@ -9,7 +9,7 @@ use std::path::Path;
 
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
-use archon_core::pull_request::OntoTarget;
+use archon_core::pull_request::{OntoTarget, PullRequestRef};
 use archon_core::run::PipelineRun;
 use archon_pipeline::review::roles::{
     CarriedScope, FOLLOW_UP_CATEGORIES, ReviewBudgetLedger, RoleEvaluation, RoleFinding,
@@ -92,7 +92,7 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
         }
         sources.retain(|source| *source != item.id);
         let read = (dedupe(sources).iter())
-            .map(|id| Source::read(store, id))
+            .map(|id| Source::read(store, id, &onto.pr))
             .collect::<Result<Vec<_>, _>>()?;
         (found.handed, found.settled) = handed_from(&read);
         for source in read.into_iter().rev() {
@@ -139,24 +139,33 @@ struct Source {
     /// The heads they read, run by run from the newest.
     heads: Vec<String>,
     ledger: ReviewBudgetLedger,
-    /// Whether its newest run passed a verified review.
+    /// Whether its newest run that delivered to the pull request passed a verified review.
     passed: bool,
 }
 
 type LegacyHandoffs<'a> = BTreeMap<&'a str, Option<(&'a QueueItemId, VerificationRole)>>;
 
 impl Source {
-    fn read(store: &Store, id: &QueueItemId) -> Result<Self, ArchonError> {
+    fn read(store: &Store, id: &QueueItemId, pr: &PullRequestRef) -> Result<Self, ArchonError> {
         let ledger: ReviewBudgetLedger = budget::load(store, id)?;
         let runs = store.runs_for_item(id)?;
         let mut heads = Vec::new();
-        let mut passed = None;
+        let (mut passed, mut newest) = (None, None);
         for run in runs.iter().rev() {
             let review = store.run_review(&run.id)?;
-            passed.get_or_insert(review.is_some());
+            newest.get_or_insert(review.is_some());
+            // A run on another pull request, such as a fresh retry's, passes nothing on this one.
+            if store
+                .run_pull_request(&run.id)?
+                .is_some_and(|d| d.pr == *pr)
+            {
+                passed.get_or_insert(review.is_some());
+            }
             let (read, _) = run_heads(store, run, &ledger, review)?;
             heads.extend(read);
         }
+        // An item target not yet delivered to the pull request is judged by its newest run.
+        let passed = passed.or(newest);
         // Records without a surviving stage still supply fallback baselines.
         let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
         heads.extend(reviewed_heads(None, &all));

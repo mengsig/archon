@@ -299,6 +299,7 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         aether_run: None,
         workspace: "/w".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: branch.into(),
         state: RunState::Succeeded { summary },
         cost_usd: 0.0,

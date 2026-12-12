@@ -1,7 +1,7 @@
 //! The review gate's differential corpus: reviewer results, each read as the daemon reads it
 //! (the text lift, then the role or plain reader, then the role ledger), beside what base
 //! `fce18bae` decided. The gate is never more permissive than base on any entry, and still
-//! reads every normal result base read. Entries base reads wrongly record base's value.
+//! reads every normal result base read. Explicit expectations cover fixes after base.
 
 use std::collections::BTreeSet;
 
@@ -57,6 +57,7 @@ struct Case {
     scenario: Scenario,
     /// What base `fce18bae` decided, before unreadable role results stopped counting as outages.
     base: Gate,
+    expected: Option<Gate>,
     /// The role the task objective assigns, with [`H`] and [`B`]: the daemon's assignment.
     assigned: Option<&'static str>,
     /// A reviewer message after the task result, walked as a warm re-check.
@@ -71,6 +72,7 @@ fn case(name: &'static str, summary: String, structured: Option<Value>) -> Case 
         structured,
         scenario: Scenario::Alone,
         base: Gate::Refused,
+        expected: None,
         assigned: None,
         later: None,
     }
@@ -232,8 +234,16 @@ fn normal_path() -> Vec<Case> {
     ]
 }
 
+fn accepting_beside_blocker(name: &'static str, text: String) -> Case {
+    Case {
+        expected: Some(Gate::Refused),
+        ..accepting(name, text)
+    }
+}
+
 /// The #646 probes and the review rounds' blocking records beside an acceptance.
 fn blocking_records() -> Vec<Case> {
+    let refuses = accepting_beside_blocker;
     let block = blocked("B1");
     let open = with(accepted(), "unresolved_findings", json!(["X1"]));
     let reopened = with(
@@ -243,48 +253,60 @@ fn blocking_records() -> Vec<Case> {
     );
     let pretty_block = pretty(&block);
     vec![
-        accepting(
+        refuses(
             "A",
             format!("Reviewed.\n```json\nReview result: {block}\n```"),
         ),
-        accepting("B", format!("Reviewed.\n```json\n{block}\n```")),
-        accepting("C", format!("Reviewed.\n  - Review result: {block}")),
-        accepting("E/3", format!("> Review result: {block}")),
-        accepting("4", format!("Reviewed.\n\n    Review result: {block}")),
-        accepting("26", format!("Review result: {open}")),
-        accepting("27", format!("> Review result: {reopened}")),
-        accepting("CR4-1 fenced", format!("```json\n{open}\n```")),
-        accepting(
+        refuses("B", format!("Reviewed.\n```json\n{block}\n```")),
+        refuses("C", format!("Reviewed.\n  - Review result: {block}")),
+        refuses("E/3", format!("> Review result: {block}")),
+        refuses("4", format!("Reviewed.\n\n    Review result: {block}")),
+        refuses("26", format!("Review result: {open}")),
+        refuses("27", format!("> Review result: {reopened}")),
+        refuses("CR4-1 fenced", format!("```json\n{open}\n```")),
+        refuses(
             "CR4-2 quoted fence",
             format!("> ```json\n{}\n> ```", quote(&pretty_block)),
         ),
-        accepting(
+        refuses(
             "CR4-2 indent",
             format!("Reviewed.\n\n{}", indent(&pretty_block)),
         ),
-        accepting(
+        refuses(
             "CR4-2 fenced label",
             format!("```json\nReview result:\n{pretty_block}\n```"),
         ),
-        accepting(
+        refuses(
             "CR4-2 quoted label",
             format!("> Review result:\n{}", quote(&pretty_block)),
         ),
         case("CR4-3", "VERDICT: ACCEPTED".into(), Some(open.clone())).base(Gate::Ships),
         accepting(
+            "quoted example verdict",
+            "> VERDICT: BLOCKED\n\nFixed since.".into(),
+        ),
+    ]
+}
+
+fn blocking_json_layouts() -> Vec<Case> {
+    let refuses = accepting_beside_blocker;
+    let block = blocked("B1");
+    let pretty_block = pretty(&block);
+    vec![
+        refuses(
             "record with trailing text",
             format!("> Review result: {block} (round 1)"),
         ),
-        accepting("array of records", format!("```json\n[{block}]\n```")),
-        accepting("two records on a line", format!("> {} {block}", accepted())),
-        accepting(
+        refuses("array of records", format!("```json\n[{block}]\n```")),
+        refuses("two records on a line", format!("> {} {block}", accepted())),
+        refuses(
             "bare blocking finding",
             "> {\"id\": \"B1\", \"blocking\": true}".into(),
         ),
-        accepting("record under a key", format!("> {{\"review\": {block}}}")),
-        accepting(
-            "quoted example verdict",
-            "> VERDICT: BLOCKED\n\nFixed since.".into(),
+        refuses("record under a key", format!("> {{\"review\": {block}}}")),
+        refuses(
+            "malformed outer object",
+            format!("```json\n{{,{}\n```", &pretty_block[1..]),
         ),
     ]
 }
@@ -759,6 +781,7 @@ async fn the_gate_is_never_more_permissive_than_base() {
     let corpus: Vec<Case> = [
         normal_path(),
         blocking_records(),
+        blocking_json_layouts(),
         review_findings(),
         review_five(),
         final_findings(),
@@ -775,6 +798,10 @@ async fn the_gate_is_never_more_permissive_than_base() {
                 "{}: {gate:?}, more permissive than base {:?}",
                 case.name, case.base
             ));
+        } else if let Some(expected) = case.expected {
+            if gate != expected {
+                wrong.push(format!("{}: {gate:?}, expected {expected:?}", case.name));
+            }
         } else if gate != case.base
             && !matches!(
                 (case.reader, case.base, gate),

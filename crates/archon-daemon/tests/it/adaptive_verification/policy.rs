@@ -96,6 +96,55 @@ async fn a_cap_tightened_after_admission_keeps_the_code_role_required() {
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
 }
 
+#[tokio::test]
+async fn a_cap_tightened_after_a_record_reask_keeps_the_code_role_required() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn x() {}\n", "code");
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    admit(&h, &stage, &lead, &qa).await;
+    let before = h.ctx.backend.descendants(&lead).await.unwrap();
+    assert_eq!(before[0].agent, qa);
+    let task = before[0].task.as_ref().unwrap();
+    h.backend.set_review_assignment(task, json!({"role": "qa"}));
+    h.backend
+        .complete_delegated_with(&qa, crate::common::completed("I reviewed the change."));
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    assert_eq!(h.backend.reopens().len(), 1);
+    let reopened = h.ctx.backend.descendants(&lead).await.unwrap();
+    assert_ne!(reopened[0].task.as_ref().unwrap(), task);
+
+    h.repo_config(LOW_CAP);
+    let accepted = role_outcome(
+        "qa",
+        "ACCEPTED",
+        ship["commit"].as_str().unwrap(),
+        None,
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    h.backend.complete_delegated_with(&qa, accepted);
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert_eq!(gh.count("pr create"), 0, "{state:?}");
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
 /// QA on H1 and code review on H2 share no initial head: the gate holds.
 #[tokio::test]
 async fn a_cap_tightened_after_admission_keeps_the_shared_initial_head_required() {

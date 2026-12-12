@@ -71,6 +71,7 @@ where
     let mut roles_needing_recheck =
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
+    roles_needing_recheck.extend(owed_after_blocker_claims(&ledger.records));
     let assignments: Vec<RoleAssignment> = folded
         .role_states
         .keys()
@@ -119,6 +120,35 @@ where
         unanchored: folded.unanchored,
         passed,
     })
+}
+
+/// The roles whose unreadable result claimed a blocker with no later verdict of that role:
+/// the claim keeps them owed, whatever another role accepts. An unnamed role reviews code.
+fn owed_after_blocker_claims(records: &[RoleReviewRecord]) -> BTreeSet<VerificationRole> {
+    let mut owed = BTreeSet::new();
+    for record in records {
+        let role = record.role.unwrap_or(VerificationRole::CodeReviewer);
+        match &record.kind {
+            RoleRecordKind::Ineligible { blocker: true, .. } => {
+                owed.insert(role);
+            }
+            RoleRecordKind::Verdict { .. } => {
+                owed.remove(&role);
+            }
+            RoleRecordKind::Ineligible { .. } | RoleRecordKind::Infra { .. } => {}
+        }
+    }
+    let claimed = |role: &VerificationRole| {
+        records.iter().any(|r| {
+            matches!(r.kind, RoleRecordKind::Ineligible { blocker: true, .. })
+                && r.role.unwrap_or(VerificationRole::CodeReviewer) == *role
+        })
+    };
+    assert!(
+        owed.iter().all(claimed),
+        "only a blocker claim leaves a role owed"
+    );
+    owed
 }
 
 /// A blocker's identity: its role and finding ID.

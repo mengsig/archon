@@ -297,7 +297,7 @@ async fn an_ineligible_reviewer_s_acceptance_is_voided_not_a_verdict() {
             .collect();
         assert!(!kinds.is_empty(), "{agent} is recorded: {ledger:?}");
         for record in kinds {
-            let RoleRecordKind::Ineligible { reason } = &record.kind else {
+            let RoleRecordKind::Ineligible { reason, .. } = &record.kind else {
                 panic!("an ineligible review is voided: {ledger:?}");
             };
             assert!(reason.contains(why), "{reason}");

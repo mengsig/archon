@@ -556,8 +556,8 @@ async fn clamp_reviewer_effort(
             let Some(was_running) = patch_and_interrupt(&client, agent, from, cap).await? else {
                 return mark_over_cap(ctx, agent, from, cap).await;
             };
-            // An idle reviewer may have finished its whole review before the patch landed.
-            if !was_running && ctx.backend.is_stopped(agent).await? {
+            // A review that settled before the patch and interrupt held ran above the cap.
+            if settled_before_clamp(ctx, &client, agent).await? {
                 return mark_over_cap(ctx, agent, from, cap).await;
             }
             was_running || step == ClampStep::ReplayPatch
@@ -577,6 +577,34 @@ async fn clamp_reviewer_effort(
     store.kv_delete(&key)?;
     tracing::info!(%agent, %from, to = %cap, need_resume, "clamped over-cap reviewer effort");
     Ok(())
+}
+
+/// Whether `agent`'s review settled before its clamp took hold: the agent ended, or its
+/// task already holds a result, as when it stays live after completing it. Asked once the
+/// running turn is interrupted, so no later result can have settled above the cap.
+async fn settled_before_clamp(
+    ctx: &DaemonContext,
+    client: &AetherClient,
+    agent: &AetherAgentId,
+) -> Result<bool, ArchonError> {
+    if ctx.backend.is_stopped(agent).await? {
+        return Ok(true);
+    }
+    let held = match client.get_agent(agent).await {
+        Ok(held) => held,
+        Err(err) if agent_ended(&err) => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    assert_eq!(&held.id, agent, "Aether answers for the agent asked about");
+    let Some(task) = held.current_task else {
+        return Ok(false);
+    };
+    match ctx.backend.task_outcome(&task).await {
+        Ok(outcome) => Ok(outcome.is_some()),
+        // A task Aether no longer shows may have settled: its review never counts.
+        Err(ArchonError::NotFound(_)) => Ok(true),
+        Err(err) => Err(err),
+    }
 }
 
 /// The reviewer ended before its clamp took hold: whatever it reviewed ran above `cap`.

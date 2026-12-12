@@ -5,7 +5,7 @@ use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
 use archon_core::run::{
-    LineKind, StageOutcome, markdown_lines, message_object, strip_nested_label,
+    LineKind, StageOutcome, any_json_object, markdown_lines, message_object, strip_nested_label,
 };
 use serde_json::{Value, json};
 
@@ -445,6 +445,10 @@ pub(super) fn record_in_text(text: &str) -> Option<Value> {
                 .filter(|record| verdict_lines_agree(text, record))
         })
         .filter(|record| record["findings"].is_array())?;
+    // An acceptance is lifted only from a text that claims no blocker anywhere.
+    if !blocks(&record) && any_json_object(text, &claims_blocker) {
+        return None;
+    }
     if let Some(fields) = record.as_object_mut() {
         fields.remove("assigned_range");
         fields.remove("assigned_role");
@@ -466,6 +470,38 @@ fn verdict_lines_agree(text: &str, record: &Value) -> bool {
             accepts(value.trim_end_matches(['.', '!']))
                 .is_some_and(|said| stated.is_none_or(|stated| said == stated))
         })
+}
+
+/// Whether a review record states a blocking verdict.
+fn blocks(record: &Value) -> bool {
+    ["outcome", "verdict"]
+        .iter()
+        .filter_map(|key| record[*key].as_str())
+        .find_map(accepts)
+        == Some(false)
+}
+
+/// Whether a JSON object in a reviewer's text claims a blocker: a finding flagged blocking,
+/// a verdict that neither accepts nor reports being unable, or an ID left open. At least as
+/// strict as archon-pipeline's `claims_blocker`, so no lift outruns the gate; a test pins it.
+fn claims_blocker(object: &Value) -> bool {
+    let flagged = object["blocking"] == Value::Bool(true) || object["blocking"] == "true";
+    let stated = ["outcome", "verdict"].iter().any(|key| {
+        object[*key].as_str().is_some_and(|word| {
+            accepts(word) != Some(true) && !word.trim().eq_ignore_ascii_case("unable")
+        })
+    });
+    let open = object["unresolved_findings"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    let reopened = ["resolved_findings", "resolutions"].iter().any(|key| {
+        object[*key].as_array().is_some_and(|list| {
+            list.iter().any(|entry| {
+                entry["resolved"] == Value::Bool(false) || entry["resolved"] == "false"
+            })
+        })
+    });
+    flagged || stated || open || reopened
 }
 
 /// Whether a role verdict word accepts (`Some(true)`) or blocks; `None` for any other word.
@@ -701,6 +737,12 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
             "a warm review result names its base and head".into(),
         ));
     }
+    // A blocking record stands as stated; anything else is lifted only if every line agrees.
+    if !blocks(&data) && !verdict_lines_agree(summary, &data) {
+        return Err(ArchonError::Protocol(
+            "a verdict line disagrees with the Review result, so it is restated".into(),
+        ));
+    }
     let fields = data.as_object_mut().expect("checked to be an object");
     fields.remove("assigned_range");
     fields.remove("assigned_role");
@@ -711,5 +753,7 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
     Ok(data)
 }
 
+#[cfg(test)]
+mod corpus_tests;
 #[cfg(test)]
 mod tests;

@@ -37,6 +37,7 @@ pub(super) struct Placed {
     /// Read for an earlier stage run of the item on this branch, under another lead.
     pub carried: bool,
     pub pass: bool,
+    refused_pass: bool,
     pub head: String,
     /// Where the diff it read starts; `None` when it read the whole change.
     pub base: Option<String>,
@@ -431,6 +432,7 @@ fn place_one(
         left_out: false,
         carried: false,
         pass: verdict.pass,
+        refused_pass: verdict.refused_pass(),
         head,
         base,
         superseded,
@@ -482,6 +484,7 @@ pub(super) struct Held {
     pub carried: Vec<String>,
     pub implicit: Vec<String>,
     pub inferred: BTreeMap<String, String>,
+    pub policy_refusal: Option<String>,
 }
 
 /// The `placed` passes that hold for the branch at `head`, or why the
@@ -549,7 +552,41 @@ pub(super) fn counted(
         carried: carried.collect(),
         implicit,
         inferred: blockers.inferred,
+        policy_refusal: None,
     }))
+}
+
+/// Confirm that the same review holds without using a refused PASS as evidence.
+pub(super) fn credit(
+    history: &mut impl Ancestry,
+    placed: &[Placed],
+    head: &str,
+    owed: u32,
+    mut baseline: Held,
+) -> Result<Held, ArchonError> {
+    assert!(owed > 0);
+    assert!(!baseline.passes.is_empty());
+    if !placed.iter().any(|read| read.refused_pass) {
+        return Ok(baseline);
+    }
+    let (positions, eligible): (Vec<_>, Vec<_>) = placed
+        .iter()
+        .enumerate()
+        .filter(|(_, read)| !read.refused_pass)
+        .map(|(index, read)| (index, read.clone()))
+        .unzip();
+    let mut credited = match counted(history, &eligible, head, owed)? {
+        Ok(held) => held,
+        Err(why) => {
+            baseline.policy_refusal = Some(format!("Reviewer policy withheld PASS credit: {why}"));
+            return Ok(baseline);
+        }
+    };
+    for index in credited.passes.iter_mut().chain(&mut credited.answered) {
+        *index = positions[*index];
+    }
+    credited.whole_at_head = baseline.whole_at_head;
+    Ok(credited)
 }
 
 /// The agent of the hypothetical read [`one_read_settles`] adds; no Aether agent has it.
@@ -582,6 +619,7 @@ pub(super) fn one_read_settles(
             left_out: false,
             carried: false,
             pass: true,
+            refused_pass: false,
             head: head.to_owned(),
             base: None,
             superseded: false,
@@ -1415,6 +1453,7 @@ mod tests {
             left_out: false,
             carried: false,
             pass,
+            refused_pass: false,
             head: head.into(),
             base: base.map(Into::into),
             superseded: false,
@@ -2218,6 +2257,7 @@ mod tests {
         let head = git(&repo, &["rev-parse", "HEAD"]);
         let verdict = Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: true,
             head: head.clone(),
             base: Some(upstream.clone()),
@@ -2285,6 +2325,7 @@ mod tests {
         assert_ne!(fork, upstream, "the base moved");
         let verdict = Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: true,
             head: head.clone(),
             base: Some(from.clone()),
@@ -2321,6 +2362,7 @@ mod tests {
         let head = commit(&repo, "change2.txt");
         let verdict = |base: &str| Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: true,
             head: head.clone(),
             base: Some(base.to_owned()),
@@ -2369,6 +2411,7 @@ mod tests {
     fn kept_base(repo: &Path, onto: Option<&str>, head: &str, from: &str) -> Option<String> {
         let verdict = Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: true,
             head: head.to_owned(),
             base: Some(from.to_owned()),

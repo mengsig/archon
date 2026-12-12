@@ -76,6 +76,7 @@ struct Found {
     /// The reviewer ids Archon resolved other than as the lead named them.
     corrections: Vec<String>,
     inferred: InferredResolutions,
+    policy_refusal: Option<String>,
 }
 
 impl Found {
@@ -85,6 +86,9 @@ impl Found {
             !self.reviewers.is_empty(),
             "a verified review counts reviewers"
         );
+        if self.policy_refusal.is_some() {
+            return None;
+        }
         let agents: Vec<_> = self.reads.iter().map(|(agent, _)| agent).collect();
         (agents.len() <= MAX_NAMED_REVIEWERS)
             .then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
@@ -370,6 +374,7 @@ async fn record_role_pass(
         reads: Vec::new(),
         corrections: Vec::new(),
         inferred: BTreeMap::new(),
+        policy_refusal: None,
     };
     record_verified(run, record, Ok(found), publication).await
 }
@@ -428,6 +433,10 @@ async fn record_verified(
             return Ok(None);
         }
     };
+    if let Some(why) = found.policy_refusal {
+        review::record_check(record, Some(Err(Refusal::work(why))));
+        return Ok(None);
+    }
     let review = verified_review(run, &found.head).await?;
     review::record_check(record, Some(Ok(found.reviewers)));
     if let Some(findings) = publication {
@@ -700,6 +709,11 @@ pub(crate) async fn standard_review_already_read(
     let names: Vec<_> = reads.into_iter().map(|(agent, _)| agent).collect();
     let checked = reviewers(ctx, &run, stage, Selection::Named(&names), 1, None).await?;
     Ok(checked.ok().and_then(|found| {
+        if let Some(why) = &found.policy_refusal
+            && found.reads.len() <= MAX_NAMED_REVIEWERS
+        {
+            return Some(format!("this head already has its standard review. {why}"));
+        }
         found.submission().map(|record| format!(
             "this head already has its standard review. Set `structured.review` to `{record}`, call `submit_verdict`, then complete the task with the accepted record"
         ))
@@ -1261,6 +1275,7 @@ fn tallied_fail(head: String, report: Option<record::Report>) -> Verdict {
             )
         });
     Verdict {
+        policy_refused: false,
         coverage_error,
         pass: false,
         head,
@@ -1320,6 +1335,7 @@ async fn found(
         inferred: held.inferred,
         reads,
         corrections,
+        policy_refusal: held.policy_refusal,
     })
 }
 
@@ -1756,15 +1772,10 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    VerifiedRound {
-        outcome: StageOutcome,
-        verdict: Verdict,
-        evidenced: bool,
-        policy_refused: bool,
-    },
+    VerifiedRound(StageOutcome, Verdict, bool),
     Fresh(StageOutcome, String),
     /// A task result from a reviewer the model policy refuses: its pass does not count.
-    Refused(StageOutcome, String),
+    Refused(StageOutcome),
 }
 
 impl ReviewResult {
@@ -1778,19 +1789,19 @@ impl ReviewResult {
     }
 
     fn after_heads<'a>(&mut self, mut heads: impl Iterator<Item = &'a str>) -> Result<(), String> {
-        if let Self::VerifiedRound {
-            outcome:
-                StageOutcome::Completed {
-                    summary,
-                    structured,
-                },
+        if let Self::VerifiedRound(
+            StageOutcome::Completed {
+                summary,
+                structured,
+            },
             verdict,
-            evidenced: true,
-            ..
-        } = self
+            true,
+        ) = self
             && heads.any(|head| !rounds::same_commit(head, &verdict.head))
         {
+            let policy_refused = verdict.policy_refused;
             *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
+            verdict.policy_refused = policy_refused;
         }
         Ok(())
     }
@@ -1798,9 +1809,9 @@ impl ReviewResult {
     fn raw(&self) -> &StageOutcome {
         match self {
             Self::Task(raw)
-            | Self::VerifiedRound { outcome: raw, .. }
+            | Self::VerifiedRound(raw, _, _)
             | Self::Fresh(raw, _)
-            | Self::Refused(raw, _) => raw,
+            | Self::Refused(raw) => raw,
         }
     }
 }
@@ -1828,7 +1839,7 @@ async fn result_of(
         None
     };
     let result = if let Some(stage) = explicit {
-        adaptive::result(ctx, &stage, reviewer, None).await
+        adaptive::result(ctx, &stage, reviewer).await
     } else {
         let refusal = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
             crate::pump::review_policy_refusal(ctx, reviewer).await?
@@ -1837,7 +1848,7 @@ async fn result_of(
         };
         ctx.backend.task_outcome(task).await.map(|raw| {
             raw.map(|raw| match refusal {
-                Some(why) => ReviewResult::Refused(raw, why),
+                Some(_) => ReviewResult::Refused(raw),
                 None => ReviewResult::Task(raw),
             })
         })
@@ -1908,14 +1919,7 @@ fn verdict_in(
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
     match outcome {
-        ReviewResult::VerifiedRound {
-            verdict,
-            policy_refused: true,
-            ..
-        } if verdict.pass => {
-            return Err("reviewer did not pass the delegation policy check".into());
-        }
-        ReviewResult::VerifiedRound { verdict, .. } => return Ok(verdict.clone()),
+        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(verdict.clone()),
         ReviewResult::Fresh(_, why) => return Err(why.clone()),
         _ => {}
     }
@@ -1930,11 +1934,10 @@ fn verdict_in(
         }
         _ => Err("did not complete its task".into()),
     };
-    // A refused reviewer's fail still counts, as it did before the refusal existed.
-    match (outcome, read) {
-        (ReviewResult::Refused(_, why), Ok(verdict)) if verdict.pass => Err(why.clone()),
-        (_, read) => read,
-    }
+    read.map(|mut verdict| {
+        verdict.policy_refused = matches!(outcome, ReviewResult::Refused(..));
+        verdict
+    })
 }
 
 /// The verdict `reviewer`'s `outcome` returned. Only a pass that could settle blockers and is
@@ -1949,7 +1952,7 @@ async fn read_settling(
         outcome.raw(),
         StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
     );
-    if matches!(outcome, ReviewResult::VerifiedRound { .. }) || unsettled.is_ok() || !could {
+    if matches!(outcome, ReviewResult::VerifiedRound(..)) || unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
     Ok(verdict_in(
@@ -2351,7 +2354,10 @@ fn judge_coverage(
     assert!(is_commit_id(&head));
     assert!(owed > 0);
     let why = match coverage::counted(history, placed, &head, owed)? {
-        Ok(held) => return Ok(Checked::Held(held, head, resolved.fork.clone())),
+        Ok(held) => {
+            let held = coverage::credit(history, placed, &head, owed, held)?;
+            return Ok(Checked::Held(held, head, resolved.fork.clone()));
+        }
         Err(why) => why,
     };
     if coverage::one_read_settles(history, placed, &head, owed)? {
@@ -2786,6 +2792,7 @@ mod tests {
             .map(|id| child(id, "agt_lead", DescendantState::Completed));
         let report = |agent: &str, pass| record::Report {
             coverage_error: None,
+            policy_refused: false,
             agent: agent.into(),
             model: "a/review".into(),
             pass,

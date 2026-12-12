@@ -30,6 +30,26 @@ pub fn refusal_reason(eval: &RoleEvaluation, ledger: &ReviewBudgetLedger) -> Str
     } else {
         parts.extend(open_work(eval));
     }
+    let refused: Vec<_> = ledger
+        .records
+        .iter()
+        .filter_map(|record| {
+            let RoleRecordKind::PolicyRefused { reason, .. } = &record.kind else {
+                return None;
+            };
+            Some(format!(
+                "{}: {}",
+                record.agent,
+                reason.chars().take(MAX_REASON_CHARS).collect::<String>()
+            ))
+        })
+        .collect();
+    if !refused.is_empty() {
+        parts.push(format!(
+            "reviewer policy withheld PASS credit: {}",
+            refused.join(", ")
+        ));
+    }
     let unread = unreadable(ledger);
     if !unread.is_empty() {
         parts.push(format!(
@@ -78,16 +98,18 @@ fn open_work(eval: &RoleEvaluation) -> Vec<String> {
     parts
 }
 
-/// One entry per agent whose result could not count, with the latest reason.
+/// One entry per agent whose every read ended in an infrastructure outcome.
 fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut latest: BTreeMap<&str, (Option<VerificationRole>, &str)> = BTreeMap::new();
     let mut readable = Vec::new();
     for record in &ledger.records {
         match &record.kind {
-            RoleRecordKind::Infra { reason } | RoleRecordKind::PolicyRefused { reason, .. } => {
+            RoleRecordKind::Infra { reason } => {
                 latest.insert(&record.agent, (record.role, reason));
             }
-            RoleRecordKind::Verdict { .. } => readable.push(record.agent.as_str()),
+            RoleRecordKind::Verdict { .. } | RoleRecordKind::PolicyRefused { .. } => {
+                readable.push(record.agent.as_str())
+            }
         }
     }
     latest.retain(|agent, _| !readable.contains(agent));

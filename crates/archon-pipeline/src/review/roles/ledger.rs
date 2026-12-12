@@ -33,6 +33,10 @@ pub enum RoleRecordKind {
         reason: String,
         #[serde(default)]
         scope_paths: Vec<String>,
+        #[serde(default)]
+        findings: Vec<RoleFinding>,
+        #[serde(default)]
+        resolved_findings: Vec<String>,
     },
 }
 
@@ -41,36 +45,35 @@ impl RoleRecordKind {
         matches!(self, Self::Verdict { outcome, .. } if outcome.is_accepted())
     }
 
-    fn counts_head(&self) -> bool {
-        matches!(self, Self::Verdict { .. } | Self::PolicyRefused { .. })
+    pub fn policy_refused(&self) -> bool {
+        matches!(self, Self::PolicyRefused { .. })
     }
 
-    fn merge_policy_refusal(&mut self, observed: Self) -> bool {
-        let Self::PolicyRefused {
-            reason,
-            mut scope_paths,
-        } = observed
+    pub fn counts_head(&self) -> bool {
+        !matches!(self, Self::Infra { .. })
+    }
+
+    pub fn refuse_pass(&mut self, reason: String) -> bool {
+        let Self::Verdict {
+            outcome,
+            findings,
+            resolved_findings,
+            unresolved_findings,
+            scope_paths,
+        } = self
         else {
             return false;
         };
-        let previous = match self {
-            Self::Verdict {
-                outcome,
-                scope_paths,
-                ..
-            } if outcome.is_accepted() => scope_paths,
-            Self::PolicyRefused {
-                scope_paths: previous,
-                ..
-            } if scope_paths.iter().any(|path| !previous.contains(path)) => previous,
-            _ => return false,
-        };
-        scope_paths.extend(previous.iter().cloned());
-        scope_paths.sort();
-        scope_paths.dedup();
+        if !outcome.is_accepted() {
+            return false;
+        }
+        assert!(findings.iter().all(|f| !f.blocking));
+        assert!(unresolved_findings.is_empty());
         *self = Self::PolicyRefused {
             reason,
-            scope_paths,
+            scope_paths: std::mem::take(scope_paths),
+            findings: std::mem::take(findings),
+            resolved_findings: std::mem::take(resolved_findings),
         };
         true
     }
@@ -122,22 +125,30 @@ impl ReviewBudgetLedger {
                 }
                 heads.insert(head);
             }
-            if let RoleRecordKind::Verdict {
-                outcome,
-                findings,
-                unresolved_findings,
-                ..
-            } = &record.kind
+            let (outcome, findings, unresolved) = match &record.kind {
+                RoleRecordKind::Verdict {
+                    outcome,
+                    findings,
+                    unresolved_findings,
+                    ..
+                } => (
+                    *outcome,
+                    findings.as_slice(),
+                    unresolved_findings.as_slice(),
+                ),
+                RoleRecordKind::PolicyRefused { findings, .. } => {
+                    (RoleOutcome::Accepted, findings.as_slice(), &[][..])
+                }
+                RoleRecordKind::Infra { .. } => continue,
+            };
+            if findings
+                .iter()
+                .any(|f| Some(f.role) != record.role || !valid_role_finding_id(&f.id))
             {
-                if findings
-                    .iter()
-                    .any(|f| Some(f.role) != record.role || !valid_role_finding_id(&f.id))
-                {
-                    return Err("finding has invalid role or ID".into());
-                }
-                if settle_outcome(*outcome, findings, unresolved_findings)? != *outcome {
-                    return Err("an accepted verdict lists blocking findings".into());
-                }
+                return Err("verdict has a malformed finding".into());
+            }
+            if settle_outcome(outcome, findings, unresolved)? != outcome {
+                return Err("an accepted verdict lists blocking findings".into());
             }
         }
         if self
@@ -194,12 +205,11 @@ impl ReviewBudgetLedger {
         if let Some(existing) = self.records.iter_mut().find(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
-            return existing.kind.merge_policy_refusal(record.kind) || spawned || released;
-        }
-        if matches!(record.kind, RoleRecordKind::PolicyRefused { .. }) {
-            self.records.retain(|r| {
-                r.agent != record.agent || !matches!(r.kind, RoleRecordKind::Infra { .. })
-            });
+            let refused = match record.kind {
+                RoleRecordKind::PolicyRefused { reason, .. } => existing.kind.refuse_pass(reason),
+                _ => false,
+            };
+            return refused || spawned || released;
         }
         self.records.push(record);
         true
@@ -246,24 +256,16 @@ impl ReviewBudgetLedger {
     /// The last readable verdict's head and the roles whose latest verdict accepted it,
     /// when every role's latest verdict accepts and only infrastructure outcomes follow it.
     pub fn accepted_then_infra(&self) -> Option<AcceptedThenInfra<'_>> {
-        let is_verdict = |r: &&RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
+        let is_verdict = |r: &&RoleReviewRecord| r.kind.counts_head();
         let last = self.records.iter().rposition(|r| is_verdict(&r))?;
         let infra = self.records.get(last + 1)?;
-        if !self.records[last + 1..]
-            .iter()
-            .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
-        {
-            return None;
-        }
         let head = self.records[last].head.as_deref()?;
         let mut latest = std::collections::BTreeMap::new();
         for record in self.records[..=last].iter().filter(is_verdict) {
-            let RoleRecordKind::Verdict { outcome, .. } = &record.kind else {
-                unreachable!("filtered to verdicts");
-            };
-            latest.insert(record.role, (*outcome, record.head.as_deref()));
+            let accepted = record.kind.accepted() || record.kind.policy_refused();
+            latest.insert(record.role, (accepted, record.head.as_deref()));
         }
-        if !latest.values().all(|(outcome, _)| outcome.is_accepted()) {
+        if !latest.values().all(|(accepted, _)| *accepted) {
             return None;
         }
         let roles: Vec<VerificationRole> = latest

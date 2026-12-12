@@ -5,7 +5,7 @@ use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::fake::{self, Scripted};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::model::Effort;
-use archon_core::run::{StageOutcome, StageRun};
+use archon_core::run::{StageOutcome, StageRun, review_tally_key};
 use archon_daemon::executor::{adaptive_reviewer_slot, reviewer_settled};
 
 use crate::common::delivery::{FakeGh, blocker, change, closure};
@@ -22,7 +22,7 @@ async fn a_later_fail_does_not_refund_the_refused_pass_head() {
 }
 
 #[tokio::test]
-async fn a_refused_reader_pruned_before_the_fail_does_not_consume_the_fix_review() {
+async fn a_refused_reader_pruned_before_the_fail_keeps_its_reviewed_head() {
     check_refused_head_budget(true).await;
 }
 
@@ -40,12 +40,9 @@ async fn check_refused_head_budget(forget_early: bool) {
         json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
     );
     handle(&h, &first).await;
-    assert!(
-        h.backend
-            .notes()
-            .iter()
-            .any(|(_, text)| { text.contains("one fresh reviewer for the same diff") })
-    );
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(tally["reports"][0]["head"], h1["commit"]);
+    assert_eq!(tally["reports"][0]["policy_refused"], true);
     let refused = first.agent.unwrap();
     if forget_early {
         h.backend.forget_delegated(&refused);
@@ -70,13 +67,8 @@ async fn check_refused_head_budget(forget_early: bool) {
         }),
     );
     handle(&h, &third).await;
-    assert_eq!(
-        read_tally(&h, &stage).await["read"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(tally["read"].as_array().unwrap().len(), 3, "{tally}");
     change(&workspace);
     let fourth = h.backend.delegate(parent, REVIEW_MODEL);
     let children = h.ctx.backend.descendants(parent).await.unwrap();
@@ -139,12 +131,17 @@ async fn check_outage_with_refused_resolution(prune_first: bool) {
     h.backend.set_delegated_effort(&refused, None);
     let mut minor = blocker("incorrect diagnostic");
     minor["severity"] = json!("minor");
+    let resolved = if prune_first {
+        json!([])
+    } else {
+        json!([closure(&blocker_id, &h2["commit"])])
+    };
     h.backend.complete_delegated(
         &refused,
         json!({
             "verdict": "fail", "head": h2["commit"], "findings": [minor],
             "assigned_range": {"head": h2["commit"], "base": fork["commit"]},
-            "resolved_findings": [closure(&blocker_id, &h2["commit"])],
+            "resolved_findings": resolved,
         }),
     );
     if prune_first {
@@ -166,6 +163,221 @@ async fn check_outage_with_refused_resolution(prune_first: bool) {
     .await;
     h.dispatch().await;
     assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+#[tokio::test]
+async fn a_pruned_pass_does_not_reclassify_an_unread_outage_blocker() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let fork = crate::common::delivery::record(&workspace);
+    let h1 = change(&workspace);
+    let first = reporter(
+        &h,
+        &stage,
+        json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
+    );
+    handle(&h, &first).await;
+    let first = first.agent.unwrap();
+    assert_eq!(read_tally(&h, &stage).await["review_order"], json!([first]));
+    h.backend.forget_delegated(&first);
+
+    let h2 = change(&workspace);
+    let mut minor = blocker("incorrect diagnostic");
+    minor["severity"] = json!("minor");
+    let second = reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict": "fail", "head": h2["commit"], "findings": [minor],
+            "assigned_range": {"head": h2["commit"], "base": fork["commit"]},
+        }),
+    );
+    assert_ne!(first, second.agent.unwrap());
+    let h3 = change(&workspace);
+    assert_ne!(h2["commit"], h3["commit"]);
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "REVIEWER INFRASTRUCTURE: worker lost".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+#[tokio::test]
+async fn a_refused_pass_retains_independent_trivial_commit_verification() {
+    check_trivial_commit_delivery(false).await;
+}
+
+#[tokio::test]
+async fn a_pruned_legacy_refusal_without_commit_metadata_holds_delivery() {
+    check_trivial_commit_delivery(true).await;
+}
+
+async fn check_trivial_commit_delivery(head_only: bool) {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let h1 = change(&workspace);
+    let h2 = change(&workspace);
+    h.repo_config(LOW_CAP);
+    let first = reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict": "pass", "head": h1["commit"], "findings": [],
+            "trivial_commits": [h2["commit"]],
+        }),
+    );
+    handle(&h, &first).await;
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(
+        tally["reports"][0]["trivial_commits"],
+        json!([h2["commit"]])
+    );
+    assert_eq!(tally["reports"][0]["policy_refused"], true);
+    if head_only {
+        prune_head_only_refusal(&h, &stage, first.agent.unwrap(), tally).await;
+    }
+    h.repo_config("[models]\nmax_effort = \"high\"\n");
+    let second = fail(
+        &h,
+        &stage,
+        &h2["commit"],
+        None,
+        json!([blocker("loses writes")]),
+    );
+    handle(&h, &second).await;
+    let h3 = change(&workspace);
+    let third = reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict": "pass", "head": h3["commit"], "base": h2["commit"], "findings": [],
+            "resolved_findings": [closure(&format!("{}:1", second.agent.unwrap()), &h3["commit"])],
+        }),
+    );
+    handle(&h, &third).await;
+    finish(&h, &h3, &[third.agent.unwrap()]).await;
+    h.dispatch().await;
+    if head_only {
+        assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+        return;
+    }
+    assert_eq!(gh.count("pr create"), 1, "{:?}", h.state(&item.id).await);
+    assert!(gh.is_draft(1), "{:?}", gh.calls());
+    let (_, body) = gh.pr_labels(1);
+    assert!(
+        body.contains(&format!("trivial-{}", h2["commit"].as_str().unwrap())),
+        "{body}"
+    );
+}
+
+async fn prune_head_only_refusal(
+    h: &Harness,
+    stage: &StageRun,
+    reviewer: AetherAgentId,
+    mut tally: Value,
+) {
+    let old_report = tally["reports"][0].as_object_mut().unwrap();
+    assert_eq!(old_report["agent"], reviewer.as_str());
+    assert!(old_report["seen"].is_number());
+    old_report.remove("policy_refused");
+    old_report.remove("trivial_commits");
+    old_report.insert("pass".into(), Value::Null);
+    old_report.insert("finding_count".into(), Value::Null);
+    tally["read"] = json!([]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&review_tally_key(&stage.id), &tally.to_string())
+        .unwrap();
+    h.backend.forget_delegated(&reviewer);
+}
+
+#[tokio::test]
+async fn a_malformed_legacy_review_occupies_its_named_head_slot() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let key = format!("spawn_request:{}", stage.id);
+    let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    assert_eq!(spawn["explicit_reviews"], true);
+    spawn["evidenced_reviews"] = false.into();
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &spawn.to_string())
+        .unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let h1 = change(&workspace);
+    let malformed = reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict": "pass", "head": h1["commit"], "base": 42, "findings": [],
+        }),
+    );
+    handle(&h, &malformed).await;
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(tally["reports"][0]["head"], h1["commit"]);
+    assert!(tally["reports"][0]["coverage_error"].is_string(), "{tally}");
+    assert_single_slot_filled(&h, &stage).await;
+}
+
+#[tokio::test]
+async fn a_refused_pass_does_not_open_a_second_single_reviewer_slot() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let h1 = change(&workspace);
+    h.repo_config(LOW_CAP);
+    let refused = reporter(
+        &h,
+        &stage,
+        json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
+    );
+    handle(&h, &refused).await;
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(tally["reports"][0]["pass"], true);
+    assert_eq!(tally["reports"][0]["policy_refused"], true);
+    h.repo_config("[models]\nmax_effort = \"high\"\n");
+    // Ignore a replacement memo written by an earlier daemon for a readable PASS.
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(
+            &format!("review_replacements:{}", stage.id),
+            &json!([{"original": refused.agent.unwrap(), "head": h1["commit"], "seen": 1,
+                 "reader": null, "pass_only": true}])
+            .to_string(),
+        )
+        .unwrap();
+    assert_single_slot_filled(&h, &stage).await;
+}
+
+async fn assert_single_slot_filled(h: &Harness, stage: &StageRun) {
+    let lead = stage.aether_agent.as_ref().unwrap();
+    let extra = h.backend.delegate(lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(lead).await.unwrap();
+    assert_eq!(children.len(), 2);
+    let refusal = adaptive_reviewer_slot(&h.ctx, stage, lead, &extra, &children, 1)
+        .await
+        .unwrap()
+        .expect("the existing review occupies the slot");
+    assert!(
+        refusal.contains("already has its 1 reviewer(s)"),
+        "{refusal}"
+    );
 }
 
 #[tokio::test]
@@ -197,19 +409,17 @@ async fn a_refused_whole_change_fail_cannot_pass_after_later_round_classificatio
     );
     reviewer_settled(&h.ctx, parent, &refused).await.unwrap();
     let tally = read_tally(&h, &stage).await;
-    assert_eq!(tally["read"], json!([first.agent.unwrap()]), "{tally}");
-    assert!(h.backend.notes().iter().any(|(_, note)| {
-        note.contains("one fresh reviewer for the same diff")
-            && note.contains(h2["commit"].as_str().unwrap())
-            && note.contains(fork["commit"].as_str().unwrap())
-    }));
-    let wrong_base = reporter(
-        &h,
-        &stage,
-        json!({"verdict": "pass", "head": h2["commit"], "base": h1["commit"], "findings": []}),
+    assert_eq!(
+        tally["read"],
+        json!([first.agent.unwrap(), refused]),
+        "{tally}"
     );
-    handle(&h, &wrong_base).await;
-    assert_eq!(read_tally(&h, &stage).await["read"], tally["read"]);
+    assert_eq!(tally["reports"][1]["pass"], true);
+    assert_eq!(tally["reports"][1]["policy_refused"], true);
+    let gh = FakeGh::install(&h);
+    finish(&h, &h2, &[refused]).await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
 }
 
 #[tokio::test]
@@ -222,16 +432,21 @@ async fn a_fallback_allowance_does_not_cover_a_changed_effort_on_the_same_task()
     let head = change(&workspace);
     let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
     h.repo_config("[models]\nmax_effort = \"medium\"\n");
-    let children = h.ctx.backend.descendants(parent).await.unwrap();
-    assert_eq!(
-        adaptive_reviewer_slot(&h.ctx, &stage, parent, &reviewer, &children, 1)
-            .await
-            .unwrap(),
-        None
-    );
-    let first: Value =
-        serde_json::from_str(&h.kv(&format!("link_eligible_{reviewer}")).await.unwrap()).unwrap();
-    assert!(first["task"].is_string() && first["refusal"].is_null());
+    let child = h.ctx.backend.descendants(parent).await.unwrap().remove(0);
+    assert_eq!(child.agent, reviewer);
+    assert_eq!(child.effort, Some(Effort::Medium));
+    let task = child.task.unwrap();
+    let memo = json!({
+        "task": task,
+        "refusal": null,
+        "observed": {"model": child.model, "effort": Effort::Medium},
+    });
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&format!("link_eligible_{reviewer}"), &memo.to_string())
+        .unwrap();
     h.backend
         .set_delegated_effort(&reviewer, Some(Effort::High));
     h.backend.complete_delegated(
@@ -239,13 +454,7 @@ async fn a_fallback_allowance_does_not_cover_a_changed_effort_on_the_same_task()
         json!({"verdict": "pass", "head": head["commit"], "findings": []}),
     );
     reviewer_settled(&h.ctx, parent, &reviewer).await.unwrap();
-    assert_eq!(read_tally(&h, &stage).await["read"], json!([]));
-    assert!(
-        h.backend
-            .notes()
-            .iter()
-            .any(|(_, note)| { note.contains("one fresh reviewer for the same diff") })
-    );
+    assert_refused_pass_holds_delivery(&h, &stage, &head, reviewer).await;
 }
 
 #[tokio::test]
@@ -264,13 +473,23 @@ async fn a_changed_reviewer_model_cannot_bypass_its_issued_plan() {
         json!({"verdict": "pass", "head": head["commit"], "findings": []}),
     );
     reviewer_settled(&h.ctx, parent, &reviewer).await.unwrap();
-    assert_eq!(read_tally(&h, &stage).await["read"], json!([]));
-    assert!(
-        h.backend
-            .notes()
-            .iter()
-            .any(|(_, note)| { note.contains("one fresh reviewer for the same diff") })
-    );
+    assert_refused_pass_holds_delivery(&h, &stage, &head, reviewer).await;
+}
+
+async fn assert_refused_pass_holds_delivery(
+    h: &Harness,
+    stage: &StageRun,
+    ship: &Value,
+    reviewer: AetherAgentId,
+) {
+    let tally = read_tally(h, stage).await;
+    assert_eq!(tally["read"], json!([reviewer]));
+    assert_eq!(tally["reports"][0]["pass"], true);
+    assert_eq!(tally["reports"][0]["policy_refused"], true);
+    let gh = FakeGh::install(h);
+    finish(h, ship, &[reviewer]).await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", gh.calls());
 }
 
 #[tokio::test]
@@ -360,8 +579,7 @@ async fn a_refused_pass_on_an_older_head_does_not_ship_the_newer_head() {
     assert_eq!(gh.count("pr create"), 0, "{state:?}");
 }
 
-/// A refused H1 pass binds a replacement to H1, yet an eligible reviewer's
-/// blocking fail on H1→H2 still counts, as it does at the base.
+/// A blocked verdict still counts after a readable, policy-refused PASS.
 #[tokio::test]
 async fn a_refused_pass_does_not_hide_a_later_reviewer_s_blocker() {
     let h = Harness::new().await;
@@ -376,10 +594,6 @@ async fn a_refused_pass_does_not_hide_a_later_reviewer_s_blocker() {
     );
     h.repo_config(LOW_CAP);
     handle(&h, &first).await;
-    assert!(h.backend.notes().iter().any(|(_, note)| {
-        note.contains("one fresh reviewer for the same diff")
-            && note.contains(h1["commit"].as_str().unwrap())
-    }));
     h.repo_config("[models]\nmax_effort = \"high\"\n");
     let h2 = change(&workspace);
     let findings = json!([blocker("corrupts saved output")]);
@@ -388,8 +602,8 @@ async fn a_refused_pass_does_not_hide_a_later_reviewer_s_blocker() {
     let tally = read_tally(&h, &stage).await;
     let fails = tally["fails"].as_array().expect("a fails list");
     assert!(!fails.is_empty(), "{tally}");
-    let passes = tally["reports"].as_array().into_iter().flatten();
-    assert!(!passes.into_iter().any(|r| r["pass"] == true), "{tally}");
+    assert_eq!(tally["reports"][0]["pass"], true);
+    assert_eq!(tally["reports"][0]["policy_refused"], true);
 }
 
 async fn unreadable_review(h: &Harness, lead: &StageRun, head: &Value) {

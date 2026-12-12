@@ -199,7 +199,11 @@ fn roles_delivery(
         let draft = reported_failure || ledger.has_any_infra() || eval.exhausted;
         return draft.then_some(RolesDelivery::Draft);
     }
-    if !eval.replacement_roles.is_empty() {
+    if ledger
+        .records
+        .iter()
+        .any(|record| record.kind.policy_refused())
+    {
         return None;
     }
     if ledger.has_only_infra() {
@@ -311,9 +315,6 @@ async fn outage(
         let store = ctx.store.lock().await;
         let explicit = crate::executor::issuing_spawn(&store, &stage.id)?
             .is_some_and(|spawn| spawn.explicit_reviews);
-        if explicit && super::fresh::policy_pending(&store, stage)? {
-            return Ok(None);
-        }
         (explicit, rounds::load_from(&store, &stage.id))
     };
     let (mut reason, tally) = match tally {
@@ -329,20 +330,15 @@ async fn outage(
         }
         Err(error) => return Err(error),
     };
-    let scanned = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
+    let (reads, broken) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
         // An unavailable rescan cannot reopen a bounded stop with recorded blockers.
         Err(ArchonError::Unavailable(_)) if tally.stopped_with_blocking_failures() => {
             return Ok(None);
         }
         result => result?,
     };
-    let Some((reads, broken)) = scanned else {
-        return Ok(None);
-    };
     reason = reason.or(broken);
-    if reason.is_none()
-        || blocks_outage_delivery(ctx, run, stage, &reads, explicit.then_some(&tally)).await?
-    {
+    if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
         return Ok(None);
     }
     Ok(reason)
@@ -353,7 +349,7 @@ async fn blocks_outage_delivery(
     run: &PipelineRun,
     stage: &StageRun,
     reads: &[Read],
-    tally: Option<&rounds::Tally>,
+    explicit: bool,
 ) -> Result<bool, ArchonError> {
     let lead = super::lead_of(stage)?;
     assert_eq!(stage.run, run.id);
@@ -387,10 +383,15 @@ async fn blocks_outage_delivery(
             return Ok(true);
         }
     }
-    has_blockers(ctx, run, reads, &carried, tally).await
+    if reads
+        .iter()
+        .chain(&carried)
+        .any(|(_, verdict)| verdict.refused_pass())
+    {
+        return Ok(true);
+    }
+    has_blockers(ctx, run, reads, &carried, explicit).await
 }
-
-type OutageReads = (Vec<Read>, Option<String>);
 
 async fn read_reviewers(
     ctx: &DaemonContext,
@@ -398,7 +399,7 @@ async fn read_reviewers(
     beneath: &[Descendant],
     tally: &rounds::Tally,
     explicit: bool,
-) -> Result<Option<OutageReads>, ArchonError> {
+) -> Result<(Vec<Read>, Option<String>), ArchonError> {
     let lead = super::lead_of(stage)?;
     let ids = RecordedIds::in_tally(
         &*ctx.store.lock().await,
@@ -407,11 +408,7 @@ async fn read_reviewers(
         beneath,
     )?;
     let mut reads = tally.reads_for_delivery();
-    let Some(retained) = retained_outage_heads(tally, &reads, beneath, explicit) else {
-        return Ok(None);
-    };
-    let mut retained = retained.into_iter().peekable();
-    let mut prior_heads = Vec::new();
+    let mut prior_reads = Vec::new();
     let mut broken = None;
     let earlier = tally.earlier.as_deref().unwrap_or_default();
     for child in confirm::reviewers(lead, beneath)
@@ -423,16 +420,8 @@ async fn read_reviewers(
                 child.agent
             )));
         }
-        let position = tally
-            .review_order
-            .iter()
-            .position(|agent| agent == child.agent.as_str())
-            .unwrap_or(tally.review_order.len());
-        while retained.peek().is_some_and(|(at, _)| *at < position) {
-            prior_heads.push(retained.next().expect("peeked retained head").1);
-        }
-        match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_heads), explicit).await? {
-            Ok(Some(verdict)) => {
+        match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_reads), explicit).await? {
+            Ok(verdict) => {
                 if let Some(saved) = reads
                     .iter_mut()
                     .find(|(agent, _)| agent == child.agent.as_str())
@@ -442,15 +431,15 @@ async fn read_reviewers(
                     reads.push((child.agent.to_string(), verdict));
                 }
             }
-            Ok(None) => return Ok(None),
             Err(error) => {
                 broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
             }
         }
-        if let Some(read) = reads.iter().find(|(agent, verdict)| {
-            agent == child.agent.as_str() && verdict.coverage_error.is_none()
-        }) {
-            prior_heads.push(read.1.head.clone());
+        if let Some(read) = reads
+            .iter()
+            .find(|(agent, _)| agent == child.agent.as_str())
+        {
+            prior_reads.push(read.clone());
         }
     }
     assert!(
@@ -458,43 +447,16 @@ async fn read_reviewers(
             .iter()
             .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
     );
-    Ok(Some((reads, broken)))
-}
-
-/// Return saved heads missing from the roster in their original reviewer order.
-fn retained_outage_heads(
-    tally: &rounds::Tally,
-    reads: &[Read],
-    beneath: &[Descendant],
-    explicit: bool,
-) -> Option<Vec<(usize, String)>> {
-    if !explicit {
-        return Some(Vec::new());
-    }
-    let mut retained = outage_reviewed_heads(tally, reads)
-        .into_iter()
-        .filter(|(agent, _)| !beneath.iter().any(|child| child.agent.as_str() == *agent))
-        .map(|(agent, head)| {
-            let position = tally.review_order.iter().position(|id| id == agent)?;
-            Some((position, head.to_owned()))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    retained.sort_by_key(|(at, _)| *at);
-    assert!(
-        retained
-            .iter()
-            .all(|(at, head)| *at < tally.review_order.len() && !head.is_empty())
-    );
-    Some(retained)
+    Ok((reads, broken))
 }
 
 async fn read_reviewer(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-    (ids, beneath, prior): (&RecordedIds, &[Descendant], &[String]),
+    (ids, beneath, prior): (&RecordedIds, &[Descendant], &[Read]),
     explicit: bool,
-) -> Result<Result<Option<Verdict>, String>, ArchonError> {
+) -> Result<Result<Verdict, String>, ArchonError> {
     assert_ne!(child.agent, child.parent);
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
     let Some(task) = &child.task else {
@@ -519,6 +481,9 @@ async fn read_reviewer(
         Err(error) if !error.is_store() => return Ok(Err(error.to_string())),
         Err(error) => return Err(error),
     };
+    let policy_refused = crate::pump::review_policy_refusal(ctx, child)
+        .await?
+        .is_some();
     let result = if explicit
         && let StageOutcome::Completed {
             summary,
@@ -530,30 +495,20 @@ async fn read_reviewer(
                 Ok(verdict) => verdict,
                 Err(why) => return Ok(Err(why)),
             };
-        let policy_refused = crate::pump::review_policy_refusal(ctx, child)
-            .await?
-            .is_some();
-        let mut result = ReviewResult::VerifiedRound {
-            outcome: read,
-            verdict,
-            evidenced,
-            policy_refused,
-        };
-        if let Err(why) = result.after_heads(prior.iter().map(String::as_str)) {
+        let mut verdict = verdict;
+        verdict.policy_refused = policy_refused;
+        let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
+        if let Err(why) = result.after_reads(prior) {
             return Ok(Err(why));
         }
-        if matches!(&result, ReviewResult::VerifiedRound { verdict, policy_refused: true, .. } if verdict.pass)
-        {
-            return Ok(Ok(None));
-        }
         result
+    } else if policy_refused {
+        ReviewResult::Refused(read)
     } else {
         ReviewResult::Task(read)
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
-    super::read_settling(result, (&child.agent, ids), open)
-        .await
-        .map(|value| value.map(Some))
+    super::read_settling(result, (&child.agent, ids), open).await
 }
 
 async fn has_blockers(
@@ -561,24 +516,17 @@ async fn has_blockers(
     run: &PipelineRun,
     reads: &[Read],
     carried: &[Read],
-    tally: Option<&rounds::Tally>,
+    explicit: bool,
 ) -> Result<bool, ArchonError> {
     let blocking = |(_, verdict): &Read| !verdict.pass && verdict.blocking != Some(0);
     if !reads.iter().chain(carried).any(blocking) {
         return Ok(false);
     }
     assert!(run.workspace.is_absolute());
-    if let Some(tally) = tally {
+    if explicit {
         let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
         let limit = archon_pipeline::contract::REVIEW_ROUND_CAP;
-        let reviewed = outage_reviewed_heads(tally, reads);
-        let decision = super::adaptive_state::decide_with_heads(
-            &run.workspace,
-            &head,
-            reads,
-            reviewed.into_iter().map(|(_, head)| head),
-            limit,
-        )?;
+        let decision = super::adaptive_state::decide(&run.workspace, &head, reads, limit)?;
         if decision.outside_limit || decision.open.values().any(|finding| finding.blocking) {
             return Ok(true);
         }
@@ -600,36 +548,6 @@ async fn has_blockers(
             Ok(true)
         }
     }
-}
-
-fn outage_reviewed_heads<'a>(
-    tally: &'a rounds::Tally,
-    reads: &'a [Read],
-) -> Vec<(&'a str, &'a str)> {
-    let mut reviewed: Vec<_> = reads
-        .iter()
-        .filter(|(_, verdict)| verdict.coverage_error.is_none())
-        .map(|(agent, verdict)| (agent.as_str(), verdict.head.as_str()))
-        .collect();
-    let before = reviewed.len();
-    reviewed.extend(tally.reports.iter().filter_map(|report| {
-        let missing = !reads.iter().any(|(agent, _)| *agent == report.agent);
-        if report.pass.is_none() && missing {
-            Some((report.agent.as_str(), report.reviewed_head()?))
-        } else {
-            None
-        }
-    }));
-    if reviewed.len() > before {
-        reviewed.sort_by_key(|(agent, _)| {
-            tally
-                .review_order
-                .iter()
-                .position(|id| *id == *agent)
-                .unwrap_or(usize::MAX)
-        });
-    }
-    reviewed
 }
 
 pub(in crate::executor) fn completion(

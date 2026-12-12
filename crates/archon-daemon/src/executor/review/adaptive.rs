@@ -17,6 +17,9 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
+    let policy_refused = crate::pump::review_policy_refusal(ctx, reviewer)
+        .await?
+        .is_some();
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);
@@ -39,40 +42,56 @@ pub(super) async fn result(
             (None, None)
         }
     };
+    match summary {
+        Some(summary) if is_roles => Ok(Some(role_round(
+            reviewer,
+            summary,
+            structured,
+            policy_refused,
+        ))),
+        summary => plain_round(ctx, stage, reviewer, (summary, structured), policy_refused)
+            .await
+            .map(Some),
+    }
+}
+
+async fn plain_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    (summary, structured): (Option<String>, Option<serde_json::Value>),
+    policy_refused: bool,
+) -> Result<ReviewResult, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(&reviewer.parent));
+    assert!(summary.is_some() || structured.is_none());
     if let Some(summary) = summary {
-        if is_roles {
-            return Ok(Some(role_round(reviewer, summary, structured)));
-        }
-        if let Ok((verdict, evidenced)) =
+        if let Ok((mut verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
             if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
                 .await?
             {
-                return Ok(Some(reask::unreadable(
+                return Ok(reask::unreadable(
                     "The replacement must cover the original assigned diff.",
-                )));
+                ));
             }
+            verdict.policy_refused = policy_refused;
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,
             };
-            return Ok(Some(ReviewResult::VerifiedRound(
-                outcome, verdict, evidenced,
-            )));
+            return Ok(ReviewResult::VerifiedRound(outcome, verdict, evidenced));
         }
         // A reviewer owed its one ask for a record is asked before it is replaced.
         let read = (summary.as_str(), structured.as_ref());
         if super::restate::record_owed(ctx, stage, reviewer, read).await? {
-            return Ok(Some(reask::unreadable(
+            return Ok(reask::unreadable(
                 "its result holds no review record; it is asked once more for one",
-            )));
+            ));
         }
     }
     let range = assigned_range(structured.as_ref());
-    super::fresh::unreachable(ctx, stage, reviewer, range)
-        .await
-        .map(Some)
+    super::fresh::unreachable(ctx, stage, reviewer, range).await
 }
 
 /// A role reviewer's result as a verified round, or the ask for a readable one.
@@ -80,10 +99,12 @@ fn role_round(
     reviewer: &Descendant,
     summary: String,
     structured: Option<serde_json::Value>,
+    policy_refused: bool,
 ) -> ReviewResult {
     match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
         Ok(parsed) if parsed.coverage_error.is_none() => {
-            let verdict = parsed.to_verdict();
+            let mut verdict = parsed.to_verdict();
+            verdict.policy_refused = policy_refused;
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,

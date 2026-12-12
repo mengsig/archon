@@ -199,6 +199,13 @@ fn roles_delivery(
         let draft = reported_failure || ledger.has_any_infra() || eval.exhausted;
         return draft.then_some(RolesDelivery::Draft);
     }
+    if ledger
+        .records
+        .iter()
+        .any(|record| record.kind.policy_refused())
+    {
+        return None;
+    }
     if ledger.has_only_infra() {
         let reason = first_infra_reason(&ledger.records).expect("infra-only history");
         return Some(RolesDelivery::Note(reason));
@@ -376,6 +383,13 @@ async fn blocks_outage_delivery(
             return Ok(true);
         }
     }
+    if reads
+        .iter()
+        .chain(&carried)
+        .any(|(_, verdict)| verdict.refused_pass())
+    {
+        return Ok(true);
+    }
     has_blockers(ctx, run, reads, &carried, explicit).await
 }
 
@@ -467,6 +481,9 @@ async fn read_reviewer(
         Err(error) if !error.is_store() => return Ok(Err(error.to_string())),
         Err(error) => return Err(error),
     };
+    let policy_refused = crate::pump::review_policy_refusal(ctx, child)
+        .await?
+        .is_some();
     let result = if explicit
         && let StageOutcome::Completed {
             summary,
@@ -478,11 +495,15 @@ async fn read_reviewer(
                 Ok(verdict) => verdict,
                 Err(why) => return Ok(Err(why)),
             };
+        let mut verdict = verdict;
+        verdict.policy_refused = policy_refused;
         let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
         if let Err(why) = result.after_reads(prior) {
             return Ok(Err(why));
         }
         result
+    } else if policy_refused {
+        ReviewResult::Refused(read)
     } else {
         ReviewResult::Task(read)
     };

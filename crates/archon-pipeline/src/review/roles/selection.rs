@@ -82,11 +82,7 @@ pub fn validate_selection(
     }
     let min = min_roles(check.level);
     if assignments.len() < min {
-        return Err(format!(
-            "review level `{}` requires at least {min} verification role(s), got {}",
-            check.level,
-            assignments.len()
-        ));
+        return Err(min_roles_error(check, assignments.len(), &seen_roles));
     }
     if check.touches_code && !seen_roles.contains(&VerificationRole::CodeReviewer) {
         return Err(
@@ -111,6 +107,22 @@ pub fn validate_selection(
         "validated selection lies within role bounds"
     );
     Ok(())
+}
+
+fn min_roles_error(check: SelectionCheck, got: usize, seen: &BTreeSet<VerificationRole>) -> String {
+    let min = min_roles(check.level);
+    assert!(got < min, "only called when below the role minimum");
+    let missing_code =
+        check.touches_code && got > 0 && !seen.contains(&VerificationRole::CodeReviewer);
+    let note = if missing_code {
+        " (missing `code_reviewer`)"
+    } else {
+        ""
+    };
+    format!(
+        "review level `{}` requires at least {min} verification role(s), got {got}{note}",
+        check.level
+    )
 }
 
 /// Whether a fix diff changing `fix_changed_paths` materially touches `role`'s scope,

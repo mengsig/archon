@@ -586,6 +586,16 @@ async fn handoff_cannot_use_a_failed_review() {
 }
 
 #[tokio::test]
+async fn handoff_cannot_use_a_policy_refused_pass() {
+    let h = Harness::new().await;
+    let (item, _, proposed) = reviewed_lead(&h).await;
+    assert!(proposed["commit"].is_string());
+    assert_eq!(proposed["review"]["verdict"], "pass");
+    h.repo_config("[models]\nmax_effort = \"low\"\n");
+    assert_handoff_stops(&h, &item, "BLOCKED: the review record was refused").await;
+}
+
+#[tokio::test]
 async fn handoff_cannot_use_a_dirty_worktree() {
     let h = Harness::new().await;
     let (item, _, proposed) = reviewed_lead(&h).await;

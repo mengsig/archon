@@ -889,7 +889,12 @@ async fn deliver_and_tidy(ctx: &DaemonContext, round: &mut Round, follow: Follow
         round.record(resume::check(ctx, &stage).await);
     }
     let ships = runs_by_repository(ctx, round, dedup(follow.ship)).await;
-    for shipped in lanes::run(ships, |run| async move { ship::deliver(ctx, &run).await }).await {
+    // Delivery can re-enter review verification. Keep its future out of each lane's stack frame.
+    for shipped in lanes::run(ships, |run| {
+        Box::pin(async move { ship::deliver(ctx, &run).await })
+    })
+    .await
+    {
         round.record(shipped);
     }
     tear_down_runs(ctx, round, follow.stacks).await;

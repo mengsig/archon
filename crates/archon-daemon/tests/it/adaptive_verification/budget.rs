@@ -1,8 +1,353 @@
+use archon_core::model::Effort;
 use archon_pipeline::review::roles::{
     ReviewBudgetLedger, RoleOutcome, RoleRecordKind, VerificationRole,
 };
 
 use super::*;
+
+async fn accept_role(
+    h: &Harness,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    ship: &Value,
+    role: &str,
+    scopes: &[&str],
+) {
+    let head = ship["commit"].as_str().unwrap();
+    assert!(!role.is_empty());
+    let accepted = role_outcome(
+        role,
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([]),
+        json!(scopes),
+    );
+    h.backend.complete_delegated_with(reviewer, accepted);
+    executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_reviewer_cannot_remove_the_strict_vendor_requirement() {
+    for qa_models in [[MODEL, REVIEW_MODEL], [REVIEW_MODEL, MODEL]] {
+        let h = roles_harness().await;
+        let gh = FakeGh::install(&h);
+        let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+        let stage = h.running().await.remove(0);
+        let lead = lead_agent(&stage);
+        let run = h.run(&item.id).await;
+        let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+        seed_role_acceptances(&h, &lead, &ship, &[], qa_models).await;
+        submit_role_ship(&h, &ship).await;
+        assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_qa_read_still_contributes_scope_to_invalidation() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let before = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    seed_role_acceptances(
+        &h,
+        &lead,
+        &before,
+        &["src/special.rs"],
+        [MODEL, REVIEW_MODEL],
+    )
+    .await;
+    let after = commit_file(
+        &run.workspace,
+        "src/special.rs",
+        "pub fn b() {}",
+        "change QA scope",
+    );
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    accept_role(&h, &lead, &code, &after, "code_reviewer", &[]).await;
+    assert_ne!(before["commit"], after["commit"]);
+    submit_role_ship(&h, &after).await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+async fn seed_role_acceptances(
+    h: &Harness,
+    lead: &AetherAgentId,
+    ship: &Value,
+    qa_scope: &[&str],
+    [eligible_qa_model, refused_qa_model]: [&str; 2],
+) {
+    assert_ne!(eligible_qa_model, refused_qa_model);
+    assert!(ship["commit"].is_string());
+    let code = h.backend.delegate(lead, REVIEW_MODEL);
+    accept_role(h, lead, &code, ship, "code_reviewer", &[]).await;
+    let qa = h.backend.delegate(lead, eligible_qa_model);
+    accept_role(h, lead, &qa, ship, "qa", &[]).await;
+    let other = h.backend.delegate(lead, refused_qa_model);
+    h.backend.set_delegated_effort(&other, None);
+    accept_role(h, lead, &other, ship, "qa", qa_scope).await;
+}
+
+async fn submit_role_ship(h: &Harness, ship: &Value) {
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Reviewed.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+}
+
+#[tokio::test]
+async fn publication_names_the_eligible_review_even_if_a_refused_record_is_later() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    accept_role(&h, &lead, &code, &ship, "code_reviewer", &[]).await;
+    let refused = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&refused, None);
+    accept_role(&h, &lead, &refused, &ship, "code_reviewer", &[]).await;
+    submit_role_ship(&h, &ship).await;
+    assert_eq!(gh.count("pr create"), 1, "{:?}", h.state(&item.id).await);
+    let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+    assert_eq!(
+        saved.structured.unwrap()["review"]["reviewers"],
+        json!([code])
+    );
+}
+
+#[tokio::test]
+async fn three_whole_reads_of_one_role_fill_the_initial_capacity() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    for _ in 0..3 {
+        let code = h.backend.delegate(&lead, REVIEW_MODEL);
+        let children = h.ctx.backend.descendants(&lead).await.unwrap();
+        assert_eq!(
+            executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &code, &children, 1)
+                .await
+                .unwrap(),
+            None
+        );
+        accept_role(&h, &lead, &code, &ship, "code_reviewer", &[]).await;
+    }
+    let fourth = h.backend.delegate(&lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    let refusal = executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &fourth, &children, 1)
+        .await
+        .unwrap();
+    assert!(refusal.is_some_and(|why| why.contains("already has its 3 role reviewer(s)")));
+}
+
+#[tokio::test]
+async fn a_legacy_qa_pass_refused_under_a_tighter_cap_cannot_ship_code_without_review() {
+    legacy_qa_refusal_holds(false).await;
+    legacy_qa_refusal_holds(true).await;
+}
+
+async fn legacy_qa_refusal_holds(code_on_later_head: bool) {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let mut ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    let accepted = labelled(
+        ship["commit"].as_str().unwrap(),
+        "ACCEPTED",
+        json!([]),
+        json!({"role":"qa"}),
+    );
+    h.backend.complete_delegated_with(&qa, accepted);
+    assert!(h.kv(&format!("link_eligible_{qa}")).await.is_none());
+    h.repo_config("[models]\nmax_effort = \"low\"\n");
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    if code_on_later_head {
+        h.repo_config("[models]\nmax_effort = \"high\"\n");
+        let before = ship["commit"].clone();
+        ship = commit_file(&run.workspace, "src/lib.rs", "pub fn b() {}", "more work");
+        assert_ne!(ship["commit"], before);
+        let code = h.backend.delegate(&lead, REVIEW_MODEL);
+        let accepted = labelled(
+            ship["commit"].as_str().unwrap(),
+            "ACCEPTED",
+            json!([]),
+            json!({"role":"code_reviewer"}),
+        );
+        h.backend.complete_delegated_with(&code, accepted);
+        executor::reviewer_settled(&h.ctx, &lead, &code)
+            .await
+            .unwrap();
+    }
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "QA reviewed the change.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+#[tokio::test]
+async fn role_gate_counts_only_the_eligible_replacement() {
+    let mut config = roles_config();
+    config.models.max_effort = Some(Effort::High);
+    let h = Harness::with_config(config).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let head = ship["commit"].as_str().unwrap();
+    for effort in [Some(Effort::Max), None, Some(Effort::High)] {
+        let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+        h.backend.set_delegated_effort(&reviewer, effort);
+        if effort == Some(Effort::High) {
+            let children = h.ctx.backend.descendants(&lead).await.unwrap();
+            assert_eq!(
+                executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &reviewer, &children, 1)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let accepted = labelled(head, "ACCEPTED", json!([]), json!({"role":"code_reviewer"}));
+        h.backend.complete_delegated_with(&reviewer, accepted);
+        executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+            .await
+            .unwrap();
+        let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+        let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+        if effort == Some(Effort::High) {
+            assert_eq!(recorded(&ledger, &reviewer).1, RoleOutcome::Accepted);
+        } else {
+            assert!(
+                matches!(
+                    ledger.records.last().unwrap().kind,
+                    RoleRecordKind::PolicyRefused { .. }
+                ),
+                "{ledger:?}"
+            );
+            assert!(!ledger.has_any_infra(), "{ledger:?}");
+        }
+        assert_eq!(ledger.reviewed_heads, [head]);
+    }
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "The replacement reviewed the change.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Succeeded { .. }
+    ));
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+/// A refused role reviewer's blocker still counts: a cap tightened before the
+/// daemon first reads a completed QA block cannot turn it into a verified pass.
+#[tokio::test]
+async fn a_cap_tightened_before_a_block_is_read_keeps_the_blocker() {
+    let mut config = roles_config();
+    config.models.max_effort = Some(Effort::High);
+    let h = Harness::with_config(config).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let head = ship["commit"].as_str().unwrap();
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    for reviewer in [&code, &qa] {
+        let slot = executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, reviewer, &children, 1);
+        assert_eq!(slot.await.unwrap(), None);
+    }
+    let accepted = labelled(
+        head,
+        "ACCEPTED",
+        json!([]),
+        json!({"role": "code_reviewer"}),
+    );
+    h.backend.complete_delegated_with(&code, accepted);
+    executor::reviewer_settled(&h.ctx, &lead, &code)
+        .await
+        .unwrap();
+    let blocker =
+        json!([{"id": "QA-1", "blocking": true, "location": "src/lib.rs:1", "summary": "broken"}]);
+    let blocked = labelled(head, "BLOCKED", blocker, json!({"role": "qa"}));
+    h.backend.complete_delegated_with(&qa, blocked);
+    h.repo_config("[models]\nmax_effort = \"low\"\n");
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert_eq!(recorded(&ledger, &qa).1, RoleOutcome::Blocked, "{ledger:?}");
+
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Reviewed.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert!(
+        !matches!(h.state(&item.id).await, QueueState::Succeeded { .. }),
+        "{:?}",
+        h.state(&item.id).await
+    );
+    assert_eq!(gh.count("pr create"), 0);
+}
+
+#[tokio::test]
+async fn reviewer_reservation_replays_only_on_its_issued_head() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let first = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "one");
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    let check = || executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &reviewer, &children, 1);
+    assert_eq!(check().await.unwrap(), None);
+    assert_eq!(check().await.unwrap(), None);
+    let second = commit_file(&run.workspace, "src/lib.rs", "pub fn b() {}", "two");
+    assert_ne!(first["commit"], second["commit"]);
+    let refusal = check()
+        .await
+        .unwrap()
+        .expect("the old reservation cannot be replayed");
+    assert!(
+        refusal.contains("assigned to another stage or head"),
+        "{refusal}"
+    );
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ledger.reservations[reviewer.as_str()].1, first["commit"]);
+}
 
 async fn blocked_head(
     h: &Harness,

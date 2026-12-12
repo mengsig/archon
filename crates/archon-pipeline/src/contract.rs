@@ -889,9 +889,9 @@ fn role_review_rules(duty: ReviewDuty) -> String {
          Pass the object in complete_task's `structured` argument. JSON examples in the summary do not record a role review. \
          Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
          An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
-         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \
-         (warm: resume via `send_message` where possible; else a fresh agent with its finding list and fix diff). \
-         For a warm message include a single line `Review result: <structured JSON>` immediately before the verdict, with the previous head as base and the fixed head as head. Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
+         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check: \
+         delegate a fresh reviewer for each blocking role with its finding list, the previous head as `Review base:`, and the fixed head as `Review head:` (do not message a completed reviewer). \
+         Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
          You may swap in a stronger permitted model for a role that is not converging.\n\
          - Budget (persistent across retries/restarts): 1 full review + up to 2 fix/re-check cycles (hard cap 3 reviewed heads). \
          On exhaustion with open blockers, submit the ship record for draft PR delivery listing the open finding IDs.\n\
@@ -3231,6 +3231,22 @@ mod tests {
         assert!(
             text.contains("snapshot"),
             "it is not the operator's checkout"
+        );
+    }
+
+    #[test]
+    fn role_review_rules_direct_fresh_reviewer_rechecks() {
+        let rules = role_review_rules(ReviewDuty {
+            reviewers: 2,
+            may_skip: false,
+            records_verdict: false,
+            explicit_verdict: true,
+            role_based: true,
+        });
+        assert!(rules.contains("delegate a fresh reviewer"), "{rules}");
+        assert!(
+            !rules.contains("send_message"),
+            "must never instruct messaging a completed reviewer: {rules}"
         );
     }
 }

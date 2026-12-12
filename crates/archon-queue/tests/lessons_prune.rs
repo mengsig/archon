@@ -407,3 +407,27 @@ fn distillation_never_takes_the_slots_kept_for_recorded_lessons() {
         record(&store, n, LessonState::Proposed);
     }
 }
+
+#[test]
+fn accepting_a_retracted_rewrite_in_a_full_scope_retires_its_original() {
+    let store = store();
+    let original = record(&store, 0, LessonState::Active);
+    let rewrite = lesson(1, LessonSource::Distilled, LessonState::Proposed);
+    let run = archon_core::id::PipelineRunId::new();
+    store
+        .apply_distillation(
+            &run,
+            vec![(rewrite.clone(), Some(original.id.clone()))],
+            None,
+        )
+        .unwrap();
+    set_state(&store, &rewrite, LessonState::Retracted);
+    for n in 2..101 {
+        record(&store, n, LessonState::Active);
+    }
+    let accepted = set_state(&store, &rewrite, LessonState::Active);
+    assert_eq!(accepted.state, LessonState::Active);
+    let original = store.lesson(&original.id).unwrap();
+    assert_eq!(original.state, LessonState::Retracted);
+    assert_eq!(original.superseded_by.as_ref(), Some(&rewrite.id));
+}

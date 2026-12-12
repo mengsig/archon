@@ -81,9 +81,6 @@ impl Store {
             lesson.pinned = pinned;
         }
         if let Some(state) = patch.state {
-            if lesson.state == LessonState::Retracted && state != LessonState::Retracted {
-                ensure_slot(&scoped(&self.conn, lesson.scope.repo.as_ref())?)?;
-            }
             lesson.state = state;
             lesson.retirement = None;
         }
@@ -95,6 +92,8 @@ impl Store {
         let reset = patch.text.is_some()
             || patch.kind.is_some()
             || patch.state == Some(LessonState::Active);
+        let reactivated = patch.state.is_some_and(|s| s != LessonState::Retracted)
+            && self.lesson(id)?.state == LessonState::Retracted;
         let mut lesson = self.prepare_lesson_edit(id, &patch)?;
         lesson.source = LessonSource::Operator;
         lesson.updated_at = archon_core::now();
@@ -111,6 +110,14 @@ impl Store {
         }
         accept_rewrite(&tx, &lesson)?;
         merge_duplicates(&tx, &lesson)?;
+        if reactivated {
+            // After the rewrite and merges above, which may free slots of their own.
+            let others: Vec<Lesson> = scoped(&tx, lesson.scope.repo.as_ref())?
+                .into_iter()
+                .filter(|l| l.id != *id)
+                .collect();
+            ensure_slot(&others)?;
+        }
         write(&tx, &lesson)?;
         consolidation::consolidate(&tx, &lesson.scope)?;
         let lesson = load(&tx, id)?;
@@ -355,10 +362,11 @@ fn distillation_skip(conn: &Connection, lesson: &Lesson) -> Result<Option<String
 /// since a queued distillation may name a lesson pruned after it started.
 fn rewrite_target(conn: &Connection, id: &LessonId) -> Result<Option<Lesson>, ArchonError> {
     match load(conn, id) {
-        Ok(prior) => {
-            assert_eq!(&prior.id, id);
-            Ok(Some(prior))
-        }
+        Ok(prior) if prior.id == *id => Ok(Some(prior)),
+        Ok(prior) => Err(ArchonError::Store(format!(
+            "lesson row {id} holds the data of {}",
+            prior.id
+        ))),
         Err(ArchonError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }

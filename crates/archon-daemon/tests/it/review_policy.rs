@@ -97,6 +97,15 @@ async fn check_refused_head_budget(forget_early: bool) {
 
 #[tokio::test]
 async fn an_outage_cannot_use_a_refused_pass_to_clear_an_eligible_blocker() {
+    check_outage_with_refused_resolution(false).await;
+}
+
+#[tokio::test]
+async fn an_outage_keeps_an_eligible_blocker_after_its_reviewer_is_pruned() {
+    check_outage_with_refused_resolution(true).await;
+}
+
+async fn check_outage_with_refused_resolution(prune_first: bool) {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);
     let item = adaptive_item(&h).await;
@@ -113,7 +122,8 @@ async fn an_outage_cannot_use_a_refused_pass_to_clear_an_eligible_blocker() {
         json!([blocker("loses writes")]),
     );
     handle(&h, &first).await;
-    let blocker_id = format!("{}:1", first.agent.unwrap());
+    let original = first.agent.unwrap();
+    let blocker_id = format!("{original}:1");
     assert_eq!(
         read_tally(&h, &stage).await["fails"]
             .as_array()
@@ -121,6 +131,9 @@ async fn an_outage_cannot_use_a_refused_pass_to_clear_an_eligible_blocker() {
             .len(),
         1
     );
+    if prune_first {
+        h.backend.forget_delegated(&original);
+    }
     let h2 = change(&workspace);
     let refused = h.backend.delegate(parent, REVIEW_MODEL);
     h.backend.set_delegated_effort(&refused, None);
@@ -134,6 +147,18 @@ async fn an_outage_cannot_use_a_refused_pass_to_clear_an_eligible_blocker() {
             "resolved_findings": [closure(&blocker_id, &h2["commit"])],
         }),
     );
+    if prune_first {
+        let h3 = change(&workspace);
+        let fix = h.backend.delegate(parent, REVIEW_MODEL);
+        let resolves_only_the_minor = closure(&format!("{refused}:1"), &h3["commit"]);
+        h.backend.complete_delegated(
+            &fix,
+            json!({
+                "verdict": "pass", "head": h3["commit"], "base": h2["commit"], "findings": [],
+                "resolved_findings": [resolves_only_the_minor],
+            }),
+        );
+    }
     h.settle_running(|_| StageOutcome::Failed {
         error: "REVIEWER INFRASTRUCTURE: worker lost".into(),
         infra: false,

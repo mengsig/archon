@@ -407,7 +407,11 @@ async fn read_reviewers(
         beneath,
     )?;
     let mut reads = tally.reads_for_delivery();
-    let mut prior_reads = Vec::new();
+    let Some(retained) = retained_outage_heads(tally, &reads, beneath, explicit) else {
+        return Ok(None);
+    };
+    let mut retained = retained.into_iter().peekable();
+    let mut prior_heads = Vec::new();
     let mut broken = None;
     let earlier = tally.earlier.as_deref().unwrap_or_default();
     for child in confirm::reviewers(lead, beneath)
@@ -419,7 +423,15 @@ async fn read_reviewers(
                 child.agent
             )));
         }
-        match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_reads), explicit).await? {
+        let position = tally
+            .review_order
+            .iter()
+            .position(|agent| agent == child.agent.as_str())
+            .unwrap_or(tally.review_order.len());
+        while retained.peek().is_some_and(|(at, _)| *at < position) {
+            prior_heads.push(retained.next().expect("peeked retained head").1);
+        }
+        match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_heads), explicit).await? {
             Ok(Some(verdict)) => {
                 if let Some(saved) = reads
                     .iter_mut()
@@ -435,11 +447,10 @@ async fn read_reviewers(
                 broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
             }
         }
-        if let Some(read) = reads
-            .iter()
-            .find(|(agent, _)| agent == child.agent.as_str())
-        {
-            prior_reads.push(read.clone());
+        if let Some(read) = reads.iter().find(|(agent, verdict)| {
+            agent == child.agent.as_str() && verdict.coverage_error.is_none()
+        }) {
+            prior_heads.push(read.1.head.clone());
         }
     }
     assert!(
@@ -450,11 +461,38 @@ async fn read_reviewers(
     Ok(Some((reads, broken)))
 }
 
+/// Return saved heads missing from the roster in their original reviewer order.
+fn retained_outage_heads(
+    tally: &rounds::Tally,
+    reads: &[Read],
+    beneath: &[Descendant],
+    explicit: bool,
+) -> Option<Vec<(usize, String)>> {
+    if !explicit {
+        return Some(Vec::new());
+    }
+    let mut retained = outage_reviewed_heads(tally, reads)
+        .into_iter()
+        .filter(|(agent, _)| !beneath.iter().any(|child| child.agent.as_str() == *agent))
+        .map(|(agent, head)| {
+            let position = tally.review_order.iter().position(|id| id == agent)?;
+            Some((position, head.to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    retained.sort_by_key(|(at, _)| *at);
+    assert!(
+        retained
+            .iter()
+            .all(|(at, head)| *at < tally.review_order.len() && !head.is_empty())
+    );
+    Some(retained)
+}
+
 async fn read_reviewer(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-    (ids, beneath, prior): (&RecordedIds, &[Descendant], &[Read]),
+    (ids, beneath, prior): (&RecordedIds, &[Descendant], &[String]),
     explicit: bool,
 ) -> Result<Result<Option<Verdict>, String>, ArchonError> {
     assert_ne!(child.agent, child.parent);
@@ -501,7 +539,7 @@ async fn read_reviewer(
             evidenced,
             policy_refused,
         };
-        if let Err(why) = result.after_reads(prior) {
+        if let Err(why) = result.after_heads(prior.iter().map(String::as_str)) {
             return Ok(Err(why));
         }
         if matches!(&result, ReviewResult::VerifiedRound { verdict, policy_refused: true, .. } if verdict.pass)
@@ -538,7 +576,7 @@ async fn has_blockers(
             &run.workspace,
             &head,
             reads,
-            reviewed.into_iter(),
+            reviewed.into_iter().map(|(_, head)| head),
             limit,
         )?;
         if decision.outside_limit || decision.open.values().any(|finding| finding.blocking) {
@@ -564,7 +602,10 @@ async fn has_blockers(
     }
 }
 
-fn outage_reviewed_heads<'a>(tally: &'a rounds::Tally, reads: &'a [Read]) -> Vec<&'a str> {
+fn outage_reviewed_heads<'a>(
+    tally: &'a rounds::Tally,
+    reads: &'a [Read],
+) -> Vec<(&'a str, &'a str)> {
     let mut reviewed: Vec<_> = reads
         .iter()
         .filter(|(_, verdict)| verdict.coverage_error.is_none())
@@ -588,7 +629,7 @@ fn outage_reviewed_heads<'a>(tally: &'a rounds::Tally, reads: &'a [Read]) -> Vec
                 .unwrap_or(usize::MAX)
         });
     }
-    reviewed.into_iter().map(|(_, head)| head).collect()
+    reviewed
 }
 
 pub(in crate::executor) fn completion(

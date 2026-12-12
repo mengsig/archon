@@ -176,10 +176,11 @@ fn role_capacity(
     live: usize,
 ) -> Option<String> {
     assert!(!head.is_empty(), "role capacity targets a committed head");
-    let is_initial = ledger.reviewed_heads.is_empty()
+    let first_head = ledger.reviewed_heads.is_empty()
         || (ledger.reviewed_heads.len() == 1
-            && rounds::same_commit(&ledger.reviewed_heads[0], head))
-        || (eval.selection_error.is_some() && eval.open_blockers.is_empty());
+            && rounds::same_commit(&ledger.reviewed_heads[0], head));
+    let is_initial =
+        first_head || (eval.selection_error.is_some() && eval.open_blockers.is_empty());
     let allowed = if is_initial {
         MAX_VERIFICATION_ROLES
     } else {
@@ -193,12 +194,24 @@ fn role_capacity(
                 .into(),
         );
     }
-    // Nobody is left to wait for, so a refusal would deadlock an unmet gate.
-    let completed = if is_initial {
+    let completed = if first_head {
+        ledger
+            .records
+            .iter()
+            .filter(|record| {
+                !matches!(record.kind, RoleRecordKind::Infra { .. })
+                    && record
+                        .head
+                        .as_deref()
+                        .is_some_and(|reviewed| rounds::same_commit(head, reviewed))
+            })
+            .count()
+    } else if is_initial {
         eval.whole_reviews_at_head
     } else {
         0
     };
+    // An unmet gate can use a free slot when nobody is left to wait for.
     if live == 0 && !eval.passed && completed < allowed {
         return None;
     }
@@ -715,6 +728,30 @@ mod tests {
         assert_eq!(eval.role_states.len(), 1, "{eval:?}");
         assert_eq!(role_capacity(&ledger, &eval, check, H3, 1), None);
         assert!(role_capacity(&ledger, &eval, check, H3, 2).is_some());
+    }
+
+    #[test]
+    fn a_passed_initial_head_counts_completed_delta_reads() {
+        let mut ledger = ReviewBudgetLedger::default();
+        ledger.record_outcome(accepted_record(
+            "agt_whole",
+            VerificationRole::CodeReviewer,
+            FORK,
+            &[],
+        ));
+        for agent in ["agt_delta_a", "agt_delta_b"] {
+            ledger.record_outcome(accepted_record(
+                agent,
+                VerificationRole::CodeReviewer,
+                H1,
+                &[],
+            ));
+        }
+        let (eval, check) = eval_on(&ledger, H2, ReviewLevel::Standard);
+        assert!(eval.passed, "{eval:?}");
+        assert_eq!(eval.whole_reviews_at_head, 1);
+        let refusal = role_capacity(&ledger, &eval, check, H2, 0);
+        assert!(refusal.is_some_and(|why| why.contains("its 3 role reviewer(s)")));
     }
 
     #[test]

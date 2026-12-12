@@ -47,6 +47,10 @@ pub(super) struct Settled {
 
 /// The handed blockers still open and those a later item settled, by handed ID.
 pub(super) type Handoff = (BTreeMap<String, RoleFinding>, BTreeMap<String, Settled>);
+type HandoffMut<'a> = (
+    &'a mut BTreeMap<String, RoleFinding>,
+    &'a mut BTreeMap<String, Settled>,
+);
 
 impl Carried {
     /// Every carried blocker ID, settled ones too: none of them may become a follow-up.
@@ -172,15 +176,9 @@ impl Source {
 
     /// Replay this item's verdicts over the inherited blockers and its own findings.
     /// An inherited blocker it resolved moves to `settled_out` with the heads it was
-    /// resolved at, so the gate can check that fix is still in the reviewed head.
-    fn settle(
-        &self,
-        (open, settled_out): (
-            &mut BTreeMap<String, RoleFinding>,
-            &mut BTreeMap<String, Settled>,
-        ),
-        legacy: &LegacyHandoffs<'_>,
-    ) {
+    /// resolved at, so the gate can check that fix is still in the reviewed head; one
+    /// it raises again reopens.
+    fn settle(&self, (open, settled_out): HandoffMut<'_>, legacy: &LegacyHandoffs<'_>) {
         let own_ids: BTreeSet<_> = self.findings().map(|f| (f.role, f.id.as_str())).collect();
         let mut raised = BTreeMap::new();
         let mut settled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -197,26 +195,19 @@ impl Source {
             for id in resolved_findings {
                 let local = (role, id.as_str());
                 raised.remove(&local);
-                let inherited = open.get_key_value(id).or_else(|| {
-                    // Only a verified legacy pass is evidence that a bare ID cleared the gate.
-                    if !self.passed || own_ids.contains(&local) {
-                        return None;
-                    }
-                    let (source, role) = *legacy.get(id.as_str())?.as_ref()?;
-                    open.get_key_value(&handed_id(source, role, id))
-                });
+                let bare_barred = !self.passed || own_ids.contains(&local);
+                let key = self.inherited_key((open, settled_out), legacy, local, bare_barred);
                 // A resolution with no head read can never be shown to hold.
-                let resolved = inherited
-                    .filter(|(_, f)| f.role == role)
-                    .zip(record.head.as_ref());
-                if let Some(((key, finding), head)) = resolved {
-                    assert!(finding.blocking, "the handoff holds blockers");
-                    settled.entry(key.clone()).or_default().insert(head.clone());
+                if let (Some(key), Some(head)) = (key, record.head.as_ref()) {
+                    settled.entry(key).or_default().insert(head.clone());
                 }
             }
             for finding in findings.iter().filter(|f| f.blocking) {
-                if open.get(&finding.id).is_some_and(|f| f.role == role) {
+                if inherited(open, settled_out, &finding.id).is_some_and(|f| f.role == role) {
                     settled.remove(&finding.id);
+                    if let Some(reopened) = settled_out.remove(&finding.id) {
+                        open.insert(finding.id.clone(), reopened.finding);
+                    }
                 } else if !self.passed {
                     raised.insert((role, finding.id.as_str()), finding);
                 }
@@ -234,6 +225,32 @@ impl Source {
         }
     }
 
+    /// The handed key an inherited blocker of `role` resolved as `id` has, open or
+    /// settled. A bare legacy ID binds only when `bare_barred` is false: a verified
+    /// legacy pass that never raised it itself.
+    fn inherited_key(
+        &self,
+        (open, settled_out): (&BTreeMap<String, RoleFinding>, &BTreeMap<String, Settled>),
+        legacy: &LegacyHandoffs<'_>,
+        (role, id): (VerificationRole, &str),
+        bare_barred: bool,
+    ) -> Option<String> {
+        let found = inherited(open, settled_out, id)
+            .map(|f| (id.to_owned(), f))
+            .or_else(|| {
+                if bare_barred {
+                    return None;
+                }
+                let (source, role) = *legacy.get(id)?.as_ref()?;
+                let key = handed_id(source, role, id);
+                inherited(open, settled_out, &key).map(|f| (key, f))
+            });
+        let (key, finding) = found.filter(|(_, f)| f.role == role)?;
+        assert!(finding.blocking, "the handoff holds blockers");
+        assert!(!key.is_empty(), "a handed blocker has a key");
+        Some(key)
+    }
+
     fn findings(&self) -> impl Iterator<Item = &RoleFinding> {
         self.ledger
             .records
@@ -245,21 +262,41 @@ impl Source {
     }
 }
 
-/// Move each blocker in `settled` from `open` to `settled_out`, with the heads it was resolved at.
+/// The inherited blocker `id` names, open or settled by an earlier source.
+fn inherited<'a>(
+    open: &'a BTreeMap<String, RoleFinding>,
+    settled_out: &'a BTreeMap<String, Settled>,
+    id: &str,
+) -> Option<&'a RoleFinding> {
+    let found = open
+        .get(id)
+        .or_else(|| settled_out.get(id).map(|s| &s.finding));
+    assert!(
+        !(open.contains_key(id) && settled_out.contains_key(id)),
+        "a blocker is either open or settled"
+    );
+    found
+}
+
+/// Settle each blocker in `settled` at the heads it was resolved at: an open one
+/// moves to `settled_out`, a settled one gains the heads.
 fn move_settled(
     open: &mut BTreeMap<String, RoleFinding>,
     settled_out: &mut BTreeMap<String, Settled>,
     settled: BTreeMap<String, BTreeSet<String>>,
 ) {
     for (id, at) in settled {
-        let finding = open.remove(&id);
-        let finding = finding.expect("a settlement names an inherited blocker");
         assert!(
             !at.is_empty(),
             "a settlement names the heads it was read at"
         );
-        let prior = settled_out.insert(id, Settled { finding, at });
-        assert!(prior.is_none(), "an open blocker was not settled before");
+        if let Some(known) = settled_out.get_mut(&id) {
+            known.at.extend(at);
+            continue;
+        }
+        let finding = open.remove(&id);
+        let finding = finding.expect("a settlement names an inherited blocker");
+        settled_out.insert(id, Settled { finding, at });
     }
 }
 

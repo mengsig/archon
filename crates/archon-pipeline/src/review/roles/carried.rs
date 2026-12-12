@@ -102,10 +102,13 @@ impl CarriedScope {
             carried_open.iter().all(|id| !id.trim().is_empty()),
             "a carried blocker has an ID"
         );
+        // Git paths stay exact, edge whitespace included, so distinct files never merge.
         let normalized = |paths: &[String]| -> BTreeSet<String> {
-            (paths.iter().map(|p| normalize_path(p)))
-                .filter(|p| !p.is_empty())
-                .collect()
+            (paths
+                .iter()
+                .map(|p| p.strip_prefix("./").unwrap_or(p).to_owned()))
+            .filter(|p| !p.is_empty())
+            .collect()
         };
         Self {
             baseline: baseline.to_owned(),
@@ -135,7 +138,13 @@ impl CarriedScope {
         let readings = location_readings(location);
         // A parsed location has its whitespace collapsed, so compare paths collapsed too.
         let named = |path: &&String| readings.contains(&super::one_line(path));
-        if self.delta_paths.iter().any(|p| named(&p)) {
+        // A changed path no collapsed location can spell may be the one this finding names.
+        let unspellable = |path: &&String| super::one_line(path) != **path;
+        if self
+            .delta_paths
+            .iter()
+            .any(|p| named(&p) || unspellable(&p))
+        {
             return false;
         }
         let mut tracked = self.tracked_paths.iter().filter(named);
@@ -152,7 +161,7 @@ impl CarriedScope {
 /// `:line`, `:column` or `:start-end` parts, as a file name may hold those too.
 fn location_readings(location: &str) -> Vec<String> {
     let mut rest = location.trim();
-    let mut readings = vec![normalize_path(rest)];
+    let mut readings = vec![super::one_line(&normalize_path(rest))];
     for _ in 0..2 {
         let Some((prefix, _)) = rest.rsplit_once(':').filter(|(_, suffix)| {
             !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
@@ -160,7 +169,7 @@ fn location_readings(location: &str) -> Vec<String> {
             break;
         };
         rest = prefix;
-        readings.push(normalize_path(rest));
+        readings.push(super::one_line(&normalize_path(rest)));
     }
     readings.retain(|reading| !reading.is_empty());
     assert!(readings.len() <= 3, "a location has at most three readings");
@@ -435,6 +444,31 @@ mod tests {
             let mut read = verdict(vec![finding("agt_r:1", Some(location), Some("docs"))]);
             assert!(read.freeze(&scope).is_empty(), "{location} is ambiguous");
             assert!(read.findings[0].blocking);
+            assert_eq!(read.outcome, RoleOutcome::Blocked);
+        }
+    }
+
+    #[test]
+    fn edge_whitespace_in_git_paths_keeps_findings_blocking() {
+        let cases = [
+            // Two tracked files differ only by a trailing space.
+            (
+                "docs/a.md:7",
+                ambiguous_scope(&["docs/a.md", "docs/a.md "], &[]),
+            ),
+            // A changed file named ` ` at `:7` reads as the unchanged file `:7`.
+            (" :7", ambiguous_scope(&[" ", ":7"], &[" "])),
+            (
+                "docs/b.md:1",
+                ambiguous_scope(&["docs/b.md", "src/x  y.rs"], &["src/x  y.rs"]),
+            ),
+        ];
+        for (location, scope) in cases {
+            let mut read = verdict(vec![finding("agt_r:1", Some(location), Some("docs"))]);
+            assert!(
+                read.freeze(&scope).is_empty(),
+                "{location:?} may name another file"
+            );
             assert_eq!(read.outcome, RoleOutcome::Blocked);
         }
     }

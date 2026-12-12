@@ -2954,7 +2954,9 @@ baseline and the files changed since it (`git diff -z --name-only`; the delta
 is per file, so old code in a changed file still blocks). A blocking finding
 whose location names exactly one file tracked at the reviewed head and no
 file in that delta (paths compared with whitespace collapsed, and
-`path:2:7` read as `path:2:7`, `path:2` and `path`) becomes a follow-up, its summary marked `[outside the carried review scope]`,
+`path:2:7` read as `path:2:7`, `path:2` and `path`; a changed path with edge
+or repeated whitespace, which no collapsed location spells, keeps every
+finding blocking) becomes a follow-up, its summary marked `[outside the carried review scope]`,
 only when its `category` is one of `FOLLOW_UP_CATEGORIES` (`style`, `docs`,
 `documentation`, `naming`, `readability`, `maintainability`,
 `simplification`, `test-coverage`, `test-gap`, `nit`; case and punctuation
@@ -2973,6 +2975,8 @@ open until a review by that role, at the reviewed head or an ancestor, names
 the handed ID resolved, fixed or rejected with a reason. A later source
 item's resolution counts the same way: only while a head it was read at is
 the reviewed head or an ancestor, so a fix amended away reopens the blocker.
+Each later resolution adds its head, and a later item raising the ID again
+reopens it.
 The handoff describes each one. A fresh retry's line has no carried head among its ancestors, so it
 is reviewed in full. The
 lead's objective gets a `Carried review scope` section naming the newest

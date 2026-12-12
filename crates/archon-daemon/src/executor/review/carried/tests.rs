@@ -723,6 +723,58 @@ mod gathered {
     }
 
     #[test]
+    fn a_later_items_resolution_of_a_settled_blocker_is_kept_for_the_next() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (fix, amended, replacement) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        delivered_crash(&mut store, &fix, "src/old.rs:2");
+        let first = enqueue(&mut store, Some(onto_pr(&fix)));
+        let first_run = delivered(&mut store, &first, vec![]);
+        let handed = carried(&store, &first_run).unwrap().unwrap().handed;
+        let (id, _) = handed.first_key_value().expect("the crash was handed over");
+        let mut ledger = budget::load(&store, &first).unwrap();
+        ledger.record_outcome(record(&fix, vec![], &[id]));
+        budget::save(&mut store, &first, &ledger).unwrap();
+        // The next item lost that fix, then resolved the blocker again at its own head.
+        let second = enqueue(&mut store, Some(onto_pr(&amended)));
+        delivered(
+            &mut store,
+            &second,
+            vec![record(&replacement, vec![], &[id])],
+        );
+
+        let last = enqueue(&mut store, Some(onto_pr(&replacement)));
+        let run = start(&mut store, &last, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        let settled = found.settled.get(id).expect("the blocker stays settled");
+        let both = std::collections::BTreeSet::from([fix.clone(), replacement.clone()]);
+        assert_eq!(settled.at, both, "each resolving head is kept");
+        let own = budget::load(&store, &last).unwrap();
+        let mut eval = super::evaluation(true);
+        let holds = |at: &str, of: &str| Ok(at == replacement && of == replacement);
+        let handoff = (&found.handed, &found.settled);
+        super::hold_handed(handoff, &own, &replacement, holds, &mut eval).unwrap();
+        assert!(eval.open_blockers.is_empty(), "{:?}", eval.open_blockers);
+        assert!(eval.passed, "the replacement fix is in the reviewed head");
+
+        // A later item that raises the handed ID again reopens it.
+        let reraise = enqueue(&mut store, Some(onto_pr(&replacement)));
+        let again = finding(id, "src/old.rs:2", Some("crash"));
+        delivered(
+            &mut store,
+            &reraise,
+            vec![record(&replacement, vec![again], &[])],
+        );
+        let next = enqueue(&mut store, Some(onto_pr(&replacement)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        assert!(
+            found.handed.contains_key(id),
+            "a raised-again blocker reopens"
+        );
+        assert!(!found.settled.contains_key(id));
+    }
+
+    #[test]
     fn an_ambiguous_legacy_resolution_never_rebinds_to_the_only_open_source() {
         let mut store = Store::open_in_memory().unwrap();
         let head = "1".repeat(40);

@@ -139,7 +139,7 @@ struct Source {
     /// The heads they read, run by run from the newest.
     heads: Vec<String>,
     ledger: ReviewBudgetLedger,
-    /// Whether its newest run that delivered to the pull request passed a verified review.
+    /// Whether a verified pass clears this source's own blockers for the handoff.
     passed: bool,
 }
 
@@ -151,25 +151,27 @@ impl Source {
         let runs = store.runs_for_item(id)?;
         let mut heads = Vec::new();
         let (mut passed, mut newest) = (None, None);
+        let mut newer_delivery_missing = false;
         for run in runs.iter().rev() {
             let review = store.run_review(&run.id)?;
             newest.get_or_insert(review.is_some());
-            // A run on another pull request, such as a fresh retry's, passes nothing on this one.
-            if store
-                .run_pull_request(&run.id)?
-                .is_some_and(|d| d.pr == *pr)
-            {
-                passed.get_or_insert(review.is_some());
+            match store.run_pull_request(&run.id)? {
+                Some(delivery) if delivery.pr == *pr => {
+                    passed.get_or_insert(review.is_some() && !newer_delivery_missing);
+                }
+                // A retry can push before recording its delivery.
+                None => newer_delivery_missing = true,
+                Some(_) => {}
             }
             let (read, _) = run_heads(store, run, &ledger, review)?;
             heads.extend(read);
         }
-        // An item target not yet delivered to the pull request is judged by its newest run.
-        let passed = passed.or(newest);
+        // Require the newest run's pass even if it delivered elsewhere. With no
+        // matching delivery, its pass is enough for an explicit item target.
+        let passed = newest == Some(true) && passed.or(newest) == Some(true);
         // Records without a surviving stage still supply fallback baselines.
         let all: Vec<&RoleReviewRecord> = ledger.records.iter().collect();
         heads.extend(reviewed_heads(None, &all));
-        let passed = passed == Some(true);
         assert!(
             !passed || !heads.is_empty(),
             "a verified pass names its head"

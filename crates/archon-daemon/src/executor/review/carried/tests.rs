@@ -675,6 +675,88 @@ mod gathered {
     }
 
     #[test]
+    fn a_retry_without_a_delivery_row_keeps_its_blocker_after_an_older_pass() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (passed_head, pushed_head) = ("1".repeat(40), "2".repeat(40));
+        let source = enqueue(&mut store, None);
+        let mut first = delivered(&mut store, &source, vec![]);
+        let verified = RunReview {
+            head: passed_head.clone(),
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&first.id, &verified).unwrap();
+        finish(&mut store, &mut first);
+
+        let mut retry = start(&mut store, &source, &first.branch);
+        let blocker = finding("CR-1", "src/a.rs:3", None);
+        let id = handed_id(&source, blocker.role, &blocker.id);
+        let mut ledger = budget::load(&store, &source).unwrap();
+        ledger.record_outcome(record(&pushed_head, vec![blocker], &[]));
+        budget::save(&mut store, &source, &ledger).unwrap();
+        finish(&mut store, &mut retry);
+
+        let next = enqueue(&mut store, Some(onto_pr(&pushed_head)));
+        let run = start(&mut store, &next, &first.branch);
+        let found = carried(&store, &run).unwrap().unwrap();
+        assert!(found.heads.contains(&passed_head) && found.heads.contains(&pushed_head));
+        assert_eq!(
+            found.handed.keys().collect::<Vec<_>>(),
+            [&id],
+            "the older pass cannot clear the pushed retry's blocker"
+        );
+
+        let fresh = start(&mut store, &source, "archon/part-1-fresh-1");
+        let other = PullRequestRef::from_url("https://github.com/o/r/pull/622").unwrap();
+        store
+            .record_run_pull_request(&fresh.id, &other, None)
+            .unwrap();
+        let fresh_pass = RunReview {
+            head: "4".repeat(40),
+            tree: "5".repeat(40),
+        };
+        store.record_run_review(&fresh.id, &fresh_pass).unwrap();
+        assert!(
+            carried(&store, &run)
+                .unwrap()
+                .unwrap()
+                .handed
+                .contains_key(&id),
+            "a newer pass elsewhere cannot prove where the unrecorded retry pushed"
+        );
+    }
+
+    #[test]
+    fn an_undelivered_item_target_uses_its_newest_runs_review() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (read, fixed) = ("1".repeat(40), "2".repeat(40));
+        let source = enqueue(&mut store, None);
+        let mut first = start(&mut store, &source, "archon/part-1");
+        let blocker = finding("CR-1", "src/a.rs:3", None);
+        let id = handed_id(&source, blocker.role, &blocker.id);
+        let mut ledger = budget::load(&store, &source).unwrap();
+        ledger.record_outcome(record(&read, vec![blocker], &[]));
+        budget::save(&mut store, &source, &ledger).unwrap();
+        finish(&mut store, &mut first);
+
+        let newest = start(&mut store, &source, &first.branch);
+        let mut onto = onto_pr(&fixed);
+        onto.target = OntoTarget::Item(source);
+        let next = enqueue(&mut store, Some(onto));
+        let run = start(&mut store, &next, &first.branch);
+        let before_pass = carried(&store, &run).unwrap().unwrap();
+        assert_eq!(before_pass.handed.keys().collect::<Vec<_>>(), [&id]);
+
+        let verified = RunReview {
+            head: fixed.clone(),
+            tree: "3".repeat(40),
+        };
+        store.record_run_review(&newest.id, &verified).unwrap();
+        let after_pass = carried(&store, &run).unwrap().unwrap();
+        assert!(after_pass.handed.is_empty());
+        assert_eq!(after_pass.heads, [fixed, read]);
+    }
+
+    #[test]
     fn a_drafts_blocker_fixed_on_one_sibling_line_only_is_handed_over() {
         let mut store = Store::open_in_memory().unwrap();
         let (h2, h3, h4) = ("2".repeat(40), "3".repeat(40), "4".repeat(40));

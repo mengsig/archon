@@ -2973,9 +2973,12 @@ the lead's round is read, so wording cannot reopen the scope. Every blocker
 an earlier item delivered as a draft raised is handed over with an ID scoped
 to the source item and role, even one its own reviews resolved: without the
 draft's ancestry that resolution may sit on a line its delivered head does not
-keep. A verified pass hands over none of its own; only the source's newest
-run delivered to that pull request counts, so a fresh retry's pass on another
-pull request settles nothing on it. The gate holds each
+keep. Dropping a source's own blockers requires a verified pass on its newest
+run. If it recorded a delivery to this pull request, its newest matching
+delivery must also have a verified pass. Any run newer than that delivery
+without a delivery row keeps the blockers open, since a retry can push before
+recording delivery. With no matching delivery, an `onto` item target falls
+back to its newest run's review. The gate holds each
 open until a review by that role, at the reviewed head or an ancestor, names
 the handed ID resolved, fixed or rejected with a reason. A later source
 item's resolution counts the same way: only while a head it was read at is

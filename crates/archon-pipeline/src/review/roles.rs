@@ -284,18 +284,21 @@ impl RoleVerdict {
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
         let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
-        if outcome.is_accepted() && claims_blocker(summary, structured) {
-            return Err("the review claims a blocker alongside an acceptance".into());
+        // Only an acceptance is held to its text: a blocking outcome stands as stated.
+        if outcome.is_accepted() {
+            if claims_blocker(summary, structured) {
+                return Err("the review claims a blocker alongside an acceptance".into());
+            }
+            let settled = text::Settled {
+                role,
+                stated,
+                head: coverage_error.is_none().then_some(head.as_str()),
+                base: base.as_deref(),
+                resolved: &resolved_findings,
+                unresolved: &unresolved_findings,
+            };
+            text::records_agree(summary, &settled)?;
         }
-        let settled = text::Settled {
-            role,
-            stated,
-            head: coverage_error.is_none().then_some(head.as_str()),
-            base: base.as_deref(),
-            resolved: &resolved_findings,
-            unresolved: &unresolved_findings,
-        };
-        text::records_agree(summary, &settled)?;
         Ok(Self {
             role,
             outcome,
@@ -380,9 +383,10 @@ fn parse_role(structured: Option<&Value>) -> Result<VerificationRole, String> {
 }
 
 /// The outcome a result states: its final top-level `VERDICT:` line and its structured
-/// `outcome`/`verdict`, which must agree, as must every other verdict line its summary holds.
+/// `outcome`/`verdict`, which must agree. An acceptance must also agree with every other
+/// verdict line its summary holds, each readable.
 fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcome, String> {
-    let said = text::verdicts(summary)?;
+    let said = text::verdicts(summary);
     let from_data = RoleOutcome::from_structured(structured);
     for key in ["outcome", "verdict"] {
         if let Some(raw) = structured.and_then(|s| s.get(key)) {
@@ -405,8 +409,15 @@ fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcom
             ));
         }
     };
+    // No example or explanation beside a blocking outcome unblocks it.
+    if !outcome.is_accepted() {
+        return Ok(outcome);
+    }
+    if let Some(why) = said.unreadable {
+        return Err(why);
+    }
     text::lines_agree(&said.lines, outcome)?;
-    // An example verdict that disagrees leaves the result ambiguous: it is restated.
+    // An example verdict that disagrees leaves the acceptance ambiguous: it is restated.
     text::lines_agree(&said.anywhere, outcome)?;
     Ok(outcome)
 }

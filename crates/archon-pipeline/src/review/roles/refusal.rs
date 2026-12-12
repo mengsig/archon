@@ -110,7 +110,7 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
 fn voided(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut voided: BTreeMap<&str, (Option<VerificationRole>, &str)> = BTreeMap::new();
     for record in &ledger.records {
-        if let RoleRecordKind::Ineligible { reason } = &record.kind {
+        if let RoleRecordKind::Ineligible { reason, .. } = &record.kind {
             voided.insert(&record.agent, (record.role, reason));
         }
     }
@@ -252,7 +252,10 @@ mod tests {
         alone.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible { reason: reason() },
+            RoleRecordKind::Ineligible {
+                reason: reason(),
+                blocker: false,
+            },
         ));
         assert!(
             !alone.has_only_infra() && !alone.has_any_infra(),
@@ -263,14 +266,20 @@ mod tests {
         recheck.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible { reason: reason() },
+            RoleRecordKind::Ineligible {
+                reason: reason(),
+                blocker: false,
+            },
         ));
         assert_eq!(recheck.accepted_then_infra(), None, "{recheck:?}");
         let mut replaced = ReviewBudgetLedger::default();
         replaced.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible { reason: reason() },
+            RoleRecordKind::Ineligible {
+                reason: reason(),
+                blocker: false,
+            },
         ));
         replaced.record_outcome(read_at(
             "agt_first",

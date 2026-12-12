@@ -118,25 +118,37 @@ fn record_observations(
             agent.as_str(),
             "an observation is its agent's"
         );
-        // A policy-voided review is no outage either: its role still needs an eligible reviewer.
-        if let Some(reason) = crate::pump::ineligible_review(store, agent)? {
+        // A policy-voided review is no outage either: its role still needs an eligible
+        // reviewer. Blocker evidence it gave stands.
+        if !record.kind.carries_blocker()
+            && let Some(reason) = crate::pump::ineligible_review(store, agent)?
+        {
             record.head = None;
             record.base = None;
-            record.kind = RoleRecordKind::Ineligible { reason };
+            record.kind = RoleRecordKind::Ineligible {
+                reason,
+                blocker: false,
+            };
         }
         changed |= ledger.record_outcome(record);
     }
     Ok(changed)
 }
 
-/// Voids every recorded outcome, from any attempt or round, whose reviewer the watchdog has
-/// since found ineligible, verdict or outage alike. Returns true if one was voided.
+/// Voids every recorded outcome but blocker evidence, from any attempt or round, whose
+/// reviewer the watchdog has since found ineligible. Returns true if one was voided.
 fn void_ineligible(store: &Store, ledger: &mut ReviewBudgetLedger) -> Result<bool, ArchonError> {
+    let void: BTreeSet<&str> = ledger
+        .records
+        .iter()
+        .filter(|r| matches!(r.kind, RoleRecordKind::Ineligible { .. }))
+        .map(|r| r.agent.as_str())
+        .collect();
     let owners: BTreeSet<&str> = ledger
         .records
         .iter()
-        .filter(|r| !matches!(r.kind, RoleRecordKind::Ineligible { .. }))
         .map(|r| r.agent.as_str())
+        .filter(|agent| !void.contains(agent))
         .collect();
     let mut voided = Vec::new();
     for owner in owners {
@@ -340,7 +352,8 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    let read = super::review_outcome(ctx, child, task, Some(&roles));
+    // Read whatever its eligibility: `record_observations` voids all but blocker evidence.
+    let read = super::raw_review_outcome(ctx, child, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
@@ -396,7 +409,10 @@ async fn parse_role_verdict(
             // A result that claims a blocker yet reads unreadable is no outage: it stays owed.
             Err((role, why)) if claims_blocker(summary, structured) => {
                 let reason = format!("its result claims a blocker but is unreadable: {why}");
-                let kind = RoleRecordKind::Ineligible { reason };
+                let kind = RoleRecordKind::Ineligible {
+                    reason,
+                    blocker: true,
+                };
                 return Ok(make_record(child, stage, role, None, None, kind));
             }
             Err((role, why)) => return Ok(infra(role, why)),
@@ -685,20 +701,24 @@ mod tests {
         }
     }
 
+    /// A policy mark voids every acceptance it covers, recorded or just read, but blocker
+    /// evidence stands: review 4 of #622 found a voided blocker let another role ship.
     #[test]
-    fn a_policy_mark_voids_every_verdict_it_covers_old_or_just_read() {
+    fn a_policy_mark_voids_acceptances_it_covers_but_never_a_blocker() {
         let mut store = Store::open_in_memory().unwrap();
         let (persisted, observed) = (
             AetherAgentId::parse("agt_persisted").unwrap(),
             AetherAgentId::parse("agt_observed").unwrap(),
         );
         let mut ledger = ReviewBudgetLedger::default();
-        let old = blocked_record(
-            persisted.as_str(),
-            VerificationRole::CodeReviewer,
-            "a",
-            &["X"],
-        );
+        let mut old = blocked_record(persisted.as_str(), VerificationRole::Qa, "a", &[]);
+        old.kind = RoleRecordKind::Verdict {
+            outcome: RoleOutcome::Accepted,
+            findings: Vec::new(),
+            resolved_findings: Vec::new(),
+            unresolved_findings: Vec::new(),
+            scope_paths: Vec::new(),
+        };
         assert!(ledger.record_outcome(old));
         assert_eq!(ledger.reviewed_heads, [H1]);
         store
@@ -707,23 +727,32 @@ mod tests {
         store
             .kv_set(&format!("link_cancelled_{observed}"), "1")
             .unwrap();
-        let mut read = blocked_record(observed.as_str(), VerificationRole::Qa, "b", &["Y"]);
+        let mut read = blocked_record(observed.as_str(), VerificationRole::Tester, "b", &["Y"]);
         read.head = Some(H2.into());
-        assert!(record_observations(&store, &mut ledger, vec![(&observed, read)]).unwrap());
+        assert!(record_observations(&store, &mut ledger, vec![(&observed, read.clone())]).unwrap());
+        let kinds = |agent: &AetherAgentId| -> Vec<RoleRecordKind> {
+            let own = ledger.records.iter().filter(|r| r.agent == agent.as_str());
+            own.map(|r| r.kind.clone()).collect()
+        };
         assert!(
-            ledger
-                .records
-                .iter()
-                .all(|r| matches!(r.kind, RoleRecordKind::Ineligible { .. })),
-            "no marked verdict stands, nor reads as an outage: {ledger:?}"
+            matches!(
+                kinds(&persisted)[..],
+                [RoleRecordKind::Ineligible { blocker: false, .. }]
+            ),
+            "a marked acceptance is void, and no outage: {ledger:?}"
         );
-        assert!(ledger.records.iter().any(|r| r.agent == observed.as_str()));
-        assert!(ledger.reviewed_heads.is_empty(), "{ledger:?}");
+        assert_eq!(kinds(&observed), [read.kind.clone()], "the blocker stands");
+        assert_eq!(ledger.reviewed_heads, [H2], "{ledger:?}");
+        assert!(void_ineligible(&store, &mut ledger).unwrap());
         assert!(
-            !ledger.has_any_infra(),
-            "a voided review is no outage: {ledger:?}"
+            ledger.records.iter().any(|r| r.kind == read.kind),
+            "voiding its reviewer keeps the blocker: {ledger:?}"
         );
-        assert!(ledger.validate().is_ok());
+        assert!(
+            !void_ineligible(&store, &mut ledger).unwrap(),
+            "voided once"
+        );
+        assert!(!ledger.has_any_infra() && ledger.validate().is_ok());
     }
 
     fn eval_on(

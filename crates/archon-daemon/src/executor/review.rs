@@ -1237,13 +1237,16 @@ async fn left_out_fails(
             }
             continue;
         };
-        if voided(ctx, child).await? {
-            tracing::debug!(%agent, "a voided review's fail does not stand");
-            continue;
-        }
-        // A fail Aether could not show may be the one that stands.
-        let outcome = match result_of(ctx, child).await? {
+        // A fail Aether could not show may be the one that stands, voided or not.
+        let outcome = match raw_result_of(ctx, child).await? {
             Ok(outcome) => outcome,
+            Err(_) if voided(ctx, child).await? => {
+                if let Some(head) = tallied_head {
+                    let saved = tallied.reports.remove(&agent);
+                    reads.push((agent, tallied_fail(head, saved)));
+                }
+                continue;
+            }
             Err(why) => {
                 return Ok(Err(format!(
                     "reviewer {agent} of this attempt, which the record leaves out, {why}"
@@ -1638,13 +1641,13 @@ async fn earlier_verdicts(
 ) -> Result<Result<Vec<Read>, String>, ArchonError> {
     let mut verdicts = Vec::with_capacity(earlier.len());
     for child in earlier {
-        if voided(ctx, child).await? {
-            tracing::debug!(agent = %child.agent, "a voided review anchors nothing");
-            continue;
-        }
         // A fail Aether could not show may be the one that stands.
-        let mut outcome = match result_of(ctx, child).await? {
+        let mut outcome = match raw_result_of(ctx, child).await? {
             Ok(outcome) => outcome,
+            Err(_) if voided(ctx, child).await? => {
+                tracing::debug!(agent = %child.agent, "a voided review anchors nothing");
+                continue;
+            }
             Err(why) => return Ok(Err(format!("earlier reviewer {} {why}", child.agent))),
         };
         outcome
@@ -1652,6 +1655,9 @@ async fn earlier_verdicts(
             .map_err(ArchonError::Protocol)?;
         let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
         match read_settling(outcome, (&child.agent, recorded), open).await? {
+            Ok(verdict) if verdict.pass && voided(ctx, child).await? => {
+                tracing::debug!(agent = %child.agent, "a voided pass anchors nothing")
+            }
             Ok(verdict) => verdicts.push((child.agent.to_string(), verdict)),
             Err(why) => {
                 tracing::debug!(agent = %child.agent, %why, "an earlier reviewer anchors nothing")
@@ -1717,7 +1723,6 @@ fn earlier_reviewers<'a>(
     Ok(earlier)
 }
 
-/// An Aether failure the pump retries, not a verdict on the review.
 /// A settled reviewer's result as the gate reads it. One whose review is ineligible (run
 /// above the policy effort cap, or cancelled by policy) reads as an infrastructure failure.
 async fn review_outcome(
@@ -1735,6 +1740,22 @@ async fn review_outcome(
         assert!(!error.is_empty(), "an ineligible review says why");
         return Ok(Some(StageOutcome::Failed { error, infra: true }));
     }
+    raw_review_outcome(ctx, reviewer, task, roles).await
+}
+
+/// A settled reviewer's result whatever its eligibility, for the role ledger, which
+/// voids all but the blocker evidence an ineligible reviewer gives.
+async fn raw_review_outcome(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+    task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    assert_eq!(
+        reviewer.task.as_ref(),
+        Some(task),
+        "the reviewer's own task"
+    );
     ctx.backend
         .review_outcome(&reviewer.agent, task, roles)
         .await
@@ -1750,6 +1771,7 @@ async fn ineligible(
     crate::pump::ineligible_review(&*ctx.store.lock().await, &reviewer.agent)
 }
 
+/// An Aether failure the pump retries, not a verdict on the review.
 fn transient(error: &ArchonError) -> bool {
     matches!(
         error,
@@ -1863,14 +1885,25 @@ async fn voided(ctx: &DaemonContext, reviewer: &Descendant) -> Result<bool, Arch
     Ok(ineligible(ctx, reviewer).await?.is_some())
 }
 
+/// A reviewer's result as the gate reads it: an ineligible review is void, whatever it says.
 async fn result_of(
     ctx: &DaemonContext,
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
-    let task = reviewer.task.as_ref().expect("picked with a task");
     if let Some(why) = ineligible(ctx, reviewer).await? {
+        assert!(!why.is_empty(), "an ineligible review says why");
         return Ok(Err(why));
     }
+    raw_result_of(ctx, reviewer).await
+}
+
+/// A reviewer's result whatever its eligibility: only a fail may be read from an
+/// ineligible one, since a blocker stands whoever reported it.
+async fn raw_result_of(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+) -> Result<Result<ReviewResult, String>, ArchonError> {
+    let task = reviewer.task.as_ref().expect("picked with a task");
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;
         let stage = store.stage_run_by_agent(&reviewer.parent)?;

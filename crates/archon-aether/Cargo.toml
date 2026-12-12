@@ -28,6 +28,7 @@ archon-aether = { path = ".", features = ["fake"] }
 # The daemon's role-result reader, for tests of the role-verdict walk.
 archon-pipeline = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

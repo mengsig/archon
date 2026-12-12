@@ -14,6 +14,8 @@ Change nothing in the repository in this stage.
 - Workspace: `{{workspace}}`, a git worktree of `{{repo.name}}` on branch
   `{{branch}}`, based on `{{base_branch}}`.
 - `{{repo.path}}` is the operator's own checkout. Do not touch it.
+  For absolute paths under that root in the brief, use the same relative
+  paths in your worktree.
 - This is attempt {{attempt}}.
 
 ## Operator feedback on your previous proposal (empty on the first attempt)

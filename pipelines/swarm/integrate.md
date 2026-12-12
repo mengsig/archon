@@ -9,6 +9,8 @@ as the brief asks, have it reviewed, and hand it in for shipping.
 
 Work in `{{workspace}}`, on `{{branch}}` based on `{{base_branch}}`, for
 `{{repo.name}}`. Do not touch the operator's checkout at `{{repo.path}}`.
+For absolute paths under `{{repo.path}}` in the brief, use the same relative
+paths in your worktree. Make requested repository changes there.
 This is attempt {{attempt}} of at most 3.
 
 ## The plan and the workers' reports

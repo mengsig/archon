@@ -15,6 +15,8 @@ no product code.
 - Workspace: `{{workspace}}`, branch `{{branch}}` of `{{repo.name}}`, based
   on `{{base_branch}}`. This is attempt {{attempt}}.
 - `{{repo.path}}` is the operator's own checkout. Do not touch it.
+  For absolute paths under that root in the brief, use the same relative
+  paths in your worktree.
 
 ## Feedback to address (empty on the first attempt)
 

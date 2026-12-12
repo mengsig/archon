@@ -4,6 +4,8 @@
 
 Work in `{{workspace}}`, on `{{branch}}` based on `{{base_branch}}`, for
 `{{repo.name}}`. Do not touch the operator's checkout at `{{repo.path}}`.
+For absolute paths under `{{repo.path}}` in the brief, use the same relative
+paths in your worktree. Make requested repository changes there.
 Attempt {{attempt}}: preserve earlier work and address all feedback below.
 
 {{feedback}}
@@ -34,8 +36,9 @@ read again. This never applies to the request or what it cites.
    research it. Use leaf workers unless a bounded subproblem benefits from
    another level allowed by the contract; each works in an isolated
    workspace. Give each child the model and effort its own task needs, and
-   tell it never to touch the operator's checkout at `{{repo.path}}`. Keep
-   generated outputs ignored and check disk headroom before costly builds;
+   tell it never to touch the operator's checkout at `{{repo.path}}` and to
+   map brief paths under that root to the same relative paths in its worktree.
+   Keep generated outputs ignored and check disk headroom before costly builds;
    never copy build caches or source trees into `/tmp`.
 3. **Integrate.** Wait for every worker, integrate the changes you accept
    and resolve conflicts yourself. While you edit, run the checks and tests

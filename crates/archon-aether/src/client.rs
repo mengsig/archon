@@ -24,8 +24,8 @@ use crate::github::{WatcherConfig, WatcherStatus};
 use crate::wire::{
     Agent, AgentPatch, AgentQuery, ArchiveTarget, CLIENT_NAME, COMPACTION_TOKENS_FEATURE,
     CONVERSATION_FEATURE, Command, CreateAgent, DaemonDefaults, EventQuery, ExpiredSpan,
-    HISTORY_EXPIRED_FEATURE, Hello, IMAGES_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ModelInfo,
-    NOTE_LEVEL_PROTOCOL_VERSION, NOTES_FEATURE, NOTES_PROTOCOL_VERSION, NoteLevel,
+    HISTORY_EXPIRED_FEATURE, Hello, IMAGES_PROTOCOL_VERSION, InboxItem, MIN_PROTOCOL_VERSION,
+    ModelInfo, NOTE_LEVEL_PROTOCOL_VERSION, NOTES_FEATURE, NOTES_PROTOCOL_VERSION, NoteLevel,
     PROTOCOL_VERSION, ProviderInfo, RawReply, Subscribed, Task, Welcome,
 };
 
@@ -400,6 +400,33 @@ impl AetherClient {
             .await?;
         ensure_same(id.as_str(), agent.id.as_str(), "get_agent")?;
         Ok(agent)
+    }
+
+    /// The agent's inbox after a per-agent sequence, oldest first.
+    pub async fn inbox_after(
+        &self,
+        agent: &AetherAgentId,
+        after: u64,
+    ) -> Result<Vec<InboxItem>, ArchonError> {
+        let items: Vec<InboxItem> = self
+            .typed(
+                Command::GetInbox {
+                    agent: agent.clone(),
+                    after,
+                },
+                "inbox",
+            )
+            .await?;
+        if items
+            .iter()
+            .any(|item| &item.agent_id != agent || item.seq <= after)
+            || items.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
+        {
+            return Err(ArchonError::Protocol(format!(
+                "get_inbox for {agent} returned items outside the requested inbox sequence"
+            )));
+        }
+        Ok(items)
     }
 
     /// The agents `query` selects, as Aether holds them now.

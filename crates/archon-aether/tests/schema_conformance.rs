@@ -64,6 +64,7 @@ fn variant_name(command: &Command) -> &'static str {
         Command::Pause { .. } => "pause",
         Command::Resume { .. } => "resume",
         Command::GetTask { .. } => "get_task",
+        Command::GetInbox { .. } => "get_inbox",
         Command::Subscribe { .. } => "subscribe",
         Command::Unsubscribe { .. } => "unsubscribe",
         Command::GetEvents { .. } => "get_events",
@@ -182,6 +183,10 @@ fn samples() -> Vec<Command> {
             ..CreateAgent::default()
         })),
         Command::GetAgent { id: agent() },
+        Command::GetInbox {
+            agent: agent(),
+            after: 7,
+        },
         Command::ListAgents {
             query: AgentQuery {
                 parent: Some(agent()),
@@ -465,7 +470,7 @@ fn every_command_archon_emits_matches_the_schema() {
     );
     assert_eq!(
         seen.len(),
-        31,
+        32,
         "every Command variant has a sample: {seen:?}"
     );
 }

@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use super::{ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, VerificationRole};
 
 /// How a lead repairs a reviewer result Archon could not read or anchor.
-const REPAIR: &str = " Delegate a fresh reviewer for each unreadable, voided or missing role (do \
-not message a completed reviewer). Require its verification `role`, `outcome` (ACCEPTED, \
+const REPAIR: &str = " Delegate a fresh reviewer for each unreadable or missing role (do not \
+message a completed reviewer). Require its verification `role`, `outcome` (ACCEPTED, \
 ACCEPTED_WITH_RECOMMENDATIONS or BLOCKED), full `head` and `base` commits, and a `findings` \
 array (empty for none) in complete_task's top-level `structured` argument, ending its summary \
-with `Review result: <JSON>` then `VERDICT: <outcome>`. For a re-check include \
+with `VERDICT: <outcome>`. For a re-check include \
 `resolved_findings` listing each blocking ID it verified fixed. For an unanchored delta, \
 delegate a fresh whole-change read for that role from the merge base. Then submit the ship \
 record again.";
@@ -37,20 +37,13 @@ pub fn refusal_reason(eval: &RoleEvaluation, ledger: &ReviewBudgetLedger) -> Str
             unread.join("; ")
         ));
     }
-    let voided = voided(ledger);
-    if !voided.is_empty() {
-        parts.push(format!(
-            "voided reviews, which count for nothing: {}",
-            voided.join("; ")
-        ));
-    }
     if !eval.unanchored.is_empty() {
         parts.push(format!(
             "delta reviews with no readable earlier review of their role to read from: {}",
             eval.unanchored.join(", ")
         ));
     }
-    let repairable = !unread.is_empty() || !voided.is_empty() || !eval.unanchored.is_empty();
+    let repairable = !unread.is_empty() || !eval.unanchored.is_empty();
     let mut why = match parts.is_empty() {
         true => "required role verification is incomplete".to_owned(),
         false => parts.join("; "),
@@ -96,38 +89,20 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
                 latest.insert(&record.agent, (record.role, reason));
             }
             RoleRecordKind::Verdict { .. } => readable.push(record.agent.as_str()),
-            RoleRecordKind::Ineligible { .. } => {}
         }
     }
     latest.retain(|agent, _| !readable.contains(agent));
     latest
         .into_iter()
-        .map(|(agent, (role, reason))| entry(agent, role, reason))
+        .map(|(agent, (role, reason))| {
+            let role = role.map_or(String::new(), |role| format!(" ({role})"));
+            let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
+            format!(
+                "{agent}{role}: {}",
+                reason.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
         .collect()
-}
-
-/// One entry per reviewer whose review was voided, with why.
-fn voided(ledger: &ReviewBudgetLedger) -> Vec<String> {
-    let mut voided: BTreeMap<&str, (Option<VerificationRole>, &str)> = BTreeMap::new();
-    for record in &ledger.records {
-        if let RoleRecordKind::Ineligible { reason, .. } = &record.kind {
-            voided.insert(&record.agent, (record.role, reason));
-        }
-    }
-    voided
-        .into_iter()
-        .map(|(agent, (role, reason))| entry(agent, role, reason))
-        .collect()
-}
-
-fn entry(agent: &str, role: Option<VerificationRole>, reason: &str) -> String {
-    assert!(!agent.is_empty(), "a reviewer has an agent id");
-    let role = role.map_or(String::new(), |role| format!(" ({role})"));
-    let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
-    format!(
-        "{agent}{role}: {}",
-        reason.split_whitespace().collect::<Vec<_>>().join(" ")
-    )
 }
 
 #[cfg(test)]
@@ -204,7 +179,7 @@ mod tests {
             why.contains("agt_r1 (code_reviewer): missing readable outcome"),
             "{why}"
         );
-        assert!(why.contains("`Review result: <JSON>`"), "{why}");
+        assert!(why.contains("`VERDICT: <outcome>`"), "{why}");
         assert!(why.contains("Delegate a fresh reviewer"), "{why}");
         assert!(
             !why.contains("send_message"),
@@ -213,116 +188,6 @@ mod tests {
         assert!(
             why.contains("`resolved_findings`"),
             "a re-check names what it resolved"
-        );
-    }
-
-    #[test]
-    fn a_voided_verdict_no_longer_passes_and_frees_only_its_own_head() {
-        let mut ledger = ReviewBudgetLedger::default();
-        let accepted = verdict(RoleOutcome::Accepted, &[], &[]);
-        ledger.record_outcome(read_at("agt_over", HEAD, FORK, accepted));
-        assert!(evaluate(&ledger).passed);
-        assert!(ledger.void_reviewer("agt_over", "ran above the effort cap"));
-        let eval = evaluate(&ledger);
-        assert!(
-            !eval.passed && !eval.infra_only,
-            "a voided review is no outage"
-        );
-        assert!(ledger.reviewed_heads.is_empty() && ledger.fix_batches == 0);
-        assert_eq!(ledger.validate(), Ok(()));
-        assert!(
-            !ledger.void_reviewer("agt_over", "ran above the effort cap"),
-            "nothing left to void"
-        );
-        let why = refusal_reason(&eval, &ledger);
-        assert!(
-            why.contains("voided reviews") && why.contains("agt_over (code_reviewer): ran above"),
-            "{why}"
-        );
-        assert!(why.contains("Delegate a fresh reviewer"), "{why}");
-    }
-
-    /// The #622 merge-review probe: a policy-voided review excuses no delivery without
-    /// review, alone, after an acceptance, or recorded before as an outage.
-    #[test]
-    fn a_voided_review_is_never_an_outage() {
-        let reason = || "ran above the effort cap".to_owned();
-        let accepted = verdict(RoleOutcome::Accepted, &[], &[]);
-        let mut alone = ReviewBudgetLedger::default();
-        alone.record_outcome(record(
-            "agt_over",
-            None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
-        ));
-        assert!(
-            !alone.has_only_infra() && !alone.has_any_infra(),
-            "{alone:?}"
-        );
-        let mut recheck = ReviewBudgetLedger::default();
-        recheck.record_outcome(read_at("agt_first", HEAD, FORK, accepted));
-        recheck.record_outcome(record(
-            "agt_over",
-            None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
-        ));
-        assert_eq!(recheck.accepted_then_infra(), None, "{recheck:?}");
-        let mut replaced = ReviewBudgetLedger::default();
-        replaced.record_outcome(record(
-            "agt_over",
-            None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
-        ));
-        replaced.record_outcome(read_at(
-            "agt_first",
-            HEAD,
-            FORK,
-            verdict(RoleOutcome::Accepted, &[], &[]),
-        ));
-        replaced.record_outcome(record(
-            "agt_crash",
-            None,
-            RoleRecordKind::Infra {
-                reason: "reviewer crashed".into(),
-            },
-        ));
-        assert_eq!(
-            replaced.accepted_then_infra(),
-            None,
-            "a voided review before the accept still excuses nothing: {replaced:?}"
-        );
-        let mut was_infra = ReviewBudgetLedger::default();
-        was_infra.record_outcome(record(
-            "agt_over",
-            None,
-            RoleRecordKind::Infra { reason: reason() },
-        ));
-        assert!(was_infra.has_only_infra());
-        assert!(was_infra.void_reviewer("agt_over", "policy cancelled this reviewer"));
-        assert!(!was_infra.has_only_infra(), "{was_infra:?}");
-        assert_eq!(was_infra.records.len(), 1);
-        assert_eq!(was_infra.validate(), Ok(()));
-        let outage = "reviewer crashed".to_owned();
-        alone.record_outcome(record(
-            "agt_crash",
-            None,
-            RoleRecordKind::Infra { reason: outage },
-        ));
-        assert!(
-            alone.has_any_infra(),
-            "a real outage is recorded: {alone:?}"
-        );
-        assert!(
-            !alone.has_only_infra(),
-            "a voided role still owes an eligible review beside an outage: {alone:?}"
         );
     }
 

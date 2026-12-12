@@ -1739,13 +1739,6 @@ impl FakeBackend {
         agent
     }
 
-    /// Aether holds the delegated `agent` at `effort`, as one created at it.
-    pub fn set_delegated_effort(&self, agent: &AetherAgentId, effort: Effort) {
-        let mut state = self.state();
-        let delegated = state.delegated.iter_mut().find(|d| d.agent == *agent);
-        delegated.expect("a delegated agent").effort = Some(effort);
-    }
-
     /// The delegated `agent` completed its task with `structured` as its
     /// result, as a reviewer returns its verdict.
     pub fn complete_delegated(&self, agent: &AetherAgentId, structured: serde_json::Value) {

@@ -1,7 +1,7 @@
 //! The review gate's differential corpus: reviewer results, each read as the daemon reads it
 //! (the text lift, then the role or plain reader, then the role ledger), beside what base
-//! `fce18bae` decided. The gate is never more permissive than base, except where an entry
-//! names the base fail-closed bug it fixes, and still reads every normal result base read.
+//! `fce18bae` decided. The gate is never more permissive than base on any entry, and still
+//! reads every normal result base read. Entries base reads wrongly record base's value.
 
 use std::collections::BTreeSet;
 
@@ -10,7 +10,7 @@ use archon_core::ports::{RoleRead, RoleUnread};
 use archon_pipeline::review::Verdict;
 use archon_pipeline::review::roles::{
     ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord, RoleVerdict, SelectionCheck,
-    VerificationRole, claims_blocker, evaluate_role_rounds,
+    VerificationRole, evaluate_role_rounds,
 };
 use async_trait::async_trait;
 
@@ -55,10 +55,8 @@ struct Case {
     summary: String,
     structured: Option<Value>,
     scenario: Scenario,
-    expect: Gate,
+    /// What base `fce18bae` decided, which the gate must match: it is never more permissive.
     base: Gate,
-    /// Why the gate may be more permissive than base: the base fail-closed bug it fixes.
-    fix: Option<&'static str>,
     /// The role the task objective assigns, with [`H`] and [`B`]: the daemon's assignment.
     assigned: Option<&'static str>,
     /// A reviewer message after the task result, walked as a warm re-check.
@@ -72,17 +70,15 @@ fn case(name: &'static str, summary: String, structured: Option<Value>) -> Case 
         summary,
         structured,
         scenario: Scenario::Alone,
-        expect: Gate::Refused,
         base: Gate::Refused,
-        fix: None,
         assigned: None,
         later: None,
     }
 }
 
 impl Case {
-    fn gates(mut self, expect: Gate, base: Gate) -> Self {
-        (self.expect, self.base) = (expect, base);
+    fn base(mut self, base: Gate) -> Self {
+        self.base = base;
         self
     }
     fn plain(mut self) -> Self {
@@ -91,10 +87,6 @@ impl Case {
     }
     fn within(mut self, scenario: Scenario) -> Self {
         self.scenario = scenario;
-        self
-    }
-    fn fixes(mut self, why: &'static str) -> Self {
-        self.fix = Some(why);
         self
     }
     fn assigned(mut self, role: &'static str) -> Self {
@@ -154,7 +146,7 @@ fn accepting(name: &'static str, text: String) -> Case {
         format!("{text}\n\nVERDICT: ACCEPTED"),
         Some(accepted()),
     )
-    .gates(Gate::Refused, Gate::Ships)
+    .base(Gate::Ships)
 }
 
 fn normal_path() -> Vec<Case> {
@@ -166,13 +158,13 @@ fn normal_path() -> Vec<Case> {
             "Reviewed.\nVERDICT: ACCEPTED".into(),
             Some(accepted()),
         )
-        .gates(Ships, Ships),
+        .base(Ships),
         case(
             "ACCEPTED with advisory findings",
             "N1 is a follow-up.\nVERDICT: ACCEPTED_WITH_RECOMMENDATIONS".into(),
             Some(advisory()),
         )
-        .gates(Ships, Ships),
+        .base(Ships),
         case(
             "two-line verdict beside its structured result",
             format!(
@@ -181,7 +173,7 @@ fn normal_path() -> Vec<Case> {
             ),
             Some(accepted()),
         )
-        .gates(Ships, Ships),
+        .base(Ships),
         case(
             "two-line verdict alone",
             format!(
@@ -190,14 +182,13 @@ fn normal_path() -> Vec<Case> {
             ),
             None,
         )
-        .gates(Ships, Outage)
-        .fixes("base could not read the contract's own two-line end format"),
+        .base(Outage),
         case(
             "two-line BLOCKED alone",
             format!("Review result: {}\nVERDICT: BLOCKED", blocked("B1")),
             None,
         )
-        .gates(Refused, Refused),
+        .base(Refused),
         case(
             "review-4 #6: labelled multi-line JSON beside its structured result",
             format!(
@@ -206,38 +197,38 @@ fn normal_path() -> Vec<Case> {
             ),
             Some(advisory()),
         )
-        .gates(Ships, Ships),
+        .base(Ships),
         case(
             "structured BLOCKED",
             "B1 breaks.\nVERDICT: BLOCKED".into(),
             Some(blocked("B1")),
         )
-        .gates(Refused, Refused),
+        .base(Refused),
         case(
             "verdict=unable",
             "I could not run.".into(),
             Some(unable("verdict")),
         )
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "review-4 #7: outcome=unable with an outage reason",
             "I could not run.".into(),
             Some(unable("outcome")),
         )
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "outcome=unable in the summary alone",
             unable("outcome").to_string(),
             None,
         )
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "plain pass",
             "Fine.".into(),
             Some(json!({"verdict": "pass", "head": H, "findings": []})),
         )
         .plain()
-        .gates(Ships, Ships),
+        .base(Ships),
     ]
 }
 
@@ -279,8 +270,7 @@ fn blocking_records() -> Vec<Case> {
             "CR4-2 quoted label",
             format!("> Review result:\n{}", quote(&pretty_block)),
         ),
-        case("CR4-3", "VERDICT: ACCEPTED".into(), Some(open.clone()))
-            .gates(Gate::Refused, Gate::Ships),
+        case("CR4-3", "VERDICT: ACCEPTED".into(), Some(open.clone())).base(Gate::Ships),
         accepting(
             "record with trailing text",
             format!("> Review result: {block} (round 1)"),
@@ -327,17 +317,17 @@ fn review_findings() -> Vec<Case> {
             two_line_fail.clone(),
             None,
         )
-        .gates(Refused, Outage),
+        .base(Outage),
         case(
             "review-4 #5 reversed: pass record, fail line (plain)",
             two_line_fail,
             None,
         )
         .plain()
-        .gates(Outage, Outage),
+        .base(Outage),
         case("review-4 #4 in plain words", plain_tail, None)
             .plain()
-            .gates(Outage, Outage),
+            .base(Outage),
         case(
             "review-4 #2: BLOCKED T1 quoting an example accepting verdict",
             "The end format is:\n\n> VERDICT: ACCEPTED\n\nT1 fails.\nVERDICT: BLOCKED".into(),
@@ -359,7 +349,7 @@ fn review_findings() -> Vec<Case> {
             None,
         )
         .within(Scenario::RereadFails)
-        .gates(Refused, Outage),
+        .base(Outage),
         case(
             "review-4 #4: a quoted open record before an accepting two-line tail",
             format!(
@@ -368,27 +358,26 @@ fn review_findings() -> Vec<Case> {
             ),
             None,
         )
-        .gates(Refused, Outage),
+        .base(Outage),
         case(
             "review-4 #5: fail record, pass line (role)",
             two_line_pass.clone(),
             None,
         )
-        .gates(Refused, Outage),
+        .base(Outage),
         case(
-            "review-4 #5: fail record, pass line (plain)",
+            "review-4 #5 and cut (2): fail record, pass line (plain)",
             two_line_pass,
             None,
         )
         .plain()
-        .gates(Outage, Refused)
-        .fixes("review-4 #5: a record its verdict line contradicts is restated, never lifted"),
+        .base(Refused),
         case(
             "ambiguous whole-message fallback",
             format!("VERDICT: BLOCKED\n```json\n{}\n```", accepted()),
             None,
         )
-        .gates(Refused, Ships),
+        .base(Ships),
     ]
 }
 
@@ -397,9 +386,8 @@ fn review_findings() -> Vec<Case> {
 fn review_five() -> Vec<Case> {
     use Gate::{Outage, Refused, Ships};
     let tail = |data: &Value| format!("Reviewed.\nReview result: {data}\nVERDICT: ACCEPTED");
-    let over = |name, structured: Value| {
-        case(name, tail(&accepted()), Some(structured)).gates(Outage, Outage)
-    };
+    let over =
+        |name, structured: Value| case(name, tail(&accepted()), Some(structured)).base(Outage);
     let tester = record(
         "tester",
         "BLOCKED",
@@ -414,8 +402,6 @@ fn review_five() -> Vec<Case> {
         "resolved_findings",
         json!([{"id": "X1", "status": "open"}]),
     );
-    let lifted = "base could not read an accepting two-line tail beside a partial acceptance";
-    let decorated = "base could not read a decorated verdict line beside a complete acceptance";
     vec![
         over(
             "QA-1 nested review BLOCKED",
@@ -444,46 +430,41 @@ fn review_five() -> Vec<Case> {
             "QA-1 review role holding a verdict",
             json!({"review": {"role": {"outcome": "BLOCKED"}}}),
         ),
-        over("QA-1 stated BLOCKED", json!({"outcome": "BLOCKED"})).gates(Refused, Outage),
+        over("QA-1 stated BLOCKED", json!({"outcome": "BLOCKED"})).base(Outage),
         case(
             "QA-1 outcome ACCEPTED",
             tail(&accepted()),
             Some(json!({"outcome": "ACCEPTED"})),
         )
-        .gates(Ships, Outage)
-        .fixes(lifted),
-        case("QA-1 empty object", tail(&accepted()), Some(json!({})))
-            .gates(Ships, Outage)
-            .fixes(lifted),
+        .base(Outage),
+        case("QA-1 empty object", tail(&accepted()), Some(json!({}))).base(Outage),
         case(
             "QA-3 fenced label",
             format!("{fenced}\nVERDICT: ACCEPTED_WITH_RECOMMENDATIONS"),
             Some(advisory()),
         )
-        .gates(Ships, Ships),
-        accepting("QA-3 label in words", "Review result: ACCEPTED".into()).gates(Ships, Ships),
+        .base(Ships),
+        accepting("QA-3 label in words", "Review result: ACCEPTED".into()).base(Ships),
         accepting(
             "QA-3 label in prose",
             "Review result: no blocking issues.".into(),
         )
-        .gates(Outage, Ships),
-        case("CR5-4 bare tester T1", tester.to_string(), None).gates(Refused, Refused),
-        case("CR5-4 bare acceptance", accepted().to_string(), None).gates(Outage, Ships),
+        .base(Ships),
+        case("CR5-4 bare tester T1", tester.to_string(), None).base(Refused),
+        case("CR5-4 bare acceptance", accepted().to_string(), None).base(Ships),
         case(
             "CR5-5 period",
             "Fine.\nVERDICT: ACCEPTED.".into(),
             Some(accepted()),
         )
-        .gates(Ships, Outage)
-        .fixes(decorated),
+        .base(Outage),
         case(
             "CR5-5 bold",
             "Fine.\nVERDICT: **ACCEPTED**".into(),
             Some(accepted()),
         )
-        .gates(Ships, Outage)
-        .fixes(decorated),
-        case("CR5-6 status open", tail(&open), None).gates(Refused, Outage),
+        .base(Outage),
+        case("CR5-6 status open", tail(&open), None).base(Outage),
     ]
 }
 
@@ -505,14 +486,14 @@ fn final_findings() -> Vec<Case> {
             Some(json!({"assigned_range": b1})),
         )
         .assigned("code_reviewer")
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "QA-1 B1 in assigned_role",
             tail(&accepted()),
             Some(json!({"assigned_role": b1})),
         )
         .assigned("code_reviewer")
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "QA-1 B1 in assigned_role, tester assigned, then a code review acceptance",
             tail(&accepted()),
@@ -520,14 +501,14 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned("tester")
         .then_says(warm(accepted()))
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "QA-1 B1 in assigned_role beside a code review acceptance, tester assigned",
             "Reviewed.\nVERDICT: ACCEPTED".into(),
             Some(with(accepted(), "assigned_role", b1.clone())),
         )
         .assigned("tester")
-        .gates(Outage, Outage),
+        .base(Outage),
         case(
             "QA-10 array T1, tester assigned, then a code review acceptance",
             blocked_t1(),
@@ -535,7 +516,7 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned("tester")
         .then_says(warm(accepted()))
-        .gates(Refused, Outage),
+        .base(Outage),
         case(
             "QA-10 array T1, tester assigned, then a tester acceptance",
             blocked_t1(),
@@ -544,7 +525,7 @@ fn final_findings() -> Vec<Case> {
         .assigned("tester")
         .then_says(warm(record("tester", "ACCEPTED", json!([]))))
         .within(Scenario::BesideAcceptance)
-        .gates(Ships, Ships),
+        .base(Ships),
         case(
             "QA-10 array T1, tester assigned, then a tester blocker",
             blocked_t1(),
@@ -552,7 +533,7 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned("tester")
         .then_says(blocking(record("tester", "BLOCKED", t1)))
-        .gates(Refused, Refused),
+        .base(Refused),
         case(
             "CR-1 empty array, generic reviewer, then a code review blocker",
             "Reviewed.".into(),
@@ -560,7 +541,7 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned("reviewer")
         .then_says(blocking(blocked("B1")))
-        .gates(Refused, Refused),
+        .base(Refused),
         case(
             "CR-1 empty array, generic Reviewer, then a code review blocker",
             "Reviewed.".into(),
@@ -568,7 +549,36 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned(" Reviewer ")
         .then_says(blocking(blocked("B1")))
-        .gates(Refused, Refused),
+        .base(Refused),
+    ]
+}
+
+/// The whole-change review of #622's readers: an unclosed fence before an unreadable final
+/// verdict (role reader), and a plain fail record beside a PASS line (outage rescan; its
+/// two-line form is review-4 #5).
+fn cut_findings() -> Vec<Case> {
+    use Gate::{Outage, Refused};
+    let fail = json!({"verdict": "fail", "head": H, "base": B, "findings": []});
+    vec![
+        case(
+            "cut (1): unclosed fence, then an unreadable final verdict",
+            "Reviewed.\n```text\nVERDICT: LGTM".into(),
+            Some(accepted()),
+        )
+        .base(Outage),
+        case(
+            "cut (1): unclosed fence, then an unreadable final verdict, no result",
+            format!("Reviewed.\n```json\n{}\nVERDICT: LGTM", accepted()),
+            None,
+        )
+        .base(Outage),
+        case(
+            "cut (2): plain fail record, PASS line",
+            "VERDICT: PASS".into(),
+            Some(fail.clone()),
+        )
+        .plain()
+        .base(Refused),
     ]
 }
 
@@ -583,7 +593,7 @@ async fn assigned_path(lifted: StageOutcome, case: &Case, agent: &AetherAgentId)
     let Some(text) = &case.later else {
         return with_text_record(assigned, agent);
     };
-    let reviewed = role_review(&assigned, &Corpus, &objective).await.unwrap();
+    let reviewed = role_review(&assigned, &Corpus).await.unwrap();
     let message = json!({"seq": 50, "kind": {"content": [{"type": "text", "text": text}]}});
     let selected = match chain(reviewed, &[message], &Corpus).await.unwrap() {
         Some((summary, data)) => StageOutcome::Completed {
@@ -666,12 +676,6 @@ async fn decide(case: &Case) -> Gate {
     let read = RoleVerdict::parse(AGENT, &summary, structured.as_ref());
     ledger.record_outcome(match read {
         Ok(verdict) => role_record(AGENT, verdict),
-        Err(why) if claims_blocker(&summary, structured.as_ref()) => {
-            unread(RoleRecordKind::Ineligible {
-                reason: why,
-                blocker: true,
-            })
-        }
         Err(why) => unread(RoleRecordKind::Infra { reason: why }),
     });
     if case.scenario == Scenario::RereadFails {
@@ -744,122 +748,26 @@ async fn the_gate_is_never_more_permissive_than_base() {
         review_findings(),
         review_five(),
         final_findings(),
+        cut_findings(),
     ]
     .into_iter()
     .flatten()
     .collect();
     let mut wrong = Vec::new();
     for case in &corpus {
-        assert!(
-            case.fix.is_none() || case.expect > case.base,
-            "{}: a fix entry is more permissive than base",
-            case.name
-        );
         let gate = decide(case).await;
-        if gate != case.expect {
+        if gate > case.base {
             wrong.push(format!(
-                "{}: {gate:?}, expected {:?}",
-                case.name, case.expect
+                "{}: {gate:?}, more permissive than base {:?}",
+                case.name, case.base
             ));
-        }
-        if gate > case.base && case.fix.is_none() {
+        } else if gate != case.base {
             wrong.push(format!(
-                "{}: {gate:?} where base {:?}",
+                "{}: {gate:?}, where base read {:?}",
                 case.name, case.base
             ));
         }
     }
+    assert!(corpus.len() > 60, "the corpus holds every probe row");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// The lift refuses every object the gate's reader takes as a blocker claim, so a lifted
-/// acceptance never hides one.
-#[test]
-fn the_lift_claims_a_blocker_wherever_the_gate_does() {
-    let objects = [
-        json!({"id": "X1", "blocking": true}),
-        json!({"id": "X1", "blocking": "true"}),
-        json!({"id": "N1", "blocking": false}),
-        json!({"outcome": "BLOCKED", "findings": []}),
-        json!({"verdict": "REJECTED"}),
-        json!({"verdict": "ACCEPTED", "findings": []}),
-        json!({"outcome": "unable", "reason": "provider outage"}),
-        json!({"verdict": "ACCEPTED", "unresolved_findings": ["X1"]}),
-        json!({"verdict": "ACCEPTED", "unresolved_findings": [{"id": "X1"}]}),
-        json!({"resolved_findings": [{"id": "X1", "resolved": false}]}),
-        json!({"resolutions": [{"id": "X1", "resolved": "false"}]}),
-        json!({"resolved_findings": [{"id": "X1", "status": "open"}]}),
-        json!({"resolutions": [{"id": "X1", "status": "still open"}]}),
-        json!({"resolved_findings": [{"id": "X1", "status": "fixed"}]}),
-        json!({"resolved_findings": [{"id": "X1", "resolved": true}]}),
-        json!({"findings": [{"id": "X1", "blocking": true}]}),
-    ];
-    let mut both = 0;
-    for object in &objects {
-        let text = object.to_string();
-        let gate = claims_blocker(&text, None);
-        let lift = any_json_object(&text, &super::claims_blocker);
-        assert!(
-            lift || !gate,
-            "the lift would pass a blocker the gate sees: {text}"
-        );
-        both += usize::from(gate && lift);
-    }
-    assert!(
-        both >= 8,
-        "the table exercises blocker claims, found {both}"
-    );
-}
-
-/// Review 5, QA-1: an assignment never empties a result that is no object, nor drops a
-/// statement in its assignment fields, for a text record to stand in for.
-#[test]
-fn an_assignment_never_erases_a_result_that_is_no_object() {
-    let agent = AetherAgentId::parse(AGENT).unwrap();
-    let stated = json!([{"outcome": "BLOCKED", "findings": [{"id": "B1", "blocking": true}]}]);
-    let completed = StageOutcome::Completed {
-        summary: format!(
-            "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
-            accepted()
-        ),
-        structured: Some(stated.clone()),
-    };
-    let objective = format!("Review role: code_reviewer\nReview head: {H}\nReview base: {B}");
-    let assigned = with_assignment(with_text_record(completed, &agent), &objective);
-    let StageOutcome::Completed { structured, .. } = with_text_record(assigned, &agent) else {
-        unreachable!("the lift keeps a completed result completed");
-    };
-    assert_eq!(
-        structured,
-        Some(stated),
-        "the array result stands as stated"
-    );
-    let read = RoleVerdict::parse(AGENT, "VERDICT: ACCEPTED", structured.as_ref());
-    assert!(read.is_err(), "an array result is unreadable: {read:?}");
-    let b1 = json!({"id": "B1", "blocking": true, "summary": "bug"});
-    for key in ["assigned_range", "assigned_role"] {
-        let completed = StageOutcome::Completed {
-            summary: format!(
-                "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
-                accepted()
-            ),
-            structured: Some(json!({key: b1})),
-        };
-        let assigned = with_assignment(with_text_record(completed, &agent), &objective);
-        let StageOutcome::Completed { structured, .. } = with_text_record(assigned, &agent) else {
-            unreachable!("the lift keeps a completed result completed");
-        };
-        let data = structured.expect("the assignment binds the result");
-        assert_eq!(data[format!("stated_{key}")], b1, "the statement stays");
-        assert_eq!(
-            data["assigned_role"], "code_reviewer",
-            "the objective binds"
-        );
-        assert!(data["findings"].is_null(), "no text record stands in");
-        let read = RoleVerdict::parse(AGENT, "VERDICT: ACCEPTED", Some(&data));
-        assert!(
-            read.is_err(),
-            "a set-aside blocker is never a pass: {read:?}"
-        );
-    }
 }

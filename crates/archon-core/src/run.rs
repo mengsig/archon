@@ -910,92 +910,6 @@ pub fn strip_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
         .map(|value| value.trim_start_matches(['*', '_', ' ']))
 }
 
-/// [`strip_label`] for a line at any depth: under `>` quotes, indentation and list
-/// markers (`-`, `*`, `+`, `1.` or `1)`), so an example's label is found too.
-pub fn strip_nested_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
-    strip_label(strip_nesting(line), label)
-}
-
-/// Whether `claims` holds for any JSON object in `text`, at any depth: under `>` quotes,
-/// indentation, list markers or a `Review result:` label, nested under any key or in any
-/// array, printed over several lines, or inside a malformed outer value.
-pub fn any_json_object(text: &str, claims: &impl Fn(&serde_json::Value) -> bool) -> bool {
-    let mut flat = String::with_capacity(text.len());
-    for line in text.lines().map(strip_nesting) {
-        let body = strip_label(line, "review result").unwrap_or(line);
-        flat.push_str(body.trim_start());
-        flat.push('\n');
-    }
-    let mut at = 0;
-    while let Some(found) = flat[at..].find(['{', '[']) {
-        let start = at + found;
-        let mut json =
-            serde_json::Deserializer::from_str(&flat[start..]).into_iter::<serde_json::Value>();
-        // A value that does not parse may still hold one that does: try the next opening.
-        at = start + 1;
-        if let Some(Ok(value)) = json.next() {
-            assert!(
-                value.is_object() || value.is_array(),
-                "it opens with a brace or bracket"
-            );
-            if object_at_any_depth(&value, claims) {
-                return true;
-            }
-            at = start + json.byte_offset();
-        }
-        assert!(
-            at > start && at <= flat.len(),
-            "each value is read past its opening"
-        );
-    }
-    false
-}
-
-fn object_at_any_depth(
-    value: &serde_json::Value,
-    claims: &impl Fn(&serde_json::Value) -> bool,
-) -> bool {
-    match value {
-        serde_json::Value::Object(fields) => {
-            claims(value) || fields.values().any(|v| object_at_any_depth(v, claims))
-        }
-        serde_json::Value::Array(items) => items.iter().any(|v| object_at_any_depth(v, claims)),
-        _ => false,
-    }
-}
-
-/// `line` without the `>` quotes, indentation and list markers it is nested under.
-pub fn strip_nesting(line: &str) -> &str {
-    let mut rest = line;
-    loop {
-        let start = rest.trim_start_matches([' ', '\t', '>']);
-        let unmarked = strip_list_marker(start).unwrap_or(start);
-        if unmarked.len() == rest.len() {
-            return rest;
-        }
-        assert!(unmarked.len() < rest.len(), "each pass strips a prefix");
-        rest = unmarked;
-    }
-}
-
-/// `line` after the marker opening a list item (a `-`, `*` or `+` bullet, or a `1.` or
-/// `1)` number) and the blank after it; `None` when `line` opens no list item.
-pub fn strip_list_marker(line: &str) -> Option<&str> {
-    let after = match line.strip_prefix(['-', '*', '+']) {
-        Some(rest) => rest,
-        None => {
-            let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            if digits == 0 {
-                return None;
-            }
-            line[digits..].strip_prefix(['.', ')'])?
-        }
-    };
-    after
-        .starts_with([' ', '\t'])
-        .then(|| after.trim_start_matches([' ', '\t']))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum StageState {
@@ -1879,30 +1793,6 @@ impl PipelineRun {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// A label under any quote, indent or list marker is found; a word that merely starts
-    /// like a marker is no marker.
-    #[test]
-    fn a_nested_label_is_found_under_quotes_indents_and_list_markers() {
-        for line in [
-            "+ Verdict: BLOCKED",
-            "1. Verdict: BLOCKED",
-            "12) VERDICT: BLOCKED",
-            "> - verdict: BLOCKED",
-            "\t>> 3. **Verdict:** BLOCKED",
-            "    * Verdict: BLOCKED",
-        ] {
-            assert_eq!(
-                strip_nested_label(line, "verdict"),
-                Some("BLOCKED"),
-                "{line}"
-            );
-        }
-        assert_eq!(strip_nested_label("+Verdicts: no", "verdict"), None);
-        assert_eq!(strip_nested_label("1.5 Verdict: no", "verdict"), None);
-        assert_eq!(strip_list_marker("2024. Verdict"), Some("Verdict"));
-        assert_eq!(strip_list_marker("**Verdict:**"), None);
-    }
 
     /// A refused swarm plan's correction reruns the same slot; each rerun is
     /// numbered so `attempt 1 slot 0` is not shown twice alike.

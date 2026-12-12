@@ -28,6 +28,10 @@ pub enum RoleRecordKind {
     },
     Infra {
         reason: String,
+        /// The reviewer returned a result Archon could not read as a verdict: a
+        /// record fault its restate repairs, never an outage that ships unreviewed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unreadable: bool,
     },
     PolicyRefused {
         reason: String,
@@ -76,6 +80,18 @@ impl RoleRecordKind {
             resolved_findings: std::mem::take(resolved_findings),
         };
         true
+    }
+}
+
+impl RoleRecordKind {
+    /// A reviewer result Archon received but could not read as a verdict.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Infra { unreadable, .. } if *unreadable)
+    }
+
+    /// No verdict for an infrastructure reason: the reviewer gave no result to read.
+    pub fn is_outage(&self) -> bool {
+        matches!(self, Self::Infra { unreadable, .. } if !*unreadable)
     }
 }
 
@@ -202,17 +218,45 @@ impl ReviewBudgetLedger {
             self.reviewed_heads.push(head.to_owned());
             self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
         }
-        if let Some(existing) = self.records.iter_mut().find(|r| {
+        let same = self.records.iter().position(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
-        }) {
-            let refused = match record.kind {
-                RoleRecordKind::PolicyRefused { reason, .. } => existing.kind.refuse_pass(reason),
-                _ => false,
-            };
-            return refused || spawned || released;
+        });
+        if let Some(at) = same {
+            return self.reread(at, record) || spawned || released;
         }
         self.records.push(record);
         true
+    }
+
+    /// Fold a re-read `record` into the one at `at` it matches; `true` when recorded.
+    /// An unreadable result outranks an outage recorded for it, and is moved after
+    /// any verdict its reviewer gave since, so that verdict cannot pass for its restate.
+    fn reread(&mut self, at: usize, record: RoleReviewRecord) -> bool {
+        assert!(at < self.records.len(), "the matched record exists");
+        assert_eq!(
+            self.records[at].agent, record.agent,
+            "a re-read is of the same reviewer"
+        );
+        if let RoleRecordKind::PolicyRefused { reason, .. } = record.kind {
+            return self.records[at].kind.refuse_pass(reason);
+        }
+        let existing = &self.records[at].kind;
+        if !record.kind.is_unreadable() || !(existing.is_outage() || existing.is_unreadable()) {
+            return false;
+        }
+        let verdict_since = self.records[at + 1..]
+            .iter()
+            .any(|later| later.agent == record.agent && later.kind.counts_head());
+        if verdict_since {
+            self.records.remove(at);
+            self.records.push(record);
+            return true;
+        }
+        if existing.is_outage() {
+            self.records[at] = record;
+            return true;
+        }
+        false
     }
 
     /// Whether a reviewer may review `head` without exceeding the persistent budget.

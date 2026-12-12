@@ -247,7 +247,10 @@ async fn read_role_child(
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
     assert_ne!(child.state, DescendantState::Live);
     let infra = |reason| {
-        let kind = RoleRecordKind::Infra { reason };
+        let kind = RoleRecordKind::Infra {
+            reason,
+            unreadable: false,
+        };
         make_record(child, stage, None, None, None, kind)
     };
     let Some(task) = &child.task else {
@@ -305,14 +308,20 @@ async fn parse_role_verdict(
     child: &Descendant,
     (summary, structured): (&str, Option<&serde_json::Value>),
 ) -> Result<RoleReviewRecord, ArchonError> {
-    let infra = |role, reason| {
+    // A reviewer that says it could not run had an outage; any other answer that is
+    // no verdict is a fault in its record.
+    let could_not_run = archon_pipeline::review::unable_to_run(summary, structured).is_some();
+    let unreadable = |role, reason| {
         make_record(
             child,
             stage,
             role,
             None,
             None,
-            RoleRecordKind::Infra { reason },
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: !could_not_run,
+            },
         )
     };
     let workspace = &run.workspace;
@@ -321,7 +330,7 @@ async fn parse_role_verdict(
             .await?
         {
             Ok(found) => found,
-            Err((role, why)) => return Ok(infra(role, why)),
+            Err((role, why)) => return Ok(unreadable(role, why)),
         };
     let (mut parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
     super::carried::freeze(ctx, run, &mut parsed, &full_head).await?;
@@ -713,6 +722,7 @@ mod tests {
             blocked_record("agt_cr1", VerificationRole::CodeReviewer, "codex", &[]);
         unreadable.kind = RoleRecordKind::Infra {
             reason: "unreadable".into(),
+            unreadable: true,
         };
         ledger.record_outcome(unreadable);
         ledger.record_outcome(blocked_record(
@@ -760,6 +770,7 @@ mod tests {
                 base: None,
                 kind: RoleRecordKind::Infra {
                     reason: "include a findings array".into(),
+                    unreadable: true,
                 },
             });
             ledger.record_outcome(blocked_record(

@@ -26,7 +26,7 @@ use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState, RoleResultReader};
 use archon_core::run::{StageOutcome, StageRun, Verdict as Said};
 use archon_pipeline::review::roles::VerificationRole;
-use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record};
+use archon_pipeline::review::{NO_RECORD, UNABLE_REFUSAL, carries_record, unable_to_run};
 
 use self::again::Shape;
 use self::unable::{Told, Unable, record_readable, record_unable};
@@ -129,7 +129,7 @@ async fn explicit_reviews(ctx: &DaemonContext, stage: &StageRun) -> Result<bool,
     Ok(issued.is_some_and(|spawn| spawn.explicit_reviews))
 }
 
-/// Ask a reviewer with no explicit record to restate it or tell the lead to replace it.
+/// Ask a reviewer with no readable record to restate it or tell the lead to replace it.
 /// `true` when nothing else is left to do for this result.
 async fn ask_for_record(
     ctx: &DaemonContext,
@@ -153,12 +153,16 @@ async fn ask_for_record(
         // The ordinary read reports what Aether could not show.
         Ok(_) | Err(_) => return Ok(false),
     };
-    let recorded = carries_record(&summary, structured.as_ref());
+    // A reviewer that could not run is replaced, never asked to restate.
+    if unable_to_run(&summary, structured.as_ref()).is_some() {
+        return Ok(false);
+    }
     // A reviewer asked while it ran had its one ask.
     let clarified = super::reask::clarified(ctx, &child.agent).await?;
     let Some(roles) = roles else {
-        // A standalone review's verdict line counts only where its gate reads it alone.
-        if clarified || recorded {
+        // A standalone review's verdict line counts only where its gate reads it alone;
+        // a record it cannot read is asked for again, as it would fail the stage.
+        if clarified {
             return Ok(false);
         }
         let read = super::reask::checked(ctx, stage, &summary, structured.as_ref()).await?;
@@ -175,15 +179,22 @@ async fn ask_for_record(
     };
     assert!(!why.is_empty(), "an unreadable role result says why");
     let shape = Shape::Role(assigned_role(ctx, child).await?);
-    if !recorded && !clarified && again::ask(ctx, stage, child, &why, shape).await? {
+    // A record wrong in its content is asked for again too: left unread, it fails the stage.
+    if !clarified && again::ask(ctx, stage, child, &why, shape).await? {
         return Ok(true);
-    }
-    // A record wrong in its content, never asked for again, is left to the gate.
-    if recorded && !clarified && !again::was_asked(ctx, stage, child).await? {
-        return Ok(false);
     }
     tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
     Ok(true)
+}
+
+/// Whether `reviewer` was asked again for a record, which Archon does only after
+/// receiving a result it could not read: a later outage leaves that result unread.
+pub(super) async fn asked_for_record(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+) -> Result<bool, ArchonError> {
+    again::was_ever_asked(ctx, stage, reviewer).await
 }
 
 /// Whether the completed `reviewer` of an explicit review is still owed its

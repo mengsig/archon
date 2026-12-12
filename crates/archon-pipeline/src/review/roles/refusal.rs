@@ -104,7 +104,7 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut readable = Vec::new();
     for record in &ledger.records {
         match &record.kind {
-            RoleRecordKind::Infra { reason } => {
+            RoleRecordKind::Infra { reason, .. } => {
                 latest.insert(&record.agent, (record.role, reason));
             }
             RoleRecordKind::Verdict { .. } | RoleRecordKind::PolicyRefused { .. } => {
@@ -192,7 +192,14 @@ mod tests {
         }
         let mut unread = ReviewBudgetLedger::default();
         let reason = "missing readable outcome".to_owned();
-        unread.record_outcome(record("agt_r1", None, RoleRecordKind::Infra { reason }));
+        unread.record_outcome(record(
+            "agt_r1",
+            None,
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
+        ));
         let eval = evaluate(&unread);
         assert!(!eval.passed && eval.infra_only);
         let why = refusal_reason(&eval, &unread);
@@ -239,6 +246,7 @@ mod tests {
         // A warm repair records the whole review's verdict after the delta that follows it.
         let unread = RoleRecordKind::Infra {
             reason: "include a findings array".into(),
+            unreadable: true,
         };
         for (resolved, passes) in [(&["R1"][..], true), (&[][..], false)] {
             let mut ledger = ReviewBudgetLedger::default();
@@ -267,7 +275,14 @@ mod tests {
         let blocked = verdict(RoleOutcome::Blocked, &["R1"], &[]);
         ledger.record_outcome(read_at("agt_whole", MID, FORK, blocked));
         let reason = "missing readable outcome".into();
-        ledger.record_outcome(record("agt_delta", None, RoleRecordKind::Infra { reason }));
+        ledger.record_outcome(record(
+            "agt_delta",
+            None,
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
+        ));
         let before = evaluate(&ledger);
         let why = refusal_reason(&before, &ledger);
         for required in [
@@ -302,7 +317,14 @@ mod tests {
         let fixed = verdict(RoleOutcome::Accepted, &[], &["R1"]);
         let fix = read_at("agt_fix", HEAD, MID, fixed);
         let reason = "include a findings array".to_owned();
-        let unread = record("agt_whole", None, RoleRecordKind::Infra { reason });
+        let unread = record(
+            "agt_whole",
+            None,
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
+        );
         let chronological = vec![whole.clone(), first.clone(), fix.clone()];
         let repaired_last = vec![unread, first, fix, whole];
         for order in [chronological, repaired_last] {
@@ -334,7 +356,14 @@ mod tests {
     fn a_delta_with_no_earlier_readable_review_is_named_and_a_readable_one_is_not() {
         let mut ledger = ReviewBudgetLedger::default();
         let reason = "include a findings array, empty for zero findings".to_owned();
-        ledger.record_outcome(record("agt_whole", None, RoleRecordKind::Infra { reason }));
+        ledger.record_outcome(record(
+            "agt_whole",
+            None,
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
+        ));
         ledger.record_outcome(record("agt_delta", Some("3333333"), accepted()));
         let eval = evaluate(&ledger);
         assert!(!eval.passed);

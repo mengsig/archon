@@ -55,7 +55,7 @@ struct Case {
     summary: String,
     structured: Option<Value>,
     scenario: Scenario,
-    /// What base `fce18bae` decided, which the gate must match: it is never more permissive.
+    /// What base `fce18bae` decided, before unreadable role results stopped counting as outages.
     base: Gate,
     /// The role the task objective assigns, with [`H`] and [`B`]: the daemon's assignment.
     assigned: Option<&'static str>,
@@ -676,11 +676,18 @@ async fn decide(case: &Case) -> Gate {
     let read = RoleVerdict::parse(AGENT, &summary, structured.as_ref());
     ledger.record_outcome(match read {
         Ok(verdict) => role_record(AGENT, verdict),
-        Err(why) => unread(RoleRecordKind::Infra { reason: why }),
+        Err(why) => unread(RoleRecordKind::Infra {
+            reason: why,
+            unreadable: archon_pipeline::review::unable_to_run(&summary, structured.as_ref())
+                .is_none(),
+        }),
     });
     if case.scenario == Scenario::RereadFails {
         let reason = "result unavailable".to_owned();
-        ledger.record_outcome(unread(RoleRecordKind::Infra { reason }));
+        ledger.record_outcome(unread(RoleRecordKind::Infra {
+            reason,
+            unreadable: false,
+        }));
     }
     gate_of(&ledger)
 }
@@ -721,6 +728,13 @@ fn unread(kind: RoleRecordKind) -> RoleReviewRecord {
 /// The gate's decision on `ledger` at [`H`]: ships on a pass, an outage when only outages
 /// (or outages after an acceptance) stand, else refused.
 fn gate_of(ledger: &ReviewBudgetLedger) -> Gate {
+    if ledger
+        .records
+        .last()
+        .is_some_and(|record| record.kind.is_unreadable())
+    {
+        return Gate::Refused;
+    }
     let check = SelectionCheck {
         level: ReviewLevel::Standard,
         touches_code: true,
@@ -761,7 +775,12 @@ async fn the_gate_is_never_more_permissive_than_base() {
                 "{}: {gate:?}, more permissive than base {:?}",
                 case.name, case.base
             ));
-        } else if gate != case.base {
+        } else if gate != case.base
+            && !matches!(
+                (case.reader, case.base, gate),
+                (Reader::Role, Gate::Outage, Gate::Refused)
+            )
+        {
             wrong.push(format!(
                 "{}: {gate:?}, where base read {:?}",
                 case.name, case.base

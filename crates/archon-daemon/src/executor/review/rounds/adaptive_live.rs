@@ -364,6 +364,7 @@ mod tests {
             base: None,
             kind: RoleRecordKind::Infra {
                 reason: "include a findings array".into(),
+                unreadable: true,
             },
         });
         ledger.record_outcome(RoleReviewRecord {

@@ -1756,6 +1756,8 @@ enum ReviewResult {
     Task(StageOutcome),
     VerifiedRound(StageOutcome, Verdict, bool),
     Fresh(StageOutcome, String),
+    /// A task result from a reviewer the model policy refuses: its pass does not count.
+    Refused(StageOutcome, String),
 }
 
 impl ReviewResult {
@@ -1786,7 +1788,10 @@ impl ReviewResult {
 
     fn raw(&self) -> &StageOutcome {
         match self {
-            Self::Task(raw) | Self::VerifiedRound(raw, _, _) | Self::Fresh(raw, _) => raw,
+            Self::Task(raw)
+            | Self::VerifiedRound(raw, _, _)
+            | Self::Fresh(raw, _)
+            | Self::Refused(raw, _) => raw,
         }
     }
 }
@@ -1816,15 +1821,17 @@ async fn result_of(
     let result = if let Some(stage) = explicit {
         adaptive::result(ctx, &stage, reviewer).await
     } else {
-        if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE)
-            && let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await?
-        {
-            return Ok(Ok(reask::unreadable(&reason)));
-        }
-        ctx.backend
-            .task_outcome(task)
-            .await
-            .map(|raw| raw.map(ReviewResult::Task))
+        let refusal = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+            crate::pump::review_policy_refusal(ctx, reviewer).await?
+        } else {
+            None
+        };
+        ctx.backend.task_outcome(task).await.map(|raw| {
+            raw.map(|raw| match refusal {
+                Some(why) => ReviewResult::Refused(raw, why),
+                None => ReviewResult::Task(raw),
+            })
+        })
     };
     match result {
         Ok(Some(outcome)) => Ok(Ok(outcome)),
@@ -1896,7 +1903,7 @@ fn verdict_in(
         ReviewResult::Fresh(_, why) => return Err(why.clone()),
         _ => {}
     }
-    match outcome.raw() {
+    let read = match outcome.raw() {
         StageOutcome::Completed {
             summary,
             structured,
@@ -1906,6 +1913,11 @@ fn verdict_in(
             Verdict::read_result_settling(summary, structured.as_ref(), (&earlier, &rounds), open)
         }
         _ => Err("did not complete its task".into()),
+    };
+    // A refused reviewer's fail still counts, as it did before the refusal existed.
+    match (outcome, read) {
+        (ReviewResult::Refused(_, why), Ok(verdict)) if verdict.pass => Err(why.clone()),
+        (_, read) => read,
     }
 }
 

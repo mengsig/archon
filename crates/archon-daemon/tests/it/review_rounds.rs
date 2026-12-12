@@ -1595,46 +1595,55 @@ async fn check_reopened(h: &Harness, item: &QueueItem, lead: &StageRun, id: &str
     }
 }
 
-/// Eligibility is fixed when a review is read: a later, tighter effort cap
-/// keeps an eligible reviewer's recorded blocker against a pass of the same head.
+/// A later, tighter effort cap keeps an eligible reviewer's recorded blocker
+/// against a pass of the same head, also for a fail saved before the eligibility memo.
 #[tokio::test]
 async fn a_policy_tightened_after_a_fail_keeps_the_blocker() {
-    let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
-    let lead = h.running().await.remove(0);
-    let parent = lead.aether_agent.clone().unwrap();
-    let workspace = h.run(&item.id).await.workspace;
-    let first = change(&workspace);
-    let blocker = json!([crate::common::delivery::blocker("invalid input panics")]);
-    let failed = fail(&h, &lead, &first["commit"], None, blocker);
-    handle(&h, &failed).await;
-    let failed = failed.agent.unwrap();
-    let before = read_tally(&h, &lead).await;
-    assert_eq!(before["fails"].as_array().unwrap().len(), 1, "{before}");
+    for saved_before_memo in [false, true] {
+        let h = Harness::new().await;
+        let item = adaptive_item(&h).await;
+        let lead = h.running().await.remove(0);
+        let parent = lead.aether_agent.clone().unwrap();
+        let workspace = h.run(&item.id).await.workspace;
+        let first = change(&workspace);
+        let blocker = json!([crate::common::delivery::blocker("invalid input panics")]);
+        let failed = fail(&h, &lead, &first["commit"], None, blocker);
+        handle(&h, &failed).await;
+        let failed = failed.agent.unwrap();
+        let before = read_tally(&h, &lead).await;
+        assert_eq!(before["fails"].as_array().unwrap().len(), 1, "{before}");
+        if saved_before_memo {
+            let memo = format!("link_eligible_{failed}");
+            h.ctx.store.lock().await.kv_delete(&memo).unwrap();
+        }
 
-    h.repo_config("[models]\nmax_effort = \"low\"\n");
-    let replacement = h.backend.delegate(&parent, REVIEW_MODEL);
-    h.backend
-        .set_delegated_effort(&replacement, Some(archon_core::model::Effort::Low));
-    let pass = json!({"verdict": "pass", "head": first["commit"], "findings": []});
-    handle(&h, &report_event(&h, &lead, &replacement, pass)).await;
-    let after = read_tally(&h, &lead).await;
-    assert_eq!(after["fails"], before["fails"], "{after}");
+        h.repo_config("[models]\nmax_effort = \"low\"\n");
+        let replacement = h.backend.delegate(&parent, REVIEW_MODEL);
+        let low = Some(archon_core::model::Effort::Low);
+        h.backend.set_delegated_effort(&replacement, low);
+        let pass = json!({"verdict": "pass", "head": first["commit"], "findings": []});
+        handle(&h, &report_event(&h, &lead, &replacement, pass)).await;
+        let after = read_tally(&h, &lead).await;
+        assert_eq!(
+            after["fails"], before["fails"],
+            "{saved_before_memo}: {after}"
+        );
 
-    finish(&h, &first, &[replacement, failed.clone()]).await;
-    h.dispatch().await;
-    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
-        panic!("the recorded blocker must block shipping")
-    };
-    let open = format!("Open blocking finding IDs: {failed}:1");
-    assert!(error.contains(&open), "{error}");
+        finish(&h, &first, &[replacement, failed.clone()]).await;
+        h.dispatch().await;
+        let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+            panic!("{saved_before_memo}: the recorded blocker must block shipping")
+        };
+        let open = format!("Open blocking finding IDs: {failed}:1");
+        assert!(error.contains(&open), "{error}");
+    }
 }
 
-/// A completed review refused for a missing effort still binds its
-/// replacement to the range its task was assigned, as an unreadable one does.
+/// A refused reviewer's replacement is bound to the range base binds: the
+/// range a malformed result stated, or the assignment of a task that failed.
 #[tokio::test]
 async fn a_refused_reviewer_s_replacement_must_cover_its_assigned_range() {
-    for on_assigned in [false, true] {
+    for (failed_task, on_assigned) in [(false, false), (false, true), (true, false), (true, true)] {
         let h = Harness::new().await;
         let item = adaptive_item(&h).await;
         let lead = h.running().await.remove(0);
@@ -1643,27 +1652,37 @@ async fn a_refused_reviewer_s_replacement_must_cover_its_assigned_range() {
         let first = change(&workspace);
         let refused = h.backend.delegate(&parent, REVIEW_MODEL);
         h.backend.set_delegated_effort(&refused, None);
-        let beneath = h.ctx.backend.descendants(&parent).await.unwrap();
-        let task = beneath.iter().find(|d| d.agent == refused);
-        let task = task.and_then(|d| d.task.clone()).unwrap();
-        h.backend
-            .set_review_assignment(&task, json!({"head": first["commit"]}));
-        h.backend.complete_delegated_with(
-            &refused,
-            crate::common::completed("I read it.\nNo verdict yet"),
-        );
-        archon_daemon::executor::reviewer_settled(&h.ctx, &parent, &refused)
-            .await
-            .unwrap();
+        let second = change(&workspace);
+        if failed_task {
+            let beneath = h.ctx.backend.descendants(&parent).await.unwrap();
+            let task = beneath.iter().find(|d| d.agent == refused);
+            let task = task.and_then(|d| d.task.clone()).unwrap();
+            h.backend
+                .set_review_assignment(&task, json!({"head": first["commit"]}));
+            let lost = StageOutcome::Failed {
+                error: "the reviewer's tools broke".into(),
+                infra: false,
+            };
+            h.backend.stop_delegated(&refused, lost);
+            settle(&h, &parent, &refused).await;
+        } else {
+            for _asked_once in 0..2 {
+                let malformed = StageOutcome::Completed {
+                    summary: "I read it.\nNo verdict yet".into(),
+                    structured: Some(json!({"head": first["commit"]})),
+                };
+                h.backend.complete_delegated_with(&refused, malformed);
+                settle(&h, &parent, &refused).await;
+            }
+        }
         let notes = h.backend.notes();
         let bound = notes.iter().any(|(to, text)| {
             to == &parent
                 && text.contains("one fresh reviewer for the same diff")
                 && text.contains(first["commit"].as_str().unwrap())
         });
-        assert!(bound, "{notes:?}");
+        assert!(bound, "{failed_task}: {notes:?}");
 
-        let second = change(&workspace);
         let head = if on_assigned { &first } else { &second };
         let pass = json!({"verdict": "pass", "head": head["commit"], "findings": []});
         let replacement = reporter(&h, &lead, pass);
@@ -1674,7 +1693,13 @@ async fn a_refused_reviewer_s_replacement_must_cover_its_assigned_range() {
         assert_eq!(
             read.contains(&json!(replacement.as_str())),
             on_assigned,
-            "{tally}"
+            "{failed_task}: {tally}"
         );
     }
+}
+
+async fn settle(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) {
+    archon_daemon::executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
 }

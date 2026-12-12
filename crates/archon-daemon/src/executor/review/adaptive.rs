@@ -18,13 +18,10 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
+    // A refused reviewer's result is read as any other; only its pass does not count.
+    let refusal = crate::pump::review_policy_refusal(ctx, reviewer).await?;
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
-    if let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await? {
-        return refused(ctx, stage, reviewer, is_roles, &reason)
-            .await
-            .map(Some);
-    }
     let reader = roles.as_ref().map(|r| r as _);
     let read = ctx.backend.review_outcome(&reviewer.agent, task, reader);
     let (summary, structured) = match read.await {
@@ -45,33 +42,13 @@ pub(super) async fn result(
             (None, None)
         }
     };
+    let refusal = refusal.as_deref();
     match summary {
-        Some(summary) if is_roles => Ok(Some(role_round(reviewer, summary, structured))),
-        summary => plain_round(ctx, stage, reviewer, (summary, structured))
+        Some(summary) if is_roles => Ok(Some(role_round(reviewer, summary, structured, refusal))),
+        summary => plain_round(ctx, stage, reviewer, (summary, structured), refusal)
             .await
             .map(Some),
     }
-}
-
-/// A refused reviewer's result counts for nothing. A completed plain review
-/// still binds its replacement to the range its task was assigned.
-async fn refused(
-    ctx: &DaemonContext,
-    stage: &StageRun,
-    reviewer: &Descendant,
-    is_roles: bool,
-    reason: &str,
-) -> Result<ReviewResult, ArchonError> {
-    assert!(!reason.is_empty(), "a refusal says why");
-    let task = reviewer
-        .task
-        .as_ref()
-        .expect("a refused reviewer has a task");
-    if is_roles || reviewer.state != DescendantState::Completed {
-        return Ok(reask::unreadable(reason));
-    }
-    let assigned = ctx.backend.review_assignment(task).await?;
-    super::fresh::unreachable(ctx, stage, reviewer, assigned).await
 }
 
 async fn plain_round(
@@ -79,6 +56,7 @@ async fn plain_round(
     stage: &StageRun,
     reviewer: &Descendant,
     (summary, structured): (Option<String>, Option<serde_json::Value>),
+    refusal: Option<&str>,
 ) -> Result<ReviewResult, ArchonError> {
     assert!(reviewer.task.is_some(), "a selected reviewer has a task");
     assert!(
@@ -89,6 +67,10 @@ async fn plain_round(
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
+            if verdict.pass && refusal.is_some() {
+                let range = assigned_range(structured.as_ref());
+                return super::fresh::unreachable(ctx, stage, reviewer, range).await;
+            }
             if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
                 .await?
             {
@@ -119,10 +101,14 @@ fn role_round(
     reviewer: &Descendant,
     summary: String,
     structured: Option<serde_json::Value>,
+    refusal: Option<&str>,
 ) -> ReviewResult {
     match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
         Ok(parsed) if parsed.coverage_error.is_none() => {
             let verdict = parsed.to_verdict();
+            if let Some(why) = refusal.filter(|_| verdict.pass) {
+                return reask::unreadable(why);
+            }
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,

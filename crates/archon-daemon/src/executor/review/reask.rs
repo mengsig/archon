@@ -119,12 +119,6 @@ pub(super) async fn ask_while_live(
     child: &Descendant,
 ) -> Result<(), ArchonError> {
     assert_eq!(child.state, archon_core::ports::DescendantState::Live);
-    if crate::pump::review_policy_refusal(ctx, child)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
     let task = child.task.as_ref().expect("a reviewer has a task");
     let reader = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let roles = reader.is_some();

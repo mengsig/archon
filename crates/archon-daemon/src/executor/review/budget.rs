@@ -15,8 +15,8 @@ use archon_core::id::QueueItemId;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{PipelineRun, StageOutcome, StageRun, review_budget_key};
 use archon_pipeline::review::roles::{
-    MAX_VERIFICATION_ROLES, ReviewBudgetLedger, RoleEvaluation, RoleRecordKind, RoleReviewRecord,
-    SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
+    MAX_VERIFICATION_ROLES, ReviewBudgetLedger, RoleEvaluation, RoleOutcome, RoleRecordKind,
+    RoleReviewRecord, SelectionCheck, VerificationRole, evaluate_role_rounds, is_docs_only,
 };
 use archon_queue::Store;
 
@@ -284,9 +284,7 @@ async fn read_role_child(
         };
         return Ok(infra(reason));
     }
-    if let Some(reason) = crate::pump::review_policy_refusal(ctx, child).await? {
-        return Ok(infra(reason));
-    }
+    let refusal = crate::pump::review_policy_refusal(ctx, child).await?;
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
     let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
     let outcome = match read.await {
@@ -315,7 +313,19 @@ async fn read_role_child(
     else {
         return Ok(infra(outcome_infra_reason(outcome)));
     };
-    parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await
+    let record = parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await?;
+    let blocked = matches!(
+        record.kind,
+        RoleRecordKind::Verdict {
+            outcome: RoleOutcome::Blocked,
+            ..
+        }
+    );
+    // A refused reviewer's blockers still count, as they did before the refusal existed.
+    match refusal {
+        Some(reason) if !blocked => Ok(infra(reason)),
+        _ => Ok(record),
+    }
 }
 
 async fn parse_role_verdict(
@@ -557,7 +567,7 @@ pub(in crate::executor) fn mark_draft_delivered(
 mod tests {
     use super::*;
     use archon_core::autonomy::ReviewLevel;
-    use archon_pipeline::review::roles::{RoleFinding, RoleOutcome, refusal_reason};
+    use archon_pipeline::review::roles::{RoleFinding, refusal_reason};
 
     const FORK: &str = "0000000000000000000000000000000000000000";
     const H1: &str = "1111111111111111111111111111111111111111";

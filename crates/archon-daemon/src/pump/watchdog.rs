@@ -285,13 +285,7 @@ async fn violation(
         "the child's model is read under these aliases"
     );
     let Some(item) = item else {
-        let held = held_by_aether(ctx, agent).await?;
-        let refusal = helper_violation(ctx, (model, aliases), held.as_ref()).await?;
-        if let Some(ChildEffort::Known(effort)) = held.as_ref().map(child_effort) {
-            let mut store = ctx.store.lock().await;
-            store.record_delegated(agent, parent, model, Some(effort))?;
-        }
-        return Ok(refusal);
+        return helper_child_violation(ctx, (agent, parent), (model, aliases)).await;
     };
     // A replayed clamp is judged again under the policy in force, as base judged every replay.
     let pending = pending_clamp(&*ctx.store.lock().await, agent)?;
@@ -299,12 +293,17 @@ async fn violation(
     if let Some(refusal) = model_refusal(&policy, model) {
         return Ok(Some(refusal.to_string()));
     }
-    let Some(mut held) = held_by_aether(ctx, agent).await? else {
-        if let Some((from, cap, _)) = pending {
-            end_clamp(ctx, agent, from, cap).await?;
+    let mut held = match held_by_aether(ctx, agent).await? {
+        Held::Agent(held) => held,
+        Held::Malformed(refusal) => return Ok(Some(refusal)),
+        Held::Gone => {
+            if let Some((from, cap, _)) = pending {
+                end_clamp(ctx, agent, from, cap).await?;
+            }
+            return Ok(None);
         }
-        return Ok(None);
     };
+    let live = child_effort(&held);
     if let Some((from, _, _)) = pending {
         // Judge the reviewer at the effort it was created with, whatever a patch applied.
         held["config"]["effort"] = from.to_string().into();
@@ -313,22 +312,64 @@ async fn violation(
         Ok(clamp) => clamp,
         Err(refusal) => return Ok(Some(refusal.to_string())),
     };
-    if let Some(refusal) =
-        stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await?
-    {
-        return Ok(Some(refusal));
+    let step = clamp_step(clamp, pending, &live);
+    let checked = stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await;
+    let refusal = match (checked, step) {
+        (Ok(refusal), _) => refusal,
+        // Base cancelled an over-cap reviewer before any stage check could fail.
+        (Err(err), Some((from, cap, _))) => return Ok(Some(unchecked_clamp(from, cap, &err))),
+        (Err(err), None) => return Err(err),
+    };
+    if refusal.is_some() {
+        return Ok(refusal);
     }
-    let Some((from, cap, step)) = clamp_step(clamp, pending) else {
+    let Some((from, cap, step)) = step else {
         return Ok(None);
     };
     clamp_reviewer_effort(ctx, (agent, parent), model, (from, cap), step).await
 }
 
+/// The refusal of an orchestrator's helper (no `item`), whose effort is recorded when known.
+async fn helper_child_violation(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    (model, aliases): (&ModelRef, &Aliases),
+) -> Result<Option<String>, ArchonError> {
+    assert_ne!(agent, parent, "an agent is not its own parent");
+    let held = match held_by_aether(ctx, agent).await? {
+        Held::Agent(held) => Some(held),
+        Held::Malformed(refusal) => return Ok(Some(refusal)),
+        Held::Gone => None,
+    };
+    assert!(
+        held.as_ref().is_none_or(Value::is_object),
+        "an agent is an object"
+    );
+    let refusal = helper_violation(ctx, (model, aliases), held.as_ref()).await?;
+    if let Some(ChildEffort::Known(effort)) = held.as_ref().map(child_effort) {
+        let mut store = ctx.store.lock().await;
+        store.record_delegated(agent, parent, model, Some(effort))?;
+    }
+    Ok(refusal)
+}
+
+/// Why an over-cap reviewer whose stage checks failed with `err` is cancelled unclamped.
+fn unchecked_clamp(from: Effort, cap: Effort, err: &ArchonError) -> String {
+    assert!(from > cap, "only an over-cap effort is clamped");
+    tracing::warn!(%from, %cap, %err, "over-cap reviewer's stage checks failed; cancelling it");
+    format!(
+        "reviewer effort {from} is above the policy cap {cap} and could not be checked \
+         for its stage: {err}"
+    )
+}
+
 /// The clamp to run: a fresh one, or a replayed one at the lower of its saved cap and the
-/// policy's cap now. Only a replay at its saved cap may skip straight to the resume note.
+/// policy's cap now. Only a replay at its saved cap, whose `live` effort is still that cap,
+/// may skip straight to the resume note: a changed or unreadable effort is patched again.
 fn clamp_step(
     clamp: Option<(Effort, Effort)>,
     pending: Option<(Effort, Effort, bool)>,
+    live: &ChildEffort,
 ) -> Option<(Effort, Effort, ClampStep)> {
     let Some((from, saved, resume_only)) = pending else {
         return clamp.map(|(from, cap)| (from, cap, ClampStep::Initial));
@@ -336,7 +377,7 @@ fn clamp_step(
     assert!(from > saved, "a saved clamp lowered the effort");
     let cap = clamp.map_or(saved, |(_, now)| now.min(saved));
     assert!(cap <= saved, "a replay never raises the saved cap");
-    let step = if resume_only && cap == saved {
+    let step = if resume_only && cap == saved && *live == ChildEffort::Known(saved) {
         ClampStep::ReplayResume
     } else {
         ClampStep::ReplayPatch
@@ -826,24 +867,48 @@ enum ChildEffort {
     Unrecognised(String),
 }
 
-/// The agent as Aether holds it. `None` when it is gone already (it ended,
-/// or this is a replay after it was reaped): only its model is checked.
-async fn held_by_aether(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-) -> Result<Option<Value>, ArchonError> {
+/// How many times a `get_agent` reply that is no object is read before the child is refused.
+const MALFORMED_READS: u32 = 3;
+const MALFORMED_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The agent as Aether holds it, as `held_by_aether` read it.
+#[derive(Debug)]
+enum Held {
+    /// Aether's agent object.
+    Agent(Value),
+    /// Gone already (it ended, or this is a replay after it was reaped): only its model is checked.
+    Gone,
+    /// Every bounded read answered with no agent object: the refusal that cancels the child.
+    Malformed(String),
+}
+
+/// The agent as Aether holds it. A reply that is no object is read again, a few
+/// times, then refuses the child: its check is never skipped.
+async fn held_by_aether(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Held, ArchonError> {
     let client = ctx.aether.client()?;
-    let command = Command::GetAgent { id: agent.clone() };
-    match client.request(command, "agent").await {
-        Ok(held) if held.is_object() => Ok(Some(held)),
-        Ok(held) => Err(ArchonError::Protocol(format!(
-            "Aether's agent reply for {agent} is not an object: {held}"
-        ))),
-        Err(ArchonError::NotFound(why)) => {
-            tracing::info!(%agent, %why, "child gone before Aether was asked about it; checking its model only");
-            Ok(None)
+    let mut attempt = 1;
+    loop {
+        let command = Command::GetAgent { id: agent.clone() };
+        let held = match client.request(command, "agent").await {
+            Ok(held) => held,
+            Err(ArchonError::NotFound(why)) => {
+                tracing::info!(%agent, %why, "child gone before Aether was asked about it; checking its model only");
+                return Ok(Held::Gone);
+            }
+            Err(error) => return Err(error),
+        };
+        if held.is_object() {
+            return Ok(Held::Agent(held));
         }
-        Err(error) => Err(error),
+        tracing::warn!(%agent, attempt, %held, "Aether's agent reply is not an object");
+        if attempt == MALFORMED_READS {
+            return Ok(Held::Malformed(format!(
+                "Aether's agent reply for {agent} is not an object after {attempt} reads: {held}"
+            )));
+        }
+        tokio::time::sleep(MALFORMED_RETRY * attempt).await;
+        attempt += 1;
+        assert!(attempt <= MALFORMED_READS, "reads are bounded");
     }
 }
 
@@ -1194,30 +1259,56 @@ mod reviewer_tests {
     #[test]
     fn a_replayed_clamp_takes_the_lower_of_its_saved_and_current_cap() {
         use Effort::{High, Medium, XHigh};
+        let at_cap = ChildEffort::Known(High);
         assert_eq!(
-            clamp_step(Some((XHigh, High)), None),
+            clamp_step(Some((XHigh, High)), None, &ChildEffort::Known(XHigh)),
             Some((XHigh, High, ClampStep::Initial))
         );
-        assert_eq!(clamp_step(None, None), None);
+        assert_eq!(clamp_step(None, None, &at_cap), None);
         let resume = Some((XHigh, High, true));
         assert_eq!(
-            clamp_step(Some((XHigh, High)), resume),
+            clamp_step(Some((XHigh, High)), resume, &at_cap),
             Some((XHigh, High, ClampStep::ReplayResume))
         );
         assert_eq!(
-            clamp_step(Some((XHigh, Medium)), resume),
+            clamp_step(Some((XHigh, Medium)), resume, &at_cap),
             Some((XHigh, Medium, ClampStep::ReplayPatch)),
             "a lowered cap patches again before any resume"
         );
         assert_eq!(
-            clamp_step(None, resume),
+            clamp_step(None, resume, &at_cap),
             Some((XHigh, High, ClampStep::ReplayResume)),
             "a lifted cap keeps the saved one"
         );
         assert_eq!(
-            clamp_step(Some((XHigh, High)), Some((XHigh, High, false))),
+            clamp_step(Some((XHigh, High)), Some((XHigh, High, false)), &at_cap),
             Some((XHigh, High, ClampStep::ReplayPatch))
         );
+    }
+
+    /// CR-12: a resume replay re-reads the live effort; one that is not the saved cap patches again.
+    #[test]
+    fn a_resume_replay_whose_live_effort_changed_patches_again() {
+        use Effort::{High, Max, Medium, XHigh};
+        let resume = Some((XHigh, High, true));
+        for live in [
+            ChildEffort::Known(Max),
+            ChildEffort::Known(XHigh),
+            ChildEffort::Known(Medium),
+            ChildEffort::Unknown,
+            ChildEffort::Unrecognised("bogus".into()),
+        ] {
+            assert_eq!(
+                clamp_step(Some((XHigh, High)), resume, &live),
+                Some((XHigh, High, ClampStep::ReplayPatch)),
+                "{live:?}"
+            );
+            assert_eq!(
+                clamp_step(None, resume, &live),
+                Some((XHigh, High, ClampStep::ReplayPatch)),
+                "{live:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -2462,19 +2462,109 @@ async fn a_refused_effort_clamp_cancels_the_reviewer() {
     );
 }
 
-/// The #622 merge-review probe: an agent reply that is no object is a protocol error the
-/// pump retries, never a panic, and the retried check then holds the child as usual.
-#[tokio::test]
-async fn a_malformed_agent_reply_is_retried_not_a_panic() {
-    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
+/// A running lead under a policy capping efforts at high whose issued contract names no
+/// reviewer models: an over-cap reviewer of it is clamped, not cancelled.
+async fn clamp_ready_stage() -> (Harness, StageRun, tempfile::TempDir) {
+    let (harness, stage, repo) = reviewed_stage(true, DENIED).await;
     link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
     link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
     harness.set_kv(keys::CURSOR_FLEET, "0").await;
+    (harness, stage, repo)
+}
+
+fn running_reviewer(agents: &Agents, id: &str, effort: &str) {
+    let mut agent = agents.set(id, "running");
+    agent["parent"] = json!(STAGE);
+    agent["role"] = json!("reviewer");
+    agent["config"] = json!({ "effort": effort });
+    agents.0.lock().unwrap().insert(id.to_owned(), agent);
+}
+
+fn cancelled_agents(harness: &Harness) -> Vec<(Value, String)> {
+    let cancels = harness.fake.received_named("cancel");
+    let reason = |cancel: &Value| cancel["reason"].as_str().unwrap_or_default().to_owned();
+    cancels
+        .iter()
+        .map(|c| (c["agent"].clone(), reason(c)))
+        .collect()
+}
+
+/// CR-11: a known over-cap reviewer whose reviewer-slot lookup fails is cancelled, as base
+/// cancelled it, never left running above the cap.
+#[tokio::test]
+async fn an_over_cap_reviewer_whose_slot_lookup_fails_is_cancelled() {
+    let (harness, stage, _repo) = clamp_ready_stage().await;
+    standard_review_driver(&harness, &stage).await;
+    let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    harness.fake.set_default(
+        "list_agents",
+        Scripted::refuse("internal", "database is locked"),
+    );
+    running_reviewer(&agents, CHILD, "xhigh");
+    push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    pump.abort();
+    let cancelled = cancelled_agents(&harness);
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0].0, CHILD);
+    assert!(
+        cancelled[0].1.contains("could not be checked"),
+        "{cancelled:?}"
+    );
+    assert!(harness.fake.received_named("update_agent").is_empty());
+    assert_eq!(harness.kv(&format!("link_clamp_{CHILD}")).await, None);
+}
+
+/// CR-12: a replay in the resume phase reads the live effort again. One changed since the
+/// patch, or unreadable, is over the cap and patched again before the resume note.
+#[tokio::test]
+async fn a_resume_replay_patches_again_a_live_effort_that_changed() {
+    let (harness, _stage, _repo) = clamp_ready_stage().await;
     let (agents, pump) = running_pump(&harness).await;
-    let mut held = agents.set("agt_0131", "running");
-    held["role"] = json!("reviewer");
-    held["config"] = json!({"effort": "high"});
-    agents.0.lock().unwrap().insert("agt_0131".into(), held);
+    for (id, live) in [
+        ("agt_0141", "max"),
+        ("agt_0142", "bogus"),
+        ("agt_0143", "high"),
+    ] {
+        harness
+            .set_kv(&format!("link_clamp_{id}"), "x_high:high:resume")
+            .await;
+        running_reviewer(&agents, id, live);
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
+    }
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    let updates = harness.fake.received_named("update_agent");
+    let patched: Vec<&Value> = updates.iter().map(|update| &update["id"]).collect();
+    assert_eq!(
+        patched,
+        ["agt_0141", "agt_0142"],
+        "the unchanged one only resumes"
+    );
+    assert!(
+        updates
+            .iter()
+            .all(|update| update["patch"]["effort"] == "high")
+    );
+    let resumed: Vec<Value> = harness
+        .fake
+        .received_named("trigger")
+        .into_iter()
+        .map(|trigger| trigger["agent"].clone())
+        .collect();
+    assert_eq!(resumed, ["agt_0141", "agt_0142", "agt_0143"]);
+}
+
+/// CR-13: an agent reply that is no object is read again a bounded number of times and is
+/// never a panic; one that stays malformed cancels the child instead of skipping its check.
+#[tokio::test]
+async fn a_malformed_agent_reply_is_read_again_then_cancels_the_child() {
+    let (harness, _stage, _repo) = clamp_ready_stage().await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    running_reviewer(&agents, "agt_0131", "high");
+    running_reviewer(&agents, "agt_0132", "high");
     let panics = Arc::new(AtomicUsize::new(0));
     let counted = panics.clone();
     let previous = std::panic::take_hook();
@@ -2488,16 +2578,18 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
         }
         previous(info);
     }));
-    let malformed = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let nulls = Arc::new(AtomicUsize::new(0));
-    let (serving, served, table) = (malformed.clone(), nulls.clone(), agents.clone());
+    let passing = Arc::new(AtomicUsize::new(0));
+    let table = agents.clone();
     harness.fake.set_responder(
         "get_agent",
         Arc::new(move |cmd| {
             let id = cmd["id"].as_str().unwrap_or_default();
-            if id == "agt_0131" && serving.load(Ordering::SeqCst) {
-                served.fetch_add(1, Ordering::SeqCst);
+            // agt_0131 answers malformed twice; agt_0132 always, with a string to index.
+            if id == "agt_0131" && passing.fetch_add(1, Ordering::SeqCst) < 2 {
                 return Scripted::reply("agent", Value::Null);
+            }
+            if id == "agt_0132" {
+                return Scripted::reply("agent", json!("agt_0132"));
             }
             match table.get(id) {
                 Some(agent) => Scripted::reply("agent", agent),
@@ -2505,22 +2597,9 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
             }
         }),
     );
-    let seq = harness.fake.push_event(created("agt_0131", STAGE, ALLOWED));
-    // Every check of the child reads the reply, so a retry is a second null read.
-    harness
-        .eventually("the malformed reply was read and retried", || async {
-            nulls.load(Ordering::SeqCst) >= 3
-        })
-        .await;
-    malformed.store(false, Ordering::SeqCst);
-    harness
-        .eventually("the pump handled the event", || async {
-            let saved = harness.kv(keys::CURSOR_FLEET).await;
-            saved
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|s| s >= seq)
-        })
-        .await;
+    for id in ["agt_0131", "agt_0132"] {
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    }
     drop(std::panic::take_hook());
     assert_eq!(
         panics.load(Ordering::SeqCst),
@@ -2529,8 +2608,12 @@ async fn a_malformed_agent_reply_is_retried_not_a_panic() {
     );
     assert!(!pump.is_finished(), "the pump survives a malformed reply");
     pump.abort();
-    assert!(harness.fake.received_named("cancel").is_empty());
+    let cancelled = cancelled_agents(&harness);
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0].0, "agt_0132");
+    assert!(cancelled[0].1.contains("not an object"), "{cancelled:?}");
     assert_eq!(harness.kv("link_unchecked_agt_0131").await, None);
+    assert_eq!(harness.kv("link_unchecked_agt_0132").await, None);
 }
 
 /// With no reviewer plan on the item, a lead's reviewers are held to the

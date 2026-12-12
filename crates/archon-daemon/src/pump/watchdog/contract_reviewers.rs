@@ -296,8 +296,10 @@ async fn stage_run_of(
     if let Some(stage) = ctx.store.lock().await.stage_run_by_agent(parent)? {
         return Ok(Some(stage.id));
     }
-    let Some(held) = super::held_by_aether(ctx, parent).await? else {
-        return Ok(None);
+    let held = match super::held_by_aether(ctx, parent).await? {
+        super::Held::Agent(held) => held,
+        // Base read a reply that is no object as naming no stage run.
+        super::Held::Gone | super::Held::Malformed(_) => return Ok(None),
     };
     let Some(raw) = held
         .pointer("/scope/labels/archon.stage_run")

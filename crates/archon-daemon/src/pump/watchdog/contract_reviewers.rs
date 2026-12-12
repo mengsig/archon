@@ -298,8 +298,9 @@ async fn stage_run_of(
     }
     let held = match super::held_by_aether(ctx, parent).await? {
         super::Held::Agent(held) => held,
-        // Base read a reply that is no object as naming no stage run.
-        super::Held::Gone | super::Held::Malformed(_) => return Ok(None),
+        super::Held::Gone => return Ok(None),
+        // A failed stage check: an over-cap reviewer whose clamp is due is cancelled.
+        super::Held::Malformed(why) => return Err(ArchonError::Protocol(why)),
     };
     let Some(raw) = held
         .pointer("/scope/labels/archon.stage_run")

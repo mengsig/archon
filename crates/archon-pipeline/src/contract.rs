@@ -547,14 +547,13 @@ fn mode_rule(mode: WorkspaceMode) -> &'static str {
              another worktree, another branch or the operator's own checkout. \
              For absolute paths under the registered repository root in the brief, use the \
              same relative paths in your worktree. Make permitted repository changes there. Before you \
-             finish, stop every server and Compose stack you started, unless whoever gave you \
-             the task asked you to leave it running; then say in your result what still \
-             runs and how to stop it. To keep a server up for a later stage, start it under \
-             `setsid`, run it from your worktree, and write its PID, uncommitted, to \
-             `.archon/services/<name>.pid` there. Archon stops it when the run ends, and any \
-             other process you leave there when your stage ends. Only when the task itself \
-             requires a service to stay up after the run, launch it with \
-             `AETHER_KEEP_PROCESS=1` before `setsid` and register its PID the same way."
+             finish, stop every server and Compose stack you started, unless the task needs \
+             it running; report what still runs and how to stop it. \
+             To keep a server up for a later stage, start it under `setsid`, run it from your \
+             worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` \
+             there. Archon stops it when the run ends, and any other process you leave there \
+             when your stage ends. If the deliverable is a running service, register it so \
+             and launch it with `AETHER_KEEP_PROCESS=1` before `setsid`: Archon leaves it up."
         }
         WorkspaceMode::RepoReadonly => {
             "With a repository, it is a detached snapshot of the commit the repository has \
@@ -1457,11 +1456,12 @@ fn builds_the_change(kind: StageKind, owed: Owed) -> bool {
 }
 
 /// Code-level criteria can all hold while the product fails its user, so a
-/// building stage answers for the brief's user outcomes too (#397).
+/// building stage answers for the brief's user outcomes too (#397), checked
+/// as the user checks them: `cmd | tail` exits 0 when `cmd` crashed.
 const OUTCOME_RULE: &str = "\
-- Check your change against each user-outcome criterion in the brief and say how. \
-Say plainly which this environment cannot check, and why: never claim one you did \
-not check.\n";
+- Check the result against each user-outcome criterion in the brief as its user will, \
+reading a command's own exit status, never a pipe's, and say how. Say plainly which \
+this environment cannot check, and why: never claim one you did not check.\n";
 
 const TEAM_RULES: &str = "\n## Team stage\n\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
@@ -1821,7 +1821,11 @@ mod tests {
                 "{kind:?}"
             );
             assert!(
-                text.contains("Only when the task itself requires a service to stay up after the run, launch it with `AETHER_KEEP_PROCESS=1` before `setsid` and register its PID the same way."),
+                text.contains("stop every server and Compose stack you started, unless the task needs it running; report what still runs"),
+                "{kind:?}"
+            );
+            assert!(
+                text.contains("If the deliverable is a running service, register it so and launch it with `AETHER_KEEP_PROCESS=1` before `setsid`: Archon leaves it up."),
                 "{kind:?}"
             );
             assert!(text.contains("`BLOCKED:`"), "{kind:?}");
@@ -1883,7 +1887,7 @@ mod tests {
         );
         assert!(!work.contains("VERDICT: PASS"));
         assert!(work.contains("stop every server and Compose stack you started, unless"));
-        assert!(work.contains("say in your result what still runs"));
+        assert!(work.contains("report what still runs and how to stop it"));
     }
 
     /// A review stage's contract and a delegator's rules, given `experiments`.
@@ -2207,7 +2211,8 @@ mod tests {
     /// and say which they could not check rather than claiming them (#397).
     #[test]
     fn building_stages_check_the_brief_s_outcome_criteria_or_say_they_cannot() {
-        let rule = "Check your change against each user-outcome criterion in the brief and say \
+        let rule = "Check the result against each user-outcome criterion in the brief as its \
+                    user will, reading a command's own exit status, never a pipe's, and say \
                     how. Say plainly which this environment cannot check, and why: never claim \
                     one you did not check.";
         let slot = TeamSlot {

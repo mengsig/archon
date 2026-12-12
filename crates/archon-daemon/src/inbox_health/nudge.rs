@@ -1,13 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use archon_aether::AetherClient;
 use archon_aether::backend::{agent_is_held, agent_is_stopped};
 use archon_aether::wire::{Agent, AgentQuery, InboxItem, InboxKind};
 use archon_core::Timestamp;
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
+use serde::Deserialize;
 
 use super::{Unread, read, running_stage_of, unread_inboxes, write};
 use crate::context::DaemonContext;
@@ -87,6 +88,9 @@ async fn check_lead(
     let Some(nudge) = nudge_for(inbox, &children, after, cutoff) else {
         return Ok(());
     };
+    if !wait_satisfied(&lead, &children)? {
+        return Ok(());
+    }
     if claim(ctx, agent, &unread.item, after, nudge.through).await? {
         let key = format!("inbox-health:{agent}:{}", nudge.through);
         client
@@ -105,6 +109,65 @@ fn waiting_cursor(agent: &Agent) -> Option<u64> {
         return agent.inbox_cursor;
     }
     None
+}
+
+/// Only the inbox and completed child tasks can justify this wake.
+#[derive(Deserialize)]
+#[serde(tag = "on", rename_all = "snake_case")]
+enum WaitCondition {
+    Inbox,
+    Task {
+        id: AetherTaskId,
+    },
+    All {
+        of: Vec<WaitCondition>,
+    },
+    Any {
+        of: Vec<WaitCondition>,
+    },
+    AtLeast {
+        n: usize,
+        of: Vec<WaitCondition>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+impl WaitCondition {
+    fn satisfied(&self, finished: &BTreeSet<&AetherTaskId>) -> bool {
+        let satisfied = |part: &Self| part.satisfied(finished);
+        match self {
+            Self::Inbox => true,
+            Self::Task { id } => finished.contains(id),
+            Self::All { of } => !of.is_empty() && of.iter().all(satisfied),
+            Self::Any { of } => of.iter().any(satisfied),
+            Self::AtLeast { n, of } => {
+                *n > 0 && of.iter().filter(|part| satisfied(part)).take(*n).count() == *n
+            }
+            Self::Other => false,
+        }
+    }
+}
+
+fn wait_satisfied(lead: &Agent, children: &[Agent]) -> Result<bool, ArchonError> {
+    assert_eq!(
+        lead.status["state"], "waiting",
+        "only parked leads can be nudged"
+    );
+    debug_assert!(
+        children
+            .iter()
+            .all(|child| child.parent.as_ref() == Some(&lead.id))
+    );
+    let condition = WaitCondition::deserialize(&lead.status["condition"]).map_err(|error| {
+        ArchonError::Protocol(format!("invalid wait condition for {}: {error}", lead.id))
+    })?;
+    let finished = children
+        .iter()
+        .filter(|child| agent_is_stopped(child))
+        .filter_map(|child| child.current_task.as_ref())
+        .collect();
+    Ok(condition.satisfied(&finished))
 }
 
 async fn direct_children(

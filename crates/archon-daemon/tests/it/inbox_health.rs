@@ -86,12 +86,7 @@ async fn unread_keys(h: &Harness) -> usize {
     store.kv_prefix("inbox_unread_").unwrap().len()
 }
 
-async fn lead_with_unread_reviews(status: Value) -> (Harness, FakeAether, AetherAgentId) {
-    let h = Harness::new().await;
-    let fake = common::connect_aether_for_delegations(&h).await;
-    h.enqueue("a build with two reviewers").await;
-    h.dispatch().await;
-    let lead = h.running().await.remove(0).aether_agent.unwrap();
+fn answer_for_lead(fake: &FakeAether, lead: &AetherAgentId, status: Value) {
     let mut view = agent(lead.as_str(), Some("tsk_lead"));
     view["status"] = status;
     view["inbox_cursor"] = json!(0);
@@ -105,6 +100,22 @@ async fn lead_with_unread_reviews(status: Value) -> (Harness, FakeAether, Aether
             }
         }),
     );
+}
+
+async fn lead_with_unread_reviews(
+    status: Value,
+    finished: u64,
+) -> (Harness, FakeAether, AetherAgentId) {
+    assert!(
+        (1..=2).contains(&finished),
+        "one or both reviewers finished"
+    );
+    let h = Harness::new().await;
+    let fake = common::connect_aether_for_delegations(&h).await;
+    h.enqueue("a build with two reviewers").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.unwrap();
+    answer_for_lead(&fake, &lead, status);
     let mut children = Vec::new();
     let mut inbox = Vec::new();
     let at = archon_core::now() - chrono::Duration::minutes(1);
@@ -114,8 +125,16 @@ async fn lead_with_unread_reviews(status: Value) -> (Harness, FakeAether, Aether
         let mut view = agent(child.as_str(), Some(&task));
         view["name"] = json!(format!("review-{name}"));
         view["parent"] = json!(lead);
-        view["status"] = json!({"state": "completed"});
+        let state = if seq <= finished {
+            "completed"
+        } else {
+            "running"
+        };
+        view["status"] = json!({"state": state});
         children.push(view);
+        if seq > finished {
+            continue;
+        }
         let item = json!({
             "id": format!("inb_{seq}"), "agent_id": lead, "seq": seq, "delivered_at": at,
             "kind": {"kind": "task_completed", "agent": child, "task": task,
@@ -133,37 +152,62 @@ async fn lead_with_unread_reviews(status: Value) -> (Harness, FakeAether, Aether
     fake.set_default("list_agents", Scripted::reply("agents", json!(children)));
     fake.set_default("get_inbox", Scripted::reply("inbox", json!(inbox)));
     fake.set_default("trigger", Scripted::ok());
+    assert_eq!(
+        inbox.len() as u64,
+        finished,
+        "only finished reviewers reported"
+    );
     (h, fake, lead)
+}
+
+fn waiting_for_both_reviews() -> Value {
+    json!({"state": "waiting", "condition": {"on": "all", "of": [
+        {"on": "task", "id": "tsk_review_code"},
+        {"on": "task", "id": "tsk_review_qa"}
+    ]}})
 }
 
 #[tokio::test]
 async fn stage_health_nudges_an_idle_lead_once_for_unread_reviews() {
-    let status = json!({"state": "waiting", "condition": {"on": "inbox"}});
-    let (h, fake, lead) = lead_with_unread_reviews(status).await;
-    h.dispatch().await;
-    let nudges = fake.received_named("trigger");
-    assert_eq!(nudges.len(), 1, "the next sweep wakes the lead");
-    assert_eq!(nudges[0]["agent"], json!(lead));
-    let note = nudges[0]["payload"]["note"].as_str().unwrap();
-    assert!(
-        note.contains("review-code") && note.contains("review-qa"),
-        "{note}"
-    );
-    h.dispatch().await;
-    assert_eq!(fake.received_named("trigger"), nudges, "no duplicate nudge");
+    let waiting_on_inbox = json!({"state": "waiting", "condition": {"on": "inbox"}});
+    for status in [waiting_on_inbox, waiting_for_both_reviews()] {
+        let (h, fake, lead) = lead_with_unread_reviews(status, 2).await;
+        h.dispatch().await;
+        let nudges = fake.received_named("trigger");
+        assert_eq!(nudges.len(), 1, "the next sweep wakes the lead");
+        assert_eq!(nudges[0]["agent"], json!(lead));
+        let note = nudges[0]["payload"]["note"].as_str().unwrap();
+        assert!(
+            note.contains("review-code") && note.contains("review-qa"),
+            "{note}"
+        );
+        h.dispatch().await;
+        assert_eq!(fake.received_named("trigger"), nudges, "no duplicate nudge");
+    }
 }
 
 #[tokio::test]
 async fn stage_health_leaves_an_active_leads_unread_reviews_alone() {
-    let (h, fake, _) = lead_with_unread_reviews(json!({"state": "running", "turn": 2})).await;
+    let (h, fake, _) = lead_with_unread_reviews(json!({"state": "running", "turn": 2}), 2).await;
     h.dispatch().await;
     assert!(fake.received_named("trigger").is_empty());
 }
 
 #[tokio::test]
+async fn stage_health_leaves_a_lead_waiting_for_its_second_reviewer() {
+    let (h, fake, _) = lead_with_unread_reviews(waiting_for_both_reviews(), 1).await;
+    h.dispatch().await;
+    assert_eq!(fake.received_named("get_inbox").len(), 1);
+    assert!(
+        fake.received_named("trigger").is_empty(),
+        "the second review is still running"
+    );
+}
+
+#[tokio::test]
 async fn stage_health_rechecks_the_inbox_cursor_before_nudging() {
     let idle = json!({"state": "waiting", "condition": {"on": "inbox"}});
-    let (h, fake, lead) = lead_with_unread_reviews(idle.clone()).await;
+    let (h, fake, lead) = lead_with_unread_reviews(idle.clone(), 2).await;
     let mut view = agent(lead.as_str(), Some("tsk_lead"));
     view["status"] = idle;
     view["inbox_cursor"] = json!(0);

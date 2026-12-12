@@ -23,9 +23,15 @@ pub(super) fn status(status: &RequestStatus) -> String {
         }
         TrackedState::Failed => {
             let why = status.error.as_ref().map(|e| e.message.as_str());
+            let retry = match &status.idempotency_key {
+                Some(_) => {
+                    "\nA repeat under the same idempotency_key returns this failure again. \
+                            Use a new key to try again."
+                }
+                None => "",
+            };
             format!(
-                "failed: {id}\n`{command}` failed: {}\nA repeat under the same \
-                 idempotency_key returns this failure again; use a new key to try again.",
+                "failed: {id}\n`{command}` failed: {}{retry}",
                 why.unwrap_or("no reason was recorded")
             )
         }

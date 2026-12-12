@@ -251,7 +251,7 @@ fn tree_pulse(root: &Agent, beneath: &[Agent]) -> TreePulse {
     let pulse = TreePulse {
         engine_alive,
         last_event_at: tree().filter_map(|a| a.last_event_at).max(),
-        held: tree().any(is_held),
+        held: tree().any(agent_is_held),
         held_for_cause: tree().any(is_held_for_cause),
         inspection: tree().any(is_blocked_for_inspection),
         running: tree().any(|a| agent_state(a) == "running"),
@@ -324,7 +324,7 @@ fn is_blocked_for_inspection(agent: &Agent) -> bool {
 /// Whether `agent` waits on a person, a quota or a dependency: paused while
 /// it can still act, `blocked` for anything but inspection, or `waiting` on an
 /// approval. An ended agent's pause stamp holds nothing of the tree's work.
-fn is_held(agent: &Agent) -> bool {
+pub fn agent_is_held(agent: &Agent) -> bool {
     if agent.paused && !agent_is_stopped(agent) {
         return true;
     }

@@ -13,9 +13,9 @@
 //! the agent leads, whether Aether acknowledged Archon's pause of its tree,
 //! the Aether task the stage was on, and at most one pending step: a pause or
 //! a release with the idempotency key minted for that step, stored before
-//! Aether is asked. A step whose answer was lost, or did not decode, is asked
-//! again under the stored key, never a new one, so Aether replays its first
-//! answer. The entry also names the scopes lifted while their release is
+//! Aether is asked. A lost answer is retried under the stored key. An
+//! unreadable answer gets one replay before reconciliation switches to tree
+//! reads. The entry also names the scopes lifted while their release is
 //! still owed: a resume retried after one Aether left unanswered asks again.
 //!
 //! **Rules.**
@@ -172,6 +172,9 @@ struct Step {
     asked: Timestamp,
     /// How often Aether was asked.
     tries: u32,
+    /// Recovery from an unreadable keyed mutation reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_recovery: Option<ReceiptRecovery>,
     /// Aether's last refusal, if it gave one.
     refused: Option<String>,
     /// The members another's pause holds, never resumed. A pause reads them
@@ -192,6 +195,13 @@ struct Step {
     /// it shows running has the pause asked anew at once.
     #[serde(default)]
     recheck: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReceiptRecovery {
+    Replay,
+    ReadTree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,33 +296,31 @@ fn entry_key(agent: &AetherAgentId) -> String {
 }
 
 fn load(store: &Store, agent: &AetherAgentId) -> Result<Option<Entry>, ArchonError> {
-    let Some(raw) = store.kv_get(&entry_key(agent))? else {
-        return Ok(None);
-    };
-    let entry: Entry = serde_json::from_str(&raw)
-        .map_err(|e| ArchonError::Corrupt(format!("agent hold of {agent}: {e}")))?;
-    if entry.agent != *agent {
+    let key = entry_key(agent);
+    store
+        .kv_get(&key)?
+        .map(|raw| decode_entry(&key, &raw))
+        .transpose()
+}
+
+fn decode_entry(key: &str, raw: &str) -> Result<Entry, ArchonError> {
+    let entry: Entry =
+        serde_json::from_str(raw).map_err(|e| ArchonError::Corrupt(format!("{key}: {e}")))?;
+    let expected = entry_key(&entry.agent);
+    if expected != key {
         return Err(ArchonError::Corrupt(format!(
-            "agent hold of {agent} names {}",
-            entry.agent
+            "{key}: agent hold belongs under {expected}"
         )));
     }
-    Ok(Some(entry))
+    Ok(entry)
 }
 
 fn entries(store: &Store) -> Result<Vec<Entry>, ArchonError> {
-    let mut found = Vec::new();
-    for (key, raw) in store.kv_prefix(ENTRY_PREFIX)? {
-        let entry: Entry =
-            serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("{key}: {e}")))?;
-        assert_eq!(
-            entry_key(&entry.agent),
-            key,
-            "an entry is keyed by its agent"
-        );
-        found.push(entry);
-    }
-    Ok(found)
+    store
+        .kv_prefix(ENTRY_PREFIX)?
+        .into_iter()
+        .map(|(key, raw)| decode_entry(&key, &raw))
+        .collect()
 }
 
 /// Write `entry`, or remove it once nothing holds its agent, with the serial
@@ -362,7 +370,12 @@ fn scopes(store: &Store) -> Result<Vec<ScopeRecord>, ArchonError> {
     for (key, raw) in store.kv_prefix(SCOPE_PREFIX)? {
         let record: ScopeRecord =
             serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("{key}: {e}")))?;
-        assert_eq!(record.scope.key(), key, "a scope is keyed by what it names");
+        let expected = record.scope.key();
+        if expected != key {
+            return Err(ArchonError::Corrupt(format!(
+                "{key}: pause scope belongs under {expected}"
+            )));
+        }
         found.push(record);
     }
     let legacy = store.kv_get(LEGACY_HARD_KEY)?.is_some_and(|v| v == "1");
@@ -480,17 +493,60 @@ fn covering(
     Ok(labels)
 }
 
+/// Use the key and dispatch flags to keep a corrupt scope within its coverage.
+fn coverage_from_keys(store: &Store, stage: &StageRun) -> Result<Vec<String>, ArchonError> {
+    if stage.state != StageState::Running || stage.aether_agent.is_none() {
+        return Ok(Vec::new());
+    }
+    let run = store.run(&stage.run)?;
+    if run.state.is_terminal() {
+        return Ok(Vec::new());
+    }
+    let item = store.item(&run.item)?;
+    assert_eq!(run.id, stage.run, "the stage's run");
+    assert_eq!(item.id, run.item, "the run's item");
+    let flags = store.pause_state()?;
+    let candidates = [
+        (flags.global, Scope::Global),
+        (
+            flags.pipelines.contains(&run.pipeline),
+            Scope::Pipeline(run.pipeline),
+        ),
+        (true, Scope::Item(item.id)),
+    ];
+    let repo = item
+        .repo
+        .map(|repo| (flags.repos.contains(&repo), Scope::Repo(repo)));
+    let scopes = candidates.into_iter().chain(repo);
+    let legacy = store.kv_get(LEGACY_HARD_KEY)?.is_some_and(|v| v == "1");
+    let mut labels = Vec::new();
+    for (active, scope) in scopes {
+        if (legacy && scope == Scope::Global) || (active && store.kv_get(&scope.key())?.is_some()) {
+            labels.push(scope.label());
+        }
+    }
+    Ok(labels)
+}
+
 /// What pauses hold `stage`, or that one is still being lifted from its
 /// agent: no wake, timeout, stall, inspection clear or quota release meanwhile.
 pub(crate) fn held_by(store: &Store, stage: &StageRun) -> Result<Option<String>, ArchonError> {
-    let labels = covering(store, &scopes(store)?, stage)?;
+    let labels = match scopes(store) {
+        Ok(scopes) => covering(store, &scopes, stage)?,
+        Err(ArchonError::Corrupt(_)) => coverage_from_keys(store, stage)?,
+        Err(error) => return Err(error),
+    };
     if !labels.is_empty() {
         return Ok(Some(labels.join(", ")));
     }
     let Some(agent) = &stage.aether_agent else {
         return Ok(None);
     };
-    let lifting = load(store, agent)?.is_some_and(|entry| entry.pause_held());
+    let lifting = match load(store, agent) {
+        Ok(entry) => entry.is_some_and(|entry| entry.pause_held()),
+        Err(error @ ArchonError::Corrupt(_)) => return Ok(Some(error.to_string())),
+        Err(error) => return Err(error),
+    };
     Ok(lifting.then(|| "a pause being lifted".to_owned()))
 }
 
@@ -614,7 +670,10 @@ pub(super) fn held_stages(
     running: &[StageRun],
 ) -> Result<std::collections::BTreeSet<StageRunId>, ArchonError> {
     let mut held = std::collections::BTreeSet::new();
-    if scopes(store)?.is_empty() && store.kv_prefix(ENTRY_PREFIX)?.is_empty() {
+    if store.kv_prefix(SCOPE_PREFIX)?.is_empty()
+        && store.kv_prefix(ENTRY_PREFIX)?.is_empty()
+        && store.kv_get(LEGACY_HARD_KEY)?.is_none_or(|v| v != "1")
+    {
         return Ok(held);
     }
     for stage in running {

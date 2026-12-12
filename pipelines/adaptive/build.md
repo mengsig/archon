@@ -4,6 +4,8 @@
 
 Work in `{{workspace}}`, on `{{branch}}` based on `{{base_branch}}`, for
 `{{repo.name}}`. Do not touch the operator's checkout at `{{repo.path}}`.
+For absolute paths under `{{repo.path}}` in the brief, use the same relative
+paths in your worktree. Make requested repository changes there.
 Attempt {{attempt}}: preserve earlier work and address all feedback below.
 
 {{feedback}}
@@ -15,7 +17,9 @@ default process: follow them wherever a step below says otherwise.
 Keep ownership of this change from sizing through fixes and verification.
 The Delegation section of your stage contract says how children are created;
 its Review on record section, which you need once you have committed, says
-how many reviewers this item needs, which may be none. Reading is most of what a run
+how many reviewers this item needs, which may be none. Run that many however
+small the change: Archon refuses a record without them and resumes the stage
+to run them. Reading is most of what a run
 costs: read code once, and hand a child what you know instead of having it
 read again. This never applies to the request or what it cites.
 
@@ -34,9 +38,11 @@ read again. This never applies to the request or what it cites.
    research it. Use leaf workers unless a bounded subproblem benefits from
    another level allowed by the contract; each works in an isolated
    workspace. Give each child the model and effort its own task needs, and
-   tell it never to touch the operator's checkout at `{{repo.path}}`. Keep
-   generated outputs ignored and check disk headroom before costly builds;
-   never copy build caches or source trees into `/tmp`.
+   tell it never to touch the operator's checkout at `{{repo.path}}` and to
+   map brief paths under that root to the same relative paths in its worktree.
+   Keep generated outputs ignored, except those the request asks for: commit
+   these. Check disk headroom before costly builds; never copy build caches or
+   source trees into `/tmp`.
 3. **Integrate.** Wait for every worker, integrate the changes you accept
    and resolve conflicts yourself. While you edit, run the checks and tests
    the edit affects, and add regression coverage where useful. A blocking or

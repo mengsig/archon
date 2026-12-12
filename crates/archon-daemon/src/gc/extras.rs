@@ -89,7 +89,7 @@ pub(super) fn claim(
     report: &mut GcReport,
 ) -> Result<Vec<Claimed>, ArchonError> {
     let mut claimed = Vec::new();
-    let live = live_repositories(store)?;
+    let live = live_repositories(store, &roots.worktrees)?;
     for dir in subdirectories(&roots.cache(), report) {
         let name = file_name(&dir);
         let due = if name.starts_with(CLAIMED_PREFIX) {
@@ -108,7 +108,13 @@ pub(super) fn claim(
         if due {
             claim_dir(dir, Kind::Cache, &mut claimed, report);
         } else if !name.starts_with(CLAIMED_PREFIX) {
-            claim_orphan_items(store, &dir.join(ITEMS_DIR), &mut claimed, report)?;
+            claim_orphan_items(
+                store,
+                &dir.join(ITEMS_DIR),
+                &roots.worktrees,
+                &mut claimed,
+                report,
+            )?;
         }
     }
     for dir in subdirectories(&roots.artifacts(), report) {
@@ -137,6 +143,7 @@ pub(super) fn claim(
 fn claim_orphan_items(
     store: &Store,
     items_root: &Path,
+    worktrees: &Path,
     claimed: &mut Vec<Claimed>,
     report: &mut GcReport,
 ) -> Result<(), ArchonError> {
@@ -164,7 +171,7 @@ fn claim_orphan_items(
                 continue;
             };
             match store.item(&id) {
-                Ok(_) => crate::build_cache::is_sweepable(store, &id)?,
+                Ok(_) => crate::build_cache::is_sweepable(store, &id, worktrees)?,
                 Err(ArchonError::NotFound(_)) => true,
                 Err(error) => return Err(error),
             }
@@ -253,7 +260,7 @@ pub(crate) fn is_claimed(name: &str) -> bool {
 
 /// The names of the registered repositories with an item not yet settled,
 /// or settled with an agent that may still run.
-fn live_repositories(store: &Store) -> Result<HashSet<String>, ArchonError> {
+fn live_repositories(store: &Store, worktrees: &Path) -> Result<HashSet<String>, ArchonError> {
     let names: std::collections::HashMap<_, _> = store
         .repos()?
         .into_iter()
@@ -265,7 +272,7 @@ fn live_repositories(store: &Store) -> Result<HashSet<String>, ArchonError> {
     };
     let mut live = HashSet::new();
     for item in store.items(&query)? {
-        if crate::build_cache::is_sweepable(store, &item.id)? {
+        if crate::build_cache::is_sweepable(store, &item.id, worktrees)? {
             continue;
         }
         if let Some(name) = item.repo.as_ref().and_then(|id| names.get(id)) {

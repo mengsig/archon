@@ -3115,9 +3115,16 @@ Linux the stage-end reap spares that process, the process group it leads
 and its descendants while the run goes on, but not a group it only joined:
 `cmd &` leaves a server in its shell's group, often the engine's, with every
 stray of the stage. The run's end reaps them with the rest of what runs
-from the worktree; a service whose working directory and executable both
-lie outside it is not found, like any other process. A team role's PID
-files are left out of the commit of its uncommitted work.
+from the worktree. When the task requires a service to stay up, the stage
+uses Aether's `AETHER_KEEP_PROCESS=1` flag when launching it under `setsid`
+and registers its actual PID the same way. Both reapers honor the opt-in.
+The run records the service name and PID at settlement in the item details.
+Check that the PID still belongs to the service before stopping it. Archon
+retains its worktree and build cache while the service runs. An explicit
+`archon gc --force` can stop the service and remove its worktree. A service
+whose working directory and executable both lie outside the worktree is
+not found. A team role's PID files are left out of the commit of its
+uncommitted work.
 
 A team stage's contract names the agent's role and the other roles, keeps
 it to its own worktree and role, and asks it to commit on its branch

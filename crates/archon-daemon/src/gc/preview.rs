@@ -169,6 +169,9 @@ fn worktree_outcome(
     if !is_listed_worktree(repo, path).map_err(|e| e.to_string())? {
         return skip(format!("not a worktree of {}", repo.display()));
     }
+    if let Some(why) = sweep::service_retention(path, roots, policy).map_err(|e| e.to_string())? {
+        return skip(why.to_owned());
+    }
     let caches = || cache::preview_worktree(path, &policy.cache_dirs).map_err(|e| e.to_string());
     if !remove {
         return Ok(Outcome::Delete(caches()?));

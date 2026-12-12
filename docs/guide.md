@@ -202,6 +202,8 @@ archon lessons edit lsn_ID "Check both upgrades and fresh databases."
 archon lessons pin lsn_ID
 archon lessons retract lsn_ID
 archon lessons accept lsn_ID
+archon lessons prune --dry-run --stale-proposed 30
+archon lessons prune --repo my-repo
 archon lessons why qi_ID
 archon lessons stats --repo my-repo --json
 archon pipelines proposals
@@ -245,7 +247,22 @@ history and can revoke lesson wins.
 The orchestrator's lessons require a source item and stay scoped to its repository.
 Archon records the item's latest known failure class when it records the advice.
 They begin Proposed with low weight until a confirming win or your acceptance.
-Distilled proposals wait for `archon lessons accept`. Lessons are one plain sentence
+Distilled proposals wait for `archon lessons accept`.
+
+Each repository, and the global scope, holds at most 100 active or proposed
+lessons; retracted ones hold no slot, and accepting one back needs a free slot.
+Distillation stops proposing in a scope that already holds 40 proposed lessons,
+and never takes the last 10 slots, logging that it skipped, so the
+orchestrator's and your own lessons keep room. When a scope is full, recording
+a lesson fails and names the way out: `archon lessons prune` deletes retracted
+lessons, and `--stale-proposed DAYS` also deletes proposed lessons with no
+uses created more than DAYS days ago. `--repo` limits it to one repository's
+lessons; without it every scope is pruned. `--dry-run` lists what it would
+delete; otherwise it prints what it deleted. Lessons a run used or held out,
+and lessons a kept lesson was superseded by, stay so their evidence survives.
+Pruning is operator-only: agents cannot call it.
+
+Lessons are one plain sentence
 without markup, links, external paths or instruction overrides. Use `lessons --all`
 to inspect proposed advice. Read-only lessons commands also work with the daemon
 stopped and do not start Aether.
@@ -826,30 +843,28 @@ the terminal UI, which does not list them, they reach archond as a message
 to the orchestrator.
 
 ```text
+/upgrade [latest|version] [requeue]
 /upgrade archon|aether|both <version|latest|main> [requeue]
 /upgrade restart [requeue] [keep-aether]
 /watch <registered repository>
 /update
 ```
 
-`/update` is `/upgrade both latest` with no options: it waits for running
-agents to finish, then restarts archond and Aether. It is listed in the
-terminal UI's `/` menu. `archon status --check-updates` ends with the same
-advice (`run archon update`) when a newer release exists.
+`/upgrade` and `/upgrade latest` start the whole release update from your
+own message in dedicated mode. `/update` is an alias for `/upgrade both latest`.
+That alias uses the release updater when both binaries came from their
+installers and uses the targeted install path for cargo builds. Use `/upgrade v1.7.1`
+to select an Archon release and let the updater handle its Aether requirement.
+These release upgrades use the same resumable updater as
+`archon update --yes`. It hands over both daemons and replaces and briefs the
+orchestrator. Follow progress with `archon status` and in the feed.
+The first Aether start after a schema bump can take minutes as it backs up
+and migrates the store, with progress while the updater waits.
+[Updating](install.md#updating)
 
-`/upgrade both latest` is also what to say when the orchestrator tells you a
-newer Archon or Aether exists: only your own message, typed here, starts it,
-never a GitHub request or an agent. (`archon update --yes` from a shell
-does the same, and also restarts the orchestrator: with archond running it
-exits 0 only once the orchestrator, if one runs, is in a generation the new
-version created, names the step that did not finish otherwise, and Ctrl-C ends it at any step with exit 130; see
-[Updating](install.md#updating).) A restart Archon asked for itself is
-reported in the feed as `Archon's own aetherd restarted, as planned`, not
-as an aetherd that had stopped.
-
-`/upgrade` runs the same upgrade as `archon daemon upgrade` (or
-`archon daemon restart`). Archond installs what you named with dispatch
-open, then holds dispatch for its own spawns, merges and deliveries.
+For a targeted install or `/upgrade restart`, archond installs what you
+named with dispatch open, then holds dispatch for its own spawns, merges
+and deliveries.
 The wait defaults to 30 seconds. A detached helper restarts archond and
 Archon's own aetherd, which recovers stage agents on startup. The next
 archond reports the old and new versions in the feed. An expired drain
@@ -857,7 +872,7 @@ posts a blocker and releases dispatch, unless you specified `requeue`.
 Use `archon daemon restart --cancel` or `archon daemon restart --now` to
 steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
-installer's binary runs its own `<program> update`. `archon status` shows
+installer's binary runs its own updater. `archon status` shows
 the upgrade's progress, and running against installed versions when they
 differ; `archon status --check-updates` also asks for the latest releases.
 

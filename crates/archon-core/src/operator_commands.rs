@@ -63,11 +63,11 @@ pub const OPERATOR_COMMANDS: &[OperatorCommand] = &[
     command(
         "update",
         "",
-        "update Archon and Aether to the latest release; running agents are waited for",
+        "update Archon and Aether and hand over the daemons and orchestrator",
     ),
     chat_only(
         "upgrade",
-        "archon|aether|both <version|latest|main> [requeue] | restart [requeue] [keep-aether]",
+        "[latest|version] [requeue] | archon|aether|both <target> [requeue] | restart [requeue] [keep-aether]",
         "upgrade or restart archond (refused in shared mode)",
     ),
     chat_only(

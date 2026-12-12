@@ -4,13 +4,18 @@
 
 use crate::common;
 
+use std::path::PathBuf;
+use std::time::Duration;
+
 use archon_aether::AetherEvent;
 use archon_aether::events::parse_event;
 use archon_core::config::{AetherMode, Config};
 use archon_core::notify::FeedEntry;
+use archon_core::ops::DEFAULT_DRAIN_SECS;
 use archon_core::protocol::{ClientKind, Request};
+use archon_daemon::ops::{self, Program, RestartPlan};
 use archon_daemon::triggers::{self, TriggerEvent};
-use archon_daemon::{handlers, ops, pump};
+use archon_daemon::{handlers, pump};
 use archon_queue::store::keys;
 use common::{Harness, REPO_NAME};
 use serde_json::{Value, json};
@@ -108,6 +113,81 @@ async fn super_news_len(h: &Harness) -> usize {
 }
 
 #[tokio::test]
+async fn an_aether_upgrade_posts_migration_notes_to_the_chat_feed() {
+    let h = harness(AetherMode::Dedicated).await;
+    let notes = "Before updating to 1.5.5:\n\nThe store migrates one way. The backup goes in migration-backups/.";
+    {
+        let mut fake = h.ops.state.lock().unwrap();
+        fake.binaries
+            .insert(Program::Aether, PathBuf::from("/opt/aether/bin/aether"));
+        fake.install_notes = Some(notes.into());
+    }
+    let worker = tokio::spawn(ops::run(h.ctx.clone()));
+    deliver(&h, 1, operator("/upgrade aether 1.5.5")).await;
+    tokio::time::timeout(Duration::from_secs(5), h.ctx.ops.stopping())
+        .await
+        .expect("the upgrade reached the restart handoff");
+
+    let lines = system_notes(&h).await;
+    assert!(lines.iter().any(|line| line == notes), "{lines:?}");
+    assert_eq!(
+        h.ops.snapshot().restarts,
+        [RestartPlan {
+            restart_aether: true
+        }]
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn chat_release_upgrades_start_the_release_worker_without_holding_dispatch() {
+    let h = harness(AetherMode::Dedicated).await;
+    h.ops.state.lock().unwrap().binaries.extend([
+        (Program::Archon, PathBuf::from("/opt/archon/bin/archon")),
+        (Program::Aether, PathBuf::from("/opt/aether/bin/aether")),
+    ]);
+    let cases = [
+        ("/upgrade", None, false),
+        ("/upgrade latest", None, false),
+        ("/upgrade v1.7.1 requeue", Some("1.7.1".into()), true),
+        ("/upgrade both latest", None, false),
+        ("/update", None, false),
+    ];
+    for (seq, (message, _, _)) in (1..).zip(&cases) {
+        deliver(&h, seq, operator(message)).await;
+    }
+    let expected = cases.map(|(_, version, requeue)| (version, DEFAULT_DRAIN_SECS, requeue));
+    let observed = h.ops.snapshot();
+    assert_eq!(observed.release_updates, expected);
+    assert!(observed.installs.is_empty() && observed.restarts.is_empty());
+    assert!(!h.ctx.ops.draining());
+    let news = news(&h).await;
+    assert_eq!(news.len(), expected.len(), "{news:?}");
+    assert!(
+        news.iter()
+            .all(|(_, applied, text)| *applied && text.contains("archon status")),
+        "{news:?}"
+    );
+}
+
+#[tokio::test]
+async fn both_latest_keeps_the_existing_cargo_upgrade_path() {
+    let h = harness(AetherMode::Dedicated).await;
+    let cargo_bin = PathBuf::from("/home/op/.cargo/bin");
+    {
+        let mut fake = h.ops.state.lock().unwrap();
+        fake.binaries.extend([
+            (Program::Archon, PathBuf::from("/opt/archon/bin/archon")),
+            (Program::Aether, cargo_bin.join("aether")),
+        ]);
+        fake.cargo_bin = Some(cargo_bin);
+    }
+    deliver(&h, 1, operator("/upgrade both latest")).await;
+    assert!(upgrade_under_way(&h).await);
+    assert!(h.ops.snapshot().release_updates.is_empty());
+}
+
+#[tokio::test]
 async fn nobody_but_the_operator_upgrades_or_watches_from_the_chat() {
     let h = harness(AetherMode::Dedicated).await;
     let senders = [
@@ -117,7 +197,7 @@ async fn nobody_but_the_operator_upgrades_or_watches_from_the_chat() {
     ];
     let mut seq = 0;
     for sender in senders {
-        for text in ["/upgrade archon main", "/watch archon"] {
+        for text in ["/upgrade archon main", "/upgrade v1.7.1", "/watch archon"] {
             seq += 1;
             deliver(&h, seq, message(sender.clone(), text)).await;
         }
@@ -138,7 +218,8 @@ async fn nobody_but_the_operator_upgrades_or_watches_from_the_chat() {
 
     assert!(!upgrade_under_way(&h).await, "nothing started");
     assert_eq!(news(&h).await, [], "no command was seen");
-    assert_eq!(h.ops.snapshot().installs, []);
+    let fake = h.ops.snapshot();
+    assert!(fake.installs.is_empty() && fake.release_updates.is_empty());
 }
 
 #[tokio::test]
@@ -246,6 +327,7 @@ async fn a_shared_instance_refuses_every_host_command_in_the_feed_and_the_news()
         "/merge qi_01",
         "/archon set a=b",
         "/upgrade restart",
+        "/upgrade latest",
         "/watch somewhere",
     ];
     for (seq, text) in (1..).zip(commands) {

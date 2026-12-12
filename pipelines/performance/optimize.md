@@ -14,6 +14,8 @@ identical, then commit a complete change for independent verification.
 
 - Workspace: `{{workspace}}`, branch `{{branch}}`, based on `{{base_branch}}`.
 - `{{repo.path}}` is the operator's checkout. Do not touch it.
+  For absolute paths under that root in the brief, use the same relative
+  paths in your worktree. Make permitted repository changes there.
 - This is attempt {{attempt}}.
 
 ## Verification or review feedback (empty on the first attempt)

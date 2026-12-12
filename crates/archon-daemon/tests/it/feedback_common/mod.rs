@@ -145,6 +145,7 @@ fn start(
         aether_run: None,
         workspace,
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/sample".into(),
         state: RunState::Running {
             stage_id: "implement".into(),

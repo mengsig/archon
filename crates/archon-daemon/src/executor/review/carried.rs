@@ -503,7 +503,8 @@ fn dedupe<T: Ord + Clone>(values: Vec<T>) -> Vec<T> {
 }
 
 /// The carried scope of a review of `head`: the newest carried head that is
-/// `head` or one of its ancestors, and the paths changed since. `None` when none is.
+/// `head` or one of its ancestors, and the paths changed since. Returns `None`
+/// when there is no baseline or a changed or tracked path is unrepresentable.
 pub(super) fn scope_in(
     workspace: &Path,
     carried: &Carried,
@@ -520,21 +521,28 @@ pub(super) fn scope_in(
         if !worktree::is_ancestor(workspace, &base, &head)? {
             continue;
         }
-        let paths = git_paths(
+        let Some(paths) = git_paths(
             workspace,
             &[
                 "diff",
                 "-z",
                 "--name-only",
+                "--no-renames",
                 &format!("{base}..{head}"),
                 "--",
             ],
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         assert!(
             base != head || paths.is_empty(),
             "a head changes nothing from itself"
         );
-        let tracked = git_paths(workspace, &["ls-tree", "-r", "-z", "--name-only", &head])?;
+        let Some(tracked) = git_paths(workspace, &["ls-tree", "-r", "-z", "--name-only", &head])?
+        else {
+            return Ok(None);
+        };
         return Ok(Some(CarriedScope::new(
             &base,
             (&paths, &tracked),
@@ -544,9 +552,9 @@ pub(super) fn scope_in(
     Ok(None)
 }
 
-/// The NUL-separated paths a git command lists, with whitespace intact. A path
-/// that is not UTF-8 is left out: no finding's location can name it.
-fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError> {
+/// The NUL-terminated paths Git lists, with whitespace intact. Any non-UTF-8
+/// path makes the entire list unrepresentable in review locations.
+fn git_paths(workspace: &Path, args: &[&str]) -> Result<Option<Vec<String>>, ArchonError> {
     assert!(args.contains(&"-z"), "paths are read NUL-separated");
     let ran = crate::worktree::daemon_git::DaemonGit::sealed_in(workspace)
         .args(args.iter().copied())
@@ -554,18 +562,19 @@ fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError
     if !ran.status.success() {
         return Err(ran.failure());
     }
-    let paths: Vec<String> = ran
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| std::str::from_utf8(p).ok())
-        .map(str::to_owned)
-        .collect();
+    let Ok(names) = std::str::from_utf8(&ran.stdout) else {
+        return Ok(None);
+    };
     assert!(
-        paths.iter().all(|p| !p.contains('\0')),
-        "a path holds no NUL"
+        names.is_empty() || names.ends_with('\0'),
+        "Git terminates each path"
     );
-    Ok(paths)
+    let paths: Vec<String> = names.split_terminator('\0').map(str::to_owned).collect();
+    assert!(
+        paths.iter().all(|path| !path.is_empty()),
+        "each Git path has a name"
+    );
+    Ok(Some(paths))
 }
 
 /// Make `verdict`'s blocking findings outside its run's carried scope follow-ups;
@@ -753,7 +762,8 @@ fn rule_text(carried: &Carried) -> String {
     let mut text = format!(
         "\n\n## Carried review scope\n\nAn earlier review of this change read `{baseline}`. \
 Have each reviewer read the delta from the newest such head that is an ancestor of the reviewed head. \
-A new finding in code outside that delta is `\"blocking\": false` (a follow-up) only when its `category` is \
+If any changed or tracked path cannot be decoded as UTF-8, have each reviewer read the whole change. \
+With a carried scope, a new finding in code outside the delta is `\"blocking\": false` (a follow-up) only when its `category` is \
 one of {categories} and its summary names no crash, panic, data loss, corruption or security defect; \
 any other or missing `category` (such as `correctness`, `security`, `data-loss` or `concurrency`) keeps it blocking. \
 Have each finding set `category` and a `location` of `path:line` relative to the repository. Archon enforces this on the reviewer's record.\n"

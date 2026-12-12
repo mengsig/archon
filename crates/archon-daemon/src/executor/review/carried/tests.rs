@@ -163,6 +163,36 @@ fn a_changed_newline_filename_keeps_the_review_blocked() {
 }
 
 #[test]
+fn a_non_utf8_filename_disables_carried_scope() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    let baseline = commit_file(path, "notes.md", "before\n");
+    let invalid = path.join(OsStr::from_bytes(b"report-\x81.txt"));
+    std::fs::write(&invalid, "new\n").unwrap();
+    let added = commit_file(path, "notes.md", "after\n");
+    let carried_from = |head: String| Carried {
+        heads: vec![head],
+        ..Carried::default()
+    };
+    assert_eq!(
+        scope_in(path, &carried_from(baseline), &added).unwrap(),
+        None
+    );
+
+    let updated = commit_file(path, "notes.md", "updated\n");
+    let carried = carried_from(added);
+    assert_eq!(scope_in(path, &carried, &updated).unwrap(), None);
+
+    std::fs::rename(invalid, path.join("report.txt")).unwrap();
+    let renamed = commit_file(path, "notes.md", "final\n");
+    assert_eq!(scope_in(path, &carried, &renamed).unwrap(), None);
+}
+
+#[test]
 fn a_location_that_could_name_an_unchanged_whitespace_only_file_keeps_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -393,6 +423,7 @@ fn the_reviewer_rule_names_the_baseline_the_exceptions_and_carried_ids() {
     };
     let text = rule_text(&carried);
     assert!(text.contains(&"6".repeat(40)));
+    assert!(text.contains("UTF-8, have each reviewer read the whole change"));
     assert!(text.contains("`\"blocking\": false`") && text.contains("`security`"));
     assert!(text.contains("agt_old:1"));
     assert!(
@@ -483,6 +514,7 @@ mod gathered {
             aether_run: None,
             workspace: format!("/tmp/{branch}").into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: branch.into(),
             state: RunState::Running {
                 stage_id: "build".into(),

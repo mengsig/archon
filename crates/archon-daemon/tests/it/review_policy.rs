@@ -1,16 +1,250 @@
 //! A plain reviewer refused at read time withholds its pass and nothing more:
 //! it neither ships a newer head unreviewed nor hides a later reviewer's blocker.
 
+use archon_aether::events::{AetherEvent, EventKind};
+use archon_aether::fake::{self, Scripted};
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::model::Effort;
 use archon_core::run::{StageOutcome, StageRun};
 use archon_daemon::executor::{adaptive_reviewer_slot, reviewer_settled};
 
 use crate::common::delivery::{FakeGh, blocker, change, closure};
-use crate::common::{Harness, REVIEW_MODEL};
+use crate::common::{Harness, MODEL, REVIEW_MODEL, choice};
 use crate::executor::adaptive_item;
 use crate::review_rounds::{fail, findings_notes, finish, handle, read_tally, reporter};
 use serde_json::{Value, json};
 
 const LOW_CAP: &str = "[models]\nmax_effort = \"low\"\n";
+
+#[tokio::test]
+async fn a_later_fail_does_not_refund_the_refused_pass_head() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let h1 = change(&workspace);
+    h.repo_config(LOW_CAP);
+    let first = reporter(
+        &h,
+        &stage,
+        json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
+    );
+    handle(&h, &first).await;
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .any(|(_, text)| { text.contains("one fresh reviewer for the same diff") })
+    );
+    h.repo_config("[models]\nmax_effort = \"high\"\n");
+    let h2 = change(&workspace);
+    let second = fail(
+        &h,
+        &stage,
+        &h2["commit"],
+        Some(&h1["commit"]),
+        json!([blocker("invalid input panics")]),
+    );
+    handle(&h, &second).await;
+    let h3 = change(&workspace);
+    let third = reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict": "pass", "head": h3["commit"], "base": h2["commit"], "findings": [],
+            "resolved_findings": [closure(&format!("{}:1", second.agent.unwrap()), &h3["commit"])],
+        }),
+    );
+    handle(&h, &third).await;
+    assert_eq!(
+        read_tally(&h, &stage).await["read"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    change(&workspace);
+    let fourth = h.backend.delegate(parent, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(parent).await.unwrap();
+    let refusal = adaptive_reviewer_slot(&h.ctx, &stage, parent, &fourth, &children, 1)
+        .await
+        .unwrap();
+    assert!(refusal.is_some_and(|why| why.contains("Three reviewed heads")));
+    h.backend.forget_delegated(&first.agent.unwrap());
+    let children = h.ctx.backend.descendants(parent).await.unwrap();
+    let refusal = adaptive_reviewer_slot(&h.ctx, &stage, parent, &fourth, &children, 1)
+        .await
+        .unwrap();
+    assert!(refusal.is_some_and(|why| why.contains("Three reviewed heads")));
+}
+
+#[tokio::test]
+async fn a_refused_whole_change_fail_cannot_pass_after_later_round_classification() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let fork = crate::common::delivery::record(&workspace);
+    let h1 = change(&workspace);
+    let first = reporter(
+        &h,
+        &stage,
+        json!({"verdict": "pass", "head": h1["commit"], "findings": []}),
+    );
+    handle(&h, &first).await;
+    let refused = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&refused, None);
+    let h2 = change(&workspace);
+    let mut minor = blocker("incorrect diagnostic");
+    minor["severity"] = json!("minor");
+    h.backend.complete_delegated(
+        &refused,
+        json!({
+            "verdict": "fail", "head": h2["commit"], "findings": [minor],
+            "assigned_range": {"head": h2["commit"], "base": fork["commit"]},
+        }),
+    );
+    reviewer_settled(&h.ctx, parent, &refused).await.unwrap();
+    let tally = read_tally(&h, &stage).await;
+    assert_eq!(tally["read"], json!([first.agent.unwrap()]), "{tally}");
+    assert!(h.backend.notes().iter().any(|(_, note)| {
+        note.contains("one fresh reviewer for the same diff")
+            && note.contains(h2["commit"].as_str().unwrap())
+            && note.contains(fork["commit"].as_str().unwrap())
+    }));
+    let wrong_base = reporter(
+        &h,
+        &stage,
+        json!({"verdict": "pass", "head": h2["commit"], "base": h1["commit"], "findings": []}),
+    );
+    handle(&h, &wrong_base).await;
+    assert_eq!(read_tally(&h, &stage).await["read"], tally["read"]);
+}
+
+#[tokio::test]
+async fn a_fallback_allowance_does_not_cover_a_changed_effort_on_the_same_task() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let head = change(&workspace);
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    h.repo_config("[models]\nmax_effort = \"medium\"\n");
+    let children = h.ctx.backend.descendants(parent).await.unwrap();
+    assert_eq!(
+        adaptive_reviewer_slot(&h.ctx, &stage, parent, &reviewer, &children, 1)
+            .await
+            .unwrap(),
+        None
+    );
+    let first: Value =
+        serde_json::from_str(&h.kv(&format!("link_eligible_{reviewer}")).await.unwrap()).unwrap();
+    assert!(first["task"].is_string() && first["refusal"].is_null());
+    h.backend
+        .set_delegated_effort(&reviewer, Some(Effort::High));
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict": "pass", "head": head["commit"], "findings": []}),
+    );
+    reviewer_settled(&h.ctx, parent, &reviewer).await.unwrap();
+    assert_eq!(read_tally(&h, &stage).await["read"], json!([]));
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .any(|(_, note)| { note.contains("one fresh reviewer for the same diff") })
+    );
+}
+
+#[tokio::test]
+async fn a_changed_reviewer_model_cannot_bypass_its_issued_plan() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let head = change(&workspace);
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    admit_reviewer(&h, &stage, &reviewer).await;
+    h.backend.set_delegated_model(&reviewer, MODEL);
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict": "pass", "head": head["commit"], "findings": []}),
+    );
+    reviewer_settled(&h.ctx, parent, &reviewer).await.unwrap();
+    assert_eq!(read_tally(&h, &stage).await["read"], json!([]));
+    assert!(
+        h.backend
+            .notes()
+            .iter()
+            .any(|(_, note)| { note.contains("one fresh reviewer for the same diff") })
+    );
+}
+
+#[tokio::test]
+async fn replay_keeps_a_saved_admission_with_an_unchecked_marker() {
+    let h = Harness::new().await;
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let head = change(&workspace);
+    let reviewer = h.backend.delegate(parent, REVIEW_MODEL);
+    let created = admit_reviewer(&h, &stage, &reviewer).await;
+
+    let unchecked = format!("link_unchecked_{reviewer}");
+    h.ctx.store.lock().await.kv_set(&unchecked, "1").unwrap();
+    h.repo_config(LOW_CAP);
+    h.catalog_server.set_default("cancel", Scripted::ok());
+    handle(&h, &created).await;
+    assert!(h.catalog_server.received_named("cancel").is_empty());
+    assert!(h.kv(&unchecked).await.is_none());
+    h.backend.complete_delegated(
+        &reviewer,
+        json!({"verdict": "pass", "head": head["commit"], "findings": []}),
+    );
+    reviewer_settled(&h.ctx, parent, &reviewer).await.unwrap();
+    assert_eq!(read_tally(&h, &stage).await["read"], json!([reviewer]));
+}
+
+async fn admit_reviewer(h: &Harness, stage: &StageRun, reviewer: &AetherAgentId) -> AetherEvent {
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let key = format!("spawn_request:{}", stage.id);
+    let mut spawn: Value = serde_json::from_str(&h.kv(&key).await.unwrap()).unwrap();
+    spawn["issued_reviewers"] = json!([choice(REVIEW_MODEL, Effort::Medium)]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &spawn.to_string())
+        .unwrap();
+    let model = REVIEW_MODEL.parse().unwrap();
+    let mut held = fake::agent(reviewer.as_str(), None);
+    held["role"] = json!("reviewer");
+    held["model"] = json!(model);
+    held["config"]["effort"] = json!(Effort::Medium);
+    h.catalog_server
+        .set_default("get_agent", Scripted::reply("agent", held));
+    let created = AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: Some(reviewer.clone()),
+        task: None,
+        parent: Some(parent.clone()),
+        run: None,
+        kind: EventKind::AgentCreated {
+            model,
+            name: reviewer.to_string(),
+        },
+    };
+    handle(h, &created).await;
+    assert!(h.kv(&format!("link_eligible_{reviewer}")).await.is_some());
+    assert!(h.kv(&format!("link_unchecked_{reviewer}")).await.is_none());
+    created
+}
 
 /// The only reviewer passed H1 under a cap tightened before the read; the lead
 /// ships H2 naming it. The base holds the stale pass; so must the head.

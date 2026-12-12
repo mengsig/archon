@@ -6,6 +6,59 @@ use archon_pipeline::review::roles::{
 use super::*;
 
 #[tokio::test]
+async fn a_legacy_qa_pass_refused_under_a_tighter_cap_cannot_ship_code_without_review() {
+    legacy_qa_refusal_holds(false).await;
+    legacy_qa_refusal_holds(true).await;
+}
+
+async fn legacy_qa_refusal_holds(code_on_later_head: bool) {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let mut ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    let accepted = labelled(
+        ship["commit"].as_str().unwrap(),
+        "ACCEPTED",
+        json!([]),
+        json!({"role":"qa"}),
+    );
+    h.backend.complete_delegated_with(&qa, accepted);
+    assert!(h.kv(&format!("link_eligible_{qa}")).await.is_none());
+    h.repo_config("[models]\nmax_effort = \"low\"\n");
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    if code_on_later_head {
+        h.repo_config("[models]\nmax_effort = \"high\"\n");
+        let before = ship["commit"].clone();
+        ship = commit_file(&run.workspace, "src/lib.rs", "pub fn b() {}", "more work");
+        assert_ne!(ship["commit"], before);
+        let code = h.backend.delegate(&lead, REVIEW_MODEL);
+        let accepted = labelled(
+            ship["commit"].as_str().unwrap(),
+            "ACCEPTED",
+            json!([]),
+            json!({"role":"code_reviewer"}),
+        );
+        h.backend.complete_delegated_with(&code, accepted);
+        executor::reviewer_settled(&h.ctx, &lead, &code)
+            .await
+            .unwrap();
+    }
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "QA reviewed the change.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+#[tokio::test]
 async fn role_gate_counts_only_the_eligible_replacement() {
     let mut config = roles_config();
     config.models.max_effort = Some(Effort::High);
@@ -38,11 +91,17 @@ async fn role_gate_counts_only_the_eligible_replacement() {
         let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
         if effort == Some(Effort::High) {
             assert_eq!(recorded(&ledger, &reviewer).1, RoleOutcome::Accepted);
-            assert_eq!(ledger.reviewed_heads, [head]);
         } else {
-            assert!(ledger.has_only_infra(), "{ledger:?}");
-            assert!(ledger.reviewed_heads.is_empty(), "{ledger:?}");
+            assert!(
+                matches!(
+                    ledger.records.last().unwrap().kind,
+                    RoleRecordKind::PolicyRefused { .. }
+                ),
+                "{ledger:?}"
+            );
+            assert!(!ledger.has_any_infra(), "{ledger:?}");
         }
+        assert_eq!(ledger.reviewed_heads, [head]);
     }
     h.settle_running(|_| StageOutcome::Completed {
         summary: "The replacement reviewed the change.".into(),

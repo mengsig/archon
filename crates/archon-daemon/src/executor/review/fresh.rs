@@ -8,7 +8,7 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ReviewResult, own_children, reask, rounds::same_commit, seen_when_settled};
+use super::{own_children, rounds::same_commit, seen_when_settled};
 use crate::context::DaemonContext;
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +71,12 @@ pub(super) fn pending(store: &Store, stage: &StageRun) -> Result<Option<String>,
         .map(Replacement::instruction))
 }
 
+pub(super) fn policy_pending(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    Ok(read(store, stage)?
+        .iter()
+        .any(|r| r.pass_only && (r.reader.is_none() || r.exhausted)))
+}
+
 fn replacement_slot<'a>(
     list: &'a mut [Replacement],
     at: usize,
@@ -92,6 +98,7 @@ pub(super) async fn readable(
     child: &Descendant,
     verdict: &Verdict,
     refused_pass: bool,
+    ordered: bool,
 ) -> Result<bool, ArchonError> {
     assert!(!verdict.head.is_empty());
     assert!(!refused_pass || verdict.pass);
@@ -114,7 +121,7 @@ pub(super) async fn readable(
         covers = bound;
         changed |= updated;
     }
-    if covers && !verdict.pass {
+    if covers && !verdict.pass && ordered {
         // A readable FAIL starts the fix path without a refused PASS's range.
         for r in list.iter_mut().filter(|r| r.pass_only && at >= r.seen) {
             if r.reader.is_none() || r.exhausted {
@@ -225,7 +232,7 @@ pub(super) async fn unreachable(
     child: &Descendant,
     range: Value,
     pass_only: bool,
-) -> Result<ReviewResult, ArchonError> {
+) -> Result<String, ArchonError> {
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = own_children(&child.parent, &beneath)
         .iter()
@@ -254,7 +261,7 @@ pub(super) async fn unreachable(
         Ok(()) | Err(ArchonError::InvalidTransition(_) | ArchonError::NotFound(_)) => {}
         Err(error) => return Err(error),
     }
-    Ok(reask::unreadable(&instruction))
+    Ok(instruction)
 }
 
 pub(super) async fn failed_assignment(

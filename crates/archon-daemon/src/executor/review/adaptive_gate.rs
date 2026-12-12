@@ -3,6 +3,31 @@
 use super::*;
 use archon_pipeline::contract::REVIEW_ROUND_CAP;
 
+pub(super) enum Round {
+    Verified(Verdict),
+    PolicyRefused(String),
+}
+
+impl Round {
+    pub(super) fn head(&self) -> Option<&str> {
+        match self {
+            Self::Verified(verdict) => verdict.coverage_error.is_none().then_some(&verdict.head),
+            Self::PolicyRefused(head) => Some(head),
+        }
+    }
+
+    fn from_report(report: &Report) -> Option<Self> {
+        if let Some(verdict) = report.verdict() {
+            return Some(Self::Verified(verdict));
+        }
+        report
+            .reviewed_head()
+            .map(|head| Self::PolicyRefused(head.to_owned()))
+    }
+}
+
+pub(super) type ObservedRound = (String, Round);
+
 /// Check whether `lead` may run reviewer `agent` on the current branch head
 /// under its review strategy and persistent budget.
 pub async fn adaptive_reviewer_slot(
@@ -13,14 +38,7 @@ pub async fn adaptive_reviewer_slot(
     beneath: &[Descendant],
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
-    let reviewer = beneath.iter().find(|child| {
-        &child.agent == agent
-            && child
-                .role
-                .eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE)
-    });
-    if let Some(reviewer) = reviewer {
-        // Admission fixes eligibility: a policy tightened later cannot void this review.
+    if let Some(reviewer) = confirm::reviewers(lead, beneath).find(|child| &child.agent == agent) {
         crate::pump::review_policy_refusal(ctx, reviewer).await?;
     }
     let (run, strategy) = {
@@ -34,27 +52,30 @@ pub async fn adaptive_reviewer_slot(
         return budget::role_reviewer_slot(ctx, &run, stage, lead, agent, beneath).await;
     }
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
-    let reads = adaptive_reads(ctx, stage, beneath).await?;
+    let rounds = adaptive_reads(ctx, stage, beneath).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let repair = fresh::pending(&*ctx.store.lock().await, stage)?;
     let previous = confirm::reviewers(lead, beneath).take_while(|c| &c.agent != agent);
     let live = previous
         .filter(|c| c.state == DescendantState::Live)
         .count();
+    let follow_up = review::previous_cap_draft(&stages, stage).is_some();
+    let limit = if follow_up { 1 } else { REVIEW_ROUND_CAP };
+    let heads = || rounds.iter().filter_map(|(_, round)| round.head());
+    let state = adaptive_state::decide_with_heads(&run.workspace, &head, &[], heads(), limit)?;
+    if follow_up && (state.outside_limit || repair.is_none() && (!rounds.is_empty() || live > 0)) {
+        return Ok(Some(
+            "The draft follow-up gets one reviewer. Submit the ship record.".into(),
+        ));
+    }
+    if state.outside_limit || state.heads >= REVIEW_ROUND_CAP && repair.is_none() {
+        return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
+    }
     if let Some(note) = repair {
         return Ok((note == fresh::EXHAUSTED || live > 0).then_some(note));
     }
-    if review::previous_cap_draft(&stages, stage).is_some() {
-        return Ok((!reads.is_empty() || live > 0)
-            .then(|| "The draft follow-up gets one reviewer. Submit the ship record.".into()));
-    }
-    let state = adaptive_state::decide(&run.workspace, &head, &reads, REVIEW_ROUND_CAP)?;
-    if state.heads >= REVIEW_ROUND_CAP {
-        return Ok(Some("Three reviewed heads have used all review rounds. Complete the ship record with remaining findings.".into()));
-    }
-    let reviewed_here = reads
-        .iter()
-        .filter(|(_, r)| rounds::same_commit(&head, &r.head))
+    let reviewed_here = heads()
+        .filter(|reviewed| rounds::same_commit(&head, reviewed))
         .count();
     let limit = if state.heads == 0 || state.heads == 1 && reviewed_here > 0 {
         owed
@@ -117,8 +138,8 @@ pub(super) async fn adaptive_reads(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
-) -> Result<Vec<Read>, ArchonError> {
-    Ok(ordered_reads(ctx, stage, beneath, &[]).await?.0)
+) -> Result<Vec<ObservedRound>, ArchonError> {
+    Ok(ordered_reads(ctx, stage, beneath).await?.0)
 }
 
 pub(super) enum Delivery {
@@ -132,8 +153,7 @@ async fn ordered_reads(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
-    verified: &[Read],
-) -> Result<(Vec<Read>, bool), ArchonError> {
+) -> Result<(Vec<ObservedRound>, bool), ArchonError> {
     let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
     let earlier = tally.earlier.unwrap_or_default();
     let children = confirm::reviewers(lead_of(stage)?, beneath)
@@ -144,7 +164,7 @@ async fn ordered_reads(
         .reports
         .iter()
         .filter(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent))
-        .filter_map(|r| Some((r.agent.as_str(), r.verdict()?)))
+        .filter_map(|r| Some((r.agent.as_str(), Round::from_report(r)?)))
         .collect();
     let has_missing = !saved.is_empty();
     let mut unknown_order = false;
@@ -167,42 +187,45 @@ async fn ordered_reads(
             ordered.sort_by_key(|(agent, _)| positions.get(agent).copied().unwrap_or(usize::MAX));
         }
     }
-    let mut reads = Vec::with_capacity(ordered.len());
+    let mut rounds = Vec::with_capacity(ordered.len());
     for (agent, child) in ordered {
         let verdict = if let Some(stored) = saved.remove(agent) {
             stored
-        } else if !has_missing
-            && let Some((_, verdict)) = verified.iter().find(|(id, _)| id == agent)
-        {
-            verdict.clone()
         } else {
             let child = child.expect("a listed or saved reviewer");
-            let Some(verdict) = current_verdict(ctx, stage, child, &reads).await? else {
+            let Some(verdict) = current_round(ctx, stage, child, &rounds).await? else {
                 continue;
             };
             verdict
         };
-        reads.push((agent.to_owned(), verdict));
+        rounds.push((agent.to_owned(), verdict));
     }
     assert!(saved.is_empty(), "each retained report was placed");
-    Ok((reads, unknown_order))
+    Ok((rounds, unknown_order))
 }
 
-async fn current_verdict(
+async fn current_round(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-    prior: &[Read],
-) -> Result<Option<Verdict>, ArchonError> {
-    let Some(mut result) = adaptive::result(ctx, stage, child).await? else {
+    prior: &[ObservedRound],
+) -> Result<Option<Round>, ArchonError> {
+    let Some(result) = adaptive::result(ctx, stage, child, Some(prior)).await? else {
         return Err(ArchonError::Unavailable(format!(
             "reviewer {} has not settled",
             child.agent
         )));
     };
-    result.after_reads(prior).map_err(ArchonError::Protocol)?;
     Ok(match result {
-        ReviewResult::VerifiedRound(_, verdict, _) => Some(verdict),
+        ReviewResult::VerifiedRound {
+            verdict,
+            policy_refused: true,
+            ..
+        } if verdict.pass => verdict
+            .coverage_error
+            .is_none()
+            .then_some(Round::PolicyRefused(verdict.head)),
+        ReviewResult::VerifiedRound { verdict, .. } => Some(Round::Verified(verdict)),
         _ => None,
     })
 }
@@ -216,13 +239,19 @@ pub(super) async fn record_delivery(
     found: &mut Finding,
     record: &mut serde_json::Value,
 ) -> Result<Delivery, ArchonError> {
-    let verified = found.as_ref().map_or(&[][..], |pass| pass.reads.as_slice());
-    let (reads, unknown_order) = ordered_reads(ctx, stage, beneath, verified).await?;
+    let (rounds, unknown_order) = ordered_reads(ctx, stage, beneath).await?;
+    let (reads, reviewed_heads) = delivery_reads(rounds);
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
     let limit = if prior.is_some() { 1 } else { REVIEW_ROUND_CAP };
-    let mut decision = adaptive_state::decide(&run.workspace, &head, &reads, limit)?;
+    let mut decision = adaptive_state::decide_with_heads(
+        &run.workspace,
+        &head,
+        &reads,
+        reviewed_heads.iter().map(String::as_str),
+        limit,
+    )?;
     decision.outside_limit |= unknown_order && decision.exceeded;
     if decision.outside_limit {
         *found = Err(Refusal::work(
@@ -233,22 +262,15 @@ pub(super) async fn record_delivery(
     let heads = decision.heads;
     let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
     cap.before_cap = !capped;
-    let pending = trivial::pending(&run.workspace, &head, &reads)?;
-    if capped {
-        for sha in pending {
-            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
-            if !cap.blockers.contains(&blocker) {
-                cap.blockers.push(blocker);
-            }
-        }
-    } else if !pending.is_empty() {
-        let why = format!(
-            "A subsequent reviewer must verify these trivial commits: {}",
-            pending.join(", ")
-        );
-        *found = Err(Refusal::new(why, Remedy::FinalReview));
+    if let Some(refusal) =
+        record_pending_trivial(trivial::pending(&run.workspace, &head, &reads)?, &mut cap)
+    {
+        *found = Err(refusal);
     }
-    if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
+    if let Some(note) = fresh::pending(&*ctx.store.lock().await, stage)? {
+        if found.is_ok() {
+            *found = Err(Refusal::work(note));
+        }
         return Ok(Delivery::Ordinary(None));
     }
     if found.is_ok() && cap.blockers.is_empty() {
@@ -265,6 +287,42 @@ pub(super) async fn record_delivery(
     }
     record_findings(record, heads, cap);
     Ok(Delivery::Draft)
+}
+
+fn delivery_reads(rounds: Vec<ObservedRound>) -> (Vec<Read>, Vec<String>) {
+    let mut reads = Vec::new();
+    let mut heads = Vec::with_capacity(rounds.len());
+    for (agent, round) in rounds {
+        if let Some(head) = round.head() {
+            heads.push(head.to_owned());
+        }
+        if let Round::Verified(verdict) = round {
+            reads.push((agent, verdict));
+        }
+    }
+    (reads, heads)
+}
+
+fn record_pending_trivial(pending: Vec<String>, cap: &mut review::CapFindings) -> Option<Refusal> {
+    if pending.is_empty() {
+        return None;
+    }
+    if cap.before_cap {
+        return Some(Refusal::new(
+            format!(
+                "A subsequent reviewer must verify these trivial commits: {}",
+                pending.join(", ")
+            ),
+            Remedy::FinalReview,
+        ));
+    }
+    for sha in pending {
+        let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
+        if !cap.blockers.contains(&blocker) {
+            cap.blockers.push(blocker);
+        }
+    }
+    None
 }
 
 fn delivery_findings(

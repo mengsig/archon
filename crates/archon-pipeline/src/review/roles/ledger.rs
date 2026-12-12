@@ -29,6 +29,15 @@ pub enum RoleRecordKind {
     Infra {
         reason: String,
     },
+    PolicyRefused {
+        reason: String,
+    },
+}
+
+impl RoleRecordKind {
+    fn counts_head(&self) -> bool {
+        matches!(self, Self::Verdict { .. } | Self::PolicyRefused { .. })
+    }
 }
 
 /// An accepted head whose later re-checks ended only in infrastructure outcomes.
@@ -67,13 +76,7 @@ impl ReviewBudgetLedger {
             if record.agent.is_empty() || !self.spawned_reviewers.contains(&record.agent) {
                 return Err("review outcome lacks a recorded spawn".into());
             }
-            if let RoleRecordKind::Verdict {
-                outcome,
-                findings,
-                unresolved_findings,
-                ..
-            } = &record.kind
-            {
+            if record.kind.counts_head() {
                 let head = record.head.as_deref().ok_or("verdict missing its head")?;
                 if !matches!(head.len(), 40 | 64)
                     || !head.bytes().all(|b| b.is_ascii_hexdigit())
@@ -81,6 +84,15 @@ impl ReviewBudgetLedger {
                 {
                     return Err("verdict has invalid coordinates or role".into());
                 }
+                heads.insert(head);
+            }
+            if let RoleRecordKind::Verdict {
+                outcome,
+                findings,
+                unresolved_findings,
+                ..
+            } = &record.kind
+            {
                 if findings
                     .iter()
                     .any(|f| Some(f.role) != record.role || !valid_role_finding_id(&f.id))
@@ -90,7 +102,6 @@ impl ReviewBudgetLedger {
                 if settle_outcome(*outcome, findings, unresolved_findings)? != *outcome {
                     return Err("an accepted verdict lists blocking findings".into());
                 }
-                heads.insert(head);
             }
         }
         if self
@@ -126,7 +137,7 @@ impl ReviewBudgetLedger {
         assert!(!record.agent.is_empty(), "a review record names its agent");
         let spawned = self.record_spawn(&record.agent);
         let released = self.reservations.remove(&record.agent).is_some();
-        if matches!(record.kind, RoleRecordKind::Verdict { .. })
+        if record.kind.counts_head()
             && record
                 .head
                 .as_ref()
@@ -134,7 +145,7 @@ impl ReviewBudgetLedger {
         {
             return spawned || released;
         }
-        if let RoleRecordKind::Verdict { .. } = &record.kind
+        if record.kind.counts_head()
             && let Some(head) = record.head.as_deref().filter(|h| !h.is_empty())
             && !self
                 .reviewed_heads
@@ -144,10 +155,21 @@ impl ReviewBudgetLedger {
             self.reviewed_heads.push(head.to_owned());
             self.fix_batches = self.reviewed_heads.len().saturating_sub(1);
         }
-        if self.records.iter().any(|r| {
+        if let Some(existing) = self.records.iter_mut().find(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
+            if matches!(record.kind, RoleRecordKind::PolicyRefused { .. })
+                && matches!(&existing.kind, RoleRecordKind::Verdict { outcome, .. } if outcome.is_accepted())
+            {
+                existing.kind = record.kind;
+                return true;
+            }
             return spawned || released;
+        }
+        if matches!(record.kind, RoleRecordKind::PolicyRefused { .. }) {
+            self.records.retain(|r| {
+                r.agent != record.agent || !matches!(r.kind, RoleRecordKind::Infra { .. })
+            });
         }
         self.records.push(record);
         true
@@ -197,6 +219,12 @@ impl ReviewBudgetLedger {
         let is_verdict = |r: &&RoleReviewRecord| matches!(r.kind, RoleRecordKind::Verdict { .. });
         let last = self.records.iter().rposition(|r| is_verdict(&r))?;
         let infra = self.records.get(last + 1)?;
+        if !self.records[last + 1..]
+            .iter()
+            .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. }))
+        {
+            return None;
+        }
         let head = self.records[last].head.as_deref()?;
         let mut latest = std::collections::BTreeMap::new();
         for record in self.records[..=last].iter().filter(is_verdict) {
@@ -217,12 +245,7 @@ impl ReviewBudgetLedger {
             !roles.is_empty(),
             "the last verdict's role accepted its head"
         );
-        assert!(
-            self.records[last + 1..]
-                .iter()
-                .all(|r| matches!(r.kind, RoleRecordKind::Infra { .. })),
-            "no readable verdict follows the last one"
-        );
+        assert!(matches!(infra.kind, RoleRecordKind::Infra { .. }));
         Some(AcceptedThenInfra { head, roles, infra })
     }
 

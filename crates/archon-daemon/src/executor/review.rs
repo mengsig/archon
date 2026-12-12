@@ -1754,7 +1754,12 @@ fn pick_named<'a>(
 /// What `reviewer`'s task returned, or why Aether could not show it.
 enum ReviewResult {
     Task(StageOutcome),
-    VerifiedRound(StageOutcome, Verdict, bool),
+    VerifiedRound {
+        outcome: StageOutcome,
+        verdict: Verdict,
+        evidenced: bool,
+        policy_refused: bool,
+    },
     Fresh(StageOutcome, String),
     /// A task result from a reviewer the model policy refuses: its pass does not count.
     Refused(StageOutcome, String),
@@ -1771,14 +1776,16 @@ impl ReviewResult {
     }
 
     fn after_heads<'a>(&mut self, mut heads: impl Iterator<Item = &'a str>) -> Result<(), String> {
-        if let Self::VerifiedRound(
-            StageOutcome::Completed {
-                summary,
-                structured,
-            },
+        if let Self::VerifiedRound {
+            outcome:
+                StageOutcome::Completed {
+                    summary,
+                    structured,
+                },
             verdict,
-            true,
-        ) = self
+            evidenced: true,
+            ..
+        } = self
             && heads.any(|head| !rounds::same_commit(head, &verdict.head))
         {
             *verdict = Verdict::explicit_round(summary, structured.as_ref(), true)?;
@@ -1789,7 +1796,7 @@ impl ReviewResult {
     fn raw(&self) -> &StageOutcome {
         match self {
             Self::Task(raw)
-            | Self::VerifiedRound(raw, _, _)
+            | Self::VerifiedRound { outcome: raw, .. }
             | Self::Fresh(raw, _)
             | Self::Refused(raw, _) => raw,
         }
@@ -1819,7 +1826,7 @@ async fn result_of(
         None
     };
     let result = if let Some(stage) = explicit {
-        adaptive::result(ctx, &stage, reviewer).await
+        adaptive::result(ctx, &stage, reviewer, None).await
     } else {
         let refusal = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
             crate::pump::review_policy_refusal(ctx, reviewer).await?
@@ -1899,7 +1906,14 @@ fn verdict_in(
     open: &BTreeSet<String>,
 ) -> Result<Verdict, String> {
     match outcome {
-        ReviewResult::VerifiedRound(_, verdict, _) => return Ok(verdict.clone()),
+        ReviewResult::VerifiedRound {
+            verdict,
+            policy_refused: true,
+            ..
+        } if verdict.pass => {
+            return Err("reviewer did not pass the delegation policy check".into());
+        }
+        ReviewResult::VerifiedRound { verdict, .. } => return Ok(verdict.clone()),
         ReviewResult::Fresh(_, why) => return Err(why.clone()),
         _ => {}
     }
@@ -1933,7 +1947,7 @@ async fn read_settling(
         outcome.raw(),
         StageOutcome::Completed { structured: Some(data), .. } if review::could_settle(data)
     );
-    if matches!(outcome, ReviewResult::VerifiedRound(..)) || unsettled.is_ok() || !could {
+    if matches!(outcome, ReviewResult::VerifiedRound { .. }) || unsettled.is_ok() || !could {
         return Ok(unsettled);
     }
     Ok(verdict_in(

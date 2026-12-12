@@ -5,13 +5,14 @@ use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::roles::RoleVerdict;
 
-use super::{ReviewResult, reask};
+use super::{ReviewResult, adaptive_gate::ObservedRound, fresh, reask};
 use crate::context::DaemonContext;
 
 pub(super) async fn result(
     ctx: &DaemonContext,
     stage: &StageRun,
     reviewer: &Descendant,
+    prior: Option<&[ObservedRound]>,
 ) -> Result<Option<ReviewResult>, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(&reviewer.parent));
     let task = reviewer
@@ -42,12 +43,23 @@ pub(super) async fn result(
             (None, None)
         }
     };
-    let refusal = refusal.as_deref();
     match summary {
-        Some(summary) if is_roles => Ok(Some(role_round(reviewer, summary, structured, refusal))),
-        summary => plain_round(ctx, stage, reviewer, (summary, structured), refusal)
-            .await
-            .map(Some),
+        Some(summary) if is_roles => Ok(Some(role_round(
+            reviewer,
+            summary,
+            structured,
+            refusal.as_deref(),
+        ))),
+        summary => plain_round(
+            ctx,
+            stage,
+            reviewer,
+            (summary, structured),
+            refusal.is_some(),
+            prior,
+        )
+        .await
+        .map(Some),
     }
 }
 
@@ -56,7 +68,8 @@ async fn plain_round(
     stage: &StageRun,
     reviewer: &Descendant,
     (summary, structured): (Option<String>, Option<serde_json::Value>),
-    refusal: Option<&str>,
+    policy_refused: bool,
+    prior: Option<&[ObservedRound]>,
 ) -> Result<ReviewResult, ArchonError> {
     assert!(reviewer.task.is_some(), "a selected reviewer has a task");
     assert!(
@@ -67,21 +80,17 @@ async fn plain_round(
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
-            let refused_pass = verdict.pass && refusal.is_some();
-            if !super::fresh::readable(ctx, stage, reviewer, &verdict, refused_pass).await? {
-                return Ok(reask::unreadable(
-                    "The replacement must cover the original assigned diff.",
-                ));
-            }
-            if refused_pass {
-                let range = assigned_range(structured.as_ref());
-                return super::fresh::unreachable(ctx, stage, reviewer, range, true).await;
-            }
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,
             };
-            return Ok(ReviewResult::VerifiedRound(outcome, verdict, evidenced));
+            let round = ReviewResult::VerifiedRound {
+                outcome,
+                verdict,
+                evidenced,
+                policy_refused,
+            };
+            return finish_round(ctx, stage, reviewer, round, prior).await;
         }
         // A reviewer owed its one ask for a record is asked before it is replaced.
         let read = (summary.as_str(), structured.as_ref());
@@ -92,7 +101,42 @@ async fn plain_round(
         }
     }
     let range = assigned_range(structured.as_ref());
-    super::fresh::unreachable(ctx, stage, reviewer, range, false).await
+    let note = fresh::unreachable(ctx, stage, reviewer, range, false).await?;
+    Ok(reask::unreadable(&note))
+}
+
+async fn finish_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    mut round: ReviewResult,
+    prior: Option<&[ObservedRound]>,
+) -> Result<ReviewResult, ArchonError> {
+    if let Some(prior) = prior {
+        round
+            .after_heads(prior.iter().filter_map(|(_, review)| review.head()))
+            .map_err(ArchonError::Protocol)?;
+    }
+    let ReviewResult::VerifiedRound {
+        outcome: StageOutcome::Completed { structured, .. },
+        verdict,
+        policy_refused,
+        ..
+    } = &round
+    else {
+        unreachable!("only a completed review can be classified");
+    };
+    let refused_pass = verdict.pass && *policy_refused;
+    if !fresh::readable(ctx, stage, reviewer, verdict, refused_pass, prior.is_some()).await? {
+        return Ok(reask::unreadable(
+            "The replacement must cover the original assigned diff.",
+        ));
+    }
+    if refused_pass {
+        let range = assigned_range(structured.as_ref());
+        fresh::unreachable(ctx, stage, reviewer, range, true).await?;
+    }
+    Ok(round)
 }
 
 /// A role reviewer's result as a verified round, or the ask for a readable one.
@@ -112,7 +156,12 @@ fn role_round(
                 summary,
                 structured,
             };
-            ReviewResult::VerifiedRound(outcome, verdict, false)
+            ReviewResult::VerifiedRound {
+                outcome,
+                verdict,
+                evidenced: false,
+                policy_refused: false,
+            }
         }
         Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
         Err(why) => reask::unreadable(&why),

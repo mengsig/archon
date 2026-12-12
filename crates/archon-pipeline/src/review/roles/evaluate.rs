@@ -39,8 +39,10 @@ pub struct RoleEvaluation {
     pub reviewed_heads: usize,
     pub exhausted: bool,
     pub role_states: BTreeMap<VerificationRole, RoleStatus>,
-    /// Roles that must run/re-check before `head` can pass (blocking + scope-invalidated).
+    /// Roles that must run or re-check before `head` can pass.
     pub roles_needing_recheck: BTreeSet<VerificationRole>,
+    /// Roles still owed a replacement after a policy refusal.
+    pub replacement_roles: BTreeSet<VerificationRole>,
     pub open_blockers: BTreeMap<(VerificationRole, String), RoleFinding>,
     pub recommendations: Vec<RoleFinding>,
     pub selection_error: Option<String>,
@@ -73,6 +75,7 @@ where
     let mut roles_needing_recheck =
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
+    roles_needing_recheck.extend(&folded.replacement_roles);
     let assignments: Vec<RoleAssignment> = folded
         .role_states
         .keys()
@@ -125,6 +128,7 @@ where
         exhausted,
         role_states: folded.role_states,
         roles_needing_recheck,
+        replacement_roles: folded.replacement_roles,
         open_blockers: folded.open_blockers,
         recommendations: folded.recommendations,
         selection_error,
@@ -144,6 +148,7 @@ struct FoldedRecords {
     role_states: BTreeMap<VerificationRole, RoleStatus>,
     role_vendors: BTreeMap<VerificationRole, String>,
     rounds: BTreeMap<String, BTreeSet<VerificationRole>>,
+    replacement_roles: BTreeSet<VerificationRole>,
     open_blockers: BTreeMap<BlockerKey, RoleFinding>,
     recommendations: Vec<RoleFinding>,
     has_infra: bool,
@@ -247,13 +252,14 @@ where
     let mut reviews = Vec::with_capacity(records.len());
     for record in records {
         let RoleRecordKind::Verdict { findings, .. } = &record.kind else {
-            out.has_infra = true;
+            out.has_infra |= matches!(record.kind, RoleRecordKind::Infra { .. });
             continue;
         };
         fold_recommendations(findings, &mut out.recommendations);
         reviews.push(Review::locate(record, head, forks, is_ancestor)?);
     }
     mark_anchored(&mut reviews, is_ancestor)?;
+    out.replacement_roles = replacement_roles(records, &reviews, head, is_ancestor)?;
     for review in reviews.iter().filter(|r| r.whole) {
         out.rounds
             .entry(review.head.to_owned())
@@ -282,6 +288,44 @@ where
         "a role state comes from a readable review"
     );
     Ok(out)
+}
+
+fn replacement_roles<A>(
+    records: &[RoleReviewRecord],
+    reviews: &[Review],
+    head: &str,
+    is_ancestor: &mut A,
+) -> Result<BTreeSet<VerificationRole>, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+{
+    assert!(!head.is_empty());
+    let mut roles = BTreeSet::new();
+    for refused in records
+        .iter()
+        .filter(|r| matches!(r.kind, RoleRecordKind::PolicyRefused { .. }))
+    {
+        let (Some(role), Some(at)) = (refused.role, refused.head.as_deref()) else {
+            return Err("policy refusal missing its role or reviewed head".into());
+        };
+        if !is_ancestor(at, head)? {
+            continue;
+        }
+        let mut replaced = false;
+        for review in reviews.iter().filter(|r| r.readable && r.role == role) {
+            if is_ancestor(at, review.head)?
+                && (review.whole || review.base() == refused.base.as_deref())
+            {
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            roles.insert(role);
+        }
+    }
+    assert!(roles.len() <= MAX_VERIFICATION_ROLES);
+    Ok(roles)
 }
 
 fn fold_recommendations(findings: &[RoleFinding], recommendations: &mut Vec<RoleFinding>) {

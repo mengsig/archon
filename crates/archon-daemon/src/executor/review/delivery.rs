@@ -199,6 +199,9 @@ fn roles_delivery(
         let draft = reported_failure || ledger.has_any_infra() || eval.exhausted;
         return draft.then_some(RolesDelivery::Draft);
     }
+    if !eval.replacement_roles.is_empty() {
+        return None;
+    }
     if ledger.has_only_infra() {
         let reason = first_infra_reason(&ledger.records).expect("infra-only history");
         return Some(RolesDelivery::Note(reason));
@@ -308,6 +311,9 @@ async fn outage(
         let store = ctx.store.lock().await;
         let explicit = crate::executor::issuing_spawn(&store, &stage.id)?
             .is_some_and(|spawn| spawn.explicit_reviews);
+        if explicit && super::fresh::policy_pending(&store, stage)? {
+            return Ok(None);
+        }
         (explicit, rounds::load_from(&store, &stage.id))
     };
     let (mut reason, tally) = match tally {
@@ -331,7 +337,9 @@ async fn outage(
         result => result?,
     };
     reason = reason.or(broken);
-    if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
+    if reason.is_none()
+        || blocks_outage_delivery(ctx, run, stage, &reads, explicit.then_some(&tally)).await?
+    {
         return Ok(None);
     }
     Ok(reason)
@@ -342,7 +350,7 @@ async fn blocks_outage_delivery(
     run: &PipelineRun,
     stage: &StageRun,
     reads: &[Read],
-    explicit: bool,
+    tally: Option<&rounds::Tally>,
 ) -> Result<bool, ArchonError> {
     let lead = super::lead_of(stage)?;
     assert_eq!(stage.run, run.id);
@@ -376,7 +384,7 @@ async fn blocks_outage_delivery(
             return Ok(true);
         }
     }
-    has_blockers(ctx, run, reads, &carried, explicit).await
+    has_blockers(ctx, run, reads, &carried, tally).await
 }
 
 async fn read_reviewers(
@@ -478,7 +486,12 @@ async fn read_reviewer(
                 Ok(verdict) => verdict,
                 Err(why) => return Ok(Err(why)),
             };
-        let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
+        let mut result = ReviewResult::VerifiedRound {
+            outcome: read,
+            verdict,
+            evidenced,
+            policy_refused: false,
+        };
         if let Err(why) = result.after_reads(prior) {
             return Ok(Err(why));
         }
@@ -495,17 +508,24 @@ async fn has_blockers(
     run: &PipelineRun,
     reads: &[Read],
     carried: &[Read],
-    explicit: bool,
+    tally: Option<&rounds::Tally>,
 ) -> Result<bool, ArchonError> {
     let blocking = |(_, verdict): &Read| !verdict.pass && verdict.blocking != Some(0);
     if !reads.iter().chain(carried).any(blocking) {
         return Ok(false);
     }
     assert!(run.workspace.is_absolute());
-    if explicit {
+    if let Some(tally) = tally {
         let head = crate::executor::restatement::corrections::head_of(&run.workspace).await?;
         let limit = archon_pipeline::contract::REVIEW_ROUND_CAP;
-        let decision = super::adaptive_state::decide(&run.workspace, &head, reads, limit)?;
+        let reviewed = outage_reviewed_heads(tally, reads);
+        let decision = super::adaptive_state::decide_with_heads(
+            &run.workspace,
+            &head,
+            reads,
+            reviewed.into_iter(),
+            limit,
+        )?;
         if decision.outside_limit || decision.open.values().any(|finding| finding.blocking) {
             return Ok(true);
         }
@@ -527,6 +547,33 @@ async fn has_blockers(
             Ok(true)
         }
     }
+}
+
+fn outage_reviewed_heads<'a>(tally: &'a rounds::Tally, reads: &'a [Read]) -> Vec<&'a str> {
+    let mut reviewed: Vec<_> = reads
+        .iter()
+        .filter(|(_, verdict)| verdict.coverage_error.is_none())
+        .map(|(agent, verdict)| (agent.as_str(), verdict.head.as_str()))
+        .collect();
+    let before = reviewed.len();
+    reviewed.extend(tally.reports.iter().filter_map(|report| {
+        let missing = !reads.iter().any(|(agent, _)| *agent == report.agent);
+        if report.pass.is_none() && missing {
+            Some((report.agent.as_str(), report.reviewed_head()?))
+        } else {
+            None
+        }
+    }));
+    if reviewed.len() > before {
+        reviewed.sort_by_key(|(agent, _)| {
+            tally
+                .review_order
+                .iter()
+                .position(|id| *id == *agent)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    reviewed.into_iter().map(|(_, head)| head).collect()
 }
 
 pub(in crate::executor) fn completion(

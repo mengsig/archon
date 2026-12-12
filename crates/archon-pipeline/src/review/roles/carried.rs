@@ -118,8 +118,8 @@ impl CarriedScope {
     /// Whether a blocking finding is a follow-up under this scope: it answers no
     /// carried ID, its category is one of [`FOLLOW_UP_CATEGORIES`], neither its
     /// category nor its summary names a crash, data loss or security defect, and
-    /// its location names a file tracked at the reviewed head outside the delta.
-    /// Anything else keeps its blocking flag.
+    /// its location names exactly one file tracked at the reviewed head and none in
+    /// the delta. Anything else, an ambiguous location included, keeps its blocking flag.
     pub fn frees(&self, finding: &RoleFinding) -> bool {
         assert!(!finding.id.is_empty(), "a role finding has an ID");
         if !finding.blocking || self.carried_open.contains(&finding.id) {
@@ -129,11 +129,42 @@ impl CarriedScope {
         if !may_follow_up(category) || always_blocks(Some(&finding.summary)) {
             return false;
         }
-        let path = finding.path().map(normalize_path).unwrap_or_default();
-        let outside = self.tracked_paths.contains(&path) && !self.delta_paths.contains(&path);
-        assert!(!outside || !path.is_empty(), "a freed finding names a file");
-        outside
+        let Some(location) = finding.location.as_deref() else {
+            return false;
+        };
+        let readings = location_readings(location);
+        // A parsed location has its whitespace collapsed, so compare paths collapsed too.
+        let named = |path: &&String| readings.contains(&super::one_line(path));
+        if self.delta_paths.iter().any(|p| named(&p)) {
+            return false;
+        }
+        let mut tracked = self.tracked_paths.iter().filter(named);
+        let only_one = tracked.next().is_some() && tracked.next().is_none();
+        assert!(
+            !only_one || !readings.is_empty(),
+            "a freed finding names a file"
+        );
+        only_one
     }
+}
+
+/// Every path `location` may name: itself, and without one or two trailing
+/// `:line`, `:column` or `:start-end` parts, as a file name may hold those too.
+fn location_readings(location: &str) -> Vec<String> {
+    let mut rest = location.trim();
+    let mut readings = vec![normalize_path(rest)];
+    for _ in 0..2 {
+        let Some((prefix, _)) = rest.rsplit_once(':').filter(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        }) else {
+            break;
+        };
+        rest = prefix;
+        readings.push(normalize_path(rest));
+    }
+    readings.retain(|reading| !reading.is_empty());
+    assert!(readings.len() <= 3, "a location has at most three readings");
+    readings
 }
 
 impl RoleVerdict {
@@ -370,6 +401,65 @@ mod tests {
         ]);
         assert_eq!(read.freeze(&scope(&[])), vec!["agt_r:1".to_owned()]);
         assert_eq!(read.outcome, RoleOutcome::Blocked);
+    }
+
+    fn ambiguous_scope(tracked: &[&str], delta: &[&str]) -> CarriedScope {
+        let owned = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let tracked = owned(tracked);
+        CarriedScope::new(&"a".repeat(40), (&owned(delta), &tracked), BTreeSet::new())
+    }
+
+    #[test]
+    fn a_location_naming_two_tracked_files_keeps_blocking() {
+        let cases = [
+            // The parsed location collapses whitespace: `a  b.md` reads as `a b.md`.
+            (
+                "docs/a b.md:7",
+                ambiguous_scope(&["docs/a  b.md", "docs/a b.md"], &[]),
+            ),
+            (
+                "docs/a b.md:7",
+                ambiguous_scope(&["docs/a  b.md", "docs/a b.md"], &["docs/a  b.md"]),
+            ),
+            // `data:2:7` may be line 2 of `data` or line 7 of `data:2`.
+            (
+                "fixtures/data:2:7",
+                ambiguous_scope(&["fixtures/data", "fixtures/data:2"], &[]),
+            ),
+            (
+                "fixtures/data:2:7",
+                ambiguous_scope(&["fixtures/data", "fixtures/data:2"], &["fixtures/data:2"]),
+            ),
+        ];
+        for (location, scope) in cases {
+            let mut read = verdict(vec![finding("agt_r:1", Some(location), Some("docs"))]);
+            assert!(read.freeze(&scope).is_empty(), "{location} is ambiguous");
+            assert!(read.findings[0].blocking);
+            assert_eq!(read.outcome, RoleOutcome::Blocked);
+        }
+    }
+
+    #[test]
+    fn a_location_naming_one_tracked_file_with_spaces_or_colons_is_a_follow_up() {
+        let cases = [
+            (
+                "docs/a b.md:7",
+                ambiguous_scope(&["docs/a b.md", "docs/c.md"], &["docs/c.md"]),
+            ),
+            (
+                "fixtures/data:2:7",
+                ambiguous_scope(&["fixtures/data:2", "src/x.rs"], &["src/x.rs"]),
+            ),
+        ];
+        for (location, scope) in cases {
+            let mut read = verdict(vec![finding("agt_r:1", Some(location), Some("docs"))]);
+            assert_eq!(
+                read.freeze(&scope),
+                vec!["agt_r:1".to_owned()],
+                "{location}"
+            );
+            assert_eq!(read.outcome, RoleOutcome::AcceptedWithRecommendations);
+        }
     }
 
     #[test]

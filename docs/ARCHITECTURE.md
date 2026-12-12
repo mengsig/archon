@@ -2952,8 +2952,9 @@ delivered to the `onto` pull request (`Store::items_delivered_to`) and of an
 newest carried head that is the reviewed head or its ancestor as the
 baseline and the files changed since it (`git diff -z --name-only`; the delta
 is per file, so old code in a changed file still blocks). A blocking finding
-whose location names a file tracked at the reviewed head outside that delta
-becomes a follow-up, its summary marked `[outside the carried review scope]`,
+whose location names exactly one file tracked at the reviewed head and no
+file in that delta (paths compared with whitespace collapsed, and
+`path:2:7` read as `path:2:7`, `path:2` and `path`) becomes a follow-up, its summary marked `[outside the carried review scope]`,
 only when its `category` is one of `FOLLOW_UP_CATEGORIES` (`style`, `docs`,
 `documentation`, `naming`, `readability`, `maintainability`,
 `simplification`, `test-coverage`, `test-gap`, `nit`; case and punctuation
@@ -2969,8 +2970,10 @@ the lead's round is read, so wording cannot reopen the scope. Blockers the
 earlier items left open (raised, never named in `resolved_findings`) are
 handed over with IDs scoped to the source item and role. The gate holds each
 open until a review by that role, at the reviewed head or an ancestor, names
-the handed ID resolved, fixed or rejected with a reason. The handoff describes
-each one. A fresh retry's line has no carried head among its ancestors, so it
+the handed ID resolved, fixed or rejected with a reason. A later source
+item's resolution counts the same way: only while a head it was read at is
+the reviewed head or an ancestor, so a fix amended away reopens the blocker.
+The handoff describes each one. A fresh retry's line has no carried head among its ancestors, so it
 is reviewed in full. The
 lead's objective gets a `Carried review scope` section naming the newest
 carried head, the rule and the carried IDs. Items on the `legacy` review

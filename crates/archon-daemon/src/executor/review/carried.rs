@@ -33,13 +33,28 @@ pub(super) struct Carried {
     pub(super) heads: Vec<String>,
     pub(super) own_open: BTreeSet<String>,
     pub(super) handed: BTreeMap<String, RoleFinding>,
+    /// Handed blockers a later item resolved, with the heads it resolved them at:
+    /// each stays settled only while one of those heads is in the reviewed head.
+    pub(super) settled: BTreeMap<String, Settled>,
 }
 
+/// A handed blocker and the heads at which another item's review resolved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Settled {
+    pub(super) finding: RoleFinding,
+    pub(super) at: BTreeSet<String>,
+}
+
+/// The handed blockers still open and those a later item settled, by handed ID.
+pub(super) type Handoff = (BTreeMap<String, RoleFinding>, BTreeMap<String, Settled>);
+
 impl Carried {
+    /// Every carried blocker ID, settled ones too: none of them may become a follow-up.
     fn carried_open(&self) -> BTreeSet<String> {
         self.own_open
             .iter()
             .chain(self.handed.keys())
+            .chain(self.settled.keys())
             .cloned()
             .collect()
     }
@@ -75,7 +90,7 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
         let read = (dedupe(sources).iter())
             .map(|id| Source::read(store, id))
             .collect::<Result<Vec<_>, _>>()?;
-        found.handed = handed_from(&read);
+        (found.handed, found.settled) = handed_from(&read);
         for source in read.into_iter().rev() {
             found.heads.extend(source.heads);
         }
@@ -85,6 +100,10 @@ pub(super) fn carried(store: &Store, run: &PipelineRun) -> Result<Option<Carried
     assert!(
         found.handed.iter().all(|(id, f)| f.blocking && *id == f.id),
         "each handed blocker is keyed by its displayed ID"
+    );
+    assert!(
+        (found.settled.iter()).all(|(id, s)| *id == s.finding.id && !s.at.is_empty()),
+        "each settled blocker is keyed by its ID and names a head"
     );
     Ok((!found.heads.is_empty()).then_some(found))
 }
@@ -152,10 +171,19 @@ impl Source {
     }
 
     /// Replay this item's verdicts over the inherited blockers and its own findings.
-    fn settle(&self, open: &mut BTreeMap<String, RoleFinding>, legacy: &LegacyHandoffs<'_>) {
+    /// An inherited blocker it resolved moves to `settled_out` with the heads it was
+    /// resolved at, so the gate can check that fix is still in the reviewed head.
+    fn settle(
+        &self,
+        (open, settled_out): (
+            &mut BTreeMap<String, RoleFinding>,
+            &mut BTreeMap<String, Settled>,
+        ),
+        legacy: &LegacyHandoffs<'_>,
+    ) {
         let own_ids: BTreeSet<_> = self.findings().map(|f| (f.role, f.id.as_str())).collect();
         let mut raised = BTreeMap::new();
-        let mut settled = BTreeSet::new();
+        let mut settled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for record in &self.ledger.records {
             let RoleRecordKind::Verdict {
                 findings,
@@ -177,9 +205,13 @@ impl Source {
                     let (source, role) = *legacy.get(id.as_str())?.as_ref()?;
                     open.get_key_value(&handed_id(source, role, id))
                 });
-                if let Some((key, finding)) = inherited.filter(|(_, f)| f.role == role) {
+                // A resolution with no head read can never be shown to hold.
+                let resolved = inherited
+                    .filter(|(_, f)| f.role == role)
+                    .zip(record.head.as_ref());
+                if let Some(((key, finding), head)) = resolved {
                     assert!(finding.blocking, "the handoff holds blockers");
-                    settled.insert(key.clone());
+                    settled.entry(key.clone()).or_default().insert(head.clone());
                 }
             }
             for finding in findings.iter().filter(|f| f.blocking) {
@@ -190,10 +222,7 @@ impl Source {
                 }
             }
         }
-        for id in settled {
-            let removed = open.remove(&id);
-            assert!(removed.is_some(), "a settlement names an inherited blocker");
-        }
+        move_settled(open, settled_out, settled);
         assert!(
             !self.passed || raised.is_empty(),
             "a verified pass raises no blockers"
@@ -216,17 +245,37 @@ impl Source {
     }
 }
 
-fn handed_from(sources: &[Source]) -> BTreeMap<String, RoleFinding> {
-    let legacy = legacy_handoffs(sources);
-    let mut open = BTreeMap::new();
-    for source in sources {
-        source.settle(&mut open, &legacy);
+/// Move each blocker in `settled` from `open` to `settled_out`, with the heads it was resolved at.
+fn move_settled(
+    open: &mut BTreeMap<String, RoleFinding>,
+    settled_out: &mut BTreeMap<String, Settled>,
+    settled: BTreeMap<String, BTreeSet<String>>,
+) {
+    for (id, at) in settled {
+        let finding = open.remove(&id);
+        let finding = finding.expect("a settlement names an inherited blocker");
+        assert!(
+            !at.is_empty(),
+            "a settlement names the heads it was read at"
+        );
+        let prior = settled_out.insert(id, Settled { finding, at });
+        assert!(prior.is_none(), "an open blocker was not settled before");
     }
-    for (id, finding) in &mut open {
+}
+
+/// The blockers `sources` hand over still open, and those a later source resolved.
+fn handed_from(sources: &[Source]) -> Handoff {
+    let legacy = legacy_handoffs(sources);
+    let (mut open, mut settled) = (BTreeMap::new(), BTreeMap::new());
+    for source in sources {
+        source.settle((&mut open, &mut settled), &legacy);
+    }
+    let findings = (open.iter_mut()).chain(settled.iter_mut().map(|(id, s)| (id, &mut s.finding)));
+    for (id, finding) in findings {
         assert_ne!(id, &finding.id, "a handed blocker has a source-scoped ID");
         finding.id.clone_from(id);
     }
-    open
+    (open, settled)
 }
 
 /// Judge a bare ID across all source histories so later passes and deliveries
@@ -412,16 +461,28 @@ pub(super) async fn freeze(
 }
 
 /// Hold each blocker other items handed over open in `eval` until a review in
-/// `ledger` of its role, at `head` or an ancestor, resolves its ID.
+/// `ledger` of its role, at `head` or an ancestor, resolves its ID. A blocker a later
+/// item settled is resolved only while a head it was settled at is `head` or an ancestor.
 pub(super) fn hold_handed(
-    handed: &BTreeMap<String, RoleFinding>,
+    (open, settled): (&BTreeMap<String, RoleFinding>, &BTreeMap<String, Settled>),
     ledger: &ReviewBudgetLedger,
     head: &str,
     mut holds: impl FnMut(&str, &str) -> Result<bool, String>,
     eval: &mut RoleEvaluation,
 ) -> Result<(), String> {
     assert!(!head.is_empty(), "the gate reads a head");
+    let mut handed = open.clone();
     let mut resolved = BTreeSet::new();
+    for (id, settlement) in settled {
+        let prior = handed.insert(id.clone(), settlement.finding.clone());
+        assert!(prior.is_none(), "a blocker is either open or settled");
+        for at in &settlement.at {
+            if holds(at, head)? {
+                resolved.insert(id);
+                break;
+            }
+        }
+    }
     for record in &ledger.records {
         let (
             RoleRecordKind::Verdict {
@@ -457,12 +518,11 @@ pub(super) fn hold_handed(
     Ok(())
 }
 
-/// The handed-over blockers `run` must settle; empty unless it continues other items.
-pub(super) fn handed_to(
-    store: &Store,
-    run: &PipelineRun,
-) -> Result<BTreeMap<String, RoleFinding>, ArchonError> {
-    Ok(carried(store, run)?.map(|c| c.handed).unwrap_or_default())
+/// The handed-over blockers `run` must settle, open and settled by a later item;
+/// empty unless it continues other items.
+pub(super) fn handed_to(store: &Store, run: &PipelineRun) -> Result<Handoff, ArchonError> {
+    let carried = carried(store, run)?.unwrap_or_default();
+    Ok((carried.handed, carried.settled))
 }
 
 /// The reviewer-facing rule for a run that carries a review scope, or `None`.
@@ -507,14 +567,28 @@ one of {categories} and its summary names no crash, panic, data loss, corruption
 any other or missing `category` (such as `correctness`, `security`, `data-loss` or `concurrency`) keeps it blocking. \
 Have each finding set `category` and a `location` of `path:line` relative to the repository. Archon enforces this on the reviewer's record.\n"
     );
-    let open: Vec<String> = carried.carried_open().into_iter().collect();
+    let open: Vec<&String> = (carried.own_open.iter())
+        .chain(carried.handed.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if !open.is_empty() {
         text.push_str(&format!(
             "These blocking IDs are carried over and stay open until a reviewer lists each in `resolved_findings`, fixed or rejected with its reason: {}.\n",
-            open.join(", ")
+            open.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
         ));
     }
     for finding in carried.handed.values() {
+        text.push_str(&format!("- `{}`: {}\n", finding.id, handed_line(finding)));
+    }
+    if !carried.settled.is_empty() {
+        text.push_str(
+            "These blocking IDs an earlier item resolved stay resolved only while the commit that resolved each is in the reviewed head; \
+if it is not, the ID stays open until a reviewer lists it in `resolved_findings`:\n",
+        );
+    }
+    for settled in carried.settled.values() {
+        let finding = &settled.finding;
         text.push_str(&format!("- `{}`: {}\n", finding.id, handed_line(finding)));
     }
     assert!(

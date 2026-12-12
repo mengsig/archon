@@ -196,6 +196,7 @@ fn carried_open_blockers_keep_blocking_in_old_code() {
             "agt_other:2".to_owned(),
             finding("agt_other:2", "src/old.rs:1", None),
         )]),
+        settled: BTreeMap::new(),
     };
     let scope = scope_in(repo.path(), &carried, &repo.head)
         .unwrap()
@@ -258,7 +259,14 @@ fn a_handed_blocker_holds_the_gate_until_a_review_resolves_it() {
     let always = |_: &str, _: &str| Ok(true);
     let mut ledger = ReviewBudgetLedger::default();
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &head, always, &mut eval).unwrap();
+    hold_handed(
+        (&handed, &BTreeMap::new()),
+        &ledger,
+        &head,
+        always,
+        &mut eval,
+    )
+    .unwrap();
     assert!(!eval.passed);
     assert!(
         eval.open_blockers
@@ -273,13 +281,27 @@ fn a_handed_blocker_holds_the_gate_until_a_review_resolves_it() {
         .records
         .push(record(&head, Vec::new(), &["agt_other:2"]));
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &head, |_, _| Ok(false), &mut eval).unwrap();
+    hold_handed(
+        (&handed, &BTreeMap::new()),
+        &ledger,
+        &head,
+        |_, _| Ok(false),
+        &mut eval,
+    )
+    .unwrap();
     assert!(
         !eval.passed,
         "a resolution off the reviewed line settles nothing"
     );
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &head, always, &mut eval).unwrap();
+    hold_handed(
+        (&handed, &BTreeMap::new()),
+        &ledger,
+        &head,
+        always,
+        &mut eval,
+    )
+    .unwrap();
     assert!(
         eval.passed && eval.open_blockers.is_empty(),
         "a resolved ID is settled"
@@ -299,7 +321,14 @@ fn only_the_handed_blockers_role_settles_it() {
         ..record(&head, Vec::new(), &["agt_other:2"])
     });
     let mut eval = evaluation(true);
-    hold_handed(&handed, &ledger, &head, |_, _| Ok(true), &mut eval).unwrap();
+    hold_handed(
+        (&handed, &BTreeMap::new()),
+        &ledger,
+        &head,
+        |_, _| Ok(true),
+        &mut eval,
+    )
+    .unwrap();
     assert!(!eval.passed, "another role's resolution settles nothing");
 }
 
@@ -309,6 +338,7 @@ fn the_reviewer_rule_names_the_baseline_the_exceptions_and_carried_ids() {
         heads: vec!["6".repeat(40)],
         own_open: BTreeSet::from(["agt_old:1".to_owned()]),
         handed: BTreeMap::new(),
+        settled: BTreeMap::new(),
     };
     let text = rule_text(&carried);
     assert!(text.contains(&"6".repeat(40)));
@@ -328,6 +358,7 @@ fn the_reviewer_rule_describes_each_handed_blocker() {
         heads: vec!["6".repeat(40)],
         own_open: BTreeSet::new(),
         handed: BTreeMap::from([("agt_a:2".to_owned(), handed)]),
+        settled: BTreeMap::new(),
     };
     let text = rule_text(&carried);
     assert!(text.contains("- `agt_a:2`: code_reviewer at src/b.rs:7: defect agt_a:2"));
@@ -621,7 +652,14 @@ mod gathered {
         ledger.record_outcome(record(&head, vec![], &[id]));
         budget::save(&mut store, &resolver, &ledger).unwrap();
         let mut eval = super::evaluation(true);
-        super::hold_handed(&found.handed, &ledger, &head, |_, _| Ok(true), &mut eval).unwrap();
+        super::hold_handed(
+            (&found.handed, &found.settled),
+            &ledger,
+            &head,
+            |_, _| Ok(true),
+            &mut eval,
+        )
+        .unwrap();
 
         let next = enqueue(&mut store, Some(onto_pr(&head)));
         let run = start(&mut store, &next, "archon/part-1");
@@ -637,6 +675,51 @@ mod gathered {
         assert!(!eval.passed, "the older blocker still holds the gate");
         assert_eq!(found.handed.len(), 2, "both blockers were handed over");
         assert_ne!(older_id, id, "each item supplies a different ID");
+    }
+
+    #[test]
+    fn another_items_resolution_holds_only_while_its_fix_is_in_the_reviewed_head() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (fix, amended) = ("1".repeat(40), "2".repeat(40));
+        delivered_crash(&mut store, &fix, "src/old.rs:2");
+        let resolver = enqueue(&mut store, Some(onto_pr(&fix)));
+        let resolver_run = delivered(&mut store, &resolver, vec![]);
+        let handed = carried(&store, &resolver_run).unwrap().unwrap().handed;
+        let (id, _) = handed.first_key_value().expect("the crash was handed over");
+        let mut ledger = budget::load(&store, &resolver).unwrap();
+        ledger.record_outcome(record(&fix, vec![], &[id]));
+        budget::save(&mut store, &resolver, &ledger).unwrap();
+
+        // The resolver's fix commit was amended away before the next item continued it.
+        let next = enqueue(&mut store, Some(onto_pr(&amended)));
+        let run = start(&mut store, &next, "archon/part-1");
+        let found = carried(&store, &run).unwrap().unwrap();
+        assert!(found.handed.is_empty(), "the blocker moved to settled");
+        let settled = found
+            .settled
+            .get(id)
+            .expect("the resolution keeps its head");
+        assert_eq!(settled.at, std::collections::BTreeSet::from([fix.clone()]));
+        assert!(
+            found.carried_open().contains(id),
+            "a settled ID never becomes a follow-up"
+        );
+        assert!(super::rule_text(&found).contains(id.as_str()));
+        let own = budget::load(&store, &next).unwrap();
+        for fix_in_head in [true, false] {
+            let mut eval = super::evaluation(true);
+            let holds = |at: &str, of: &str| {
+                assert_eq!((at, of), (fix.as_str(), amended.as_str()));
+                Ok(fix_in_head)
+            };
+            let handoff = (&found.handed, &found.settled);
+            super::hold_handed(handoff, &own, &amended, holds, &mut eval).unwrap();
+            assert_eq!(eval.open_blockers.len(), usize::from(!fix_in_head));
+            assert_eq!(
+                eval.passed, fix_in_head,
+                "a fix outside the head holds the gate"
+            );
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ use archon_queue::Store;
 use super::{Base, confirm, coverage, rounds};
 use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
+use crate::worktree;
 use crate::worktree::daemon_git::DaemonGit;
 
 /// Load the persistent review budget ledger for the item.
@@ -398,11 +399,17 @@ async fn evaluate_at_head_with_selection(
             |from, to| diff_names(&workspace, from, to).map_err(|e| e.to_string()),
         )
         .map_err(ArchonError::Protocol)?;
+        // A resolving commit this repository no longer has is in no reviewed head.
+        let holds = |ancestor: &str, of: &str| match worktree::commit_id(&workspace, ancestor) {
+            Ok(Some(commit)) => history.holds(&commit, of).map_err(|e| e.to_string()),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
         super::carried::hold_handed(
-            &handed,
+            (&handed.0, &handed.1),
             &ledger_cloned,
             &head_owned,
-            |ancestor, of| history.holds(ancestor, of).map_err(|e| e.to_string()),
+            holds,
             &mut eval,
         )
         .map_err(ArchonError::Protocol)?;

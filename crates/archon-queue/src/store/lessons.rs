@@ -19,6 +19,8 @@ pub(super) use scoring::{rescore_failed_runs, score_run};
 const MAX_SCOPE_LESSONS: usize = 100;
 /// Proposed lessons distillation may leave in a scope, so it never fills one.
 const MAX_SCOPE_PROPOSED: usize = 40;
+/// Slots distillation never takes, kept for the orchestrator and operator.
+const DISTILLATION_RESERVE: usize = 10;
 
 impl Store {
     pub fn lesson(&self, id: &LessonId) -> Result<Lesson, ArchonError> {
@@ -79,6 +81,9 @@ impl Store {
             lesson.pinned = pinned;
         }
         if let Some(state) = patch.state {
+            if lesson.state == LessonState::Retracted && state != LessonState::Retracted {
+                ensure_slot(&scoped(&self.conn, lesson.scope.repo.as_ref())?)?;
+            }
             lesson.state = state;
             lesson.retirement = None;
         }
@@ -259,6 +264,9 @@ fn record_on(conn: &Connection, mut lesson: Lesson) -> Result<Lesson, ArchonErro
         if known.source == LessonSource::Operator || lesson.source != LessonSource::Operator {
             return reinforced(conn, known.clone(), lesson);
         }
+        if known.state == LessonState::Retracted && lesson.state != LessonState::Retracted {
+            ensure_slot(&existing)?;
+        }
         let found = std::mem::take(&mut lesson.refs);
         lesson.add_refs(known.refs.iter().cloned().chain(found));
         lesson.id = known.id.clone();
@@ -279,16 +287,26 @@ fn record_on(conn: &Connection, mut lesson: Lesson) -> Result<Lesson, ArchonErro
             )));
         }
         return reinforced(conn, known.clone(), lesson);
-    } else if live_count(&existing) >= MAX_SCOPE_LESSONS {
-        return Err(ArchonError::Invalid(format!(
-            "lesson scope limit is {MAX_SCOPE_LESSONS} active or proposed lessons; \
-             run `archon lessons prune` or retract or edit lessons"
-        )));
+    } else {
+        ensure_slot(&existing)?;
     }
     assert!(lesson.wins <= lesson.uses);
     write(conn, &lesson)?;
     consolidation::consolidate(conn, &lesson.scope)?;
     load(conn, &lesson.id)
+}
+
+/// Refuses another active or proposed lesson in a scope holding `existing`.
+fn ensure_slot(existing: &[Lesson]) -> Result<(), ArchonError> {
+    let live = live_count(existing);
+    assert!(live <= existing.len());
+    if live < MAX_SCOPE_LESSONS {
+        return Ok(());
+    }
+    Err(ArchonError::Invalid(format!(
+        "lesson scope limit is {MAX_SCOPE_LESSONS} active or proposed lessons; \
+         run `archon lessons prune --stale-proposed DAYS` or retract or edit lessons"
+    )))
 }
 
 /// Lessons that hold a scope slot: retracted ones do not.
@@ -300,7 +318,7 @@ fn live_count(lessons: &[Lesson]) -> usize {
 }
 
 /// Why distillation must skip `lesson`, when it would add a row to a scope
-/// whose proposals reached their cap or whose slots are all taken.
+/// whose proposals reached their cap or whose free slots are only the reserve.
 fn distillation_skip(conn: &Connection, lesson: &Lesson) -> Result<Option<String>, ArchonError> {
     assert_eq!(lesson.source, LessonSource::Distilled);
     let existing = scoped(conn, lesson.scope.repo.as_ref())?;
@@ -324,12 +342,26 @@ fn distillation_skip(conn: &Connection, lesson: &Lesson) -> Result<Option<String
             "the scope already holds {proposed} proposed lessons (cap {MAX_SCOPE_PROPOSED})"
         )));
     }
-    if live >= MAX_SCOPE_LESSONS {
+    if live + DISTILLATION_RESERVE >= MAX_SCOPE_LESSONS {
         return Ok(Some(format!(
-            "the scope is full at {MAX_SCOPE_LESSONS} active or proposed lessons"
+            "the scope holds {live} of {MAX_SCOPE_LESSONS} active or proposed lessons; \
+             the last {DISTILLATION_RESERVE} are kept for recorded lessons"
         )));
     }
     Ok(None)
+}
+
+/// The lesson a distilled rewrite replaces; `None` once pruning deleted it,
+/// since a queued distillation may name a lesson pruned after it started.
+fn rewrite_target(conn: &Connection, id: &LessonId) -> Result<Option<Lesson>, ArchonError> {
+    match load(conn, id) {
+        Ok(prior) => {
+            assert_eq!(&prior.id, id);
+            Ok(Some(prior))
+        }
+        Err(ArchonError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn record_provenance(conn: &Connection, lesson: &mut Lesson) -> Result<(), ArchonError> {
@@ -402,12 +434,21 @@ impl Store {
             kind: archon_core::lesson::LessonRefKind::Run,
             value: run.to_string(),
         };
-        for (mut lesson, replaces) in lessons {
+        for (mut lesson, mut replaces) in lessons {
             lesson.add_refs([source.clone()]);
             assert_eq!(lesson.state, LessonState::Proposed);
             assert_eq!(lesson.source, LessonSource::Distilled);
-            if let Some(id) = &replaces {
-                let prior = load(&tx, id)?;
+            let prior = replaces
+                .as_ref()
+                .map(|id| rewrite_target(&tx, id))
+                .transpose()?
+                .flatten();
+            if prior.is_none()
+                && let Some(id) = replaces.take()
+            {
+                tracing::info!(%run, lesson = %lesson.id, "distillation rewrites {id}, which was pruned; recording it as new");
+            }
+            if let Some(prior) = prior {
                 if prior.scope.repo != lesson.scope.repo {
                     return Err(ArchonError::Invalid(
                         "a rewrite keeps its repository scope".into(),

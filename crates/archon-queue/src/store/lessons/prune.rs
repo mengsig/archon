@@ -25,7 +25,7 @@ impl Store {
             .ctx("begin lesson prune")?;
         let mut pruned = candidates(&tx, repo, stale_before)?;
         keep_referenced(&tx, &mut pruned)?;
-        assert!(pruned.iter().all(|l| !l.pinned));
+        assert!(pruned.iter().all(|l| l.state != LessonState::Active));
         assert!(
             pruned
                 .iter()
@@ -47,7 +47,7 @@ impl Store {
     }
 }
 
-/// Unpinned retracted lessons, and unused proposals older than `stale_before`,
+/// Retracted lessons, and unused proposals older than `stale_before`,
 /// that no run used or held out.
 fn candidates(
     conn: &Connection,
@@ -56,7 +56,7 @@ fn candidates(
 ) -> Result<Vec<Lesson>, ArchonError> {
     let mut stmt = conn
         .prepare(
-            "SELECT data FROM lessons l WHERE (?1 IS NULL OR l.repo = ?1) AND l.pinned = 0
+            "SELECT l.id, l.data FROM lessons l WHERE (?1 IS NULL OR l.repo = ?1)
              AND (l.state = 'retracted' OR (?2 AND l.state = 'proposed' AND l.uses = 0))
              AND NOT EXISTS (SELECT 1 FROM lesson_uses u WHERE u.lesson = l.id)
              AND NOT EXISTS (SELECT 1 FROM lesson_trials t WHERE t.lesson = l.id)
@@ -66,12 +66,19 @@ fn candidates(
     let rows = stmt
         .query_map(
             params![repo.map(RepoId::as_str), stale_before.is_some()],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ctx("query prunable lessons")?;
     let mut found = Vec::new();
-    for raw in rows {
-        let lesson: Lesson = from_json(&raw.ctx("read prunable lesson")?, "lesson")?;
+    for row in rows {
+        let (id, raw) = row.ctx("read prunable lesson")?;
+        let lesson: Lesson = from_json(&raw, "lesson")?;
+        if lesson.id.as_str() != id {
+            return Err(ArchonError::Store(format!(
+                "lesson row {id} holds the data of {}; prune deletes nothing until it is repaired",
+                lesson.id
+            )));
+        }
         let stale = stale_before.is_some_and(|before| lesson.created_at < before);
         if lesson.state == LessonState::Retracted || stale {
             found.push(lesson);
@@ -115,12 +122,11 @@ fn keep_referenced(conn: &Connection, pruned: &mut Vec<Lesson>) -> Result<(), Ar
 fn delete(conn: &Connection, pruned: &[Lesson]) -> Result<(), ArchonError> {
     let ids: BTreeSet<&LessonId> = pruned.iter().map(|l| &l.id).collect();
     assert_eq!(ids.len(), pruned.len(), "each lesson is pruned once");
+    // Clusters first: rewriting a member restores its stored `superseded_by`.
     for id in &ids {
-        conn.execute(
-            "UPDATE lessons SET cluster = NULL WHERE cluster = ?1",
-            [id.as_str()],
-        )
-        .ctx("clear pruned cluster")?;
+        clear_cluster(conn, id)?;
+    }
+    for id in &ids {
         conn.execute(
             "UPDATE lessons SET superseded_by = NULL WHERE id = ?1",
             [id.as_str()],
@@ -139,6 +145,32 @@ fn delete(conn: &Connection, pruned: &[Lesson]) -> Result<(), ArchonError> {
             .execute("DELETE FROM lessons WHERE id = ?1", [id.as_str()])
             .ctx("delete pruned lesson")?;
         assert_eq!(removed, 1, "lesson {id} was read in this transaction");
+    }
+    Ok(())
+}
+
+/// Drops the cluster `id` heads from each lesson's column and stored data,
+/// which scoring writes back, so no surviving row names a deleted lesson.
+fn clear_cluster(conn: &Connection, id: &LessonId) -> Result<(), ArchonError> {
+    let mut stmt = conn
+        .prepare("SELECT id, data FROM lessons WHERE cluster = ?1")
+        .ctx("prepare pruned cluster members")?;
+    let members = stmt
+        .query_map([id.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ctx("query pruned cluster members")?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ctx("read pruned cluster members")?;
+    for (row, raw) in members {
+        let mut member: Lesson = from_json(&raw, "lesson")?;
+        if member.id.as_str() != row || member.cluster.as_ref() != Some(id) {
+            return Err(ArchonError::Store(format!(
+                "lesson row {row} disagrees with its stored data; prune deletes nothing until it is repaired"
+            )));
+        }
+        member.cluster = None;
+        super::write(conn, &member)?;
     }
     Ok(())
 }

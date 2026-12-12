@@ -109,18 +109,24 @@ fn prune_deletes_unused_retracted_lessons_and_only_listed_stale_proposals() {
     let pinned = set_state(&store, &pinned, LessonState::Retracted);
     assert!(pinned.pinned && pinned.state == LessonState::Retracted);
 
-    let ids = |pruned: Vec<Lesson>| pruned.into_iter().map(|l| l.id).collect::<Vec<_>>();
+    let ids = |pruned: Vec<Lesson>| {
+        let mut ids: Vec<_> = pruned.into_iter().map(|l| l.id).collect();
+        ids.sort();
+        ids
+    };
+    let mut retracted_ids = vec![retracted.id.clone(), pinned.id.clone()];
+    retracted_ids.sort();
+    let mut with_old = retracted_ids.clone();
+    with_old.push(old.id.clone());
+    with_old.sort();
     let stale = Some(archon_core::now() - chrono::Duration::days(30));
     assert_eq!(
         ids(store.prune_lessons(None, None, true).unwrap()),
-        vec![retracted.id.clone()]
+        retracted_ids
     );
-    let listed = ids(store.prune_lessons(None, stale, true).unwrap());
-    assert_eq!(
-        listed,
-        vec![old.id.clone(), retracted.id.clone()],
-        "oldest first"
-    );
+    let listed = store.prune_lessons(None, stale, true).unwrap();
+    assert_eq!(listed[0].id, old.id, "oldest first");
+    assert_eq!(ids(listed), with_old);
     assert!(
         !is_gone(&store, &retracted) && !is_gone(&store, &old),
         "dry run deletes nothing"
@@ -128,7 +134,7 @@ fn prune_deletes_unused_retracted_lessons_and_only_listed_stale_proposals() {
 
     assert_eq!(
         ids(store.prune_lessons(None, None, false).unwrap()),
-        vec![retracted.id.clone()]
+        retracted_ids
     );
     assert!(is_gone(&store, &retracted) && !is_gone(&store, &old));
     assert_eq!(
@@ -136,7 +142,11 @@ fn prune_deletes_unused_retracted_lessons_and_only_listed_stale_proposals() {
         vec![old.id.clone()]
     );
     assert!(is_gone(&store, &old));
-    for kept in [&fresh, &active, &pinned] {
+    assert!(
+        is_gone(&store, &pinned),
+        "a pinned retracted lesson goes too"
+    );
+    for kept in [&fresh, &active] {
         assert!(!is_gone(&store, kept), "{} stays", kept.id);
     }
     assert!(store.prune_lessons(None, stale, false).unwrap().is_empty());
@@ -268,4 +278,132 @@ fn distillation_into_a_full_scope_skips_instead_of_failing() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn accepting_a_retracted_lesson_needs_a_free_slot() {
+    let store = store();
+    let mut lessons: Vec<Lesson> = (0..100)
+        .map(|n| record(&store, n, LessonState::Active))
+        .collect();
+    let retracted = set_state(&store, &lessons.remove(0), LessonState::Retracted);
+    record(&store, 100, LessonState::Active);
+    let accept = LessonPatch {
+        state: Some(LessonState::Active),
+        ..Default::default()
+    };
+    let full = store
+        .update_lesson(&retracted.id, accept.clone())
+        .unwrap_err();
+    assert!(full.to_string().contains("archon lessons prune"), "{full}");
+    let mut again = lesson(0, LessonSource::Operator, LessonState::Active);
+    again.text = retracted.text.clone();
+    let again = store.record_lesson(again).unwrap();
+    assert_eq!(again.id, retracted.id, "re-recording leaves it retracted");
+    assert_eq!(
+        store.lesson(&retracted.id).unwrap().state,
+        LessonState::Retracted
+    );
+
+    set_state(&store, &lessons[0], LessonState::Retracted);
+    let accepted = store.update_lesson(&retracted.id, accept).unwrap();
+    assert_eq!(accepted.state, LessonState::Active);
+}
+
+#[test]
+fn prune_clears_a_deleted_cluster_from_the_lessons_it_keeps() {
+    let mut store = store();
+    let (low, high) = {
+        let (a, b) = (
+            archon_core::id::LessonId::new(),
+            archon_core::id::LessonId::new(),
+        );
+        if a < b { (a, b) } else { (b, a) }
+    };
+    let mut used = lesson(1, LessonSource::Orchestrator, LessonState::Active);
+    used.id = high;
+    let used = store.record_lesson(used).unwrap();
+    let item = store
+        .insert_item(&item(None, "uses a lesson"), None)
+        .unwrap();
+    let run = start(&mut store, &item.id);
+    store.lessons_for_run(&run.id, None, "direct").unwrap();
+    let mut head = lesson(2, LessonSource::Orchestrator, LessonState::Active);
+    head.id = low;
+    head.text = "Run the migration tests against old stores before release.".into();
+    let head = store.record_lesson(head).unwrap();
+    let near = LessonPatch {
+        text: Some("Run the migration tests against old stores before every release.".into()),
+        ..Default::default()
+    };
+    let used = store.update_lesson(&used.id, near).unwrap();
+    assert_eq!(
+        used.cluster.as_ref(),
+        Some(&head.id),
+        "near-duplicates cluster"
+    );
+    let editor = record(&store, 3, LessonState::Active);
+    let same = LessonPatch {
+        text: Some(used.text.clone()),
+        ..Default::default()
+    };
+    store.update_lesson(&editor.id, same).unwrap();
+    let superseded = store.lesson(&used.id).unwrap();
+    assert_eq!(superseded.superseded_by.as_ref(), Some(&editor.id));
+    assert_eq!(superseded.cluster.as_ref(), Some(&head.id));
+    set_state(&store, &head, LessonState::Retracted);
+
+    let pruned = store.prune_lessons(None, None, false).unwrap();
+    assert_eq!(pruned.iter().map(|l| &l.id).collect::<Vec<_>>(), [&head.id]);
+    let kept = store.lesson(&used.id).unwrap();
+    assert_eq!(kept.cluster, None);
+    assert_eq!(kept.superseded_by.as_ref(), Some(&editor.id));
+}
+
+#[test]
+fn distillation_rewriting_a_pruned_lesson_records_it_as_new() {
+    let store = store();
+    let run = archon_core::id::PipelineRunId::new();
+    let pruned = archon_core::id::LessonId::new();
+    let incoming = lesson(1, LessonSource::Distilled, LessonState::Proposed);
+    let other = lesson(2, LessonSource::Distilled, LessonState::Proposed);
+    store
+        .apply_distillation(
+            &run,
+            vec![(incoming.clone(), Some(pruned)), (other.clone(), None)],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.lesson(&incoming.id).unwrap().state,
+        LessonState::Proposed
+    );
+    assert!(store.lesson(&other.id).is_ok());
+    assert!(store.kv_prefix("learning/rewrite/").unwrap().is_empty());
+}
+
+#[test]
+fn distillation_never_takes_the_slots_kept_for_recorded_lessons() {
+    let store = store();
+    for n in 0..89 {
+        record(&store, n, LessonState::Active);
+    }
+    let distilled = |n: u64| lesson(n, LessonSource::Distilled, LessonState::Proposed);
+    let (first, second) = (distilled(89), distilled(90));
+    let run = archon_core::id::PipelineRunId::new();
+    store
+        .apply_distillation(
+            &run,
+            vec![(first.clone(), None), (second.clone(), None)],
+            None,
+        )
+        .unwrap();
+    assert!(store.lesson(&first.id).is_ok(), "the 90th lesson fits");
+    assert!(
+        store.lesson(&second.id).is_err(),
+        "the last ten slots are kept"
+    );
+    for n in 91..101 {
+        record(&store, n, LessonState::Proposed);
+    }
 }

@@ -250,16 +250,17 @@ They begin Proposed with low weight until a confirming win or your acceptance.
 Distilled proposals wait for `archon lessons accept`.
 
 Each repository, and the global scope, holds at most 100 active or proposed
-lessons; retracted ones hold no slot. Distillation stops proposing in a scope
-that already holds 40 proposed lessons, or is full, and logs that it skipped,
-so the orchestrator's own lessons keep room. When a scope is full, recording a
-lesson fails and names the way out: `archon lessons prune` deletes retracted
+lessons; retracted ones hold no slot, and accepting one back needs a free slot.
+Distillation stops proposing in a scope that already holds 40 proposed lessons,
+and never takes the last 10 slots, logging that it skipped, so the
+orchestrator's and your own lessons keep room. When a scope is full, recording
+a lesson fails and names the way out: `archon lessons prune` deletes retracted
 lessons, and `--stale-proposed DAYS` also deletes proposed lessons with no
 uses created more than DAYS days ago. `--repo` limits it to one repository's
 lessons; without it every scope is pruned. `--dry-run` lists what it would
-delete; otherwise it prints what it deleted. Pinned lessons, lessons a run used
-or held out, and lessons a kept lesson was superseded by stay, so their
-evidence survives. Pruning is operator-only: agents cannot call it.
+delete; otherwise it prints what it deleted. Lessons a run used or held out,
+and lessons a kept lesson was superseded by, stay so their evidence survives.
+Pruning is operator-only: agents cannot call it.
 
 Lessons are one plain sentence
 without markup, links, external paths or instruction overrides. Use `lessons --all`

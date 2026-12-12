@@ -101,6 +101,8 @@ pub struct Verdict {
     /// A readable decision whose reported diff could not be established.
     pub coverage_error: Option<String>,
     pub pass: bool,
+    /// The model policy refused this reviewer's authority to pass.
+    pub policy_refused: bool,
     /// The commit it read the change at.
     pub head: String,
     /// Where the diff it read starts; `None` for the whole change.
@@ -115,6 +117,12 @@ pub struct Verdict {
     pub resolved_findings: Vec<String>,
     /// Commits the reviewer made after reading its assigned head.
     pub trivial_commits: Vec<String>,
+}
+
+impl Verdict {
+    pub fn refused_pass(&self) -> bool {
+        self.pass && self.policy_refused
+    }
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.
@@ -521,6 +529,7 @@ impl Verdict {
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
             coverage_error: None,
+            policy_refused: false,
             pass: pass && blocking_findings.is_empty(),
             head,
             base,
@@ -1259,14 +1268,18 @@ pub fn record_reads(structured: &mut Value, reads: &[(String, Verdict)]) {
     let review = review.expect("read verdicts belong to a checked pass");
     assert!(!reads.is_empty(), "a checked pass has a verdict read");
     let entries = reads.iter().map(|(agent, v)| {
-        serde_json::json!({
+        let mut entry = serde_json::json!({
             "agent": agent,
             "verdict": if v.pass { "pass" } else { "fail" },
             "head": v.head,
             "base": v.base,
             "findings": v.findings,
             "trivial_commits": v.trivial_commits,
-        })
+        });
+        if v.refused_pass() {
+            entry["policy_refused"] = Value::Bool(true);
+        }
+        entry
     });
     review.insert(REVIEWER_VERDICTS.into(), entries.collect());
 }
@@ -1360,8 +1373,13 @@ pub fn verdict_lines(structured: Option<&Value>) -> Vec<String> {
             Some(n) => format!("{n} finding(s)"),
             None => "findings not counted".to_owned(),
         };
+        let policy = if read["policy_refused"] == true {
+            " (policy refused)"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "reviewer {}: {} at {} from {base}, {findings}",
+            "reviewer {}: {}{policy} at {} from {base}, {findings}",
             text("agent"),
             text("verdict"),
             text("head")
@@ -2363,6 +2381,7 @@ mod tests {
         let mut result = json!({"review": {"verdict": "pass"}});
         let read = Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: false,
             head: HEAD.into(),
             base: None,

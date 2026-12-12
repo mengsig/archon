@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use archon_core::error::ArchonError;
-use archon_pipeline::review::{ReviewFinding, Verdict};
+use archon_pipeline::review::ReviewFinding;
 
 use super::Read;
 use crate::worktree;
@@ -17,71 +17,32 @@ pub(super) struct Decision {
     pub open: BTreeMap<String, ReviewFinding>,
 }
 
-#[cfg(test)]
-fn decide(
+pub(super) fn decide(
     workspace: &Path,
     head: &str,
     reads: &[Read],
-    limit: usize,
-) -> Result<Decision, ArchonError> {
-    let heads = reads
-        .iter()
-        .filter(|(_, verdict)| verdict.coverage_error.is_none())
-        .map(|(_, verdict)| verdict.head.as_str());
-    decide_with_heads(workspace, head, reads, heads, limit)
-}
-
-pub(super) fn decide_with_heads<'a>(
-    workspace: &Path,
-    head: &str,
-    reads: &[Read],
-    reviewed: impl Iterator<Item = &'a str>,
     limit: usize,
 ) -> Result<Decision, ArchonError> {
     assert!(limit > 0);
-    assert!(!head.is_empty());
+    let mut history = super::History::new(workspace);
     let mut heads = BTreeSet::new();
-    let mut in_budget = BTreeMap::new();
+    let mut retained = Vec::new();
     let mut exceeded = false;
-    for reviewed in reviewed {
-        if let Some(commit) = worktree::commit_id(workspace, reviewed)? {
+    for (agent, verdict) in reads.iter().filter(|(_, r)| r.coverage_error.is_none()) {
+        if let Some(commit) = worktree::commit_id(workspace, &verdict.head)? {
             if heads.len() == limit && !heads.contains(&commit) {
                 exceeded = true;
                 continue;
             }
             heads.insert(commit.clone());
-            in_budget.insert(reviewed, commit);
+            if history.holds(&commit, head)? {
+                retained.push((agent, verdict, commit));
+            }
         }
     }
-    let mut history = super::History::new(workspace);
-    let mut retained = Vec::new();
-    for (agent, verdict) in reads.iter().filter(|(_, r)| r.coverage_error.is_none()) {
-        if let Some(commit) = in_budget.get(verdict.head.as_str())
-            && history.holds(commit, head)?
-        {
-            retained.push((agent.as_str(), verdict, commit.as_str()));
-        }
-    }
-    let (passed, open) = fold_findings(&mut history, head, &retained)?;
-    Ok(Decision {
-        exceeded,
-        heads: heads.len(),
-        outside_limit: heads.len() == limit && !heads.contains(head),
-        passed,
-        open,
-    })
-}
-
-type Retained<'a> = (&'a str, &'a Verdict, &'a str);
-
-fn fold_findings(
-    history: &mut super::History,
-    head: &str,
-    retained: &[Retained<'_>],
-) -> Result<(bool, BTreeMap<String, ReviewFinding>), ArchonError> {
     let mut open = BTreeMap::new();
     let mut listings: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for (agent, verdict, commit) in retained {
+    for (agent, verdict, commit) in &retained {
         for (i, listed) in verdict.listed_findings.iter().enumerate() {
             let id = listed
                 .id
@@ -93,20 +54,25 @@ fn fold_findings(
         }
     }
     let mut passed = false;
-    for &(_, verdict, commit) in retained {
+    for (_, verdict, commit) in &retained {
         if commit == head {
             passed = verdict.pass;
         }
         for id in &verdict.resolved_findings {
             if let Some(origins) = listings.get(id)
-                && covers_listings(history, origins, commit)?
+                && covers_listings(&mut history, origins, commit)?
             {
                 open.remove(id);
             }
         }
     }
-    assert!(open.keys().all(|id| listings.contains_key(id)));
-    Ok((passed && !open.values().any(|f| f.blocking), open))
+    Ok(Decision {
+        exceeded,
+        heads: heads.len(),
+        outside_limit: heads.len() == limit && !heads.contains(head),
+        passed: passed && !open.values().any(|f| f.blocking),
+        open,
+    })
 }
 
 fn covers_listings(

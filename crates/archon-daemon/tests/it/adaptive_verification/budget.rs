@@ -32,16 +32,18 @@ async fn accept_role(
 
 #[tokio::test]
 async fn a_refused_reviewer_cannot_remove_the_strict_vendor_requirement() {
-    let h = roles_harness().await;
-    let gh = FakeGh::install(&h);
-    let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
-    let stage = h.running().await.remove(0);
-    let lead = lead_agent(&stage);
-    let run = h.run(&item.id).await;
-    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
-    seed_role_acceptances(&h, &lead, &ship, &[]).await;
-    submit_role_ship(&h, &ship).await;
-    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+    for qa_models in [[MODEL, REVIEW_MODEL], [REVIEW_MODEL, MODEL]] {
+        let h = roles_harness().await;
+        let gh = FakeGh::install(&h);
+        let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+        let stage = h.running().await.remove(0);
+        let lead = lead_agent(&stage);
+        let run = h.run(&item.id).await;
+        let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+        seed_role_acceptances(&h, &lead, &ship, &[], qa_models).await;
+        submit_role_ship(&h, &ship).await;
+        assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+    }
 }
 
 #[tokio::test]
@@ -53,7 +55,14 @@ async fn a_refused_qa_read_still_contributes_scope_to_invalidation() {
     let lead = lead_agent(&stage);
     let run = h.run(&item.id).await;
     let before = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
-    seed_role_acceptances(&h, &lead, &before, &["src/special.rs"]).await;
+    seed_role_acceptances(
+        &h,
+        &lead,
+        &before,
+        &["src/special.rs"],
+        [MODEL, REVIEW_MODEL],
+    )
+    .await;
     let after = commit_file(
         &run.workspace,
         "src/special.rs",
@@ -67,12 +76,20 @@ async fn a_refused_qa_read_still_contributes_scope_to_invalidation() {
     assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
 }
 
-async fn seed_role_acceptances(h: &Harness, lead: &AetherAgentId, ship: &Value, qa_scope: &[&str]) {
+async fn seed_role_acceptances(
+    h: &Harness,
+    lead: &AetherAgentId,
+    ship: &Value,
+    qa_scope: &[&str],
+    [eligible_qa_model, refused_qa_model]: [&str; 2],
+) {
+    assert_ne!(eligible_qa_model, refused_qa_model);
+    assert!(ship["commit"].is_string());
     let code = h.backend.delegate(lead, REVIEW_MODEL);
     accept_role(h, lead, &code, ship, "code_reviewer", &[]).await;
-    let qa = h.backend.delegate(lead, MODEL);
+    let qa = h.backend.delegate(lead, eligible_qa_model);
     accept_role(h, lead, &qa, ship, "qa", &[]).await;
-    let other = h.backend.delegate(lead, REVIEW_MODEL);
+    let other = h.backend.delegate(lead, refused_qa_model);
     h.backend.set_delegated_effort(&other, None);
     accept_role(h, lead, &other, ship, "qa", qa_scope).await;
 }

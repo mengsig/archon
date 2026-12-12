@@ -60,8 +60,8 @@ impl StageRead<'_> {
         }
     }
 
-    /// The agents below `lead`. A pinned stage's list must hold `agent` itself: one that
-    /// omits it is no evidence of a free reviewer slot (CR-26).
+    /// The agents below `lead`. A pinned stage's list must hold `agent` as its live reviewer:
+    /// one that does not is no evidence of a free reviewer slot (CR-26).
     async fn children(
         self,
         ctx: &DaemonContext,
@@ -70,7 +70,14 @@ impl StageRead<'_> {
     ) -> Result<Vec<Descendant>, ArchonError> {
         assert_ne!(lead, agent, "a reviewer is a child of the lead");
         let children = ctx.backend.descendants(lead).await?;
-        if children.iter().any(|child| child.agent == *agent) {
+        // Its own row must show it as the lead's live reviewer, as it is judged (CR-26).
+        let listed = children.iter().any(|child| {
+            child.agent == *agent
+                && child.parent == *lead
+                && child.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+                && child.state == DescendantState::Live
+        });
+        if listed {
             return Ok(children);
         }
         self.unanswered(
@@ -91,9 +98,8 @@ impl StageRead<'_> {
     }
 }
 
-/// The stage run an over-cap reviewer of `parent` is clamped under: the one Archon bound
-/// to `parent` itself, live, of the reviewer's `item`, with its pipeline loaded and its
-/// issuing spawn kept. Anything else is `Err`, so the reviewer is cancelled as on base.
+/// The stage run an over-cap reviewer of `parent` is clamped under: the live one Archon bound
+/// to `parent` itself for `item`, its pipeline loaded and issuing spawn kept. Else `Err`.
 pub(super) async fn clamp_stage(
     ctx: &DaemonContext,
     parent: &AetherAgentId,
@@ -109,8 +115,10 @@ pub(super) async fn clamp_stage(
         (stage, run)
     };
     let id = stage.id.clone();
-    assert_eq!(stage.aether_agent.as_ref(), Some(parent), "bound to it");
-    assert_eq!(run.id, stage.run, "the stage's own pipeline run");
+    // Durable records that disagree are no evidence, never a panic (CR-38).
+    if stage.aether_agent.as_ref() != Some(parent) || run.id != stage.run {
+        return unknown(format!("stage run {id} and its records disagree"));
+    }
     if run.item != *item {
         return unknown(format!("stage run {id} works for {}, not {item}", run.item));
     }
@@ -130,7 +138,31 @@ pub(super) async fn clamp_stage(
     if executor::issuing_spawn(&*ctx.store.lock().await, &id)?.is_none() {
         return unknown(format!("the spawn that issued stage run {id} is gone"));
     }
-    Ok(id)
+    match labelled_stage(ctx, parent).await? {
+        Some(label) if label != id => unknown(format!("it is labelled {label}, not {id}")),
+        _ => Ok(id),
+    }
+}
+
+/// The stage run `parent`'s own `archon.stage_run` label names; `None` when it has none.
+/// A label that is no stage-run id, or a lead Aether cannot show, is `Err` (CR-21).
+async fn labelled_stage(
+    ctx: &DaemonContext,
+    parent: &AetherAgentId,
+) -> Result<Option<StageRunId>, ArchonError> {
+    let held = match super::held_by_aether(ctx, parent).await? {
+        super::Held::Agent(held) => held,
+        super::Held::Gone => return Err(ArchonError::Policy(format!("its lead {parent} is gone"))),
+        super::Held::Malformed(why) => return Err(ArchonError::Protocol(why)),
+    };
+    assert!(held.is_object(), "Aether returns an agent object");
+    let Some(label) = held.pointer("/scope/labels/archon.stage_run") else {
+        return Ok(None);
+    };
+    let raw = label.as_str().ok_or_else(|| {
+        ArchonError::Protocol(format!("lead {parent} label archon.stage_run is {label}"))
+    })?;
+    StageRunId::parse(raw).map(Some)
 }
 
 /// Why a child with role `reviewer` of stage agent `parent` breaks the
@@ -248,12 +280,11 @@ pub(super) async fn round_violation(
     if stage.state.is_terminal() {
         return read.unanswered(None, "a live stage");
     }
-    if stage
-        .aether_agent
-        .as_ref()
-        .is_some_and(|parent| parent != lead)
-    {
-        return read.unanswered(None, "the lead it is bound to");
+    match stage.aether_agent.as_ref() {
+        Some(bound) if bound != lead => return read.unanswered(None, "the lead it is bound to"),
+        Some(_) => {}
+        // A pinned stage is bound to its lead; one read unbound is no slot evidence (CR-25).
+        None => read.unanswered((), "the lead it is bound to")?,
     }
     let owed = owed_reviewers(ctx, &stage, read).await?;
     let explicit = read

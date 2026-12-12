@@ -4,6 +4,7 @@
 use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::fake::{self, Scripted};
 use archon_core::model::{Effort, ModelRef};
+use archon_pipeline::review::roles::{ReviewBudgetLedger, RoleOutcome, RoleRecordKind};
 
 use super::*;
 
@@ -206,6 +207,94 @@ async fn a_cap_tightened_after_alias_retirement_keeps_the_code_role_required() {
     let state = h.state(&item.id).await;
     assert_eq!(gh.count("pr create"), 0, "{state:?}");
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+async fn admit_then_remap_qa_alias(
+    h: &Harness,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+) -> AetherAgentId {
+    let alias: ModelRef = "codex/review-alias".parse().unwrap();
+    let canonical: ModelRef = REVIEW_MODEL.parse().unwrap();
+    let remapped: ModelRef = MODEL.parse().unwrap();
+    let mut catalog = h.ctx.store.lock().await.model_catalog();
+    let generation = h.ctx.aether.generation().unwrap();
+    catalog.add_alias(alias.clone(), canonical.clone());
+    h.ctx
+        .aether
+        .install_aliases(generation, catalog.aliases())
+        .unwrap();
+    h.set_catalog(catalog.clone()).await;
+    let qa = h.backend.delegate(lead, &alias.to_string());
+    admit(h, stage, lead, &qa, Some(&canonical)).await;
+    let raw = h.kv(&format!("link_eligible_{qa}")).await.unwrap();
+    let memo: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(memo["admitted"]["model"], json!(canonical));
+    assert_eq!(memo["admitted"]["reported_aliases"], json!([alias]));
+
+    catalog.add_alias(alias.clone(), remapped.clone());
+    h.ctx
+        .aether
+        .install_aliases(generation, catalog.aliases())
+        .unwrap();
+    h.set_catalog(catalog).await;
+    assert_eq!(h.ctx.aether.aliases().get(&alias), Some(&remapped));
+    assert_eq!(
+        h.ctx.backend.descendants(lead).await.unwrap()[0].model,
+        alias
+    );
+    qa
+}
+
+#[tokio::test]
+async fn a_cap_tightened_after_alias_remap_keeps_the_qa_verdict_and_review_requirement() {
+    let blocker =
+        json!([{"id": "QA-1", "blocking": true, "location": "src/lib.rs:1", "summary": "broken"}]);
+    for (expected, findings) in [
+        (RoleOutcome::Accepted, json!([])),
+        (RoleOutcome::Blocked, blocker),
+    ] {
+        let verdict = expected.as_str();
+        let h = roles_harness().await;
+        let gh = FakeGh::install(&h);
+        let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+        let run = h.run(&item.id).await;
+        let stage = h.running().await.remove(0);
+        let lead = lead_agent(&stage);
+        let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn x() {}\n", "code");
+        let head = ship["commit"].as_str().unwrap();
+
+        let qa = admit_then_remap_qa_alias(&h, &stage, &lead).await;
+        h.repo_config(LOW_CAP);
+        let outcome = role_outcome("qa", verdict, head, None, findings, json!([]), json!([]));
+        h.backend.complete_delegated_with(&qa, outcome);
+        executor::reviewer_settled(&h.ctx, &lead, &qa)
+            .await
+            .unwrap();
+        let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+        let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+
+        h.settle_running(|_| StageOutcome::Completed {
+            summary: "Done.".into(),
+            structured: Some(ship.clone()),
+        })
+        .await;
+        h.dispatch().await;
+        let state = h.state(&item.id).await;
+        assert_eq!(gh.count("pr create"), 0, "{verdict}: {state:?}");
+        assert!(
+            !matches!(state, QueueState::Succeeded { .. }),
+            "{verdict}: {state:?}"
+        );
+        assert!(
+            matches!(
+                ledger.records.as_slice(),
+                [record] if record.agent == qa.as_str()
+                    && matches!(record.kind, RoleRecordKind::Verdict { outcome, .. } if outcome == expected)
+            ),
+            "{verdict}: {ledger:?}"
+        );
+    }
 }
 
 /// QA on H1 and code review on H2 share no initial head: the gate holds.

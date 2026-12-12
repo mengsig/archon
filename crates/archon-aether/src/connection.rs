@@ -114,9 +114,28 @@ impl Shared {
         self.lock().dead.clone()
     }
 
-    /// Send one command and wait for its answer, at most `request_timeout`
-    /// in all. `sink` is set only for `subscribe`, whose reply registers the stream.
+    /// Send a command and wait for its answer. Only precheck event reads use
+    /// a retry deadline. `sink` is set only for `subscribe`.
     pub async fn call(&self, command: &Command, sink: Option<EventSink>) -> Answer {
+        if let Command::GetEvents { .. } = command
+            && let Some(deadline) = crate::precheck::deadline()
+        {
+            assert!(sink.is_none(), "get_events does not open a subscription");
+            return crate::precheck::read_events(deadline, |timeout| {
+                self.call_once(command, None, timeout)
+            })
+            .await;
+        }
+        self.call_once(command, sink, self.request_timeout).await
+    }
+
+    async fn call_once(
+        &self,
+        command: &Command,
+        sink: Option<EventSink>,
+        timeout: Duration,
+    ) -> Answer {
+        assert!(!timeout.is_zero(), "a request needs time to be answered");
         let req = self.next_req.fetch_add(1, Ordering::Relaxed);
         assert!(req > 0, "request id 0 is reserved for daemon notices");
         let line = encode_frame(req, command)?;
@@ -132,12 +151,12 @@ impl Shared {
             }
             rx.await.unwrap_or_else(|_dropped| Err(self.dead_error()))
         };
-        match tokio::time::timeout(self.request_timeout, exchange).await {
+        match tokio::time::timeout(timeout, exchange).await {
             Ok(answer) => answer,
             Err(_elapsed) => Err(ArchonError::Unavailable(format!(
                 "aetherd did not answer `{}` within {}s",
                 command.name(),
-                self.request_timeout.as_secs_f64()
+                timeout.as_secs_f64()
             ))),
         }
     }
@@ -676,3 +695,7 @@ mod tests {
         assert_eq!(value["req"], 7);
     }
 }
+
+#[cfg(test)]
+#[path = "connection/precheck_tests.rs"]
+mod precheck_tests;

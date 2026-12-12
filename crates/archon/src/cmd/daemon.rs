@@ -17,7 +17,7 @@ use archon_core::protocol::{ClientKind, Reply, Request, Welcome, feature};
 use archon_daemon::DaemonOptions;
 
 use super::{emit, instance};
-use crate::cli::{DaemonCommand, DrainArgs};
+use crate::cli::{DaemonCommand, DrainArgs, UpdateArgs};
 use crate::connect::{archon_bin, connect_existing, connect_or_start, connect_running, unexpected};
 use crate::instance::{AETHER_PROGRAM, Instance, create_private_dir, effective_aether, lifecycle};
 use crate::views::fetch_status;
@@ -73,6 +73,14 @@ pub async fn run(command: DaemonCommand, json: bool) -> anyhow::Result<ExitCode>
             aether,
             drain,
         } => {
+            if archon.is_none() && aether.is_none() {
+                let args = UpdateArgs {
+                    wait: drain.wait,
+                    requeue: drain.requeue,
+                    ..UpdateArgs::everything()
+                };
+                return super::update::run(args, json).await;
+            }
             refuse_mixed_locations("daemon upgrade")?;
             upgrade(upgrade_request(archon, aether, drain, false)?, json).await
         }

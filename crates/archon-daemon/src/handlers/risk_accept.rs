@@ -1,0 +1,586 @@
+//! `autonomy.escalate` of an item: `off` records the operator's acceptance
+//! of risk on a direct item, whose build then goes ahead on risky work
+//! instead of escalating; `on`, a tightening anyone may ask for, clears it.
+//! Only operator provenance turns it off, and never for an external request,
+//! an imported issue, an initiative member or a restack fix or refresh.
+
+use archon_core::autonomy::EscalateMode;
+use archon_core::error::ArchonError;
+use archon_core::github::GithubThread;
+use archon_core::id::{InitiativeId, QueueItemId};
+use archon_core::plan_origin::Authority;
+use archon_core::protocol::github_links::{GithubRef, LinkRelation};
+use archon_core::queue::{QueueItem, QueueState};
+use archon_core::risk_acceptance::RiskAcceptance;
+use archon_pipeline::builtin::DEFAULT_PIPELINE;
+
+use crate::context::DaemonContext;
+
+/// Who asks for an escalate change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Provenance {
+    /// The orchestrator, an agent or archond itself: may only turn it on.
+    Agent,
+    /// The operator: their own CLI or TUI, or a message archond verified.
+    Operator(RiskAcceptance),
+}
+
+impl Provenance {
+    /// A request's own standing: only the operator's CLI or TUI is the operator.
+    pub(crate) fn of(by: Authority) -> Self {
+        match by {
+            Authority::Operator => Self::Operator(RiskAcceptance::from_cli(archon_core::now())),
+            Authority::Orchestrator | Authority::Daemon | Authority::Unknown => Self::Agent,
+        }
+    }
+}
+
+/// What an autonomy patch does to an item's acceptance of risk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RiskChange {
+    Keep,
+    Clear,
+    Set(RiskAcceptance),
+}
+
+/// The item an escalate change is asked for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    /// The pipeline it runs, after any steer switched it.
+    pub pipeline: &'a str,
+    /// The GitHub thread that asked for it.
+    pub origin: Option<&'a GithubThread>,
+    /// The GitHub issue it was imported from, whose words are its brief.
+    pub imported: Option<&'a GithubRef>,
+    /// The import key it was queued under: an import cut short before its link has only that.
+    pub import_key: Option<&'a str>,
+    /// A restack fix or refresh archond queued for another item's work.
+    pub derived: bool,
+    /// The initiative it is a member of, whose plan the operator never approved item by item.
+    pub initiative: Option<&'a InitiativeId>,
+    pub current: Option<&'a RiskAcceptance>,
+    /// A steer gave it a stage list of its own, whose build prompt is not direct's.
+    pub reshaped: bool,
+}
+
+pub(crate) const OPERATOR_ONLY: &str = "escalate=off is operator-only: call request_authority \
+     with the operator's inbox sequence and a verbatim quote of them explicitly asking for a \
+     direct, proof-of-concept or accept-the-risk build, or have the operator send `/archon item \
+     <id> escalate=off` or use their own CLI";
+
+pub(crate) const DIRECT_ONLY: &str = "escalate=off applies to the direct pipeline only";
+
+/// Decide what `asked` does to `target` for `provenance`.
+pub(crate) fn decide(
+    asked: Option<EscalateMode>,
+    target: Target<'_>,
+    provenance: &Provenance,
+) -> Result<RiskChange, ArchonError> {
+    assert!(!target.pipeline.is_empty(), "an item runs a named pipeline");
+    match asked {
+        None => Ok(RiskChange::Keep),
+        Some(EscalateMode::On) if target.current.is_some() => Ok(RiskChange::Clear),
+        Some(EscalateMode::On) => Ok(RiskChange::Keep),
+        Some(EscalateMode::Off) => grant(target, provenance),
+    }
+}
+
+fn grant(target: Target<'_>, provenance: &Provenance) -> Result<RiskChange, ArchonError> {
+    if target.pipeline != DEFAULT_PIPELINE {
+        return Err(ArchonError::Invalid(format!(
+            "{DIRECT_ONLY}; this item runs {:?}, whose review already covers risk",
+            target.pipeline
+        )));
+    }
+    if target.reshaped {
+        return Err(ArchonError::Invalid(format!(
+            "{DIRECT_ONLY}, as queued: a steer reshaped this item's stages; enqueue the work \
+             afresh to accept its risk"
+        )));
+    }
+    let Provenance::Operator(cited) = provenance else {
+        return Err(ArchonError::Forbidden(OPERATOR_ONLY.into()));
+    };
+    refuse_external(target)?;
+    if target.current.is_some() {
+        return Ok(RiskChange::Keep);
+    }
+    Ok(RiskChange::Set(cited.clone()))
+}
+
+/// Refuse escalate=off for an item whose work an outsider, a plan or archond
+/// wrote: a GitHub request, an imported issue, an initiative member or a fix.
+fn refuse_external(target: Target<'_>) -> Result<(), ArchonError> {
+    let afresh = "enqueue the work afresh, as a standalone item of your own, to accept its risk";
+    if let Some(thread) = target.origin {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was queued for the GitHub request {}: an item queued for an external \
+             request never gets escalate=off; {afresh}",
+            thread.url()
+        )));
+    }
+    if let Some(issue) = target.imported {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was imported from the GitHub issue https://{}/{}/issues/{}, whose \
+             words are its brief: like an external request it never gets escalate=off; {afresh}",
+            issue.host, issue.repo, issue.number
+        )));
+    }
+    if let Some(key) = target.import_key {
+        return Err(ArchonError::Forbidden(format!(
+            "this item was queued under the import key {key:?}, so a GitHub issue's words \
+             are its brief: like an external request it never gets escalate=off; {afresh}"
+        )));
+    }
+    if target.derived {
+        return Err(ArchonError::Forbidden(format!(
+            "this item is a restack fix or refresh archond queued for another item's work: \
+             escalate=off is an operator grant for one standalone item; {afresh}"
+        )));
+    }
+    if let Some(initiative) = target.initiative {
+        return Err(ArchonError::Forbidden(format!(
+            "this item is a member of initiative {initiative}: escalate=off is an operator \
+             grant for one standalone item, never for an initiative's planned work; {afresh}"
+        )));
+    }
+    Ok(())
+}
+
+/// [`decide`] for `item` as it stands, on the pipeline a steer switched it to.
+pub(crate) async fn decide_for(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    asked: Option<EscalateMode>,
+    provenance: &Provenance,
+) -> Result<RiskChange, ArchonError> {
+    if asked.is_none() {
+        return Ok(RiskChange::Keep);
+    }
+    let (switched, reshaped, linked, key, derived) = {
+        let store = ctx.store.lock().await;
+        let switched = crate::executor::steer::switched_to(&store, item)?;
+        let reshaped = crate::executor::steer::reshaped(&store, item)?;
+        let key = store.import_key_of(&item.id)?;
+        let derived = generated_fix(&store, &item.id)?;
+        (
+            switched,
+            reshaped,
+            imported_link(&store, item)?,
+            key,
+            derived,
+        )
+    };
+    let target = Target {
+        pipeline: switched.as_deref().unwrap_or(&item.pipeline),
+        origin: item.origin.as_ref(),
+        imported: item.imported_from.as_deref().or(linked.as_ref()),
+        import_key: key.as_deref(),
+        derived,
+        initiative: item.initiative.as_ref(),
+        current: item.risk_acceptance.as_deref(),
+        reshaped,
+    };
+    decide(asked, target, provenance)
+}
+
+/// Whether `id` is a restack fix or refresh archond queued itself, not an
+/// item its caller queued `onto` another item's branch.
+fn generated_fix(store: &archon_queue::Store, id: &QueueItemId) -> Result<bool, ArchonError> {
+    let fix = store.stack_fix(id)?;
+    let onto = store.onto_branch(id)?;
+    assert!(
+        onto.is_none() || fix.is_some(),
+        "an onto item is indexed as a fix"
+    );
+    Ok(fix.is_some() && onto.is_none())
+}
+
+/// The issue `item` was imported from by its `imported` link: an item
+/// imported before `imported_from` was recorded has only that.
+fn imported_link(
+    store: &archon_queue::Store,
+    item: &QueueItem,
+) -> Result<Option<GithubRef>, ArchonError> {
+    if item.imported_from.is_some() {
+        return Ok(None);
+    }
+    let links = store.item_links(&item.id)?;
+    let imported = links
+        .into_iter()
+        .find(|link| link.relation == LinkRelation::Imported);
+    assert!(
+        imported.as_ref().is_none_or(|link| link.item == item.id),
+        "a link of this item"
+    );
+    Ok(imported.map(|link| link.reference))
+}
+
+/// Refuse `change` of an item whose build has started or succeeded: that
+/// build keeps the prompt it started with, and its PR and outcome say so.
+pub(crate) fn check_unstarted(item: &QueueItem, change: &RiskChange) -> Result<(), ArchonError> {
+    assert_eq!(
+        item.risk_accepted,
+        item.risk_acceptance.is_some(),
+        "the flag follows the citation"
+    );
+    if *change == RiskChange::Keep {
+        return Ok(());
+    }
+    let started = item.state.is_active() || matches!(item.state, QueueState::Succeeded { .. });
+    if !started {
+        return Ok(());
+    }
+    Err(ArchonError::InvalidTransition(format!(
+        "item {} is {}: its build keeps the prompt it started with, so change escalate while \
+         it is queued, or with retry_item",
+        item.id,
+        item.state.kind()
+    )))
+}
+
+/// What a change of an item's acceptance tells in its history. The Authority
+/// entries are written by the store, with the item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RiskNote {
+    pub text: String,
+}
+
+/// Apply `change` to `item`; what it tells when it changed.
+pub(crate) fn apply(item: &mut QueueItem, change: &RiskChange) -> Option<RiskNote> {
+    let note = match change {
+        RiskChange::Keep => return None,
+        RiskChange::Clear => {
+            // A concurrent change may have cleared it already: nothing to tell.
+            item.risk_acceptance.as_deref()?;
+            item.set_risk_acceptance(None);
+            RiskNote {
+                text: format!(
+                    "escalate of {} turned back on: risky work escalates again.",
+                    item.id
+                ),
+            }
+        }
+        RiskChange::Set(cited) => {
+            item.set_risk_acceptance(Some(cited.clone()));
+            let text = format!(
+                "escalate of {} turned off: {}. Its direct build lists the risks it takes \
+                 instead of escalating.",
+                item.id,
+                cited.line()
+            );
+            RiskNote { text }
+        }
+    };
+    assert_eq!(
+        item.risk_accepted,
+        matches!(change, RiskChange::Set(_)),
+        "the item follows the change"
+    );
+    Some(note)
+}
+
+/// Clear the acceptance of an item a steer moved off the direct pipeline's
+/// own stages; what that tells when it held one.
+pub(crate) fn clear_on_reshape(item: &mut QueueItem, why: &str) -> Option<RiskNote> {
+    let cleared = item.risk_acceptance.as_deref()?.clone();
+    item.set_risk_acceptance(None);
+    assert!(!item.risk_accepted, "a reshaped item escalates again");
+    let text = format!(
+        "{why}, so its {} no longer applies: escalate is on again and risky work escalates.",
+        cleared.line()
+    );
+    Some(RiskNote { text })
+}
+
+/// Post `note` to the item's history and publish the Authority entries the
+/// item's write appended.
+pub(crate) async fn announce(ctx: &DaemonContext, id: &QueueItemId, note: &RiskNote) {
+    super::items::post_note(ctx, id, &note.text).await;
+    publish_audits(ctx, id).await;
+}
+
+async fn publish_audits(ctx: &DaemonContext, id: &QueueItemId) {
+    let taken = ctx.store.lock().await.take_risk_audits(id);
+    match taken {
+        Ok(written) => crate::feed::publish(ctx, written),
+        Err(error) => {
+            tracing::error!(item = %id, %error, "risk audit entries are stored but not published");
+        }
+    }
+}
+
+/// Make sure the grant `item` holds is one it may hold and has its Authority
+/// entry, before its build takes the risk: or refuse to start.
+pub(crate) async fn ensure_audited(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+) -> Result<(), ArchonError> {
+    if item.risk_acceptance.is_none() {
+        return Ok(());
+    }
+    assert!(item.risk_accepted, "the flag follows the citation");
+    {
+        let mut store = ctx.store.lock().await;
+        check_eligible(&store, item)?;
+        store.ensure_risk_audit(item)?;
+    }
+    publish_audits(ctx, &item.id).await;
+    Ok(())
+}
+
+/// A stored grant is checked again when used: one stored by an earlier build
+/// on a fix, an imported item or an initiative member authorizes nothing.
+fn check_eligible(store: &archon_queue::Store, item: &QueueItem) -> Result<(), ArchonError> {
+    let linked = imported_link(store, item)?;
+    let key = store.import_key_of(&item.id)?;
+    let target = Target {
+        pipeline: &item.pipeline,
+        origin: item.origin.as_ref(),
+        imported: item.imported_from.as_deref().or(linked.as_ref()),
+        import_key: key.as_deref(),
+        derived: generated_fix(store, &item.id)?,
+        initiative: item.initiative.as_ref(),
+        current: item.risk_acceptance.as_deref(),
+        reshaped: false,
+    };
+    refuse_external(target).map_err(|error| {
+        error.with_detail(&format!(
+            "item {} holds a grant it may not use, so set escalate=on and retry it",
+            item.id
+        ))
+    })
+}
+
+/// At daemon start, restore the entry of every usable grant stored without
+/// one. One that fails is logged and never stops recovery.
+pub(crate) async fn restore_audits(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    let accepted = ctx.store.lock().await.risk_accepted_items()?;
+    for id in accepted {
+        let restored = match id {
+            Ok(id) => {
+                let item = ctx.store.lock().await.item(&id);
+                match item {
+                    Ok(item) => ensure_audited(ctx, &item).await,
+                    Err(error) => Err(error),
+                }
+                .map_err(|error| error.with_detail(&format!("item {id}")))
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = restored {
+            tracing::error!(%error, "accepted risk's Authority entry not restored");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_core::authority::{OperatorChannel, OperatorMessage};
+
+    fn cited(channel: OperatorChannel) -> RiskAcceptance {
+        let message = OperatorMessage {
+            agent: None,
+            seq: 14,
+            channel,
+            text: "it is a POC, build it on direct and accept the risk".into(),
+            at: archon_core::now(),
+        };
+        RiskAcceptance::cited(
+            &message,
+            "build it on direct and accept the risk",
+            message.at,
+        )
+        .expect("a quote")
+    }
+
+    fn direct() -> Target<'static> {
+        Target {
+            pipeline: DEFAULT_PIPELINE,
+            origin: None,
+            imported: None,
+            import_key: None,
+            derived: false,
+            initiative: None,
+            current: None,
+            reshaped: false,
+        }
+    }
+
+    fn thread(number: u64) -> GithubThread {
+        GithubThread {
+            repository: serde_json::from_str("\"o/r\"").unwrap(),
+            number: std::num::NonZeroU64::new(number).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_knob_left_out_changes_nothing_for_anyone() {
+        for who in [
+            Provenance::Agent,
+            Provenance::Operator(cited(OperatorChannel::Cli)),
+        ] {
+            assert_eq!(decide(None, direct(), &who).unwrap(), RiskChange::Keep);
+        }
+    }
+
+    #[test]
+    fn only_the_operator_turns_escalation_off() {
+        let refused = decide(Some(EscalateMode::Off), direct(), &Provenance::Agent).unwrap_err();
+        assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+        assert!(refused.to_string().contains("operator-only"), "{refused}");
+        let operator = Provenance::Operator(cited(OperatorChannel::AetherChat));
+        let set = decide(Some(EscalateMode::Off), direct(), &operator).unwrap();
+        let RiskChange::Set(acceptance) = set else {
+            panic!("an operator citation sets it")
+        };
+        assert_eq!(acceptance.cite(), "inbox 14");
+        let cli = Provenance::of(Authority::Operator);
+        assert!(matches!(
+            decide(Some(EscalateMode::Off), direct(), &cli).unwrap(),
+            RiskChange::Set(_)
+        ));
+        for agent in [
+            Authority::Orchestrator,
+            Authority::Daemon,
+            Authority::Unknown,
+        ] {
+            assert_eq!(Provenance::of(agent), Provenance::Agent);
+        }
+    }
+
+    #[test]
+    fn turning_escalation_back_on_is_a_tightening_anyone_may_ask_for() {
+        let held = cited(OperatorChannel::ArchonChat);
+        let accepted = Target {
+            current: Some(&held),
+            ..direct()
+        };
+        let on = Some(EscalateMode::On);
+        assert_eq!(
+            decide(on, accepted, &Provenance::Agent).unwrap(),
+            RiskChange::Clear
+        );
+        assert_eq!(
+            decide(on, direct(), &Provenance::Agent).unwrap(),
+            RiskChange::Keep
+        );
+        let adaptive = Target {
+            pipeline: "adaptive",
+            ..direct()
+        };
+        assert_eq!(
+            decide(on, adaptive, &Provenance::Agent).unwrap(),
+            RiskChange::Keep
+        );
+    }
+
+    #[test]
+    fn other_pipelines_refuse_escalate_off() {
+        let operator = Provenance::Operator(cited(OperatorChannel::AetherChat));
+        for pipeline in ["adaptive", "swarm"] {
+            let target = Target {
+                pipeline,
+                ..direct()
+            };
+            let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();
+            assert!(refused.to_string().contains(DIRECT_ONLY), "{refused}");
+        }
+        let reshaped = Target {
+            reshaped: true,
+            ..direct()
+        };
+        let refused = decide(Some(EscalateMode::Off), reshaped, &operator).unwrap_err();
+        assert!(refused.to_string().contains("reshaped"), "{refused}");
+    }
+
+    #[test]
+    fn an_external_request_never_gets_escalate_off() {
+        let origin = thread(7);
+        let target = Target {
+            origin: Some(&origin),
+            ..direct()
+        };
+        let on_thread = OperatorChannel::Github {
+            repository: origin.repository.clone(),
+            number: 7,
+            login: "lead".into(),
+        };
+        for channel in [OperatorChannel::AetherChat, on_thread, OperatorChannel::Cli] {
+            let operator = Provenance::Operator(cited(channel));
+            let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();
+            assert!(
+                refused.to_string().contains("external request"),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            decide(Some(EscalateMode::On), target, &Provenance::Agent).unwrap(),
+            RiskChange::Keep
+        );
+    }
+
+    #[test]
+    fn an_import_an_initiative_member_or_a_fix_never_gets_escalate_off() {
+        let issue = GithubRef {
+            host: "github.com".into(),
+            repo: "o/r".into(),
+            number: 9,
+            kind: archon_core::protocol::github_links::GithubKind::Issue,
+        };
+        let imported = Target {
+            imported: Some(&issue),
+            ..direct()
+        };
+        let initiative = InitiativeId::new();
+        let member = Target {
+            initiative: Some(&initiative),
+            ..direct()
+        };
+        let keyed = Target {
+            import_key: Some("github:github.com/o/r#9"),
+            ..direct()
+        };
+        let derived = Target {
+            derived: true,
+            ..direct()
+        };
+        let operator = Provenance::Operator(cited(OperatorChannel::Cli));
+        for (target, said) in [
+            (
+                imported,
+                "imported from the GitHub issue https://github.com/o/r/issues/9",
+            ),
+            (keyed, "import key \"github:github.com/o/r#9\""),
+            (derived, "restack fix or refresh"),
+            (member, "member of initiative"),
+        ] {
+            let refused = decide(Some(EscalateMode::Off), target, &operator).unwrap_err();
+            assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+            assert!(refused.to_string().contains(said), "{refused}");
+            assert_eq!(
+                decide(Some(EscalateMode::On), target, &Provenance::Agent).unwrap(),
+                RiskChange::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn a_reshape_clears_the_acceptance_with_a_note() {
+        let mut item =
+            crate::knobs::tests::queued_on("direct", archon_core::autonomy::ReviewLevel::None);
+        assert_eq!(clear_on_reshape(&mut item, "switched"), None);
+        let note = apply(
+            &mut item,
+            &RiskChange::Set(cited(OperatorChannel::AetherChat)),
+        )
+        .unwrap();
+        assert!(note.text.contains("risk accepted by operator (inbox 14)"));
+        assert_eq!(item.escalate(), EscalateMode::Off);
+        let note = clear_on_reshape(&mut item, "it was switched to adaptive").unwrap();
+        assert!(note.text.contains("no longer applies"), "{note:?}");
+        assert!(!item.risk_accepted && item.risk_acceptance.is_none());
+    }
+}

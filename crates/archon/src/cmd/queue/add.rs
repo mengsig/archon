@@ -56,6 +56,7 @@ pub async fn run(args: QueueAddArgs, json: bool) -> anyhow::Result<()> {
             report: args.report,
             merge: args.merge,
             tools: args.tools,
+            escalate: args.escalate,
         },
         origin: None,
     };

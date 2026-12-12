@@ -453,7 +453,7 @@ impl Store {
 
     /// The item an earlier import created under idempotency `key`.
     pub fn imported_item(&self, key: &str) -> Result<Option<QueueItem>, ArchonError> {
-        assert!(key.starts_with("github:"), "an import's key");
+        assert!(key.starts_with(IMPORT_KEY_PREFIX), "an import's key");
         let item = super::items::by_key(&self.conn, key)?;
         Ok(item)
     }
@@ -462,6 +462,54 @@ impl Store {
     /// (SQLite's `total_changes`), so a check can show that a path wrote nothing.
     pub fn rows_written(&self) -> u64 {
         self.conn.total_changes()
+    }
+}
+
+/// The idempotency key prefix `import_issue` alone queues items under.
+pub const IMPORT_KEY_PREFIX: &str = "github:";
+
+impl Store {
+    /// The key in the import namespace `item` was queued under, if any: an
+    /// import cut short before its `imported` link is known by that alone.
+    pub fn import_key_of(&self, item: &QueueItemId) -> Result<Option<String>, ArchonError> {
+        use rusqlite::OptionalExtension;
+        let key: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT idempotency_key FROM items WHERE id = ?1",
+                [item.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ctx("read an item's idempotency key")?;
+        let Some(key) = key else {
+            return Err(ArchonError::NotFound(format!("queue item {item}")));
+        };
+        // A bare prefix is still in the reserved namespace: an earlier caller's own key.
+        Ok(key.filter(|key| key.starts_with(IMPORT_KEY_PREFIX)))
+    }
+}
+
+impl Store {
+    /// Every readable item holding the operator's acceptance of risk; a
+    /// malformed row is left to the reads that report it.
+    pub fn risk_accepted_items(
+        &self,
+    ) -> Result<Vec<Result<QueueItemId, ArchonError>>, ArchonError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id FROM items \
+                 WHERE json_valid(data) AND json_extract(data, '$.risk_acceptance') IS NOT NULL \
+                 ORDER BY seq",
+            )
+            .ctx("prepare the risk-accepted items query")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .ctx("list risk-accepted items")?
+            .map(|id| QueueItemId::parse(&id.ctx("read a risk-accepted item")?))
+            .collect();
+        Ok(ids)
     }
 }
 

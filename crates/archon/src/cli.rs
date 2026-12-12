@@ -290,9 +290,10 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<RemoteCommand>,
     },
-    /// Hold dispatch globally, or for one repo or pipeline.
+    /// Hold dispatch globally or for one repo or pipeline; a pipeline or item
+    /// pause, and `--hard`, also pause running stage agents with their context.
     Pause(PauseArgs),
-    /// Lift a pause.
+    /// Lift a pause; the agents it paused continue where they were.
     Resume(PauseArgs),
     /// Wake a running stage's agent with a message: it continues the same
     /// stage attempt in its worktree and conversation.
@@ -366,15 +367,19 @@ pub enum Command {
     },
     /// Update archon and Aether, then restart what runs them.
     ///
-    /// After confirmation or with --yes, a detached updater verifies and
+    /// After confirmation on terminal input, or automatically with
+    /// --yes or noninteractive input, a detached updater verifies and
     /// installs the release, runs `aether update`, and hands over archond,
     /// Archon's own aetherd, the orchestrator and remote access. Running
     /// stages recover in Aether. Follow with `archon status` and resume with
     /// `archon update --yes`. Use --no-restart for a binary-only install.
     /// Exit 0: up to date or updated; 10 with --check: a newer release
     /// exists; 1: error.
-    #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
-                            archon update --yes --wait 600")]
+    #[command(
+        visible_alias = "upgrade",
+        after_help = "Examples:\n  archon update --check || archon update\n  \
+                            archon update --yes --wait 600"
+    )]
     Update(UpdateArgs),
     /// Run a confirmed update in the detached updater session.
     #[command(name = "_update-worker", hide = true)]
@@ -1069,6 +1074,10 @@ pub struct QueueAddArgs {
     /// Tool access: guarded or yolo; omitted uses daemon defaults.
     #[arg(long)]
     pub tools: Option<archon_core::autonomy::ToolsMode>,
+    /// Escalation of risky work: on (the default) or off, which accepts the
+    /// risk as the operator; direct pipeline only.
+    #[arg(long)]
+    pub escalate: Option<archon_core::autonomy::EscalateMode>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1112,12 +1121,15 @@ pub enum ReportCommand {
 #[derive(Debug, Args)]
 pub struct PauseArgs {
     /// Only this repository (name or repo_… id).
-    #[arg(long, conflicts_with = "pipeline")]
+    #[arg(long, conflicts_with_all = ["pipeline", "item"])]
     pub repo: Option<String>,
-    /// Only items using this pipeline.
-    #[arg(long)]
+    /// Only items using this pipeline; also pauses their running agents.
+    #[arg(long, conflicts_with = "item")]
     pub pipeline: Option<String>,
-    /// Also pause running stage agents in Aether (global only).
+    /// Only this item (qi_… id): pauses its agents in Aether, with their context.
+    #[arg(long)]
+    pub item: Option<String>,
+    /// Also pause running stage agents in Aether (global or --repo).
     #[arg(long)]
     pub hard: bool,
 }
@@ -1169,14 +1181,13 @@ pub enum DaemonCommand {
         #[arg(long, conflicts_with_all = ["keep_aether", "wait", "requeue"])]
         cancel: bool,
     },
-    /// Install archon and/or aether, then restart as `archon daemon restart`
-    /// does. A cargo build is rebuilt with `cargo install --git`; an
-    /// installer's binary updates itself with `<program> update`.
-    #[command(after_help = "Examples:\n  archon daemon upgrade --archon latest\n  \
+    /// Run the complete release update. Explicit program targets install
+    /// the named programs and restart the daemons.
+    #[command(after_help = "Examples:\n  archon daemon upgrade\n  \
                             archon daemon upgrade --archon main --aether 1.0.7 --wait 600")]
     Upgrade {
         /// What archon to install: a release such as 1.2.3, latest, or main.
-        #[arg(long, value_name = "TARGET", required_unless_present = "aether")]
+        #[arg(long, value_name = "TARGET")]
         archon: Option<String>,
         /// What aether to install: a release, latest, or main (dedicated
         /// mode only: in shared mode the aetherd is the operator's).
@@ -1498,13 +1509,27 @@ mod tests {
         assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
         assert!(!drain.requeue && !keep_aether);
         for args in [
-            vec!["daemon", "upgrade"],
             vec!["daemon", "upgrade", "--archon"],
             vec!["daemon", "restart", "--wait", "later"],
             vec!["daemon", "restart", "--archon", "latest"],
         ] {
             assert!(Cli::try_parse_from([vec!["archon"], args].concat()).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_upgrade_without_targets_requests_the_full_release() {
+        let Command::Daemon(DaemonCommand::Upgrade {
+            archon,
+            aether,
+            drain,
+        }) = parse(&["daemon", "upgrade"])
+        else {
+            panic!("daemon upgrade");
+        };
+        assert_eq!((archon, aether), (None, None));
+        assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
+        assert!(!drain.requeue);
     }
 
     #[test]
@@ -1967,11 +1992,27 @@ mod tests {
     }
 
     #[test]
-    fn pause_daemon_gc_and_json_parse() {
+    fn a_pause_names_one_scope_and_hard_goes_with_a_repository() {
         let Command::Pause(args) = parse(&["pause", "--hard"]) else {
             panic!()
         };
         assert!(args.hard && args.repo.is_none());
+        let Command::Pause(args) = parse(&["pause", "--item", "qi_1"]) else {
+            panic!()
+        };
+        assert_eq!(args.item.as_deref(), Some("qi_1"));
+        let Command::Resume(args) = parse(&["resume", "--repo", "api", "--hard"]) else {
+            panic!()
+        };
+        assert!(args.hard && args.repo.as_deref() == Some("api"));
+        for other in ["--repo", "--pipeline"] {
+            let two = ["archon", "pause", "--item", "a", other, "b"];
+            assert!(Cli::try_parse_from(two).is_err(), "{other} with --item");
+        }
+    }
+
+    #[test]
+    fn pause_daemon_gc_and_json_parse() {
         assert!(matches!(
             parse(&["resume-agent", "agt_1", "hand in the record"]),
             Command::ResumeAgent { .. }

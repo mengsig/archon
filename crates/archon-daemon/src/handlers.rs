@@ -32,6 +32,7 @@ pub(crate) use repos::{check_registration, repo_update_in_force};
 pub(crate) use settings::{overlay, settings_change};
 mod retry_autonomy;
 mod revise;
+pub(crate) mod risk_accept;
 mod settings;
 mod stage_agents;
 mod stages;
@@ -87,13 +88,50 @@ pub async fn update_item_autonomy_above_ceiling(
     ctx: &DaemonContext,
     item: &QueueItemId,
     autonomy: AutonomyPatch,
+    cited: archon_core::risk_acceptance::RiskAcceptance,
 ) -> Result<Reply, ArchonError> {
     let patch = ItemPatch {
         autonomy: Some(autonomy),
         ..ItemPatch::default()
     };
     let by = archon_core::plan_origin::Authority::Operator;
-    items::update_within(ctx, item, patch, (revise::Ceiling::Waived, by)).await
+    let provenance = risk_accept::Provenance::Operator(cited);
+    items::update_within(ctx, item, patch, (revise::Ceiling::Waived, by, provenance)).await
+}
+
+/// `enqueue` or `retry_item` that an operator message archond verified
+/// backs; `cited` decides `autonomy.escalate`. Only the authority path calls it.
+pub(crate) async fn route_cited(
+    ctx: &DaemonContext,
+    request: Request,
+    cited: archon_core::risk_acceptance::RiskAcceptance,
+) -> Result<Reply, ArchonError> {
+    let by = archon_core::plan_origin::Authority::Operator;
+    let provenance = risk_accept::Provenance::Operator(cited);
+    match request {
+        Request::Enqueue(enqueue) => items::enqueue_as(ctx, enqueue, (by, provenance)).await,
+        Request::RetryItem {
+            item,
+            autonomy,
+            model_plan,
+            model_reasons,
+            fresh,
+            brief_append,
+            stage_timeouts,
+        } => {
+            let retry = items::Retry {
+                autonomy,
+                model_plan,
+                model_reasons,
+                fresh,
+                brief_append,
+                stage_timeouts,
+                provenance,
+            };
+            items::retry(ctx, &item, retry, by).await
+        }
+        other => unreachable!("only enqueue and retry are cited: {}", command_name(&other)),
+    }
 }
 
 /// Validate and execute one request. Operator-only requests are refused
@@ -253,13 +291,18 @@ async fn refuse_early(
         let autonomy = match request {
             Request::UpdateItem { patch, .. } => patch.autonomy.as_ref(),
             Request::SteerItem { steer, .. } => steer.autonomy.as_ref(),
+            Request::Enqueue(enqueue) => Some(&enqueue.autonomy),
+            Request::RetryItem { autonomy, .. } => autonomy.as_ref(),
             _ => None,
         };
         if autonomy.is_some_and(|patch| {
-            patch.merge == Some(MergeMode::Auto) || patch.tools == Some(ToolsMode::Yolo)
+            patch.merge == Some(MergeMode::Auto)
+                || patch.tools == Some(ToolsMode::Yolo)
+                || patch.escalate == Some(archon_core::autonomy::EscalateMode::Off)
         }) {
             return Err(ArchonError::Forbidden(
-                "an observer device cannot set merge=auto or tools=yolo; pair it as an operator"
+                "an observer device cannot set merge=auto, tools=yolo or escalate=off; pair it \
+                 as an operator"
                     .into(),
             ));
         }
@@ -405,6 +448,13 @@ fn orchestrators_alone(
     for_an_agent(client, caller) && !request.is_read_only() && !stage_message
 }
 
+/// Whether the operator's own `archon` CLI or TUI on this host makes the call:
+/// not an agent's forwarded one, an MCP client or a paired device of any role.
+fn operator_at_host(client: ClientKind, by: SteeredBy) -> bool {
+    let own = client == ClientKind::ArchonCli && by == SteeredBy::Operator;
+    own && crate::design::current_device().is_none()
+}
+
 /// Whether a request is made for an agent: over MCP, or forwarded for one
 /// by any client.
 fn for_an_agent(client: ClientKind, caller: Option<&AetherAgentId>) -> bool {
@@ -532,11 +582,35 @@ pub(crate) async fn route(
         Request::RepoList => repos::list(ctx).await,
         Request::RepoRemove { repo } => repos::remove(ctx, &repo).await,
         Request::RepoUpdate { repo, patch } => repos::update(ctx, &repo, patch).await,
-        Request::Pause(target) => control::pause(ctx, client, target, true).await,
-        Request::Resume(target) => control::pause(ctx, client, target, false).await,
+        // Boxed: a pause's pass over the agents would grow every request's future.
+        Request::Pause(target) => {
+            Box::pin(control::pause(
+                ctx,
+                operator_at_host(client, by),
+                target,
+                true,
+            ))
+            .await
+        }
+        Request::Resume(target) => {
+            Box::pin(control::pause(
+                ctx,
+                operator_at_host(client, by),
+                target,
+                false,
+            ))
+            .await
+        }
         // Boxed: settling a stage would otherwise grow every request's future.
         Request::ResumeAgent { agent, message } => {
-            Box::pin(stage_agents::resume_agent(ctx, &agent, &message)).await
+            let by_orchestrator = by == SteeredBy::Orchestrator;
+            Box::pin(stage_agents::resume_agent(
+                ctx,
+                &agent,
+                &message,
+                by_orchestrator,
+            ))
+            .await
         }
         Request::FailStage { agent, reason } => {
             Box::pin(stage_agents::fail_stage(ctx, &agent, &reason)).await
@@ -618,13 +692,15 @@ async fn handle_adaptive(
         Request::UpdateInitiative { initiative, change } => {
             initiatives::update(ctx, &initiative, &change).await
         }
-        Request::SteerItem { item, steer } => steer::steer(ctx, by, &item, steer).await,
-        Request::UpdateItem { item, patch } => steer::update(ctx, by, &item, patch).await,
+        // Boxed: this dispatch frame would otherwise hold both large futures inline.
+        Request::SteerItem { item, steer } => Box::pin(steer::steer(ctx, by, &item, steer)).await,
+        Request::UpdateItem { item, patch } => Box::pin(steer::update(ctx, by, &item, patch)).await,
         Request::RecordLesson(draft) => lessons::record(ctx, client, draft).await,
         Request::Lessons(query) => lessons::list(ctx, &query).await,
         Request::UpdateLesson { lesson, patch } => lessons::update(ctx, &lesson, patch).await,
         Request::LessonsWhy { item } => lessons::why(ctx, &item).await,
         Request::LessonStats { repo } => lessons::stats(ctx, repo.as_ref()).await,
+        Request::PruneLessons(prune) => lessons::prune(ctx, &prune).await,
         Request::LearningCorrect(correction) => learning::correct(ctx, correction).await,
         Request::LearningWhy { item } => learning::why(ctx, &item).await,
         Request::LearningUndo { feedback } => learning::undo(ctx, &feedback).await,
@@ -722,6 +798,7 @@ async fn handle_queue(
                 fresh,
                 brief_append,
                 stage_timeouts,
+                provenance: risk_accept::Provenance::of(by.into()),
             };
             items::retry(ctx, &item, retry, by.into()).await
         }

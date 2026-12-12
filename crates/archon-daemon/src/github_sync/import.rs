@@ -34,8 +34,9 @@ pub(crate) fn key(reference: &GithubRef) -> String {
         Some(reference),
         "keyed by the normalized reference"
     );
+    let prefix = archon_queue::store::IMPORT_KEY_PREFIX;
     format!(
-        "github:{}/{}#{}",
+        "{prefix}{}/{}#{}",
         reference.host, reference.repo, reference.number
     )
 }

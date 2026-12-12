@@ -3,7 +3,8 @@ use crate::context::DaemonContext;
 use archon_core::error::ArchonError;
 use archon_core::id::{LessonId, QueueItemId};
 use archon_core::lesson::{
-    Lesson, LessonDraft, LessonPatch, LessonQuery, LessonScope, LessonSource, LessonState,
+    Lesson, LessonDraft, LessonPatch, LessonPrune, LessonQuery, LessonScope, LessonSource,
+    LessonState,
 };
 use archon_core::protocol::{ClientKind, Reply, RepoRef};
 
@@ -93,6 +94,31 @@ pub(super) async fn update(
     Ok(Reply::Lesson(store.update_lesson(lesson, patch)?))
 }
 
+pub(super) async fn prune(ctx: &DaemonContext, prune: &LessonPrune) -> Result<Reply, ArchonError> {
+    let store = ctx.store.lock().await;
+    let repo = prune.repo.as_ref().map(|r| store.repo(r)).transpose()?;
+    let stale_before = prune.stale_proposed_days.map(stale_cutoff).transpose()?;
+    let pruned = store.prune_lessons(repo.as_ref().map(|r| &r.id), stale_before, prune.dry_run)?;
+    assert!(pruned.iter().all(|l| l.state != LessonState::Active));
+    assert!(
+        prune.stale_proposed_days.is_some()
+            || pruned.iter().all(|l| l.state == LessonState::Retracted)
+    );
+    Ok(Reply::Lessons(pruned))
+}
+
+/// The creation time before which an unused proposal is stale.
+fn stale_cutoff(days: u32) -> Result<archon_core::Timestamp, ArchonError> {
+    if days == 0 {
+        return Err(ArchonError::Invalid(
+            "stale proposals are at least 1 day old".into(),
+        ));
+    }
+    archon_core::now()
+        .checked_sub_signed(chrono::Duration::days(i64::from(days)))
+        .ok_or_else(|| ArchonError::Invalid(format!("{days} days is out of range")))
+}
+
 pub(super) async fn why(ctx: &DaemonContext, item: &QueueItemId) -> Result<Reply, ArchonError> {
     Ok(Reply::LessonsWhy(Box::new(
         ctx.store.lock().await.lesson_why(item)?,
@@ -141,4 +167,18 @@ pub(super) async fn stats(
     assert!(stats.corrected <= stats.outcomes);
     assert!(stats.merged <= stats.outcomes);
     Ok(Reply::LessonStats(Box::new(stats)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stale_cutoff;
+
+    #[test]
+    fn stale_proposals_are_at_least_a_day_old_and_in_range() {
+        assert!(stale_cutoff(0).is_err());
+        assert!(stale_cutoff(u32::MAX).is_err());
+        let cutoff = stale_cutoff(30).unwrap();
+        let age = archon_core::now() - cutoff;
+        assert!(age >= chrono::Duration::days(30) && age < chrono::Duration::days(31));
+    }
 }

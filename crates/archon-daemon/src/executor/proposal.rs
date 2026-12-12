@@ -226,6 +226,9 @@ mod tests {
                     provider_switch: None,
                     initiative: None,
                     risk: None,
+                    risk_accepted: false,
+                    risk_acceptance: None,
+                    imported_from: None,
                     supersedes: None,
                     state: QueueState::Queued,
                     created_at: now,
@@ -245,6 +248,7 @@ mod tests {
             aether_run: None,
             workspace: "/tmp/carry-brief".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/carry".into(),
             state: archon_core::run::RunState::Running {
                 stage_id: "build".into(),

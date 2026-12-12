@@ -512,14 +512,17 @@ async fn a_failed_install_holds_nothing_and_restarts_nothing() {
     .await;
     let fake = h.ops.snapshot();
     assert_eq!(fake.installs.len(), 1);
-    assert_eq!(fake.installs[0].args, ["update", "--version", "v9.9.9"]);
+    assert_eq!(
+        fake.installs[0].args,
+        ["update", "--version", "v9.9.9", "--no-restart"]
+    );
     assert!(fake.restarts.is_empty());
     assert!(!h.ctx.ops.draining());
     let outcomes = h.notices(NotificationKind::Outcome).await;
     assert!(
         outcomes
             .iter()
-            .any(|t| t.contains("no release v9.9.9") && t.contains("Nothing was restarted")),
+            .any(|t| t.contains("no release v9.9.9") && t.contains("did not hand off a restart")),
         "{outcomes:?}"
     );
     worker.abort();

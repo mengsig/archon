@@ -10,7 +10,7 @@ use archon_pipeline::{review::CapFindings, ship::MAX_BODY_CHARS};
 use archon_queue::store::OutboxPurpose;
 
 use super::super::gh::{self, PullRequest};
-use super::evidence;
+use super::{evidence, follow_up_issues};
 use crate::context::DaemonContext;
 
 const CONVERTED_DRAFT: &str = "1";
@@ -329,7 +329,8 @@ impl GitHub<'_> {
         };
         let inline = section(&note);
         let fits = inline.chars().count() <= MAX_BODY_CHARS;
-        if fits && (blocked || cap.before_cap) {
+        // With an issue per follow-up, no collected one is filed beside them.
+        if fits && (blocked || cap.before_cap || follow_up_issues::enabled(ctx, self.repo)) {
             return Ok(inline);
         }
         let link = match self.issue(ctx, run, pr, &note, cap.fix_round).await {
@@ -631,7 +632,7 @@ fn bounded_body(body: &str, budget: usize) -> String {
     }
 }
 
-fn without(body: &str, marker: &str, end: &str) -> String {
+pub(super) fn without(body: &str, marker: &str, end: &str) -> String {
     let mut start = None;
     for (_, line) in markdown_lines(body).filter(|(kind, _)| *kind == LineKind::Prose) {
         let offset = line.as_ptr() as usize - body.as_ptr() as usize;

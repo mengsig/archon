@@ -551,6 +551,84 @@ async fn a_second_import_returns_the_first_item() {
     github.assert_only_reads();
 }
 
+/// An imported issue's words are its brief: like an external request, its
+/// item never gets escalate=off, an import from before it was recorded included.
+#[tokio::test]
+async fn an_imported_issue_never_gets_escalate_off() {
+    let github = Github::new();
+    github.serve(5, issue_json(5, "an issue", "the work"), "W/\"i1\"");
+    let h = harness(&github).await;
+    let request = Request::ImportIssue {
+        reference: reference(5, GithubKind::Issue),
+        pipeline: Some("direct".into()),
+        priority: None,
+    };
+    let Reply::Item(imported) = h.cli(request).await.unwrap() else {
+        panic!("import_issue replies its item");
+    };
+    let issue = reference(5, GithubKind::Issue);
+    assert_eq!(imported.imported_from.as_deref(), Some(&issue));
+    let mut legacy = h.item(&imported.id).await;
+    assert_eq!(
+        legacy.imported_from.as_deref(),
+        Some(&issue),
+        "it is stored"
+    );
+    let escalate_off = |item: &QueueItem| Request::UpdateItem {
+        item: item.id.clone(),
+        patch: archon_core::protocol::ItemPatch {
+            autonomy: Some(
+                archon_core::autonomy::AutonomyPatch::parse_list("escalate=off").unwrap(),
+            ),
+            ..Default::default()
+        },
+    };
+    let refused = h.cli(escalate_off(&imported)).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    let said = "imported from the GitHub issue https://github.com/o/r/issues/5";
+    assert!(refused.to_string().contains(said), "{refused}");
+    // An item imported before 1.7.2 has only its `imported` link.
+    legacy.imported_from = None;
+    h.ctx.store.lock().await.update_item(&legacy).unwrap();
+    let refused = h.cli(escalate_off(&legacy)).await.unwrap_err();
+    assert!(refused.to_string().contains(said), "{refused}");
+    // One cut short before its link was written has only its import key.
+    let unlinked = h.ctx.store.lock().await.unlink_github(
+        &imported.id,
+        &issue,
+        archon_core::protocol::github_links::LinkRelation::Imported,
+    );
+    assert!(unlinked.unwrap(), "the import's link is gone");
+    let refused = h.cli(escalate_off(&legacy)).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Forbidden(_)), "{refused}");
+    let keyed = "import key \"github:github.com/o/r#5\"";
+    assert!(refused.to_string().contains(keyed), "{refused}");
+    assert!(!h.item(&imported.id).await.risk_accepted);
+}
+
+/// Only `import_issue` queues under an import key, so an import's replay
+/// never returns an item the operator queued, or accepted the risk of.
+#[tokio::test]
+async fn the_import_key_namespace_is_import_issues_alone() {
+    let github = Github::new();
+    let h = harness(&github).await;
+    let mut request = common::enqueue_request(REPO_NAME, "direct", "squat", Default::default());
+    request.idempotency_key = Some("github:github.com/o/r#6".into());
+    request.autonomy = archon_core::autonomy::AutonomyPatch::parse_list("escalate=off").unwrap();
+    let refused = h.cli(Request::Enqueue(request.clone())).await.unwrap_err();
+    assert!(matches!(refused, ArchonError::Invalid(_)), "{refused}");
+    assert!(
+        refused.to_string().contains("reserved for import_issue"),
+        "{refused}"
+    );
+    request.idempotency_key = Some("mine-6".into());
+    let Reply::Item(own) = h.cli(Request::Enqueue(request)).await.unwrap() else {
+        panic!("an enqueue replies its item");
+    };
+    assert!(own.risk_accepted, "any other key is the caller's own");
+    assert!(github.calls().is_empty(), "nothing asked GitHub");
+}
+
 /// Without reader connections a read holds the writer: a repeat import still
 /// returns the first item rather than wait on its own lock.
 #[tokio::test]

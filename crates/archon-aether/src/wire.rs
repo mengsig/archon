@@ -200,16 +200,27 @@ pub enum Command {
         target: ArchiveTarget,
         archived: bool,
     },
+    /// Under an `idempotency_key` Aether replays its first answer to a repeat.
     Pause {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
+    /// Unpauses a paused agent; one that is not paused has its provider
+    /// suspension or inspection block lifted instead, so a repeat needs the key.
     Resume {
         agent: AetherAgentId,
         subtree: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     GetTask {
         id: AetherTaskId,
+    },
+    GetInbox {
+        agent: AetherAgentId,
+        after: u64,
     },
     Subscribe {
         after: Option<u64>,
@@ -641,6 +652,19 @@ fn span_in_text(message: &str) -> Option<ExpiredSpan> {
     ExpiredSpan::new(first.parse().ok()?, last.parse().ok()?)
 }
 
+/// The reply to `pause`: the agents it moved, root first; none when the
+/// tree was paused already.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Paused {
+    pub agents: Vec<PausedAgent>,
+}
+
+/// One agent a pause moved; the rest of its record is not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PausedAgent {
+    pub id: AetherAgentId,
+}
+
 /// The fields of Aether's `Agent` Archon reads; the rest are ignored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Agent {
@@ -655,8 +679,14 @@ pub struct Agent {
     pub status: serde_json::Value,
     #[serde(default)]
     pub paused: bool,
+    /// The root of the subtree pause holding it; absent under a pause of it alone.
+    #[serde(default)]
+    pub paused_via: Option<AetherAgentId>,
     #[serde(default)]
     pub current_task: Option<AetherTaskId>,
+    /// Inbox items through this sequence have been taken into a turn.
+    #[serde(default)]
+    pub inbox_cursor: Option<u64>,
     /// The Aether run it belongs to; a child's is its parent's.
     #[serde(default)]
     pub run: Option<AetherRunId>,
@@ -678,6 +708,34 @@ pub struct Agent {
     /// window, so the next wake restarts from the checkpoint.
     #[serde(default)]
     pub engine_session: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InboxItem {
+    pub agent_id: AetherAgentId,
+    pub seq: u64,
+    pub delivered_at: Timestamp,
+    pub kind: InboxKind,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InboxKind {
+    TaskCompleted {
+        task: AetherTaskId,
+        agent: Option<AetherAgentId>,
+    },
+    TaskFailed {
+        task: AetherTaskId,
+    },
+    TaskCancelled {
+        task: AetherTaskId,
+    },
+    ChildFailed {
+        agent: AetherAgentId,
+    },
+    #[serde(other)]
+    Other,
 }
 
 /// The fields of an agent's `stats` Archon reads.

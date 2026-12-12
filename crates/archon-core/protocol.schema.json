@@ -209,6 +209,31 @@
     "AetherTaskId": {
       "type": "string"
     },
+    "AgentHoldState": {
+      "description": "How far Aether is with a pause Archon holds an agent under.",
+      "oneOf": [
+        {
+          "const": "paused",
+          "description": "Aether acknowledged the pause of the agent's tree.",
+          "type": "string"
+        },
+        {
+          "const": "pausing",
+          "description": "Asked, not yet answered; archond asks again under the same key.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "Aether refused the pause, as for an agent that ended its turn: nothing\nof it runs, and Archon holds its wake and its timers.",
+          "type": "string"
+        },
+        {
+          "const": "resuming",
+          "description": "The last pause let go; Aether has not yet answered the resume.",
+          "type": "string"
+        }
+      ]
+    },
     "AgentNoteStatus": {
       "description": "The status an agent reports for a note.",
       "oneOf": [
@@ -577,6 +602,17 @@
       "additionalProperties": false,
       "description": "Some knobs; unset ones come from elsewhere. Used for configured\ndefaults and ceilings, a repository's registry ceiling, and enqueues.",
       "properties": {
+        "escalate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EscalateMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per item only (`off` needs the operator); no ceiling or default reads it."
+        },
         "merge": {
           "anyOf": [
             {
@@ -3377,6 +3413,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
           "description": "CLI only: the operator corrects one stage of a finished run.",
           "properties": {
             "cause": {
@@ -5482,6 +5532,13 @@
         "aether": {
           "$ref": "#/$defs/AetherLinkStatus"
         },
+        "agent_pauses": {
+          "description": "The pauses in force that hold agents, e.g. `item qi_...`, whether or\nnot a stage of theirs runs now.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "autonomy": {
           "$ref": "#/$defs/AutonomyPolicy",
           "description": "Global autonomy defaults and ceiling."
@@ -5668,6 +5725,13 @@
         },
         "pause": {
           "$ref": "#/$defs/PauseState"
+        },
+        "paused_agents": {
+          "description": "Stage agents an item, pipeline, hard repository or hard global pause\nholds in Aether with their context; resume continues them.",
+          "items": {
+            "$ref": "#/$defs/PausedAgent"
+          },
+          "type": "array"
         },
         "pid": {
           "format": "uint32",
@@ -7132,6 +7196,10 @@
             "null"
           ]
         },
+        "follow_up_issues": {
+          "$ref": "#/$defs/FollowUpIssues",
+          "default": "off"
+        },
         "learned_stage_timeouts": {
           "default": false,
           "type": "boolean"
@@ -7498,6 +7566,14 @@
         "message"
       ],
       "type": "object"
+    },
+    "EscalateMode": {
+      "description": "Whether a direct item's build escalates risky work (`on`, the default)\nor builds it because the operator accepted the risk (`off`). Per item\nand operator-only: never a ceiling, default or inherited knob.",
+      "enum": [
+        "on",
+        "off"
+      ],
+      "type": "string"
     },
     "FailReason": {
       "description": "Why a note failed.",
@@ -8050,6 +8126,13 @@
         "set_aside"
       ],
       "type": "object"
+    },
+    "FollowUpIssues": {
+      "enum": [
+        "off",
+        "on"
+      ],
+      "type": "string"
     },
     "Gate": {
       "enum": [
@@ -9503,6 +9586,13 @@
           "description": "How the cost of each stage run that delegated splits.",
           "type": "object"
         },
+        "follow_up_issue_error": {
+          "description": "Why a review follow-up of its pull request got no GitHub issue.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "gates": {
           "default": [],
           "description": "Operator gates of every run, oldest first.",
@@ -9865,6 +9955,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -9993,6 +10094,22 @@
             }
           ],
           "description": "The risk level its last delivery labelled its pull request with."
+        },
+        "risk_acceptance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskAcceptance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The operator citation behind `risk_accepted`."
+        },
+        "risk_accepted": {
+          "default": false,
+          "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+          "type": "boolean"
         },
         "routed_provider": {
           "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -10136,6 +10253,23 @@
         "at",
         "to",
         "by"
+      ],
+      "type": "object"
+    },
+    "KeptService": {
+      "description": "A registered process deliberately left running at settlement.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "name"
       ],
       "type": "object"
     },
@@ -10539,6 +10673,36 @@
         "text": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LessonPrune": {
+      "description": "What `archon lessons prune` deletes: retracted lessons and, when\n`stale_proposed_days` is set, unused proposals older than that.",
+      "properties": {
+        "dry_run": {
+          "default": false,
+          "description": "List what would go without deleting it.",
+          "type": "boolean"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "That repository's lessons only; every scope when unset."
+        },
+        "stale_proposed_days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -12725,6 +12889,17 @@
             "null"
           ]
         },
+        "follow_up_issues": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FollowUpIssues"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GitHub issues for review follow-ups; a repository needs ship = pr and\na GitHub `origin` to turn it on."
+        },
         "full_auto": {
           "description": "Reserved: enabling is refused until full-auto exists.",
           "type": [
@@ -12952,6 +13127,10 @@
         },
         {
           "properties": {
+            "hard": {
+              "description": "Also pause the agents of the repository's running items in Aether.\nCLI only.",
+              "type": "boolean"
+            },
             "name": {
               "$ref": "#/$defs/RepoRef"
             },
@@ -12967,6 +13146,7 @@
           "type": "object"
         },
         {
+          "description": "Starts no new item on the pipeline and pauses the agents of its\nrunning items in Aether, with their context.",
           "properties": {
             "name": {
               "type": "string"
@@ -12981,8 +13161,62 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Pause a live item's agents in Aether, with their context.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "scope": {
+              "const": "item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "item"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "PausedAgent": {
+      "description": "`DaemonStatus::paused_agents`: a stage agent a pause holds with its tree.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AetherAgentId"
+        },
+        "item": {
+          "$ref": "#/$defs/QueueItemId"
+        },
+        "scopes": {
+          "description": "What holds it, e.g. `item qi_...`, `pipeline adaptive`, `inspection`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "since": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/AgentHoldState"
+        }
+      },
+      "required": [
+        "agent",
+        "item",
+        "stage",
+        "scopes",
+        "since",
+        "state"
+      ],
+      "type": "object"
     },
     "PipelineEvidence": {
       "properties": {
@@ -13127,6 +13361,13 @@
         },
         "item": {
           "$ref": "#/$defs/QueueItemId"
+        },
+        "kept_services": {
+          "description": "Services observed alive at settlement. Their PIDs may since have exited.",
+          "items": {
+            "$ref": "#/$defs/KeptService"
+          },
+          "type": "array"
         },
         "pipeline": {
           "type": "string"
@@ -13888,6 +14129,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -13987,6 +14239,22 @@
             }
           ],
           "description": "The risk level its last delivery labelled its pull request with."
+        },
+        "risk_acceptance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskAcceptance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The operator citation behind `risk_accepted`."
+        },
+        "risk_accepted": {
+          "default": false,
+          "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+          "type": "boolean"
         },
         "routed_provider": {
           "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -14851,6 +15119,17 @@
                 "id": {
                   "$ref": "#/$defs/QueueItemId"
                 },
+                "imported_from": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/GithubRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+                },
                 "initiative": {
                   "anyOf": [
                     {
@@ -14956,6 +15235,22 @@
                     }
                   ],
                   "description": "The risk level its last delivery labelled its pull request with."
+                },
+                "risk_acceptance": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RiskAcceptance"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The operator citation behind `risk_accepted`."
+                },
+                "risk_accepted": {
+                  "default": false,
+                  "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+                  "type": "boolean"
                 },
                 "routed_provider": {
                   "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -18547,6 +18842,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
           "additionalProperties": false,
           "description": "CLI only: the operator corrects one stage of a finished run.",
           "properties": {
@@ -20527,6 +20836,50 @@
       "required": [
         "reviewed",
         "passed"
+      ],
+      "type": "object"
+    },
+    "RiskAcceptance": {
+      "description": "Who accepted the risk, where and when, as archond verified it.",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/OperatorChannel",
+          "description": "Where the operator said it."
+        },
+        "inbox": {
+          "description": "The operator inbox sequence cited; `None` from the operator's CLI.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quote": {
+          "description": "The operator's words, verbatim and in full, as archond verified them.",
+          "type": "string"
+        },
+        "said_at": {
+          "description": "When the operator said it.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "set_at": {
+          "description": "When archond recorded it on the item.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "who": {
+          "description": "`operator`, or the GitHub login with operator standing.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "quote",
+        "who",
+        "said_at",
+        "set_at"
       ],
       "type": "object"
     },
@@ -23928,7 +24281,7 @@
     "item_status"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 29,
+  "protocol_version": 30,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

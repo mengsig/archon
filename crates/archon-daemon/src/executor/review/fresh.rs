@@ -20,6 +20,8 @@ struct Replacement {
     reader: Option<String>,
     #[serde(default)]
     exhausted: bool,
+    #[serde(default, skip_serializing)]
+    pass_only: bool,
 }
 
 impl Replacement {
@@ -49,7 +51,10 @@ fn read(store: &Store, stage: &StageRun) -> Result<Vec<Replacement>, ArchonError
     let Some(raw) = store.kv_get(&key)? else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("{key}: {e}")))
+    let mut list: Vec<Replacement> =
+        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("{key}: {e}")))?;
+    list.retain(|replacement| !replacement.pass_only);
+    Ok(list)
 }
 
 fn save(store: &mut Store, stage: &StageRun, list: &[Replacement]) -> Result<(), ArchonError> {
@@ -278,6 +283,7 @@ async fn replacement_note(
                 seen,
                 reader: None,
                 exhausted: false,
+                pass_only: false,
             };
             let note = request.instruction();
             list.push(request);

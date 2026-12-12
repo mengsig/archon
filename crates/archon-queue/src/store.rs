@@ -21,7 +21,7 @@ mod feed;
 mod gates;
 mod github_links;
 mod github_objects;
-pub use github_objects::{CachedObject, MAX_ETAG_BYTES, SyncTarget};
+pub use github_objects::{CachedObject, IMPORT_KEY_PREFIX, MAX_ETAG_BYTES, SyncTarget};
 mod github_outbox;
 pub use github_outbox::{
     MAX_OUTBOX_ERROR_CHARS, OutboxIntent, OutboxPurpose, OutboxRow, OutboxState,
@@ -41,6 +41,7 @@ mod pull_requests;
 mod queue_timing;
 mod repos;
 mod retention;
+mod risk_audit;
 mod routing;
 mod work_units;
 pub use retention::HistoryPruned;
@@ -700,6 +701,23 @@ impl Store {
     /// Paused repositories must exist; lists must not repeat an entry.
     pub fn set_pause_state(&mut self, pause: &PauseState) -> Result<(), ArchonError> {
         settings::set_pause(&mut self.conn, pause)
+    }
+    /// [`Self::set_pause_state`] and [`Self::kv_update`] in one transaction:
+    /// a pause's dispatch flag and the record of what it holds, all or none.
+    pub fn set_pause_state_with(
+        &mut self,
+        pause: &PauseState,
+        set: &[(&str, &str)],
+        delete: &[&str],
+    ) -> Result<(), ArchonError> {
+        for key in set
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(delete.iter().copied())
+        {
+            intent::check_public_key(key)?;
+        }
+        settings::set_pause_with(&mut self.conn, pause, set, delete)
     }
 
     // ----- feed and questions -------------------------------------------------

@@ -8,6 +8,7 @@
 //! is returned as a `FollowUp` and run once the run table is released.
 
 pub(crate) mod acceptance;
+pub(crate) mod agent_hold;
 pub mod archive;
 pub mod coordination;
 mod dependencies;
@@ -98,6 +99,7 @@ pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
 pub(crate) use run_node::{is_node_agent, node_run, prune_retired_node_agents};
+pub(crate) use ship::follow_up_issue_error;
 pub(crate) use ship::{prune_finished_ships, shipped_commit, withdraw_owed_merge};
 pub(crate) use spawn::reserved_models;
 pub(crate) use spawn::{
@@ -142,6 +144,8 @@ pub struct RunTable {
     /// Per-stage turn locks: a task's settlement and a resume to a new task
     /// never interleave. Weak, so an idle stage keeps none.
     pub turn_locks: BTreeMap<StageRunId, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    /// Held by one pass of the pause ledger at a time.
+    pub hold_pass: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Wait for stage `id`'s turn lock, held by whoever settles one of its tasks
@@ -216,6 +220,7 @@ pub(crate) struct Cleanup {
 pub(crate) struct Teardown {
     pub item: QueueItemId,
     pub tree: PathBuf,
+    pub team: bool,
     pub mark: crate::gc::Mark,
 }
 
@@ -551,10 +556,18 @@ async fn read_end(
     let moved_to = moved_to.expect("a stage a wake moved is on the new task");
     // An end naming no task is never taken for the new task's: until Aether
     // shows that task's outcome, its own event or the sweep's read settles it.
-    if let Some(outcome) = ctx.backend.task_outcome(moved_to).await? {
+    let outcome = ctx.backend.task_outcome(moved_to).await?;
+    let mut store = ctx.store.lock().await;
+    // The held end a note answered, read again, is no outcome of this end:
+    // the sweep settles the stage by Aether's agent state instead.
+    let replayed = match &outcome {
+        Some(outcome) => wake::replays_noted_end(&store, &current, outcome)?,
+        None => false,
+    };
+    if let Some(outcome) = outcome.filter(|_| !replayed) {
         return Ok(EndReading::Outcome(outcome));
     }
-    wake::end_unread(&mut *ctx.store.lock().await, &current)?;
+    wake::end_unread(&mut store, &current)?;
     Ok(EndReading::Stale)
 }
 
@@ -587,6 +600,17 @@ pub async fn stage_deadline_stopped(
     };
     drop(turn);
     run_follow_up(ctx, follow).await
+}
+
+/// The IDs of the role blockers the review gate holds open for `run`'s newest
+/// stage at `head`; for tests of the gate.
+#[doc(hidden)]
+pub async fn open_role_blockers(
+    ctx: &DaemonContext,
+    run: &archon_core::run::PipelineRun,
+    head: &str,
+) -> Result<Vec<String>, ArchonError> {
+    review::open_role_blockers(ctx, run, head).await
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, settled
@@ -741,8 +765,10 @@ pub async fn decide_gate(
 /// On daemon start: rebuild drivers for active runs with `RunDriver::resume`
 /// and requeue `dispatching` items that never got a run. `ctx.recovery`
 /// counts the runs as they recover and is finished once all did; a failure
-/// is left to the caller, which decides between standby and an exit.
+/// is left to the caller, which decides between standby and an exit. First,
+/// every accepted risk stored without its Authority entry gets it.
 pub async fn recover(ctx: &DaemonContext) -> Result<(), ArchonError> {
+    crate::handlers::risk_accept::restore_audits(ctx).await?;
     let follow = recover::recover(ctx).await?;
     run_follow_up(ctx, follow).await?;
     ctx.recovery.finish();
@@ -877,18 +903,15 @@ async fn deliver_and_tidy(ctx: &DaemonContext, round: &mut Round, follow: Follow
         round.record(resume::check(ctx, &stage).await);
     }
     let ships = runs_by_repository(ctx, round, dedup(follow.ship)).await;
-    for shipped in lanes::run(ships, |run| async move { ship::deliver(ctx, &run).await }).await {
+    // Delivery can re-enter review verification. Keep its future out of each lane's stack frame.
+    for shipped in lanes::run(ships, |run| {
+        Box::pin(async move { ship::deliver(ctx, &run).await })
+    })
+    .await
+    {
         round.record(shipped);
     }
-    // One per owner, as each holds its owner's mark; before the cleanups, which mark it too.
-    for Teardown { item, tree, mark } in follow.stacks {
-        let torn = crate::compose::tear_down(ctx, &item, &tree, "after its run ended").await;
-        // The services its stages declared, and whatever else they left.
-        let reaped = reap::run_end(ctx, &tree).await;
-        drop(mark);
-        round.record(torn.map(|()| FollowUp::default()));
-        round.record(reaped);
-    }
+    tear_down_runs(ctx, round, follow.stacks).await;
     for build in dedup(follow.release_builds) {
         round.record(release_item_build(ctx, build).await);
     }
@@ -898,6 +921,31 @@ async fn deliver_and_tidy(ctx: &DaemonContext, round: &mut Round, follow: Follow
     }
     for run in dedup(follow.discard) {
         round.record(discard::discard(ctx, &run).await);
+    }
+}
+
+/// Each teardown holds the owner's mark, which worktree cleanup takes next.
+async fn tear_down_runs(ctx: &DaemonContext, round: &mut Round, stacks: Vec<Teardown>) {
+    for Teardown {
+        item,
+        tree,
+        team,
+        mark,
+    } in stacks
+    {
+        assert!(
+            tree.starts_with(&ctx.paths.worktrees),
+            "teardowns use managed trees"
+        );
+        assert_ne!(
+            tree, ctx.paths.worktrees,
+            "the worktree root belongs to no run"
+        );
+        let torn = crate::compose::tear_down(ctx, &item, &tree, "after its run ended").await;
+        let reaped = reap::run_end(ctx, &tree, team).await;
+        drop(mark);
+        round.record(torn.map(|()| FollowUp::default()));
+        round.record(reaped);
     }
 }
 
@@ -975,7 +1023,7 @@ async fn release_item_build(
             crate::build_cache::forget_release(&mut store, &build.item)?;
             return Ok(FollowUp::default());
         }
-        if !crate::build_cache::is_idle(&store, &build.item)? {
+        if !crate::build_cache::is_idle(&store, &build.item, &ctx.paths.worktrees)? {
             return Ok(FollowUp::default());
         }
         let claimed = crate::build_cache::claim_item(&ctx.paths, &build.repo_name, &build.item)?;

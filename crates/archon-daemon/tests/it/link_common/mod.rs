@@ -610,6 +610,9 @@ fn queue_item(repo: &Repo) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: archon_core::now(),
         updated_at: archon_core::now(),
@@ -625,6 +628,7 @@ fn pipeline_run(item: &QueueItemId) -> PipelineRun {
         aether_run: None,
         workspace: "/wt/alpha/x".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/x".into(),
         state: RunState::Running {
             stage_id: "implement".into(),

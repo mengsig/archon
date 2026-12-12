@@ -83,6 +83,9 @@ pub fn item(repo: Option<&Repo>, title: &str) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: t(1),
         updated_at: t(1),
@@ -113,6 +116,7 @@ pub fn run_for(item: &QueueItem) -> PipelineRun {
         aether_run: None,
         workspace: "/wt/alpha/x".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/x".into(),
         state: RunState::Running {
             stage_id: "implement".into(),

@@ -66,7 +66,7 @@ pub fn plan(
     cargo_bin: Option<&Path>,
 ) -> Result<InstallStep, ArchonError> {
     assert!(binary.is_absolute(), "{} is located", binary.display());
-    let args: Vec<String> = match (by_cargo(binary, cargo_bin), target) {
+    let mut args: Vec<String> = match (by_cargo(binary, cargo_bin), target) {
         (true, UpgradeTarget::Latest) => {
             return Err(ArchonError::Invalid(format!(
                 "{program} at {} is a cargo build; name a release or main",
@@ -91,7 +91,16 @@ pub fn plan(
     };
     let command = match by_cargo(binary, cargo_bin) {
         true => PathBuf::from("cargo"),
-        false => binary.to_path_buf(),
+        false => {
+            args.push(
+                match program {
+                    Program::Aether => "--yes",
+                    Program::Archon => "--no-restart",
+                }
+                .into(),
+            );
+            binary.to_path_buf()
+        }
     };
     Ok(InstallStep {
         program,
@@ -150,25 +159,38 @@ mod tests {
     }
 
     #[test]
-    fn an_installer_binary_updates_itself() {
+    fn archons_installer_binary_updates_itself() {
         let release = plan_for(
             "/home/op/.local/bin/archon",
             UpgradeTarget::Version("1.2.3".into()),
         )
         .unwrap();
         assert_eq!(release.command, Path::new("/home/op/.local/bin/archon"));
-        assert_eq!(release.args, ["update", "--version", "v1.2.3"]);
+        assert_eq!(
+            release.args,
+            ["update", "--version", "v1.2.3", "--no-restart"]
+        );
         let latest = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Latest).unwrap();
-        assert_eq!(latest.args, ["update"]);
+        assert_eq!(latest.args, ["update", "--no-restart"]);
         let main = plan_for("/home/op/.local/bin/archon", UpgradeTarget::Main);
         assert!(main.unwrap_err().to_string().contains("built by cargo"));
     }
 
     #[test]
-    fn without_a_cargo_directory_nothing_is_a_cargo_build() {
+    fn aethers_installer_binary_confirms_the_update() {
         let binary = Path::new("/home/op/.cargo/bin/aether");
-        let step = plan(Program::Aether, &UpgradeTarget::Latest, binary, None).unwrap();
-        assert_eq!(step.command, binary);
+        let latest = plan(Program::Aether, &UpgradeTarget::Latest, binary, None).unwrap();
+        assert_eq!(latest.command, binary);
+        assert_eq!(latest.args, ["update", "--yes"]);
+        let version = UpgradeTarget::Version("1.5.5".into());
+        let release = plan(Program::Aether, &version, binary, None).unwrap();
+        assert_eq!(release.args, ["update", "--version", "v1.5.5", "--yes"]);
+        let cargo = plan(Program::Aether, &version, binary, binary.parent()).unwrap();
+        assert_eq!(cargo.command, Path::new("cargo"));
+        assert_eq!(
+            cargo.args.join(" "),
+            "install --locked --git https://github.com/mengsig/aether --tag v1.5.5 aether"
+        );
         assert!(!by_cargo(binary, None));
         assert!(!by_cargo(binary, Some(Path::new("/home/op/.cargo"))));
     }

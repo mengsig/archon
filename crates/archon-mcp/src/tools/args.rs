@@ -666,14 +666,19 @@ fn pause_target(args: &mut Args) -> Result<PauseTarget, ToolError> {
         ("global", Some(_)) => Err(args.error("name", "must be omitted when scope is `global`")),
         ("repo", Some(name)) => Ok(PauseTarget::Repo {
             name: RepoRef(name),
+            hard: false,
         }),
         ("pipeline", Some(name)) => Ok(PauseTarget::Pipeline { name }),
-        ("repo" | "pipeline", None) => {
+        ("item", Some(name)) => match QueueItemId::parse(&name) {
+            Ok(item) => Ok(PauseTarget::Item { item }),
+            Err(error) => Err(args.error("name", format_args!("is not an item id: {error}"))),
+        },
+        ("repo" | "pipeline" | "item", None) => {
             Err(args.error("name", format_args!("is required when scope is `{scope}`")))
         }
         (other, _) => Err(args.error(
             "scope",
-            format_args!("is {other:?}; expected one of global, repo, pipeline"),
+            format_args!("is {other:?}; expected one of global, repo, pipeline, item"),
         )),
     }
 }

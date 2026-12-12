@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use archon_core::id::QueueItemId;
 use archon_core::operator_commands::OPERATOR_COMMANDS;
 use archon_core::protocol::{PauseTarget, RepoRef};
 
@@ -140,12 +141,21 @@ fn parse_pause_target(rest: &str, verb: &str) -> Result<PauseTarget, String> {
         ["hard"] => Ok(PauseTarget::Global { hard: true }),
         ["repo", name] => Ok(PauseTarget::Repo {
             name: RepoRef((*name).to_owned()),
+            hard: false,
+        }),
+        ["repo", name, "hard"] => Ok(PauseTarget::Repo {
+            name: RepoRef((*name).to_owned()),
+            hard: true,
         }),
         ["pipeline", name] => Ok(PauseTarget::Pipeline {
             name: (*name).to_owned(),
         }),
+        ["item", id] => match QueueItemId::parse(id) {
+            Ok(item) => Ok(PauseTarget::Item { item }),
+            Err(error) => Err(format!("/{verb} item: {error}")),
+        },
         _ => Err(format!(
-            "usage: /{verb} [hard | repo <name> | pipeline <name>]"
+            "usage: /{verb} [hard | repo <name> [hard] | pipeline <name> | item <qi_…>]"
         )),
     }
 }
@@ -299,9 +309,26 @@ mod tests {
         assert_eq!(
             parse_line("/pause repo api"),
             ChatInput::Command(SlashCommand::Pause(PauseTarget::Repo {
-                name: RepoRef("api".into())
+                name: RepoRef("api".into()),
+                hard: false,
             }))
         );
+        assert_eq!(
+            parse_line("/resume repo api hard"),
+            ChatInput::Command(SlashCommand::Resume(PauseTarget::Repo {
+                name: RepoRef("api".into()),
+                hard: true,
+            }))
+        );
+        let item = QueueItemId::new();
+        assert_eq!(
+            parse_line(&format!("/pause item {item}")),
+            ChatInput::Command(SlashCommand::Pause(PauseTarget::Item { item }))
+        );
+        assert!(matches!(
+            parse_line("/pause item nope"),
+            ChatInput::Invalid(_)
+        ));
         assert!(matches!(parse_line("/pause repo"), ChatInput::Invalid(_)));
     }
 

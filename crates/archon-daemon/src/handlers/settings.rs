@@ -2,9 +2,11 @@
 //! at one scope, and the values in force there with their sources.
 
 use archon_core::autonomy::ProposalMode;
+use archon_core::config::FollowUpIssues;
 use archon_core::error::ArchonError;
 use archon_core::id::RepoId;
 use archon_core::protocol::{Reply, RepoRef};
+use archon_core::repo::{Repo, ShipMode, github_slug};
 use archon_core::settings::{OperatorSettings, SettingsView};
 
 use crate::context::DaemonContext;
@@ -70,7 +72,31 @@ pub(crate) async fn settings_change(
         }
     }
     settings.validate(crate::settings::scope(id.as_ref()))?;
+    let turned_on = |s: &OperatorSettings| s.follow_up_issues == Some(FollowUpIssues::On);
+    if turned_on(&settings)
+        && !turned_on(&current)
+        && let Some(repo) = env(ctx, repo).await?.repo
+    {
+        require_github_pr(&repo).await?;
+    }
     Ok((id, current, settings))
+}
+
+/// Follow-up issues are filed beside a pull request on GitHub, so only a
+/// repository that delivers one there may turn them on.
+async fn require_github_pr(repo: &Repo) -> Result<(), ArchonError> {
+    assert!(repo.path.is_absolute(), "registered paths are canonical");
+    let root = repo.path.clone();
+    let origin = super::repos::blocking(move || crate::worktree::stack::origin_url(&root)).await?;
+    let github = origin.as_deref().and_then(github_slug).is_some();
+    if repo.ship == ShipMode::Pr && github {
+        return Ok(());
+    }
+    Err(ArchonError::Invalid(format!(
+        "follow_up_issues = on needs ship = pr and a github.com `origin`, which {} does not \
+         have; set it with `archon repo set {} --ship pr`, or leave follow_up_issues off",
+        repo.name, repo.name
+    )))
 }
 
 pub(crate) async fn overlay(

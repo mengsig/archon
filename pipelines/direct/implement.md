@@ -4,6 +4,8 @@
 
 Work in `{{workspace}}` on `{{branch}}` (based on `{{base_branch}}`) of
 `{{repo.name}}`; never touch the operator's checkout at `{{repo.path}}`.
+For absolute paths under `{{repo.path}}` in the brief, use the same relative
+paths in your worktree. Make requested repository changes there.
 Attempt {{attempt}}: build on what the branch holds past `{{base_commit}}`.
 
 {{feedback}}

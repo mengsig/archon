@@ -155,7 +155,9 @@ fn question_text(tool: &str, question: &Question) -> String {
 
 fn ok(tool: &str) -> &'static str {
     match tool {
-        "pause" => "Paused. Nothing new starts in that scope until resume.",
+        "pause" => {
+            "Paused. Nothing new starts in that scope until resume; a pipeline or item pause also holds its running agents, with their context."
+        }
         "resume" => "Resumed.",
         "fail_stage" => "Failed the stage.",
         "notify" => "Posted to the operator's chat.",
@@ -905,7 +907,15 @@ fn daemon_status(status: &DaemonStatus) -> String {
         + &message_caps_text(&status.message_caps)
         + &clarifications_text(&status.clarifications)
         + &engine_holds_text(&status.engine_holds)
+        + &paused_agents_text(&status.paused_agents)
         + &stale_text(status.health.as_ref())
+}
+
+fn paused_agents_text(agents: &[archon_core::protocol::PausedAgent]) -> String {
+    agents
+        .iter()
+        .map(|agent| format!("\nHeld in Aether: {}.", agent.describe()))
+        .collect()
 }
 
 fn engine_holds_text(holds: &[archon_core::protocol::EngineHoldStatus]) -> String {
@@ -1118,6 +1128,9 @@ fn pause_text(status: &DaemonStatus) -> String {
     }
     parts.extend(pause.repos.iter().map(|r| format!("repo {r}")));
     parts.extend(pause.pipelines.iter().map(|p| format!("pipeline {p}")));
+    let listed = parts.clone();
+    let agents = status.agent_pauses.iter().filter(|p| !listed.contains(p));
+    parts.extend(agents.map(|p| format!("{p} (agents)")));
     match parts.is_empty() {
         true => "nothing".to_owned(),
         false => parts.join(", "),
@@ -1204,6 +1217,31 @@ mod storage_tests {
         assert!(text.ends_with("never raises it."), "{text}");
         directive.text = "be bold".into();
         assert!(directive_recorded(&directive).contains(": be bold. Every trigger"));
+    }
+
+    #[test]
+    fn queue_status_lists_each_agent_held_in_aether() {
+        assert_eq!(paused_agents_text(&[]), "");
+        let held: archon_core::protocol::PausedAgent = serde_json::from_value(serde_json::json!({
+            "agent": "agt_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "item": "qi_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "stage": "review",
+            "scopes": ["item qi_01BX5ZZKBKACTAV9WEVGEMMVS1", "quota hold"],
+            "since": "2026-12-10T16:00:00Z",
+            "state": "pausing",
+        }))
+        .unwrap();
+        let text = paused_agents_text(&[held]);
+        assert!(
+            text.starts_with(
+                "\nHeld in Aether: agent agt_01BX5ZZKBKACTAV9WEVGEMMVS1 of stage review"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("being paused") && text.ends_with("quota hold."),
+            "{text}"
+        );
     }
 
     #[test]

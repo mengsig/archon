@@ -103,6 +103,7 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
             json!({"item": qi(), "model_plan": plan(), "model_reasons": {"implement": "Rebase only"}, "stage_timeouts": {"implement": 30}}),
         ),
         ("pause", json!({"scope": "repo", "name": "web"})),
+        ("pause", json!({"scope": "item", "name": qi()})),
         ("resume", json!({"scope": "pipeline", "name": "direct"})),
         (
             "resume_agent",
@@ -896,6 +897,9 @@ pub(super) fn item(state: QueueState) -> QueueItem {
         provider_switch: None,
         initiative: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
+        imported_from: None,
         state,
         created_at: archon_core::now(),
         updated_at: archon_core::now(),
@@ -1283,6 +1287,7 @@ fn get_item_shows_recorded_reasons_next_to_choices_and_omits_missing_reasons() {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
         clarifications: Vec::new(),
@@ -1369,6 +1374,7 @@ fn get_item_shows_the_risk_class_and_the_reason_for_each_sized_effort() {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
         clarifications: Vec::new(),
@@ -1435,6 +1441,7 @@ fn get_item_lists_the_steers_made_to_the_item() {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
         clarifications: Vec::new(),
@@ -1521,6 +1528,7 @@ fn list_queue_and_get_item_expose_stable_waiting_reasons_in_text_and_json() {
                 waiting_reason: Some(wait.clone()),
                 switched_to: None,
                 merges: Vec::new(),
+                follow_up_issue_error: None,
                 stage_warnings: Vec::new(),
                 message_caps: Vec::new(),
                 clarifications: Vec::new(),
@@ -1587,6 +1595,7 @@ fn dependency_titles_are_escaped_in_waiting_text() {
                 waiting_reason: Some(wait),
                 switched_to: None,
                 merges: Vec::new(),
+                follow_up_issue_error: None,
                 stage_warnings: Vec::new(),
                 message_caps: Vec::new(),
                 clarifications: Vec::new(),
@@ -1618,7 +1627,9 @@ fn the_tool_list_stays_within_its_budget() {
     const FROM_1_0: usize = 25;
     const INTENT_BINDING_BYTES: usize = 2 * 1024;
     const INTENT_RECORD_BYTES: usize = 2 * 1024;
-    const FROM_1_0_BUDGET_BYTES: usize = 20_000 + INTENT_BINDING_BYTES;
+    // `autonomy.escalate` on `enqueue` and `request_authority`, operator-only (1.7.2).
+    const ESCALATE_BYTES: usize = 256;
+    const FROM_1_0_BUDGET_BYTES: usize = 20_000 + INTENT_BINDING_BYTES + ESCALATE_BYTES;
     // `submit_verdict`, which every verdict-holding stage calls before it completes.
     const VERDICT_CHECK_BYTES: usize = 512;
     const TIMING_REPORT_BYTES: usize = 512;
@@ -1636,6 +1647,7 @@ fn the_tool_list_stays_within_its_budget() {
     // `resume_agent` and `fail_stage` (1.7.2).
     const STAGE_AGENT_BYTES: usize = 1024;
     const BUDGET_BYTES: usize = 33 * 1024
+        + ESCALATE_BYTES
         + STAGE_AGENT_BYTES
         + ITEM_DEADLINE_BYTES
         + WITHDRAW_QUESTION_BYTES

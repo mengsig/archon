@@ -544,18 +544,23 @@ fn mode_rule(mode: WorkspaceMode) -> &'static str {
     match mode {
         WorkspaceMode::Worktree => {
             "It is this run's own git worktree, shared with its other stages. Never touch \
-             another worktree, another branch or the operator's own checkout. Before you \
-             finish, stop every server and Compose stack you started, unless whoever gave you \
-             the task asked you to leave it running; then say in your result what still \
-             runs and how to stop it. To keep a server up for a later stage, start it under \
-             `setsid`, run it from your worktree, and write its PID, uncommitted, to \
-             `.archon/services/<name>.pid` there: Archon stops it when the run ends, and any \
-             other process you leave there when your stage ends."
+             another worktree, another branch or the operator's own checkout. \
+             For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in your worktree. Make permitted repository changes there. Before you \
+             finish, stop every server and Compose stack you started, unless the task needs \
+             it running; report what still runs and how to stop it. \
+             To keep a server up for a later stage, start it under `setsid`, run it from your \
+             worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` \
+             there. Archon stops it when the run ends, and any other process you leave there \
+             when your stage ends. If the deliverable is a running service, register it so \
+             and launch it with `AETHER_KEEP_PROCESS=1` before `setsid`: Archon leaves it up."
         }
         WorkspaceMode::RepoReadonly => {
             "With a repository, it is a detached snapshot of the commit the repository has \
              checked out, made for this run and deleted when it ends; the operator's own \
-             checkout is elsewhere, and its uncommitted changes are not in it. It is \
+             checkout is elsewhere, and its uncommitted changes are not in it. \
+             For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in the snapshot. It is \
              READ-ONLY for you: do not create, edit or delete files, do not switch branches, \
              commit or stash, and do not run commands that write into it (formatters, \
              installers, in-tree builds). Put any scratch files in your own temporary \
@@ -723,7 +728,9 @@ const DELEGATE_CHILD_RULES: &str = "\
 only the `objective` and `instructions` you pass to `delegate`. In every child's \
 `instructions`, state each rule below that applies to its role:\n  \
 - work only in the workspace it is given, and never touch other worktrees, other \
-branches or the operator's own checkout;\n  \
+branches or the operator's own checkout. In a worktree or repo snapshot, map absolute \
+paths under the registered repository root in the brief to the same relative paths \
+there, and make any permitted repository changes there;\n  \
 - do not push;\n  \
 - never override the git identity: no `git -c user.name` or `user.email`, no \
 `--author`, no `GIT_AUTHOR_*` or `GIT_COMMITTER_*`, no identity taken from injected \
@@ -878,13 +885,14 @@ fn role_review_rules(duty: ReviewDuty) -> String {
          every reviewer objective needs its own `Review role:` line, since the prose, agent name and instructions do not name a role. \
          Paste the original item request block verbatim into the QA assignment. Give every reviewer its role prompt and the `structured` shape below, and instruct it to read only, with no edits, commits or stashes.\n\
          - Outcomes: each role ends with `VERDICT: ACCEPTED`, `VERDICT: ACCEPTED_WITH_RECOMMENDATIONS` or `VERDICT: BLOCKED` \
-         and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
+         and top-level (never nested) `structured` `{{\"role\": \"<role>\", \"outcome\": \"ACCEPTED|ACCEPTED_WITH_RECOMMENDATIONS|BLOCKED\", \"head\": \"<commit>\", \"base\": \"<commit>\", \"findings\": [{{\"id\": \"<id>\", \"blocking\": true|false, \"location\": \"path:line\", \"category\": \"correctness|security|data-loss|crash|concurrency|style|docs|naming|maintainability|test-coverage|nit|performance|<other>\", \"summary\": \"…\", \"evidence\": \"…\"}}], \"resolved_findings\": [{{\"id\": \"<id>\", \"resolved\": true|false, \"evidence\": \"…\"}}]}}`. \
          Pass the object in complete_task's `structured` argument. JSON examples in the summary do not record a role review. \
+         Each finding's `category` decides whether a carried review scope may make it a follow-up: only one of {follow_up} may be; any other or missing category keeps it blocking. \
          Only `BLOCKED` findings drive fixes; recommendations go on the PR body and never start a fix cycle. \
          An unreadable, cancelled or crashed reviewer is an infrastructure outcome, never a pass and never a defect.\n\
-         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check \
-         (warm: resume via `send_message` where possible; else a fresh agent with its finding list and fix diff). \
-         For a warm message include a single line `Review result: <structured JSON>` immediately before the verdict, with the previous head as base and the fixed head as head. Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
+         - Fix and re-check: fix all blocking findings in one batch and commit. Only roles that `BLOCKED` re-check: \
+         delegate a fresh reviewer for each blocking role with its finding list, the previous head as `Review base:`, and the fixed head as `Review head:` (do not message a completed reviewer). \
+         Each answers resolved/not per finding ID and flags any new serious regression. Accepted roles keep their acceptance unless the fix touched their scope materially. \
          You may swap in a stronger permitted model for a role that is not converging.\n\
          - Budget (persistent across retries/restarts): 1 full review + up to 2 fix/re-check cycles (hard cap 3 reviewed heads). \
          On exhaustion with open blockers, submit the ship record for draft PR delivery listing the open finding IDs.\n\
@@ -893,6 +901,7 @@ fn role_review_rules(duty: ReviewDuty) -> String {
         cr = crate::review::roles::VerificationRole::CodeReviewer.prompt(),
         tester = crate::review::roles::VerificationRole::Tester.prompt(),
         qa = crate::review::roles::VerificationRole::Qa.prompt(),
+        follow_up = crate::review::roles::FOLLOW_UP_CATEGORIES.join(", "),
     );
     debug_assert!(rules.ends_with('\n'), "sections end with a newline");
     rules
@@ -1449,11 +1458,12 @@ fn builds_the_change(kind: StageKind, owed: Owed) -> bool {
 }
 
 /// Code-level criteria can all hold while the product fails its user, so a
-/// building stage answers for the brief's user outcomes too (#397).
+/// building stage answers for the brief's user outcomes too (#397), checked
+/// as the user checks them: `cmd | tail` exits 0 when `cmd` crashed.
 const OUTCOME_RULE: &str = "\
-- Check your change against each user-outcome criterion in the brief and say how. \
-Say plainly which this environment cannot check, and why: never claim one you did \
-not check.\n";
+- Check the result against each user-outcome criterion in the brief as its user will, \
+reading a command's own exit status, never a pipe's, and say how. Say plainly which \
+this environment cannot check, and why: never claim one you did not check.\n";
 
 const TEAM_RULES: &str = "\n## Team stage\n\n\
 - Use the report format the stage prompt gives for your summary. If it gives none, \
@@ -1809,7 +1819,15 @@ mod tests {
             );
             assert!(text.contains("Work only in `/w`"), "{kind:?}");
             assert!(
-                text.contains("start it under `setsid`, run it from your worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` there: Archon stops it when the run ends"),
+                text.contains("start it under `setsid`, run it from your worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` there. Archon stops it when the run ends"),
+                "{kind:?}"
+            );
+            assert!(
+                text.contains("stop every server and Compose stack you started, unless the task needs it running; report what still runs"),
+                "{kind:?}"
+            );
+            assert!(
+                text.contains("If the deliverable is a running service, register it so and launch it with `AETHER_KEEP_PROCESS=1` before `setsid`: Archon leaves it up."),
                 "{kind:?}"
             );
             assert!(text.contains("`BLOCKED:`"), "{kind:?}");
@@ -1871,7 +1889,7 @@ mod tests {
         );
         assert!(!work.contains("VERDICT: PASS"));
         assert!(work.contains("stop every server and Compose stack you started, unless"));
-        assert!(work.contains("say in your result what still runs"));
+        assert!(work.contains("report what still runs and how to stop it"));
     }
 
     /// A review stage's contract and a delegator's rules, given `experiments`.
@@ -2195,7 +2213,8 @@ mod tests {
     /// and say which they could not check rather than claiming them (#397).
     #[test]
     fn building_stages_check_the_brief_s_outcome_criteria_or_say_they_cannot() {
-        let rule = "Check your change against each user-outcome criterion in the brief and say \
+        let rule = "Check the result against each user-outcome criterion in the brief as its \
+                    user will, reading a command's own exit status, never a pipe's, and say \
                     how. Say plainly which this environment cannot check, and why: never claim \
                     one you did not check.";
         let slot = TeamSlot {
@@ -2449,7 +2468,10 @@ mod tests {
                 "only the `objective` and `instructions` you pass to `delegate`",
                 "In every child's `instructions`, state each rule below that applies to its role",
                 "\n  - work only in the workspace it is given, and never touch other worktrees, \
-                 other branches or the operator's own checkout;",
+                 other branches or the operator's own checkout.",
+                "In a worktree or repo snapshot, map absolute paths under the registered \
+                 repository root in the brief to the same relative paths there, and make \
+                 any permitted repository changes there;",
                 "\n  - do not push;",
                 "\n  - never override the git identity:",
                 "`--author`, no `GIT_AUTHOR_*` or `GIT_COMMITTER_*`",
@@ -3173,6 +3195,27 @@ mod tests {
     }
 
     #[test]
+    fn worktree_contract_maps_absolute_repository_paths() {
+        for kind in [StageKind::Work, StageKind::Review] {
+            let text = instructions(
+                &stage(kind, Gate::None, 1),
+                WorkspaceMode::Worktree,
+                "/w",
+                TeamPart::Solo,
+                Owed::default(),
+                None,
+            );
+            assert!(text.contains(
+                "Never touch another worktree, another branch or the operator's own checkout."
+            ));
+            assert!(text.contains(
+                "For absolute paths under the registered repository root in the brief, use the \
+                 same relative paths in your worktree. Make permitted repository changes there."
+            ));
+        }
+    }
+
+    #[test]
     fn readonly_mode_forbids_edits() {
         let text = instructions(
             &stage(StageKind::Work, Gate::None, 1),
@@ -3183,9 +3226,29 @@ mod tests {
             None,
         );
         assert!(text.contains("READ-ONLY"));
+        assert!(text.contains(
+            "For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in the snapshot."
+        ));
         assert!(
             text.contains("snapshot"),
             "it is not the operator's checkout"
+        );
+    }
+
+    #[test]
+    fn role_review_rules_direct_fresh_reviewer_rechecks() {
+        let rules = role_review_rules(ReviewDuty {
+            reviewers: 2,
+            may_skip: false,
+            records_verdict: false,
+            explicit_verdict: true,
+            role_based: true,
+        });
+        assert!(rules.contains("delegate a fresh reviewer"), "{rules}");
+        assert!(
+            !rules.contains("send_message"),
+            "must never instruct messaging a completed reviewer: {rules}"
         );
     }
 }

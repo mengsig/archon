@@ -519,4 +519,6 @@ fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonE
 }
 
 #[cfg(test)]
+mod corpus_tests;
+#[cfg(test)]
 mod tests;

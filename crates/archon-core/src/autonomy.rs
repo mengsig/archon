@@ -140,6 +140,12 @@ knob!(
     /// How much of Aether's tool surface Archon's agents get.
     ToolsMode, "tools", [Guarded = "guarded", Yolo = "yolo"]
 );
+knob!(
+    /// Whether a direct item's build escalates risky work (`on`, the default)
+    /// or builds it because the operator accepted the risk (`off`). Per item
+    /// and operator-only: never a ceiling, default or inherited knob.
+    EscalateMode, "escalate", [On = "on", Off = "off"]
+);
 
 /// Every knob set. The default is standard review, no proposal or report,
 /// manual merge and guarded tools.
@@ -280,6 +286,9 @@ pub struct AutonomyPatch {
     pub merge: Option<MergeMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsMode>,
+    /// Per item only (`off` needs the operator); no ceiling or default reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalate: Option<EscalateMode>,
 }
 
 impl From<Autonomy> for AutonomyPatch {
@@ -290,6 +299,7 @@ impl From<Autonomy> for AutonomyPatch {
             report: Some(a.report),
             merge: Some(a.merge),
             tools: Some(a.tools),
+            escalate: None,
         }
     }
 }
@@ -297,6 +307,18 @@ impl From<Autonomy> for AutonomyPatch {
 impl AutonomyPatch {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Refuse `escalate` where a ceiling or default is set: it is per item
+    /// and operator-only, so `what` (e.g. `autonomy.max`) never carries it.
+    pub fn refuse_item_only(&self, what: &str) -> Result<(), ArchonError> {
+        if self.escalate.is_none() {
+            return Ok(());
+        }
+        Err(ArchonError::Invalid(format!(
+            "{what} cannot set escalate: it is a per-item knob only the operator turns off, on a \
+             direct item"
+        )))
     }
 
     /// `base` with every set knob replaced.
@@ -357,9 +379,11 @@ impl AutonomyPatch {
             "report" => self.report = Some(ReportMode::parse(value)?),
             "merge" => self.merge = Some(MergeMode::parse(value)?),
             "tools" => self.tools = Some(ToolsMode::parse(value)?),
+            "escalate" => self.escalate = Some(EscalateMode::parse(value)?),
             other => {
                 return Err(ArchonError::Invalid(format!(
-                    "unknown autonomy knob {other:?}; knobs: review, proposal, report, merge, tools"
+                    "unknown autonomy knob {other:?}; knobs: review, proposal, report, merge, \
+                     tools, escalate"
                 )));
             }
         }
@@ -374,6 +398,7 @@ impl AutonomyPatch {
             self.report.map(|v| format!("report={v}")),
             self.merge.map(|v| format!("merge={v}")),
             self.tools.map(|v| format!("tools={v}")),
+            self.escalate.map(|v| format!("escalate={v}")),
         ]
         .into_iter()
         .flatten()
@@ -398,6 +423,10 @@ impl AutonomyConfig {
     /// Global configuration: an explicit default above the ceiling is a
     /// mistake worth refusing, not clamping.
     pub fn validate(&self) -> Result<(), ArchonError> {
+        self.default
+            .refuse_item_only("autonomy.default")
+            .and_then(|()| self.max.refuse_item_only("autonomy.max"))
+            .map_err(|e| ArchonError::Config(e.to_string()))?;
         let ceiling = self.max.over(Autonomy::default_ceiling());
         let excess = self.default.excess(ceiling);
         if excess.is_empty() {
@@ -679,6 +708,31 @@ mod tests {
         assert!(text.contains("values each knob may take"), "{text}");
         assert!(text.contains("archon repo set --autonomy-max"), "{text}");
         assert!(!text.contains("above the ceiling"), "{text}");
+    }
+
+    #[test]
+    fn escalate_is_a_per_item_knob_no_ceiling_reads() {
+        assert!(EscalateMode::Off.rank() > EscalateMode::On.rank());
+        let patch = AutonomyPatch::parse_list("escalate=off").unwrap();
+        assert_eq!(patch.escalate, Some(EscalateMode::Off));
+        assert_eq!(patch.describe(), "escalate=off");
+        assert!(!patch.is_empty());
+        assert_eq!(patch.over(Autonomy::default()), Autonomy::default());
+        assert!(patch.excess(Autonomy::default()).is_empty());
+        assert!(AutonomyPatch::default().escalate.is_none());
+        assert!(AutonomyPatch::parse_list("escalate=maybe").is_err());
+        let config = AutonomyConfig {
+            max: patch,
+            ..AutonomyConfig::default()
+        };
+        let refused = config.validate().unwrap_err().to_string();
+        assert!(refused.contains("cannot set escalate"), "{refused}");
+        let wire: AutonomyPatch = serde_json::from_str(r#"{"escalate":"off"}"#).unwrap();
+        assert_eq!(wire, patch);
+        assert_eq!(
+            serde_json::to_string(&AutonomyPatch::default()).unwrap(),
+            "{}"
+        );
     }
 
     #[test]

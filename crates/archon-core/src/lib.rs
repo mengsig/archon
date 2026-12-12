@@ -62,6 +62,7 @@ pub mod reference;
 pub mod remote;
 pub mod repo;
 pub mod risk;
+pub mod risk_acceptance;
 pub mod run;
 pub mod settings;
 pub mod steer;

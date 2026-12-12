@@ -267,6 +267,9 @@ fn item(state: QueueState, repo: Option<RepoId>, minute: i64) -> QueueItem {
         model_reasons: None,
         budget_usd: None,
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
+        imported_from: None,
         state,
         autonomy: Default::default(),
         origin: None,
@@ -299,6 +302,7 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         aether_run: None,
         workspace: "/w".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: branch.into(),
         state: RunState::Succeeded { summary },
         cost_usd: 0.0,
@@ -323,6 +327,7 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
     }
@@ -821,6 +826,7 @@ fn result_branches_follow_completion_order_per_repo() {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
     };

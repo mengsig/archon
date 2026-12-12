@@ -195,6 +195,14 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
         archon_core::cost::format_usd(detail.spent_usd)
     );
     let _ = writeln!(out, "autonomy: {}", item.autonomy.describe());
+    if let Some(accepted) = &item.risk_acceptance {
+        let _ = writeln!(
+            out,
+            "escalate: off, {} — {}",
+            sanitize_line(&accepted.line()),
+            sanitize_line(&accepted.describe())
+        );
+    }
     if let Some(provider) = &item.routed_provider {
         let _ = writeln!(out, "routed provider: {}", sanitize_line(provider));
     }
@@ -203,6 +211,9 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
     }
     if let Some(check) = &item.model_plan.catalog_check {
         let _ = writeln!(out, "{}", sanitize_line(&check.to_string()));
+    }
+    if let Some(why) = &detail.follow_up_issue_error {
+        let _ = writeln!(out, "follow-up issues: {}", sanitize_line(why));
     }
     plan_lines(&mut out, item);
     origin_lines(&mut out, &detail.plan_origins);
@@ -359,6 +370,20 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
         run_state(&run.state, &detail.item.state),
         run.workspace.display()
     );
+    if !run.kept_services.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Services kept at settlement (verify the PID before stopping):"
+        );
+        for service in &run.kept_services {
+            let _ = writeln!(
+                out,
+                "    {} (PID {})",
+                sanitize_line(&service.name),
+                service.pid
+            );
+        }
+    }
     let stages: Vec<&StageRun> = detail.stages.iter().filter(|s| s.run == run.id).collect();
     if let Some(url) = run::pr_url(stages.iter().copied()) {
         let _ = writeln!(out, "  pr: {}", sanitize_line(url));
@@ -366,11 +391,26 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
     for merge in detail.merges.iter().filter(|m| m.run == run.id) {
         let _ = writeln!(out, "  merge: {}", sanitize_line(&merge.line()));
     }
+    stage_lines(out, detail, run, stages, full);
+    for gate in detail.gates.iter().filter(|g| g.run == run.id) {
+        let _ = writeln!(out, "  {}", gate_line(gate));
+    }
+}
+
+fn stage_lines(
+    out: &mut String,
+    detail: &ItemDetail,
+    run: &PipelineRun,
+    stages: Vec<&StageRun>,
+    full: bool,
+) {
+    assert!(stages.iter().all(|stage| stage.run == run.id));
     let retries = run::slot_retries(
         stages
             .iter()
             .map(|s| (s.stage_id.as_str(), s.attempt, s.fan_index)),
     );
+    assert_eq!(stages.len(), retries.len(), "each stage has a retry number");
     for (stage, retry) in stages.into_iter().zip(retries) {
         let _ = writeln!(out, "  {}", stage_line(stage, retry, &run.state));
         if let Some(delegation) = detail.delegations.get(&stage.id) {
@@ -402,9 +442,6 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
         for line in summary_lines(summary, full) {
             let _ = writeln!(out, "    {line}");
         }
-    }
-    for gate in detail.gates.iter().filter(|g| g.run == run.id) {
-        let _ = writeln!(out, "  {}", gate_line(gate));
     }
 }
 
@@ -584,6 +621,9 @@ mod tests {
             model_reasons: None,
             budget_usd: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
+            imported_from: None,
             state: QueueState::Queued,
             autonomy: Autonomy::default(),
             origin: None,
@@ -622,6 +662,7 @@ mod tests {
             aether_run: None,
             workspace: "/w".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/x".into(),
             state,
             cost_usd: 0.0,
@@ -751,6 +792,20 @@ mod tests {
         let text = item_detail(&detail, &RepoNames::new(), false);
         assert!(text.contains(&format!("supersedes: {prior}")), "{text}");
         assert!(text.contains(detail.item.id.as_str()), "{text}");
+    }
+
+    #[test]
+    fn item_detail_says_the_operator_accepted_the_risk() {
+        let mut detail = detail_with_stages();
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        assert!(!text.contains("risk accepted"), "{text}");
+        let accepted = archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now());
+        detail.item.set_risk_acceptance(Some(accepted));
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        assert!(
+            text.contains("escalate: off, risk accepted by operator (operator CLI) — operator CLI, operator at"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -918,10 +973,25 @@ mod tests {
             delegations: Default::default(),
             switched_to: None,
             merges: Vec::new(),
+            follow_up_issue_error: None,
             stage_warnings: Vec::new(),
             message_caps: Vec::new(),
             clarifications: Vec::new(),
         }
+    }
+
+    #[test]
+    fn item_detail_shows_a_kept_service_without_full_output() {
+        let mut detail = detail_with_stages();
+        let names = RepoNames::default();
+        assert!(!item_detail(&detail, &names, false).contains("Services kept"));
+        detail.runs[0].kept_services.push(run::KeptService {
+            pid: 4242,
+            name: "web".into(),
+        });
+        let shown = item_detail(&detail, &names, false);
+        assert!(shown.contains("Services kept at settlement"));
+        assert!(shown.contains("web (PID 4242)"));
     }
 
     /// A refused swarm plan goes back to its planner in the same slot; the
@@ -1285,6 +1355,7 @@ mod tests {
             delegations: Default::default(),
             switched_to: None,
             merges: Vec::new(),
+            follow_up_issue_error: None,
             stage_warnings: Vec::new(),
             message_caps: Vec::new(),
             clarifications: Vec::new(),

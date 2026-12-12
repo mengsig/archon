@@ -33,6 +33,7 @@ Actions use Archon's command JSON. Examples:
 - Hard pause/resume: `{"cmd":"pause","scope":"global","hard":true}` or `resume`.
 - Remove registration: `{"cmd":"repo_remove","repo":"web"}`. Existing unfinished
   work still prevents removal.
+- Accept risk: `enqueue`/`retry_item`/`update_item`, `autonomy.escalate=off`; confirmed.
 - `set_caps` takes the complete `caps` object from `queue_status`; zero limits mean
   unbounded. `configure_github_watcher` takes `change` and is operator-chat only.
 

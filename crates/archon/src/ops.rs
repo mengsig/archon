@@ -89,16 +89,28 @@ pub async fn pause(
 /// so it always counts as a change; an unknown repository is left for
 /// archond to refuse.
 async fn is_paused(client: &ArchonClient, target: &PauseTarget) -> anyhow::Result<bool> {
-    let state = crate::views::fetch_status(client).await?.pause;
+    let status = crate::views::fetch_status(client).await?;
+    let state = &status.pause;
+    // A lift whose resume Aether has not answered yet still holds its agents.
+    let holds = |scope: String| {
+        status.agent_pauses.contains(&scope)
+            || (status.paused_agents.iter()).any(|agent| agent.held_by(&scope))
+    };
     match target {
-        PauseTarget::Global { hard } => Ok(*hard || state.global),
-        PauseTarget::Pipeline { name } => Ok(state.pipelines.contains(name)),
-        PauseTarget::Repo { name } => {
+        PauseTarget::Global { hard } => Ok(*hard || state.global || holds("hard global".into())),
+        PauseTarget::Pipeline { name } => {
+            Ok(state.pipelines.contains(name) || holds(format!("pipeline {name}")))
+        }
+        PauseTarget::Item { item } => Ok(holds(format!("item {item}"))),
+        PauseTarget::Repo { name, hard } => {
             let repos = crate::views::fetch_repos(client).await?;
             let repo = repos
                 .iter()
                 .find(|r| r.name == name.0 || r.id.as_str() == name.0);
-            Ok(repo.is_none_or(|r| state.repos.contains(&r.id)))
+            let paused = |r: &archon_core::repo::Repo| {
+                state.repos.contains(&r.id) || holds(format!("hard repo {}", r.id))
+            };
+            Ok(*hard || repo.is_none_or(paused))
         }
     }
 }

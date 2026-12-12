@@ -60,6 +60,59 @@ pub fn evaluate_role_rounds<A, D>(
     selection_check: SelectionCheck,
     forks: &[String],
     mut is_ancestor: A,
+    mut changed_paths_between: D,
+) -> Result<RoleEvaluation, String>
+where
+    A: FnMut(&str, &str) -> Result<bool, String>,
+    D: FnMut(&str, &str) -> Result<Vec<String>, String>,
+{
+    let mut baseline = evaluate_ledger(
+        ledger,
+        head,
+        selection_check,
+        forks,
+        &mut is_ancestor,
+        &mut changed_paths_between,
+    )?;
+    if !baseline.passed
+        || !ledger
+            .records
+            .iter()
+            .any(|record| record.kind.policy_refused())
+    {
+        return Ok(baseline);
+    }
+    let mut eligible = ledger.clone();
+    eligible
+        .records
+        .retain(|record| !record.kind.policy_refused());
+    assert!(eligible.records.len() < ledger.records.len());
+    assert_eq!(eligible.reviewed_heads, ledger.reviewed_heads);
+    let eligible = evaluate_ledger(
+        &eligible,
+        head,
+        selection_check,
+        forks,
+        &mut is_ancestor,
+        &mut changed_paths_between,
+    )?;
+    baseline.passed = eligible.passed
+        && baseline.role_states.iter().all(|(role, status)| {
+            let RoleStatus::Accepted { head: recorded, .. } = status else {
+                unreachable!("a passing role accepted its head");
+            };
+            matches!(eligible.role_states.get(role), Some(RoleStatus::Accepted { head, .. })
+            if same_commit_id(recorded, head))
+        });
+    Ok(baseline)
+}
+
+fn evaluate_ledger<A, D>(
+    ledger: &ReviewBudgetLedger,
+    head: &str,
+    selection_check: SelectionCheck,
+    forks: &[String],
+    mut is_ancestor: A,
     changed_paths_between: D,
 ) -> Result<RoleEvaluation, String>
 where
@@ -71,24 +124,7 @@ where
     let mut roles_needing_recheck =
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
-    let assignments: Vec<RoleAssignment> = folded
-        .role_states
-        .keys()
-        .map(|role| RoleAssignment {
-            role: *role,
-            vendor: folded.role_vendors.get(role).cloned().unwrap_or_default(),
-        })
-        .collect();
-    let selection_error = validate_selection(&assignments, selection_check)
-        .err()
-        .or_else(|| {
-            let shared = folded
-                .rounds
-                .values()
-                .any(|roles| assignments.iter().all(|a| roles.contains(&a.role)));
-            (!shared && !assignments.is_empty())
-                .then(|| "initial verification roles must review the same committed head".into())
-        });
+    let selection_error = selection_error(&folded, selection_check);
     let exhausted = ledger.is_exhausted() || ledger.spawns_exhausted();
     let infra_only = ledger.has_only_infra();
     let passed = !ledger.draft_delivered
@@ -119,6 +155,29 @@ where
         unanchored: folded.unanchored,
         passed,
     })
+}
+
+fn selection_error(folded: &FoldedRecords, selection_check: SelectionCheck) -> Option<String> {
+    assert_eq!(folded.role_states.len(), folded.role_vendors.len());
+    assert!(folded.role_states.len() <= MAX_VERIFICATION_ROLES);
+    let assignments: Vec<RoleAssignment> = folded
+        .role_states
+        .keys()
+        .map(|role| RoleAssignment {
+            role: *role,
+            vendor: folded.role_vendors.get(role).cloned().unwrap_or_default(),
+        })
+        .collect();
+    validate_selection(&assignments, selection_check)
+        .err()
+        .or_else(|| {
+            let shared = folded
+                .rounds
+                .values()
+                .any(|roles| assignments.iter().all(|a| roles.contains(&a.role)));
+            (!shared && !assignments.is_empty())
+                .then(|| "initial verification roles must review the same committed head".into())
+        })
 }
 
 /// A blocker's identity: its role and finding ID.
@@ -165,15 +224,27 @@ impl<'a> Review<'a> {
     where
         A: FnMut(&str, &str) -> Result<bool, String>,
     {
-        let RoleRecordKind::Verdict {
-            outcome,
-            findings,
-            resolved_findings,
-            unresolved_findings,
-            scope_paths,
-        } = &record.kind
-        else {
-            unreachable!("only a verdict is a review");
+        let (findings, resolved, scope_paths) = match &record.kind {
+            RoleRecordKind::Verdict {
+                findings,
+                resolved_findings,
+                scope_paths,
+                ..
+            }
+            | RoleRecordKind::PolicyRefused {
+                findings,
+                resolved_findings,
+                scope_paths,
+                ..
+            } => (findings, resolved_findings, scope_paths),
+            RoleRecordKind::Infra { .. } => unreachable!("only a verdict is a review"),
+        };
+        let unresolved = match &record.kind {
+            RoleRecordKind::Verdict {
+                unresolved_findings,
+                ..
+            } => unresolved_findings.as_slice(),
+            _ => &[],
         };
         let (Some(commit), Some(role)) = (record.head.as_deref(), record.role) else {
             return Err("verdict missing its role or reviewed head".into());
@@ -190,10 +261,10 @@ impl<'a> Review<'a> {
             record,
             role,
             head: commit,
-            accepted: outcome.is_accepted(),
+            accepted: record.kind.accepted() || record.kind.policy_refused(),
             findings,
-            resolved: resolved_findings,
-            unresolved: unresolved_findings,
+            resolved,
+            unresolved,
             scope_paths,
             in_history,
             in_line,
@@ -231,12 +302,13 @@ where
     let mut out = FoldedRecords::default();
     let mut reviews = Vec::with_capacity(records.len());
     for record in records {
-        let RoleRecordKind::Verdict { findings, .. } = &record.kind else {
+        if !record.kind.counts_head() {
             out.has_infra = true;
             continue;
-        };
-        fold_recommendations(findings, &mut out.recommendations);
-        reviews.push(Review::locate(record, head, forks, is_ancestor)?);
+        }
+        let review = Review::locate(record, head, forks, is_ancestor)?;
+        fold_recommendations(review.findings, &mut out.recommendations);
+        reviews.push(review);
     }
     mark_anchored(&mut reviews, is_ancestor)?;
     for review in reviews.iter().filter(|r| r.whole) {

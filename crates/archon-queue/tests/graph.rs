@@ -605,3 +605,47 @@ fn an_onto_edge_runs_from_the_pull_requests_owner_to_each_item_queued_onto_it() 
     assert_eq!(alone.nodes.len(), 1, "an unrelated item stays alone");
     assert_eq!(alone.nodes[0].id, other.id);
 }
+
+/// The operator accepted the risk of one item: neither the restack fix nor
+/// the refresh made from it, new work no one approved, builds with it.
+#[test]
+fn a_restack_fix_or_refresh_never_inherits_the_accepted_risk() {
+    let (mut store, repo, _) = seeded(0);
+    let mut parent = item(Some(&repo), "parent");
+    parent = store.insert_item(&parent, None).unwrap();
+    let mut owner = item(Some(&repo), "owner");
+    owner.set_risk_acceptance(Some(
+        archon_core::risk_acceptance::RiskAcceptance::from_cli(t(2)),
+    ));
+    let owner = store.insert_item(&owner, None).unwrap();
+    assert!(owner.risk_accepted, "the owner keeps its own acceptance");
+    let run = run_for(&owner);
+    let fix = store
+        .enqueue_stack_fix(&owner, &run, &stack(&owner, &parent, false), "b", "a.txt")
+        .unwrap();
+    let fix = store.item(&fix).unwrap();
+    assert!(
+        !fix.risk_accepted && fix.risk_acceptance.is_none(),
+        "{fix:?}"
+    );
+    let refresh = archon_queue::store::stacks::Refresh {
+        base: "main".into(),
+        sha: "c".repeat(40),
+        from: None,
+    };
+    let fresh = store.enqueue_refresh(&owner, &run, &refresh);
+    let refreshed = fresh.expect_err("a restack fix of the owner is still to finish");
+    assert!(matches!(refreshed, ArchonError::InvalidTransition(_)));
+    store
+        .transition_item(&fix.id, QueueState::Cancelled { reason: None }, t(3))
+        .unwrap();
+    let refreshed = store.enqueue_refresh(&owner, &run, &refresh).unwrap();
+    let stored = store.item(&refreshed.id).unwrap();
+    for made in [&refreshed, &stored] {
+        assert!(
+            !made.risk_accepted && made.risk_acceptance.is_none(),
+            "{made:?}"
+        );
+    }
+    assert!(store.item(&owner.id).unwrap().risk_accepted);
+}

@@ -15,8 +15,9 @@ use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::ports::OpenToolCall;
 use archon_core::run::{StageRun, StageState};
+use archon_queue::Store;
 
-use super::{resume, stall};
+use super::{agent_hold, resume, stall};
 use crate::context::DaemonContext;
 
 /// The key of a stage run whose agent was interrupted for a hung call,
@@ -163,7 +164,7 @@ pub fn step(interrupted_at: Option<Timestamp>, hung: &Hung, now: Timestamp) -> S
 }
 
 /// Act on `hung`, the lead of `stage` stuck in a tool call; `Some(reason)` to
-/// stop the stage with.
+/// stop the stage with. Nothing is done once the scan's reading is stale.
 pub(super) async fn act(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -173,6 +174,11 @@ pub(super) async fn act(
 ) -> Result<Option<String>, ArchonError> {
     assert_eq!(stage.state, StageState::Running, "only a running stage");
     assert_eq!(stage.aether_agent.as_ref(), Some(lead), "the stage's lead");
+    // A pause asks Aether under this lock, so none lands while we act.
+    let _turn = super::turn_lock(ctx, &stage.id).await;
+    if !still_due(&*ctx.store.lock().await, stage)? {
+        return Ok(None);
+    }
     let marked = ctx.store.lock().await.kv_get(&key(&stage.id))?;
     let mark = marked
         .as_deref()
@@ -203,6 +209,17 @@ pub(super) async fn act(
             Ok(Some(stall::hung_again(&call, minutes)))
         }
     }
+}
+
+/// Whether `scanned` still runs the same task and attempt, held by no pause.
+fn still_due(store: &Store, scanned: &StageRun) -> Result<bool, ArchonError> {
+    let current = store.stage_run(&scanned.id)?;
+    assert_eq!(current.id, scanned.id, "the stage asked about");
+    assert!(current.attempt >= scanned.attempt, "attempts never go back");
+    Ok(current.state == StageState::Running
+        && current.aether_task == scanned.aether_task
+        && current.attempt == scanned.attempt
+        && agent_hold::held_by(store, &current)?.is_none())
 }
 
 /// What the stage run's kv mark holds: when its agent was interrupted, and

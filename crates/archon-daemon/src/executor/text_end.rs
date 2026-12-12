@@ -55,15 +55,28 @@ pub(crate) struct Hold {
     pub held_end: Option<String>,
 }
 
-/// A fingerprint of a completion's final message, by which a replay of a
-/// held end is told from a new end; `None` for any other outcome.
+/// A fingerprint of a completion, its final message and its record, by which
+/// a replay of a held end is told from a new end; `None` for any other
+/// outcome. The same words with a record are a new end: a note's answer.
 pub(crate) fn end_print(outcome: &StageOutcome) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let StageOutcome::Completed { summary, .. } = outcome else {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = outcome
+    else {
         return None;
     };
-    let digest = Sha256::digest(summary.trim().as_bytes());
-    let print: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut hash = Sha256::new();
+    hash.update(summary.trim().as_bytes());
+    if let Some(record) = structured {
+        // A byte no text holds parts the words from the record.
+        hash.update([0xff]);
+        hash.update(record.to_string().as_bytes());
+    }
+    let print: String = (hash.finalize().iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     assert_eq!(print.len(), 64, "a sha256 is 32 bytes");
     Some(print)
 }
@@ -354,6 +367,26 @@ pub(crate) async fn fail(
     Box::pin(settle_failure(ctx, stage, error)).await
 }
 
+/// Why a timeout may not fail held `current` at `now`: its window is open, or
+/// a pause holds it. Read in the stage's turn, so no pause lands unseen.
+fn timeout_waits(
+    store: &Store,
+    current: &StageRun,
+    hold: &Hold,
+    now: Timestamp,
+) -> Result<Option<String>, ArchonError> {
+    assert!(!current.state.is_terminal(), "only a live stage waits");
+    assert_eq!(current.aether_task.as_ref(), Some(&hold.task), "its hold");
+    let stage = &current.id;
+    if now < hold.decide_by {
+        return Ok(Some(format!(
+            "stage {stage}'s decision window is still open"
+        )));
+    }
+    let paused = super::agent_hold::held_by(store, current)?;
+    Ok(paused.map(|by| format!("stage {stage} is paused ({by}); its decision waits")))
+}
+
 /// The failure to settle held `stage` with, stored before it is returned;
 /// `Err` with why when it may not be failed now. Called under the store lock.
 fn failing_error(
@@ -391,16 +424,18 @@ fn failing_error(
         )));
     }
     if let FailedBy::Timeout(now) = by
-        && *now < hold.decide_by
+        && let Some(waits) = timeout_waits(store, &current, &hold, *now)?
     {
-        return Ok(Err(format!(
-            "stage {stage}'s decision window is still open"
-        )));
+        return Ok(Err(waits));
     }
     // A decision after the window closed is too late: the stage fails as unattended.
+    // A pause stops the window's clock, so a decision taken under it is in time.
     let timed_out = match by {
         FailedBy::Timeout(_) => true,
-        FailedBy::Decision(_) => archon_core::now() >= hold.decide_by,
+        FailedBy::Decision(_) => {
+            archon_core::now() >= hold.decide_by
+                && super::agent_hold::held_by(store, &current)?.is_none()
+        }
     };
     let why = if timed_out {
         timeout_why()
@@ -465,6 +500,21 @@ pub(super) fn reopen_window(
     );
     store.kv_update(&set, delete)?;
     Ok(reopened)
+}
+
+/// Give `stage`'s hold, if it has one and is not being failed, a full
+/// decision window from now: a pause held the decision with the stage.
+pub(super) fn extend_window(store: &mut Store, stage: &StageRunId) -> Result<(), ArchonError> {
+    let Some(mut hold) = held(store, stage)?.filter(|hold| hold.failing.is_none()) else {
+        return Ok(());
+    };
+    let until = archon_core::now() + chrono::Duration::minutes(DECISION_WINDOW_MINUTES);
+    assert!(until > hold.at, "a window ends after its hold began");
+    if until > hold.decide_by {
+        hold.decide_by = until;
+        save(store, stage, &hold)?;
+    }
+    Ok(())
 }
 
 /// Settle every held stage being failed, fail each whose decision window
@@ -601,6 +651,28 @@ mod tests {
             "an unattended end keeps the record repair: {unattended}"
         );
         assert!(unattended.contains(TEXT_END_FAILURE), "{unattended}");
+    }
+
+    /// The record is part of an end's identity: the held words handed in
+    /// again with a record are no replay of the held end.
+    #[test]
+    fn an_end_is_told_apart_by_its_record_as_by_its_words() {
+        let held = text("I committed the greeting.");
+        let recorded = |record: serde_json::Value| StageOutcome::Completed {
+            summary: "I committed the greeting.".into(),
+            structured: Some(record),
+        };
+        let with_record = recorded(serde_json::json!({"commit": "abc123"}));
+        assert_eq!(
+            end_print(&held),
+            end_print(&text(" I committed the greeting.\n"))
+        );
+        assert_ne!(end_print(&held), end_print(&with_record));
+        assert_ne!(
+            end_print(&with_record),
+            end_print(&recorded(serde_json::json!({"commit": "def456"})))
+        );
+        assert_eq!(end_print(&with_record), end_print(&with_record.clone()));
     }
 
     #[test]

@@ -21,6 +21,9 @@ struct Confirmation {
     action: Request,
     before: Value,
     evidence: OperatorMessage,
+    /// The verified words of `evidence` that authorize it; the whole text when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quote: Option<String>,
     asked_at: archon_core::Timestamp,
     first_reply: Option<u64>,
     state: State,
@@ -84,7 +87,7 @@ async fn save(
 
 pub(super) async fn ask(
     ctx: &DaemonContext,
-    evidence: &OperatorMessage,
+    (evidence, quote): (&OperatorMessage, &str),
     action: Request,
     before: Value,
 ) -> Result<Reply, ArchonError> {
@@ -106,6 +109,7 @@ pub(super) async fn ask(
         action,
         before,
         evidence: evidence.clone(),
+        quote: Some(quote.trim().to_owned()),
         asked_at: now,
         first_reply: None,
         state: State::Waiting,
@@ -199,9 +203,14 @@ pub(super) async fn decide(
     // replay an approved operation just because its question is still open.
     pending.state = State::Executing;
     save(ctx, &question.id, &pending).await?;
+    let quote = pending.quote.as_deref().unwrap_or(&pending.evidence.text);
+    assert!(
+        pending.evidence.text.contains(quote),
+        "a confirmation cites its own message"
+    );
     apply_audited(
         ctx,
-        &pending.evidence,
+        (&pending.evidence, quote),
         pending.action.clone(),
         pending.before.clone(),
     )

@@ -349,7 +349,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(child.0.try_wait().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while child.0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("holder did not exit after releasing the lock");
         assert_eq!(probe(&path).unwrap(), LockState::Free);
         assert!(String::from_utf8(output).unwrap().contains("[y/N]"));
     }

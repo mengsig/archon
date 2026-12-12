@@ -545,7 +545,7 @@ fn how_to_check(request: &Request) -> String {
         Request::PublishArtifact { .. } => "the files may already be stored; list_artifacts for your item shows them, and publishing a name again replaces it".into(),
         Request::DesignPreview { .. } => "the preview may already point there; calling design_preview again with the same url is safe".into(),
         Request::DesignNoteReport { id, .. } => format!("the report for {id} may already be recorded; repeating it is safe; a repeated `done` for the same commit retakes the after picture, and any other repeat after a terminal status is refused with the reason"),
-        Request::SubmitVerdict { .. } => "the submission may already be read; repeat it as you sent it, which answers it again and never counts an unmarked unreadable verdict as your restatement".into(),
+        Request::SubmitVerdict { .. } => "wait for the precheck result before finishing. If it could not run because aetherd was slow or unavailable, resubmit shortly".into(),
         Request::GithubReply { thread, .. } => thread.check_before_retry(),
         Request::RecordChatAnswer { .. } => "the answer may already be recorded; a repeat is then refused as already answered, which is the confirmation".into(),
         Request::WithdrawQuestion { .. } => "the question may already be closed; a repeat is then refused as already answered, which is the confirmation".into(),
@@ -624,6 +624,47 @@ mod tests {
         );
         assert_eq!(result["structuredContent"]["pending"], id.as_str());
         assert_eq!(result["structuredContent"]["idempotency_key"], "k");
+    }
+
+    #[test]
+    fn a_slow_verdict_precheck_reports_pending_then_failure_without_accepting() {
+        use archon_core::protocol::{ErrorCode, ErrorReply};
+        use archon_core::tracked::{RequestStatus, TrackedState};
+
+        let id = RequestId::new();
+        let request = Request::SubmitVerdict {
+            summary: "Built and reviewed".into(),
+            structured: None,
+            restating: false,
+            caller: None,
+        };
+        let pending = pending("submit_verdict", &id, None, &how_to_check(&request));
+        let text = pending["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("pending:"));
+        assert!(text.contains("wait for the precheck result before finishing"));
+
+        let now = archon_core::now();
+        let failed = Reply::RequestStatus(Box::new(RequestStatus {
+            request: id,
+            command: "submit_verdict".into(),
+            state: TrackedState::Failed,
+            idempotency_key: None,
+            reply: None,
+            error: Some(ErrorReply {
+                code: ErrorCode::Unavailable,
+                message: "Verdict precheck could not run because aetherd was slow or unavailable \
+                          while reading events. Resubmit `submit_verdict` shortly."
+                    .into(),
+            }),
+            started_at: now,
+            finished_at: Some(now),
+        }));
+        let result = tool_result("request_status", &failed);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("failed:"));
+        assert!(text.contains("precheck could not run"));
+        assert!(text.contains("Resubmit `submit_verdict` shortly"));
+        assert!(!text.contains("idempotency_key"), "{text}");
     }
 
     #[test]

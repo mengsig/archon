@@ -12,8 +12,9 @@ pub(super) async fn resume_agent(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     message: &str,
+    by_orchestrator: bool,
 ) -> Result<Reply, ArchonError> {
-    let resumed = Box::pin(wake::resume_agent(ctx, agent, message)).await?;
+    let resumed = Box::pin(wake::resume_agent(ctx, agent, message, by_orchestrator)).await?;
     assert_eq!(&resumed.agent, agent, "the reply names the woken agent");
     Ok(Reply::AgentResumed(resumed))
 }

@@ -288,6 +288,7 @@ pub(crate) fn check_raised(
         report: (after.report != before.report).then_some(after.report),
         merge: (after.merge != before.merge).then_some(after.merge),
         tools: (after.tools != before.tools).then_some(after.tools),
+        escalate: None,
     };
     check_ceiling(policy, env, base, changed.over(kept))
 }
@@ -830,7 +831,7 @@ pub(crate) fn check_effort_reason(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use archon_core::autonomy::{ReviewLevel, ToolsMode};
     use archon_pipeline::Catalog;
@@ -1365,7 +1366,7 @@ mod tests {
         assert_eq!(REVIEWED_PIPELINE, "adaptive");
     }
 
-    fn queued_on(pipeline: &str, review: ReviewLevel) -> QueueItem {
+    pub(crate) fn queued_on(pipeline: &str, review: ReviewLevel) -> QueueItem {
         let at = archon_core::now();
         QueueItem {
             intent: None,
@@ -1394,6 +1395,9 @@ mod tests {
             provider_switch: None,
             initiative: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
+            imported_from: None,
             state: archon_core::queue::QueueState::Queued,
             created_at: at,
             updated_at: at,

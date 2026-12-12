@@ -222,6 +222,8 @@ fn linked_status() -> archon_core::protocol::DaemonStatus {
         github_outbox: Vec::new(),
         github_outbox_pending: 0,
         engine_holds: Vec::new(),
+        paused_agents: Vec::new(),
+        agent_pauses: Vec::new(),
     }
 }
 
@@ -262,6 +264,9 @@ impl Canned {
             provider_switch: None,
             initiative: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
+            imported_from: None,
             state: QueueState::Queued,
             created_at: now,
             updated_at: now,
@@ -339,6 +344,7 @@ impl Canned {
                 delegations: Default::default(),
                 switched_to: None,
                 merges: Vec::new(),
+                follow_up_issue_error: None,
                 stage_warnings: Vec::new(),
                 message_caps: Vec::new(),
                 clarifications: Vec::new(),

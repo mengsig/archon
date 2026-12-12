@@ -1018,6 +1018,80 @@ async fn descendants_lists_the_agents_run_once_and_keeps_only_its_subtree() {
     assert_eq!(fake.received_named("list_agents").len(), 1);
 }
 
+/// Aether's subtree pause and resume reach a live agent beneath an archived
+/// helper, so the read of a tree's pause does too: Aether lists an archived
+/// agent only when asked, and without it nothing links the grandchild.
+#[tokio::test]
+async fn a_tree_s_pause_is_read_through_an_archived_helper() {
+    let (_dir, fake) = fake_aether().await;
+    let member = |id: &str, parent: &str, state: &str, paused: bool| {
+        let mut agent = fake::agent(id, None);
+        agent["parent"] = json!(parent);
+        agent["status"] = json!({"state": state});
+        agent["paused"] = json!(paused);
+        agent
+    };
+    let mut helper = member("agt_helper", AGENT, "completed", false);
+    helper["archived"] = json!(true);
+    let stored = [
+        fake::agent(NODE, None),
+        member(AGENT, NODE, "running", false),
+        helper,
+        member("agt_grandchild", "agt_helper", "waiting", true),
+        member("agt_other_stage", NODE, "running", true),
+    ];
+    fake.set_default(
+        "get_agent",
+        Scripted::reply("agent", member(AGENT, NODE, "running", false)),
+    );
+    fake.set_responder(
+        "list_agents",
+        Arc::new(move |frame| {
+            let all = frame["query"]["include_archived"] == json!(true);
+            let listed = |agent: &&Value| all || agent["archived"] != json!(true);
+            let agents: Vec<&Value> = stored.iter().filter(listed).collect();
+            Scripted::reply("agents", json!(agents))
+        }),
+    );
+    let backend = backend(&fake, any_model()).await;
+    let lead = AetherAgentId::parse(AGENT).unwrap();
+
+    let found = backend.tree_pause(&lead).await.unwrap();
+    let paused: Vec<&str> = found.paused.iter().map(|m| m.agent.as_str()).collect();
+    assert_eq!(paused, ["agt_grandchild"], "{found:?}");
+    assert_eq!(found.paused[0].via, None, "paused alone, by someone else");
+    assert_eq!(found.unpaused, vec![lead], "the lead runs: {found:?}");
+    assert!(found.stamped.is_empty(), "{found:?}");
+    let query = &fake.received_named("list_agents")[0]["query"];
+    assert_eq!(query["run"], fake::FAKE_RUN);
+    assert_eq!(fake.received_named("list_agents").len(), 1, "one read");
+}
+
+/// A tree whose lead is found but whose helpers cannot be listed is no tree
+/// Aether forgot: the read fails as a refusal, never as `NotFound`.
+#[tokio::test]
+async fn a_tree_whose_helpers_cannot_be_listed_is_not_taken_for_gone() {
+    let (_dir, fake) = fake_aether().await;
+    fake.set_default(
+        "get_agent",
+        Scripted::reply("agent", fake::agent(AGENT, None)),
+    );
+    fake.script("list_agents", Scripted::refuse("not_found", "no such run"));
+    let backend = backend(&fake, any_model()).await;
+    let lead = AetherAgentId::parse(AGENT).unwrap();
+
+    let read = backend.tree_pause(&lead).await;
+    assert!(
+        matches!(&read, Err(ArchonError::Aether(why)) if why.contains("could not be listed")),
+        "{read:?}"
+    );
+    assert_eq!(
+        fake.received_named("list_agents").len(),
+        1,
+        "the listing was asked"
+    );
+}
+
 /// A delegated agent's effort is its config's; an agent Aether forgot, or
 /// one whose config states none, has none.
 #[tokio::test]
@@ -1291,6 +1365,34 @@ async fn legacy_aether_receives_design_note_text_without_attachments() {
     }
 }
 
+/// A tree pause and its resume are keyed subtree commands; a plain resume
+/// is keyed too and names the one agent. A pause says which agents it moved.
+#[tokio::test]
+async fn a_pause_and_a_resume_carry_their_key_and_their_reach() {
+    let (_dir, fake) = fake_aether().await;
+    let moved = json!({"agents": [fake::agent(AGENT, Some(TASK))], "mid_turn": []});
+    fake.script("pause", Scripted::reply("paused", moved));
+    let none = json!({"agents": [], "mid_turn": []});
+    fake.set_default("pause", Scripted::reply("paused", none));
+    fake.set_default("resume", Scripted::reply("agents", json!([])));
+    let client = connect(&fake).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let first = client.pause_tree(&agent, "pause_1").await.unwrap();
+    assert_eq!(first, vec![agent.clone()], "the root it paused");
+    let again = client.pause_tree(&agent, "pause_0").await.unwrap();
+    assert!(again.is_empty(), "a tree paused already is not Archon's");
+    client.resume_tree(&agent, "resume_1").await.unwrap();
+    client.resume(&agent, "resume_2").await.unwrap();
+
+    let reach = |frame: &Value| (frame["subtree"].clone(), frame["idempotency_key"].clone());
+    let (pauses, resumes) = (fake.received_named("pause"), fake.received_named("resume"));
+    assert_eq!((pauses.len(), resumes.len()), (2, 2));
+    assert_eq!(pauses[0]["agent"], AGENT);
+    assert_eq!(reach(&pauses[0]), (json!(true), json!("pause_1")));
+    assert_eq!(reach(&resumes[0]), (json!(true), json!("resume_1")));
+    assert_eq!(reach(&resumes[1]), (json!(false), json!("resume_2")));
+}
+
 #[tokio::test]
 async fn typed_commands_send_what_architecture_4_3_says() {
     let (_dir, fake) = fake_aether().await;
@@ -1302,11 +1404,6 @@ async fn typed_commands_send_what_architecture_4_3_says() {
     fake.set_default("reply_to_question", Scripted::reply("message_sent", sent));
     fake.set_default("trigger", Scripted::ok());
     fake.set_default("cancel", Scripted::ok());
-    fake.set_default(
-        "pause",
-        Scripted::reply("paused", json!({"agents": [], "mid_turn": []})),
-    );
-    fake.set_default("resume", Scripted::reply("agents", json!([])));
     fake.set_default("mcp_servers", Scripted::reply("mcp_servers", json!([])));
     let client = connect(&fake).await;
     let agent = AetherAgentId::parse(AGENT).unwrap();
@@ -1320,8 +1417,6 @@ async fn typed_commands_send_what_architecture_4_3_says() {
         .await
         .unwrap();
     client.cancel(&agent, "operator").await.unwrap();
-    client.pause(&agent, true).await.unwrap();
-    client.pause(&agent, false).await.unwrap();
     client.refresh_mcp("archon").await.unwrap();
 
     let got = |cmd: &str| fake.received_named(cmd).remove(0);
@@ -1343,8 +1438,6 @@ async fn typed_commands_send_what_architecture_4_3_says() {
         (&json!("archon"), &json!("tr_1"))
     );
     assert_eq!(got("cancel")["reason"], "operator");
-    assert_eq!(got("pause")["subtree"], true);
-    assert_eq!(got("resume")["subtree"], true);
     let mcp = got("mcp_servers");
     assert_eq!(
         (&mcp["refresh"], &mcp["server"]),
@@ -1708,10 +1801,45 @@ async fn clear_inspection_tells_then_resumes_only_the_agents_blocked_for_inspect
     assert_eq!(order, ["trigger", "resume"], "told before it runs");
     let resume = &fake.received_named("resume")[0];
     assert_eq!(resume["agent"], BLOCKED);
-    assert_eq!(
-        resume["subtree"], false,
-        "a subtree resume skips inspections"
-    );
+    assert_eq!(resume["subtree"], false, "a subtree resume skips them");
+    let key = format!("inspect:1:{BLOCKED}:resume");
+    assert_eq!(resume["idempotency_key"], key, "keyed by the clear");
+}
+
+/// Aether's resume only unpauses a paused agent, so one keeps its inspection
+/// block and quota hold: neither is sent a resume that would undo the pause.
+#[tokio::test]
+async fn a_paused_agent_is_sent_no_resume_for_an_inspection_or_a_quota_hold() {
+    let (_dir, fake) = fake_aether().await;
+    let mut inspected = fake::agent(AGENT, Some(TASK));
+    inspected["paused"] = json!(true);
+    inspected["status"] =
+        json!({"state": "blocked", "reason": {"block": "inspection", "detail": "x"}});
+    fake.set_default("get_agent", Scripted::reply("agent", inspected.clone()));
+    fake.set_default("list_agents", Scripted::reply("agents", json!([inspected])));
+    fake.set_default("trigger", Scripted::ok());
+    let backend = backend(&fake, any_model()).await;
+    let agent = AetherAgentId::parse(AGENT).unwrap();
+    let pulse = backend.pulse(&agent).await.unwrap().expect("a tree");
+    assert!(pulse.held, "a paused tree is held, not stalled: {pulse:?}");
+    let resumed = backend
+        .clear_inspection(&agent, "check the state first", "inspect:1")
+        .await
+        .unwrap();
+    assert!(resumed.is_empty(), "{resumed:?}");
+    assert!(fake.received_named("trigger").is_empty(), "not told yet");
+
+    let mut exhausted = fake::agent(AGENT, None);
+    exhausted["paused"] = json!(true);
+    exhausted["status"] = json!({"state": "blocked", "reason":
+        {"block": "exhausted", "class": "quota_exhausted", "detail": "x"}});
+    fake.set_default("get_agent", Scripted::reply("agent", exhausted));
+    let waits = backend
+        .release_quota_hold(&agent, "Archon switched your review.", "q:1")
+        .await
+        .unwrap_err();
+    assert!(matches!(waits, ArchonError::Unavailable(_)), "{waits:?}");
+    assert!(fake.received_named("resume").is_empty(), "never resumed");
 }
 
 #[tokio::test]

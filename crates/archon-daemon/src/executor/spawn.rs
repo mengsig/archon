@@ -1359,6 +1359,16 @@ fn save_review_spawn(
         }
         spawn.review_findings = handoff.file;
     }
+    let roles = spawn.effective_review_strategy() == ReviewStrategy::Roles;
+    if reviews && roles && stage.only_reviews != Some(true) {
+        let run = store.run(&stage.run)?;
+        if let Some(text) = super::review::carried_handoff(store, &run)? {
+            spawn.request.objective.push_str(&text);
+            if let Some(resume) = &mut spawn.resume {
+                resume.message.push_str(&text);
+            }
+        }
+    }
     save_spawn(store, &stage.id, spawn)
 }
 

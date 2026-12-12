@@ -1,9 +1,11 @@
 # Upgrading Archon
 
-How to move an installed Archon to a newer release, and what each release
-that needs more than `archon update --yes` changes. The update command
-itself is in [install.md](install.md#updating), and every release's changes
-are in the [changelog](../CHANGELOG.md).
+Run `archon update` for the whole upgrade, including Aether and the daemon
+handover. The first Aether start after a schema bump backs up and migrates
+the store. It can take minutes, and Archon reports progress while it waits.
+See [Updating](install.md#updating) for the command and
+the [changelog](../CHANGELOG.md) for release changes. The notes below cover
+historical releases.
 
 ## From 1.6.x to 1.7.0
 

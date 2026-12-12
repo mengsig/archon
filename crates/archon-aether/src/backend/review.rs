@@ -136,9 +136,13 @@ async fn role_review(
             anchors: Vec::new(),
         },
     };
-    // A result that is no object carries no assigned role, so the objective's role binds it.
+    // A result that is no object carries no assigned role, so the objective's role binds it;
+    // as in the gate's role reader, the generic `reviewer` names none.
     let range = assignment(objective);
-    let assigned = range["role"].as_str().filter(|role| !role.is_empty());
+    let assigned = range["role"]
+        .as_str()
+        .map(str::trim)
+        .filter(|role| !role.is_empty() && !role.eq_ignore_ascii_case("reviewer"));
     if let Some(assigned) = assigned
         && structured.as_ref().is_some_and(no_object)
     {

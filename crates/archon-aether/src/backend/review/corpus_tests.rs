@@ -197,7 +197,7 @@ fn normal_path() -> Vec<Case> {
             format!("Review result: {}\nVERDICT: BLOCKED", blocked("B1")),
             None,
         )
-        .gates(Refused, Outage),
+        .gates(Refused, Refused),
         case(
             "review-4 #6: labelled multi-line JSON beside its structured result",
             format!(
@@ -493,9 +493,10 @@ fn final_findings() -> Vec<Case> {
     use Gate::{Outage, Refused, Ships};
     let tail = |data: &Value| format!("Reviewed.\nReview result: {data}\nVERDICT: ACCEPTED");
     let warm = |data: Value| format!("Review result: {data}\nVERDICT: ACCEPTED");
+    let blocking = |data: Value| format!("Review result: {data}\nVERDICT: BLOCKED");
     let b1 = json!({"id": "B1", "blocking": true, "summary": "a bug"});
     let t1 = json!([{"id": "T1", "blocking": true, "summary": "fails"}]);
-    let array_t1 = Some(json!([record("tester", "BLOCKED", t1)]));
+    let array_t1 = Some(json!([record("tester", "BLOCKED", t1.clone())]));
     let blocked_t1 = || "T1 fails.\nVERDICT: BLOCKED".to_owned();
     vec![
         case(
@@ -534,17 +535,40 @@ fn final_findings() -> Vec<Case> {
         )
         .assigned("tester")
         .then_says(warm(accepted()))
-        .within(Scenario::BesideAcceptance)
         .gates(Refused, Outage),
         case(
             "QA-10 array T1, tester assigned, then a tester acceptance",
             blocked_t1(),
-            array_t1,
+            array_t1.clone(),
         )
         .assigned("tester")
         .then_says(warm(record("tester", "ACCEPTED", json!([]))))
         .within(Scenario::BesideAcceptance)
         .gates(Ships, Ships),
+        case(
+            "QA-10 array T1, tester assigned, then a tester blocker",
+            blocked_t1(),
+            array_t1,
+        )
+        .assigned("tester")
+        .then_says(blocking(record("tester", "BLOCKED", t1)))
+        .gates(Refused, Refused),
+        case(
+            "CR-1 empty array, generic reviewer, then a code review blocker",
+            "Reviewed.".into(),
+            Some(json!([])),
+        )
+        .assigned("reviewer")
+        .then_says(blocking(blocked("B1")))
+        .gates(Refused, Refused),
+        case(
+            "CR-1 empty array, generic Reviewer, then a code review blocker",
+            "Reviewed.".into(),
+            Some(json!([])),
+        )
+        .assigned(" Reviewer ")
+        .then_says(blocking(blocked("B1")))
+        .gates(Refused, Refused),
     ]
 }
 

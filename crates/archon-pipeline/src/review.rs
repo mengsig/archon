@@ -272,7 +272,7 @@ impl Verdict {
             let disputed = Said::pass_disputed_beside(summary, data, &follow_up, mentions);
             if disputed
                 || Said::json_taken_back_reading(summary, mentions)
-                || blockers::summary_blocks(summary, &follow_up)
+                || blockers::summary_blocks(summary, &follow_up, None)
             {
                 return Err(disputed_pass(summary));
             }
@@ -286,6 +286,12 @@ impl Verdict {
         }
         let blocked = Said::findings_dispute(summary, reclassified.as_ref(), &follow_up);
         if !later || blocked || read.blocking != Some(0) {
+            return Ok(read);
+        }
+        let judged_failure = structured
+            .filter(|data| Said::from_structured(data).is_some())
+            .or_else(|| json.as_ref().filter(|data| data.get("verdict").is_some()));
+        if blockers::summary_blocks(summary, &follow_up, judged_failure) {
             return Ok(read);
         }
         // The same findings as stated: any blocker among them was a new test gap.
@@ -810,7 +816,7 @@ fn disputed_pass(summary: &str) -> String {
     format!(
         "it passes but its summary's final `VERDICT:` line or JSON verdict does not, \
          text after the JSON verdict opening it takes it back, \
-         or it lists a blocking finding{read}: {VERDICT_HOWTO}"
+         it lists a blocking finding, or its summary repeats a JSON object key{read}: {VERDICT_HOWTO}"
     )
 }
 
@@ -2093,6 +2099,30 @@ mod tests {
                 .unwrap()
                 .pass
         );
+    }
+
+    #[test]
+    fn a_re_review_cannot_convert_a_fail_beside_a_hidden_blocker() {
+        let data = json!({
+            "verdict": "fail", "head": HEAD, "resolved_findings": ["agt_prior:1"],
+            "findings": [{"title":"Missing a test","blocking":true,"category":"test-gap"}]
+        });
+        let stated = format!("```json\n{data}\n```");
+        let read = Verdict::read_result(&stated, None, &earlier()).unwrap();
+        assert!(read.pass, "the stated fail has only a new test gap");
+        assert_eq!(read.blocking, Some(0));
+
+        for blocker in [
+            r#"{"id":"B1","blocking":true,"summary":"Retry never stops"}"#,
+            r#"{"result":"fail","findings":["Retry never stops"]}"#,
+        ] {
+            let summary = format!("{stated}\n\n```json\n[{blocker}]\n```\nVERDICT: FAIL");
+            let read = Verdict::read_result(&summary, Some(&data), &earlier()).unwrap();
+            assert!(
+                !read.pass,
+                "the summary contains a separate blocker: {summary}"
+            );
+        }
     }
 
     /// A wrapped summary's inner JSON that answers an earlier ID makes a

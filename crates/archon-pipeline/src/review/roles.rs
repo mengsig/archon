@@ -282,9 +282,9 @@ impl RoleVerdict {
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
         let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
-        if outcome.is_accepted() && super::blockers::summary_blocks(summary, &|_| false) {
+        if stated.is_accepted() && super::blockers::summary_blocks(summary, &|_| false, None) {
             return Err(
-                "the summary claims a blocking finding or outcome alongside an acceptance".into(),
+                "the summary claims a blocking finding or outcome, or repeats a JSON object key, alongside an acceptance".into(),
             );
         }
         Ok(Self {

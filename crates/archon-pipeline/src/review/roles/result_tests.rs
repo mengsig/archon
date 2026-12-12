@@ -68,6 +68,55 @@ fn nested_open_findings_dispute_acceptance() {
 }
 
 #[test]
+fn duplicate_members_cannot_shadow_a_nested_blocker() {
+    for record in [
+        r#"> {"review":{"id":"B1","blocking":true},"revi\u0065w":{"findings":[]}}"#,
+        r#"> [{"id":"B1","blocking":true,"blocking":false}]"#,
+    ] {
+        refuses_summary_blocker(record);
+    }
+}
+
+#[test]
+fn nested_legacy_verdict_aliases_dispute_acceptance() {
+    for key in ["result", "status"] {
+        let record = json!({"review": {key: "FAIL"}});
+        refuses_summary_blocker(&format!("> {record}"));
+    }
+}
+
+#[test]
+fn a_stated_acceptance_with_a_structured_blocker_still_checks_the_summary() {
+    let mut data = accepted();
+    data["findings"] = json!([{
+        "id":"B2","blocking":true,"summary":"Formatting",
+        "location":"src/old.rs:1","category":"style"
+    }]);
+    let mut verdict = RoleVerdict::parse("agt_reviewer", "VERDICT: ACCEPTED", Some(&data)).unwrap();
+    assert!(
+        !verdict.outcome.is_accepted(),
+        "the structured finding blocks"
+    );
+    let scope = super::CarriedScope::new(
+        BASE,
+        (&["src/new.rs".into()], &["src/old.rs".into()]),
+        Default::default(),
+    );
+    assert_eq!(verdict.freeze(&scope), ["B2"]);
+    assert!(
+        verdict.outcome.is_accepted(),
+        "the style finding is outside scope"
+    );
+
+    let summary = format!("{BLOCKED_RECORD}\nVERDICT: ACCEPTED");
+    let why = RoleVerdict::parse("agt_reviewer", &summary, Some(&data)).unwrap_err();
+    assert!(
+        why.contains("summary claims a blocking finding or outcome"),
+        "{why}"
+    );
+}
+
+#[test]
 fn advisory_findings_and_prose_in_a_json_string_leave_acceptance_readable() {
     let report = json!({
         "findings": [{"id":"A1","blocking":false,"severity":"high","summary":"An advisory"}],

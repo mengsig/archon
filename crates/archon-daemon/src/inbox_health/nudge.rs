@@ -1,0 +1,218 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use archon_aether::AetherClient;
+use archon_aether::backend::{agent_is_held, agent_is_stopped};
+use archon_aether::wire::{Agent, AgentQuery, InboxItem, InboxKind};
+use archon_core::Timestamp;
+use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
+use archon_core::id::QueueItemId;
+
+use super::{Unread, read, running_stage_of, unread_inboxes, write};
+use crate::context::DaemonContext;
+
+/// Give Aether's normal wake a few scheduler ticks before intervening.
+const WAKE_GRACE: chrono::Duration = chrono::Duration::seconds(5);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NAMED_CHILDREN: usize = 4;
+
+pub(crate) async fn nudge_waiting_leads(
+    ctx: &DaemonContext,
+    now: Timestamp,
+) -> Result<(), ArchonError> {
+    if !ctx.aether.is_connected() {
+        return Ok(());
+    }
+    let cutoff = now - WAKE_GRACE;
+    let candidates = {
+        let store = ctx.read_store().await?;
+        let mut candidates = Vec::new();
+        for (agent, unread) in unread_inboxes(&store)? {
+            if unread.latest_seq() > unread.nudged_through
+                && unread.since().is_some_and(|at| at <= cutoff)
+                && running_stage_of(&store, &unread.item, &agent)?.is_some()
+            {
+                candidates.push((agent, unread));
+            }
+        }
+        candidates
+    };
+    for (agent, unread) in candidates {
+        let check = check_lead(ctx, &agent, &unread, cutoff);
+        match tokio::time::timeout(CHECK_TIMEOUT, check).await {
+            Ok(Ok(())) => {}
+            Ok(Err(ArchonError::NotFound(error))) => {
+                tracing::debug!(%agent, %error, "inbox owner disappeared during the wake check");
+            }
+            Ok(Err(error)) if error.is_store() => return Err(error),
+            Ok(Err(error)) => tracing::warn!(%agent, %error, "checking for an inbox wake failed"),
+            Err(_) => tracing::warn!(%agent, "checking for an inbox wake timed out"),
+        }
+    }
+    Ok(())
+}
+
+async fn check_lead(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    unread: &Unread,
+    cutoff: Timestamp,
+) -> Result<(), ArchonError> {
+    let client = ctx.aether.client()?;
+    let lead = client.get_agent(agent).await?;
+    let Some(cursor) = waiting_cursor(&lead) else {
+        return Ok(());
+    };
+    let latest = unread.latest_seq();
+    let after = cursor.max(unread.nudged_through);
+    if latest <= after {
+        return Ok(());
+    }
+    let inbox = client.inbox_after(agent, after).await?;
+    let in_scope = inbox.partition_point(|entry| entry.seq <= latest);
+    let inbox = &inbox[..in_scope];
+    if inbox
+        .iter()
+        .all(|entry| matches!(entry.kind, InboxKind::Other))
+    {
+        return Ok(());
+    }
+    let children = direct_children(&client, agent).await?;
+    let lead = client.get_agent(agent).await?;
+    let Some(cursor) = waiting_cursor(&lead) else {
+        return Ok(());
+    };
+    let after = after.max(cursor);
+    let Some(nudge) = nudge_for(inbox, &children, after, cutoff) else {
+        return Ok(());
+    };
+    if claim(ctx, agent, &unread.item, after, nudge.through).await? {
+        let key = format!("inbox-health:{agent}:{}", nudge.through);
+        client
+            .trigger(agent, serde_json::json!({"note": nudge.note}), &key)
+            .await?;
+        tracing::info!(%agent, through = nudge.through, "nudged lead with unread child results");
+    }
+    Ok(())
+}
+
+fn waiting_cursor(agent: &Agent) -> Option<u64> {
+    if agent.status["state"] == "waiting"
+        && agent.status["condition"].is_object()
+        && !agent_is_held(agent)
+    {
+        return agent.inbox_cursor;
+    }
+    None
+}
+
+async fn direct_children(
+    client: &AetherClient,
+    lead: &AetherAgentId,
+) -> Result<Vec<Agent>, ArchonError> {
+    let query = AgentQuery {
+        parent: Some(lead.clone()),
+        include_archived: true,
+        ..AgentQuery::default()
+    };
+    let children = client.list_agents(query).await?;
+    if children
+        .iter()
+        .any(|child| child.parent.as_ref() != Some(lead) || &child.id == lead)
+    {
+        return Err(ArchonError::Protocol(format!(
+            "list_agents for {lead} returned an agent outside its direct children"
+        )));
+    }
+    Ok(children)
+}
+
+struct Nudge {
+    through: u64,
+    note: String,
+}
+
+fn nudge_for(
+    inbox: &[InboxItem],
+    children: &[Agent],
+    after: u64,
+    cutoff: Timestamp,
+) -> Option<Nudge> {
+    let by_agent: BTreeMap<_, _> = children.iter().map(|child| (&child.id, child)).collect();
+    let by_task: BTreeMap<_, _> = children
+        .iter()
+        .filter_map(|child| child.current_task.as_ref().map(|task| (task, child)))
+        .collect();
+    let mut finished = BTreeMap::new();
+    let mut through = after;
+    for entry in inbox.iter().filter(|entry| entry.seq > after) {
+        let child = match &entry.kind {
+            InboxKind::TaskCompleted { agent, task } => agent
+                .as_ref()
+                .and_then(|id| by_agent.get(id))
+                .or_else(|| by_task.get(task)),
+            InboxKind::ChildFailed { agent } => by_agent.get(agent),
+            InboxKind::TaskFailed { task } | InboxKind::TaskCancelled { task } => by_task.get(task),
+            InboxKind::Other => None,
+        };
+        let Some(child) = child else { continue };
+        if !agent_is_stopped(child) || entry.delivered_at > cutoff {
+            return None;
+        }
+        assert!(entry.seq > through, "inbox results are in sequence order");
+        through = entry.seq;
+        finished.insert(&child.id, &child.name);
+    }
+    if finished.is_empty() {
+        return None;
+    }
+    assert!(through > after, "the nudge covers at least one new result");
+    let mut names = finished
+        .iter()
+        .take(MAX_NAMED_CHILDREN)
+        .map(|(id, name)| format!("{name} ({id})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if finished.len() > MAX_NAMED_CHILDREN {
+        names.push_str(&format!(
+            ", and {} more",
+            finished.len() - MAX_NAMED_CHILDREN
+        ));
+    }
+    Some(Nudge {
+        through,
+        note: format!(
+            "Your delegated agents {names} have finished. Read their results in your inbox and continue."
+        ),
+    })
+}
+
+/// Record the attempt before sending: even a lost reply cannot cause a second nudge.
+async fn claim(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    item: &QueueItemId,
+    after: u64,
+    through: u64,
+) -> Result<bool, ArchonError> {
+    assert!(through > after, "claiming fresh results");
+    let mut store = ctx.store.lock().await;
+    let Some(mut unread) = read(&store, agent)? else {
+        return Ok(false);
+    };
+    if &unread.item != item
+        || unread.nudged_through > after
+        || !unread.contains(through)
+        || running_stage_of(&store, item, agent)?.is_none()
+    {
+        return Ok(false);
+    }
+    assert!(
+        through > unread.nudged_through,
+        "claims advance the inbox watermark"
+    );
+    unread.nudged_through = through;
+    write(&mut store, agent, &unread)?;
+    Ok(true)
+}

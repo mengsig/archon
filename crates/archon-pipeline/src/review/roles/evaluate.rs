@@ -71,7 +71,7 @@ where
     let mut roles_needing_recheck =
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
-    roles_needing_recheck.extend(owed_after_blocker_claims(&ledger.records));
+    roles_needing_recheck.extend(owed_after_blocker_claims(&ledger.records, head));
     let assignments: Vec<RoleAssignment> = folded
         .role_states
         .keys()
@@ -122,9 +122,13 @@ where
     })
 }
 
-/// The roles whose unreadable result claimed a blocker with no later verdict of that role:
-/// the claim keeps them owed, whatever another role accepts. An unnamed role reviews code.
-fn owed_after_blocker_claims(records: &[RoleReviewRecord]) -> BTreeSet<VerificationRole> {
+/// The roles whose unreadable result claimed a blocker with no later verdict of that role on
+/// `head`: the claim keeps them owed, whatever else is accepted. An unnamed role reviews code.
+fn owed_after_blocker_claims(
+    records: &[RoleReviewRecord],
+    head: &str,
+) -> BTreeSet<VerificationRole> {
+    assert!(!head.is_empty(), "owed roles are judged at a head");
     let mut owed = BTreeSet::new();
     for record in records {
         let role = record.role.unwrap_or(VerificationRole::CodeReviewer);
@@ -132,10 +136,15 @@ fn owed_after_blocker_claims(records: &[RoleReviewRecord]) -> BTreeSet<Verificat
             RoleRecordKind::Ineligible { blocker: true, .. } => {
                 owed.insert(role);
             }
-            RoleRecordKind::Verdict { .. } => {
+            RoleRecordKind::Verdict { .. }
+                if record
+                    .head
+                    .as_deref()
+                    .is_some_and(|at| same_commit_id(at, head)) =>
+            {
                 owed.remove(&role);
             }
-            RoleRecordKind::Ineligible { .. } | RoleRecordKind::Infra { .. } => {}
+            _ => {}
         }
     }
     let claimed = |role: &VerificationRole| {

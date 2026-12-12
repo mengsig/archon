@@ -361,13 +361,93 @@ fn review_findings() -> Vec<Case> {
             None,
         )
         .plain()
-        .gates(Refused, Refused),
+        .gates(Outage, Refused)
+        .fixes("review-4 #5: a record its verdict line contradicts is restated, never lifted"),
         case(
             "ambiguous whole-message fallback",
             format!("VERDICT: BLOCKED\n```json\n{}\n```", accepted()),
             None,
         )
         .gates(Refused, Ships),
+    ]
+}
+
+/// The review-5 probes: lifts over a partial structured result, bare records, labels and
+/// decorated verdict lines.
+fn review_five() -> Vec<Case> {
+    use Gate::{Outage, Refused, Ships};
+    let tail = |data: &Value| format!("Reviewed.\nReview result: {data}\nVERDICT: ACCEPTED");
+    let over = |name, structured: Value| {
+        case(name, tail(&accepted()), Some(structured)).gates(Outage, Outage)
+    };
+    let tester = record(
+        "tester",
+        "BLOCKED",
+        json!([{"id": "T1", "blocking": true, "summary": "fails"}]),
+    );
+    let fenced = format!(
+        "Reviewed.\n\nReview result:\n```json\n{}\n```",
+        pretty(&advisory())
+    );
+    let open = with(
+        accepted(),
+        "resolved_findings",
+        json!([{"id": "X1", "status": "open"}]),
+    );
+    let lifted = "base could not read an accepting two-line tail beside a partial acceptance";
+    let decorated = "base could not read a decorated verdict line beside a complete acceptance";
+    vec![
+        over(
+            "QA-1 nested review BLOCKED",
+            json!({"review": {"outcome": "BLOCKED"}}),
+        ),
+        over(
+            "QA-1 issues flagged blocking",
+            json!({"issues": [{"id": "B1", "blocking": true}]}),
+        ),
+        over("QA-1 blocking flag", json!({"blocking": true})),
+        over("QA-1 status BLOCKED", json!({"status": "BLOCKED"})),
+        over("QA-1 decision REJECT", json!({"decision": "REJECT"})),
+        over("QA-1 stated BLOCKED", json!({"outcome": "BLOCKED"})).gates(Refused, Outage),
+        case(
+            "QA-1 outcome ACCEPTED",
+            tail(&accepted()),
+            Some(json!({"outcome": "ACCEPTED"})),
+        )
+        .gates(Ships, Outage)
+        .fixes(lifted),
+        case("QA-1 empty object", tail(&accepted()), Some(json!({})))
+            .gates(Ships, Outage)
+            .fixes(lifted),
+        case(
+            "QA-3 fenced label",
+            format!("{fenced}\nVERDICT: ACCEPTED_WITH_RECOMMENDATIONS"),
+            Some(advisory()),
+        )
+        .gates(Ships, Ships),
+        accepting("QA-3 label in words", "Review result: ACCEPTED".into()).gates(Ships, Ships),
+        accepting(
+            "QA-3 label in prose",
+            "Review result: no blocking issues.".into(),
+        )
+        .gates(Outage, Ships),
+        case("CR5-4 bare tester T1", tester.to_string(), None).gates(Refused, Refused),
+        case("CR5-4 bare acceptance", accepted().to_string(), None).gates(Outage, Ships),
+        case(
+            "CR5-5 period",
+            "Fine.\nVERDICT: ACCEPTED.".into(),
+            Some(accepted()),
+        )
+        .gates(Ships, Outage)
+        .fixes(decorated),
+        case(
+            "CR5-5 bold",
+            "Fine.\nVERDICT: **ACCEPTED**".into(),
+            Some(accepted()),
+        )
+        .gates(Ships, Outage)
+        .fixes(decorated),
+        case("CR5-6 status open", tail(&open), None).gates(Refused, Outage),
     ]
 }
 
@@ -472,10 +552,15 @@ fn gate_of(ledger: &ReviewBudgetLedger) -> Gate {
 
 #[test]
 fn the_gate_is_never_more_permissive_than_base() {
-    let corpus: Vec<Case> = [normal_path(), blocking_records(), review_findings()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let corpus: Vec<Case> = [
+        normal_path(),
+        blocking_records(),
+        review_findings(),
+        review_five(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut wrong = Vec::new();
     for case in &corpus {
         assert!(
@@ -516,6 +601,9 @@ fn the_lift_claims_a_blocker_wherever_the_gate_does() {
         json!({"verdict": "ACCEPTED", "unresolved_findings": [{"id": "X1"}]}),
         json!({"resolved_findings": [{"id": "X1", "resolved": false}]}),
         json!({"resolutions": [{"id": "X1", "resolved": "false"}]}),
+        json!({"resolved_findings": [{"id": "X1", "status": "open"}]}),
+        json!({"resolutions": [{"id": "X1", "status": "still open"}]}),
+        json!({"resolved_findings": [{"id": "X1", "status": "fixed"}]}),
         json!({"resolved_findings": [{"id": "X1", "resolved": true}]}),
         json!({"findings": [{"id": "X1", "blocking": true}]}),
     ];

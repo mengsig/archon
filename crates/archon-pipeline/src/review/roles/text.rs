@@ -215,18 +215,30 @@ fn records(summary: &str) -> Result<Vec<Value>, String> {
             continue;
         };
         assert_eq!(lines[at], line, "markdown lines are the summary's lines");
-        let record = labelled_record(raw, &lines[at + 1..])
+        if let Some(record) = labelled_record(raw, &lines[at + 1..]) {
+            found.push(record);
+            continue;
+        }
+        // A label naming a verdict in words is checked as one; any other value is unreadable.
+        let said = leading_verdict(raw)
             .ok_or_else(|| format!("unreadable `Review result:` line `{}`", quoted(line)))?;
-        found.push(record);
+        found.push(serde_json::json!({ "outcome": said.to_string() }));
     }
     found.extend(message_object(summary));
     Ok(found)
 }
 
 /// The object a `Review result:` label's value `raw` opens, read across the lines `after`
-/// it when it is printed over several, as pretty-printed JSON is.
+/// it when it is printed over several, as pretty-printed or fenced JSON is.
 fn labelled_record(raw: &str, after: &[&str]) -> Option<Value> {
     let alone = serde_json::from_str::<Value>(raw.trim()).ok();
+    let opened = after.iter().position(|line| !line.trim().is_empty());
+    let after = match opened {
+        Some(at) if raw.trim().is_empty() && after[at].trim_start().starts_with("```") => {
+            &after[at + 1..]
+        }
+        _ => after,
+    };
     let record = alone.or_else(|| {
         let text = std::iter::once(raw)
             .chain(after.iter().copied())

@@ -277,8 +277,8 @@ fn commit_of(value: &str) -> &str {
     if is_commit { first } else { value }
 }
 
-/// A result with no `findings` array (and not an explicit `unable` outcome) takes
-/// the review record its text holds: an agent ending in plain text leaves only a summary.
+/// A result with no `findings` array (and not an explicit `unable` outcome) that states only
+/// coordinates takes the review record its text holds: a plain-text agent leaves a summary.
 fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
     let StageOutcome::Completed {
         summary,
@@ -295,7 +295,7 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
                     .is_some_and(|word| word.trim().eq_ignore_ascii_case("unable"))
             })
     });
-    if keep_existing {
+    if keep_existing || !states_only_coordinates(structured.as_ref()) {
         return result;
     }
     let Some(mut record) = record_in_text(summary) else {
@@ -314,6 +314,33 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     tracing::info!(%agent, "reading the review record from the reviewer's final text");
     *structured = Some(record);
     result
+}
+
+/// Whether a structured result without findings states nothing the text's record could
+/// hide: only coordinates (role, range, assignment), a risk call, or an accepting verdict.
+fn states_only_coordinates(existing: Option<&Value>) -> bool {
+    const COORDINATES: [&str; 7] = [
+        "role",
+        "verification_role",
+        "head",
+        "base",
+        "assigned_role",
+        "assigned_range",
+        "risk",
+    ];
+    let allowed = |key: &str, value: &Value| match key {
+        _ if value.is_null() || COORDINATES.contains(&key) => true,
+        "outcome" | "verdict" => value.as_str().and_then(accepts) == Some(true),
+        "review" => value
+            .as_object()
+            .is_some_and(|review| review.keys().all(|key| key == "role")),
+        _ => false,
+    };
+    match existing {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(fields)) => fields.iter().all(|(key, value)| allowed(key, value)),
+        Some(_) => false,
+    }
 }
 
 /// Carries `existing` onto the text `record`: daemon-bound assignment fields and every
@@ -436,13 +463,16 @@ pub(super) fn record_in_text(text: &str) -> Option<Value> {
     let has_header = text
         .find('{')
         .is_some_and(|at| !text[..at].trim().is_empty());
+    // A bare whole-message record is read only when it blocks, as base read it.
     let mut record = warm_role_result(text, None)
         .ok()
         .or_else(|| {
-            (has_header && fences_closed(text))
+            fences_closed(text)
                 .then(|| message_object(text))
                 .flatten()
-                .filter(|record| verdict_lines_agree(text, record))
+                .filter(|record| {
+                    (has_header || blocks(record)) && verdict_lines_agree(text, record)
+                })
         })
         .filter(|record| record["findings"].is_array())?;
     // An acceptance is lifted only from a text that claims no blocker anywhere.
@@ -495,13 +525,23 @@ fn claims_blocker(object: &Value) -> bool {
         .as_array()
         .is_some_and(|ids| !ids.is_empty());
     let reopened = ["resolved_findings", "resolutions"].iter().any(|key| {
-        object[*key].as_array().is_some_and(|list| {
-            list.iter().any(|entry| {
-                entry["resolved"] == Value::Bool(false) || entry["resolved"] == "false"
-            })
-        })
+        object[*key]
+            .as_array()
+            .is_some_and(|list| list.iter().any(left_open))
     });
     flagged || stated || open || reopened
+}
+
+/// Whether a resolution entry leaves its finding open: `resolved` false, or a `status`
+/// other than the words archon-pipeline's `parse_resolution` reads as resolved.
+fn left_open(entry: &Value) -> bool {
+    let status_open = entry["status"].as_str().is_some_and(|word| {
+        !matches!(
+            word.trim().to_ascii_lowercase().as_str(),
+            "resolved" | "fixed" | "withdrawn"
+        )
+    });
+    entry["resolved"] == Value::Bool(false) || entry["resolved"] == "false" || status_open
 }
 
 /// Whether a role verdict word accepts (`Some(true)`) or blocks; `None` for any other word.
@@ -737,8 +777,8 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
             "a warm review result names its base and head".into(),
         ));
     }
-    // A blocking record stands as stated; anything else is lifted only if every line agrees.
-    if !blocks(&data) && !verdict_lines_agree(summary, &data) {
+    // A record is lifted only if every verdict line agrees: a reader may decide by the last.
+    if !verdict_lines_agree(summary, &data) {
         return Err(ArchonError::Protocol(
             "a verdict line disagrees with the Review result, so it is restated".into(),
         ));

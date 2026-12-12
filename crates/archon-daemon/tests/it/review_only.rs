@@ -174,9 +174,26 @@ async fn pass_review(h: &Harness, item: &QueueItem, head: &str) {
 }
 
 /// A named reviewer whose review the watchdog found ineligible (it ran above the
-/// effort cap) passes nothing, though its own verdict is a pass.
+/// effort cap) passes nothing, though its own verdict is a pass, even one whose words
+/// read as a blocker claim to the role reader (review 5 of #622, QA-2).
 #[tokio::test]
 async fn an_over_cap_named_reviewer_passes_nothing() {
+    for extra in [
+        json!({}),
+        json!({"outcome": "approved"}),
+        json!({"unresolved_findings": ["X1"]}),
+    ] {
+        let state = over_cap_pass(&extra).await;
+        assert!(
+            !matches!(state, QueueState::Succeeded { .. }),
+            "an over-cap review with {extra} passed the gate: {state:?}"
+        );
+    }
+}
+
+/// The state a review-only item reaches when its one reviewer, marked over the effort
+/// cap, passes with `extra` fields beside its plain verdict.
+async fn over_cap_pass(extra: &serde_json::Value) -> QueueState {
     let (h, _gh, head) = fork_pull_request().await;
     let item = review_item(&h, &head, ReviewLevel::Standard).await;
     let lead = h.running().await.remove(0);
@@ -192,7 +209,10 @@ async fn an_over_cap_named_reviewer_passes_nothing() {
         .unwrap();
     let workspace = h.run(&item.id).await.workspace;
     let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
-    let verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
+    let mut verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
+    for (key, value) in extra.as_object().expect("extra fields are an object") {
+        verdict[key] = value.clone();
+    }
     h.backend.complete_delegated(&reviewer, verdict);
     let passed = StageOutcome::Completed {
         summary: format!("Reviewed {FORK_PR} at {head}; checks green"),
@@ -200,11 +220,7 @@ async fn an_over_cap_named_reviewer_passes_nothing() {
     };
     h.settle_running(|_| passed.clone()).await;
     h.dispatch().await;
-    let state = h.state(&item.id).await;
-    assert!(
-        !matches!(state, QueueState::Succeeded { .. }),
-        "an over-cap review passed the gate: {state:?}"
-    );
+    h.state(&item.id).await
 }
 
 /// The #622 merge-review probe: a named reviewer Aether still holds above the

@@ -96,15 +96,15 @@ pub(super) async fn agent_created(
     };
     // One read of the aliases: the model and every policy it meets use the same ids.
     let aliases = current_aliases(ctx).await?;
-    let model = aliases.get(model).unwrap_or(model);
+    let canonical = aliases.get(model).unwrap_or(model);
     let belongs_to_run = {
         let mut store = ctx.store.lock().await;
         let run = store.agent_run(parent)?;
-        store.record_delegation_event(agent, parent, model, event.seq)?;
+        store.record_delegation_event(agent, parent, canonical, event.seq)?;
         run.is_some()
     };
     if belongs_to_run {
-        record_effort(ctx, agent, parent, model).await?;
+        record_effort(ctx, agent, parent, canonical).await?;
         executor::lift_new_child(ctx, agent, parent).await?;
     }
     if already_checked(ctx, agent).await? {
@@ -117,7 +117,7 @@ pub(super) async fn agent_created(
         None => violation(ctx, (agent, parent), (model, &aliases), item.as_ref()).await?,
     };
     match refusal {
-        Some(refusal) => cancel_child(ctx, agent, model, item, &refusal).await,
+        Some(refusal) => cancel_child(ctx, agent, canonical, item, &refusal).await,
         None => ctx.store.lock().await.kv_delete(&unchecked_key(agent)),
     }
 }
@@ -265,10 +265,11 @@ fn depth_refusal(depth: u32, most: u32, helper: bool) -> Option<String> {
 async fn violation(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
-    (model, aliases): (&ModelRef, &Aliases),
+    (reported_model, aliases): (&ModelRef, &Aliases),
     item: Option<&QueueItemId>,
 ) -> Result<Option<String>, ArchonError> {
     assert_ne!(agent, parent, "an agent is not its own parent");
+    let model = aliases.get(reported_model).unwrap_or(reported_model);
     assert!(
         aliases
             .get(model)
@@ -308,7 +309,7 @@ async fn violation(
     }
     let refusal = stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await?;
     if refusal.is_none() && role.eq_ignore_ascii_case(REVIEWER_ROLE) {
-        admit_reviewer(ctx, agent, &held).await?;
+        admit_reviewer(ctx, agent, (model, reported_model), &held).await?;
     }
     Ok(refusal)
 }
@@ -318,6 +319,7 @@ async fn violation(
 async fn admit_reviewer(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
+    (model, reported_model): (&ModelRef, &ModelRef),
     held: &Value,
 ) -> Result<(), ArchonError> {
     assert_eq!(
@@ -325,22 +327,30 @@ async fn admit_reviewer(
         Some(agent.as_str()),
         "held is this reviewer"
     );
-    assert!(
-        matches!(child_effort(held), ChildEffort::Known(_)),
-        "its effort was checked"
-    );
-    let Some(task) = held["current_task"]
-        .as_str()
-        .filter(|task| !task.is_empty())
-    else {
-        return Ok(());
+    let ChildEffort::Known(effort) = child_effort(held) else {
+        unreachable!("its effort was checked");
     };
+    let held_model = ModelRef::deserialize(&held["model"])?;
+    let mut reported_aliases = Vec::new();
+    if reported_model != model {
+        reported_aliases.push(reported_model.clone());
+    }
+    if held_model != *model && held_model != *reported_model {
+        reported_aliases.push(held_model);
+    }
     let judged = Eligibility {
-        task: task.to_owned(),
+        task: held["current_task"]
+            .as_str()
+            .filter(|task| !task.is_empty())
+            .map(str::to_owned),
         refusal: None,
+        admitted: Some(ReviewerAdmission {
+            model: model.clone(),
+            effort,
+            reported_aliases,
+        }),
     };
-    let raw = serde_json::to_string(&judged).map_err(|e| ArchonError::Store(e.to_string()))?;
-    ctx.store.lock().await.kv_set(&eligibility_key(agent), &raw)
+    judged.save(&mut *ctx.store.lock().await, &eligibility_key(agent))
 }
 
 fn reviewer_config_refusal(model: &ModelRef, aliases: &Aliases, held: &Value) -> Option<String> {
@@ -384,45 +394,97 @@ pub(crate) async fn review_policy_refusal(
     let Some(effort) = reviewer.effort else {
         return Ok(Some("reviewer effort is missing or unrecognised".into()));
     };
-    {
-        let store = ctx.store.lock().await;
-        if store.kv_get(&unchecked_key(&reviewer.agent))?.is_some()
-            || store.kv_get(&cancelled_key(&reviewer.agent))?.is_some()
-        {
-            return Ok(Some(
-                "reviewer did not pass the delegation policy check".into(),
-            ));
-        }
-    }
     let Some(task) = &reviewer.task else {
         return Ok(Some("reviewer has no task".into()));
     };
+    let aliases = ctx.aether.aliases();
+    let observed = (&reviewer.model, effort);
+    let rejected = || Some("reviewer did not pass the delegation policy check".into());
+    let not_admitted = |store: &Store| -> Result<bool, ArchonError> {
+        Ok(store.kv_get(&unchecked_key(&reviewer.agent))?.is_some()
+            || store.kv_get(&cancelled_key(&reviewer.agent))?.is_some())
+    };
     let key = eligibility_key(&reviewer.agent);
-    if let Some(judged) = judged_eligibility(&*ctx.store.lock().await, &key, task)? {
-        return Ok(judged.refusal);
+    {
+        let mut store = ctx.store.lock().await;
+        if not_admitted(&store)? {
+            return Ok(rejected());
+        }
+        if let Some(judged) = read_eligibility(&mut store, &key, task)?
+            .filter(|memo| memo.applies(task, observed, &aliases))
+        {
+            return Ok(judged.refusal);
+        }
     }
     let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
         return Ok(Some("reviewer's item policy cannot be determined".into()));
     };
-    let aliases = ctx.aether.aliases();
     let policy = item_policy(ctx, &item, &aliases).await?;
     let model = aliases.get(&reviewer.model).unwrap_or(&reviewer.model);
     let choice = ModelChoice::pinned(model.clone(), effort);
     let judged = Eligibility {
-        task: task.to_string(),
+        task: Some(task.to_string()),
         refusal: policy.check(&choice).err().map(|error| error.to_string()),
+        admitted: None,
     };
-    let raw = serde_json::to_string(&judged).map_err(|e| ArchonError::Store(e.to_string()))?;
-    ctx.store.lock().await.kv_set(&key, &raw)?;
+    let mut store = ctx.store.lock().await;
+    if not_admitted(&store)? {
+        return Ok(rejected());
+    }
+    match read_eligibility(&mut store, &key, task)? {
+        Some(saved) if saved.applies(task, observed, &aliases) => return Ok(saved.refusal),
+        Some(_) => (),
+        None => judged.save(&mut store, &key)?,
+    }
     Ok(judged.refusal)
 }
 
-/// A reviewer's policy verdict for one task, kept so that a later policy
-/// change cannot drop a review, or the blocker it recorded, once judged.
+/// An admission follows the reviewer's checked configuration through record
+/// re-asks. A judgment made without an admission applies to one task.
 #[derive(Serialize, Deserialize)]
 struct Eligibility {
-    task: String,
+    task: Option<String>,
     refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admitted: Option<ReviewerAdmission>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReviewerAdmission {
+    model: ModelRef,
+    effort: Effort,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reported_aliases: Vec<ModelRef>,
+}
+
+impl Eligibility {
+    fn applies(
+        &self,
+        task: &AetherTaskId,
+        (model, effort): (&ModelRef, Effort),
+        aliases: &Aliases,
+    ) -> bool {
+        let Some(admitted) = &self.admitted else {
+            return self.task.as_deref() == Some(task.as_str());
+        };
+        assert!(!admitted.reported_aliases.contains(&admitted.model));
+        assert!(
+            self.refusal.is_none(),
+            "admitted configuration passed the check"
+        );
+        let same_model = match aliases.get(model) {
+            Some(canonical) => canonical == &admitted.model,
+            None => model == &admitted.model || admitted.reported_aliases.contains(model),
+        };
+        same_model && effort == admitted.effort
+    }
+
+    fn save(&self, store: &mut Store, key: &str) -> Result<(), ArchonError> {
+        assert!(key.starts_with("link_eligible_"), "an eligibility key");
+        assert!(self.task.is_some() || self.refusal.is_none());
+        let raw = serde_json::to_string(self).map_err(|e| ArchonError::Store(e.to_string()))?;
+        store.kv_set(key, &raw)
+    }
 }
 
 /// `kv`: the [`Eligibility`] a reviewer's task was judged with.
@@ -430,9 +492,8 @@ fn eligibility_key(agent: &AetherAgentId) -> String {
     format!("link_eligible_{agent}")
 }
 
-/// The saved verdict for `task`; `None` when none is saved or it judged another task.
-fn judged_eligibility(
-    store: &Store,
+fn read_eligibility(
+    store: &mut Store,
     key: &str,
     task: &AetherTaskId,
 ) -> Result<Option<Eligibility>, ArchonError> {
@@ -440,10 +501,18 @@ fn judged_eligibility(
     let Some(raw) = store.kv_get(key)? else {
         return Ok(None);
     };
-    let judged: Eligibility = serde_json::from_str(&raw)
+    let mut judged: Eligibility = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))?;
-    assert!(!judged.task.is_empty(), "a judged reviewer had a task");
-    Ok((judged.task == task.as_str()).then_some(judged))
+    assert!(judged.task.as_deref().is_none_or(|task| !task.is_empty()));
+    if judged.admitted.is_none() && judged.task.is_none() {
+        assert!(
+            judged.refusal.is_none(),
+            "only admission can precede the task"
+        );
+        judged.task = Some(task.to_string());
+        judged.save(store, key)?;
+    }
+    Ok(Some(judged))
 }
 
 async fn stage_child_violation(

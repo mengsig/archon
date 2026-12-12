@@ -71,24 +71,15 @@ async fn plain_round(
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
-            if verdict.pass && refusal.is_some() {
-                let range = assigned_range(structured.as_ref());
-                return super::fresh::unreachable(ctx, stage, reviewer, range).await;
-            }
-            // A fail counts whatever range it read; only a pass must cover the assigned diff.
-            if verdict.pass
-                && !super::fresh::readable(
-                    ctx,
-                    stage,
-                    reviewer,
-                    &verdict.head,
-                    verdict.base.as_deref(),
-                )
-                .await?
-            {
+            let refused_pass = verdict.pass && refusal.is_some();
+            if !super::fresh::readable(ctx, stage, reviewer, &verdict, refused_pass).await? {
                 return Ok(reask::unreadable(
                     "The replacement must cover the original assigned diff.",
                 ));
+            }
+            if refused_pass {
+                let range = assigned_range(structured.as_ref());
+                return super::fresh::unreachable(ctx, stage, reviewer, range, true).await;
             }
             let outcome = StageOutcome::Completed {
                 summary,
@@ -105,7 +96,7 @@ async fn plain_round(
         }
     }
     let range = assigned_range(structured.as_ref());
-    super::fresh::unreachable(ctx, stage, reviewer, range).await
+    super::fresh::unreachable(ctx, stage, reviewer, range, false).await
 }
 
 /// A role reviewer's result as a verified round, its findings outside the run's

@@ -313,7 +313,10 @@ async fn violation(
         Err(refusal) => return Ok(Some(refusal.to_string())),
     };
     let step = clamp_step(clamp, pending, &live);
-    let checked = stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await;
+    let checked = match step {
+        Some(_) => clamp_stage_violation(ctx, (agent, parent), (model, aliases), &held).await,
+        None => stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await,
+    };
     let refusal = match (checked, step) {
         (Ok(refusal), _) => refusal,
         // Base cancelled an over-cap reviewer before any stage check could fail.
@@ -366,6 +369,26 @@ async fn helper_child_violation(
         store.record_delegated(agent, parent, model, Some(effort))?;
     }
     Ok(refusal)
+}
+
+/// The stage checks of a reviewer whose clamp is due. Base cancelled it before any of them,
+/// so its lead's stage must be known for them to hold it: an unknown one fails the checks.
+async fn clamp_stage_violation(
+    ctx: &DaemonContext,
+    (agent, parent): (&AetherAgentId, &AetherAgentId),
+    (model, aliases): (&ModelRef, &Aliases),
+    held: &Value,
+) -> Result<Option<String>, ArchonError> {
+    assert_ne!(agent, parent, "an agent is not its own parent");
+    if contract_reviewers::lead_stage_run(ctx, parent)
+        .await?
+        .is_none()
+    {
+        return Err(ArchonError::Policy(format!(
+            "the stage run of its lead {parent} is unknown"
+        )));
+    }
+    stage_child_violation(ctx, (agent, parent), (model, aliases), held).await
 }
 
 /// Why an over-cap reviewer whose stage checks failed with `err` is cancelled unclamped.
@@ -625,6 +648,12 @@ async fn clamp_reviewer_effort(
             Ok(false) => return end_clamp(ctx, agent, from, cap).await.map(|()| None),
             Err(err) => return clamp_refused(agent, clamp, err),
         }
+        // The effort may have changed since the read above: the resumed turn must be at the cap.
+        match hold_after_resume(&client, agent, cap).await {
+            Ok(Hold::Holds | Hold::Settled) => {}
+            Ok(Hold::Drifted(read)) => return Ok(Some(drifted_clamp(agent, clamp, read))),
+            Err(err) => return clamp_refused(agent, clamp, err),
+        }
     }
     let mut store = ctx.store.lock().await;
     store.record_delegated(agent, parent, model, Some(cap))?;
@@ -700,13 +729,33 @@ async fn clamp_hold(
             Err(err) => return Err(err),
         }
     }
-    let read = held.config.effort;
+    Ok(effort_hold(held.config.effort, cap))
+}
+
+/// Whether the reviewer, read again after its resume note, is still at `cap`. An ended
+/// reviewer is `Settled`.
+async fn hold_after_resume(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    cap: Effort,
+) -> Result<Hold, ArchonError> {
+    let held = match client.get_agent(agent).await {
+        Ok(held) => held,
+        Err(err) if agent_ended(&err) => return Ok(Hold::Settled),
+        Err(err) => return Err(err),
+    };
+    assert_eq!(&held.id, agent, "Aether answers for the agent asked about");
+    Ok(effort_hold(held.config.effort, cap))
+}
+
+/// `Holds` when the effort Aether shows (`read`) is `cap`, else `Drifted`.
+fn effort_hold(read: Option<String>, cap: Effort) -> Hold {
     let effort = read.as_deref().and_then(|raw| Effort::from_str(raw).ok());
-    Ok(if effort == Some(cap) {
+    if effort == Some(cap) {
         Hold::Holds
     } else {
         Hold::Drifted(read)
-    })
+    }
 }
 
 /// The reviewer settled before its clamp took hold: nothing is left to clamp. Its review
@@ -780,7 +829,11 @@ async fn send_clamp_resume(
     let note = format!(
         "Policy effort cap applied: effort clamped from {from} to {cap}. Continue your review."
     );
-    let key = format!("archon:effort-clamp:{agent}:{round}");
+    // Round 0 keeps the key of a clamp saved before rounds were numbered.
+    let key = match round {
+        0 => format!("archon:effort-clamp:{agent}"),
+        round => format!("archon:effort-clamp:{agent}:{round}"),
+    };
     let payload = serde_json::json!({ "note": note });
     match client.trigger(agent, payload, &key).await {
         Ok(()) => Ok(true),
@@ -1530,7 +1583,7 @@ mod reviewer_tests {
         assert_eq!(triggers[0]["agent"], "agt_run");
         assert_eq!(
             triggers[0]["idempotency_key"],
-            "archon:effort-clamp:agt_run:0"
+            "archon:effort-clamp:agt_run"
         );
         let gone = AetherAgentId::parse("agt_gone").unwrap();
         assert_eq!(

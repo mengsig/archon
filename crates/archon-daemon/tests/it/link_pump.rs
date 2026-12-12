@@ -2566,7 +2566,7 @@ async fn a_resume_replay_patches_again_a_live_effort_that_changed() {
         [
             "archon:effort-clamp:agt_0141:1",
             "archon:effort-clamp:agt_0142:1",
-            "archon:effort-clamp:agt_0143:0",
+            "archon:effort-clamp:agt_0143",
         ]
     );
 }
@@ -2676,10 +2676,9 @@ async fn a_replayed_clamp_with_a_config_that_is_no_object_patches_again() {
     assert_eq!(harness.kv("link_clamp_agt_0151").await, None);
 }
 
-/// CR-14: a lead whose spawn reply is not recorded yet and whose Aether reply stays
-/// malformed fails its stage checks, so its over-cap reviewer is cancelled, as on base.
-#[tokio::test]
-async fn an_over_cap_reviewer_of_an_unreadable_unbound_lead_is_cancelled() {
+/// The reasons for every cancel when an over-cap reviewer of an unbound lead (its spawn
+/// reply not recorded yet) is created and Aether answers `lead` for that lead.
+async fn cancels_under_an_unbound_lead(lead: Value) -> Vec<(Value, String)> {
     let mut config = Config::default();
     config.models.max_effort = Some(Effort::High);
     let harness = Harness::with(config, None).await;
@@ -2697,7 +2696,7 @@ async fn an_over_cap_reviewer_of_an_unreadable_unbound_lead_is_cancelled() {
     harness.fake.set_responder(
         "get_agent",
         Arc::new(move |cmd| match cmd["id"].as_str().unwrap_or_default() {
-            STAGE => Scripted::reply("agent", json!([STAGE])),
+            STAGE => Scripted::reply("agent", lead.clone()),
             id => match table.get(id) {
                 Some(agent) => Scripted::reply("agent", agent),
                 None => Scripted::refuse("not_found", "no such agent"),
@@ -2706,17 +2705,93 @@ async fn an_over_cap_reviewer_of_an_unreadable_unbound_lead_is_cancelled() {
     );
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, CHILD);
-    assert!(
-        cancelled[0].1.contains("could not be checked"),
-        "{cancelled:?}"
-    );
     assert!(
         harness.fake.received_named("trigger").is_empty(),
         "never resumed"
     );
+    cancelled_agents(&harness)
+}
+
+/// CR-14, CR-18: an unbound lead whose Aether reply is malformed, whose stage-run label is
+/// no string, or that names no stage run fails its reviewer's stage checks, so an over-cap
+/// reviewer of it is cancelled, as on base, never clamped.
+#[tokio::test]
+async fn an_over_cap_reviewer_of_an_unresolved_unbound_lead_is_cancelled() {
+    let mut array_label = fake::agent(STAGE, None);
+    array_label["scope"] = json!({"labels": {"archon.stage_run": []}});
+    let unlabelled = fake::agent(STAGE, None);
+    for lead in [json!([STAGE]), array_label, unlabelled] {
+        let cancelled = cancels_under_an_unbound_lead(lead.clone()).await;
+        assert_eq!(cancelled.len(), 1, "{lead}: {cancelled:?}");
+        assert_eq!(cancelled[0].0, CHILD);
+        assert!(
+            cancelled[0].1.contains("could not be checked"),
+            "{lead}: {cancelled:?}"
+        );
+    }
+}
+
+/// CR-17: an effort that changes above the cap after the read that confirmed the clamp,
+/// here while its task is looked up, is read again after the resume note and cancelled.
+#[tokio::test]
+async fn a_clamped_effort_that_changes_during_the_task_lookup_cancels_the_reviewer() {
+    let (harness, _stage, _repo) = clamp_ready_stage().await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    let table = agents.clone();
+    harness.fake.set_responder(
+        "get_task",
+        Arc::new(move |cmd| {
+            let id = cmd["id"].as_str().unwrap_or_default();
+            if let Some(agent) = table.0.lock().unwrap().get_mut("agt_0171") {
+                agent["config"]["effort"] = json!("max");
+            }
+            let active = json!({"state": "active"});
+            Scripted::reply("task", fake::task(id, Some("agt_0171"), "run_0001", active))
+        }),
+    );
+    running_reviewer(&agents, "agt_0171", "xhigh");
+    agents.0.lock().unwrap().get_mut("agt_0171").unwrap()["current_task"] = json!("tsk_0171");
+    push(
+        &harness,
+        created("agt_0171", STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    pump.abort();
+    let cancelled = cancelled_agents(&harness);
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled[0].0, "agt_0171");
+    assert!(cancelled[0].1.contains("after its clamp"), "{cancelled:?}");
+    assert_eq!(harness.kv("link_clamp_agt_0171").await, None);
+}
+
+/// CR-19: a resume saved before rounds were numbered is sent again under the key it was
+/// first sent with, so Aether drops it if that note was delivered before a lost ack.
+#[tokio::test]
+async fn a_legacy_resume_replay_keeps_its_original_key() {
+    let (harness, _stage, _repo) = clamp_ready_stage().await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness
+        .set_kv("link_clamp_agt_0181", "x_high:high:resume")
+        .await;
+    running_reviewer(&agents, "agt_0181", "high");
+    push(
+        &harness,
+        created("agt_0181", STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    pump.abort();
+    assert!(harness.fake.received_named("cancel").is_empty());
+    assert!(harness.fake.received_named("update_agent").is_empty());
+    let triggers = harness.fake.received_named("trigger");
+    assert_eq!(triggers.len(), 1, "{triggers:?}");
+    assert_eq!(
+        triggers[0]["idempotency_key"],
+        "archon:effort-clamp:agt_0181"
+    );
+    assert_eq!(harness.kv("link_clamp_agt_0181").await, None);
 }
 
 /// CR-15: an effort that changes back above the cap between the patch and the read after

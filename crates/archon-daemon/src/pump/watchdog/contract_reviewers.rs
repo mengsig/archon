@@ -262,7 +262,7 @@ pub(super) async fn lead_spawn(
 
 /// The stage run of the stage agent `agent` works for: its own, or that of
 /// the nearest agent above it with one, walking up the recorded delegations.
-async fn lead_stage_run(
+pub(super) async fn lead_stage_run(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<Option<StageRunId>, ArchonError> {
@@ -302,12 +302,14 @@ async fn stage_run_of(
         // A failed stage check: an over-cap reviewer whose clamp is due is cancelled.
         super::Held::Malformed(why) => return Err(ArchonError::Protocol(why)),
     };
-    let Some(raw) = held
-        .pointer("/scope/labels/archon.stage_run")
-        .and_then(Value::as_str)
-    else {
+    let Some(label) = held.pointer("/scope/labels/archon.stage_run") else {
         return Ok(None);
     };
+    let raw = label.as_str().ok_or_else(|| {
+        ArchonError::Protocol(format!(
+            "agent {parent} label archon.stage_run is not a string: {label}"
+        ))
+    })?;
     let id = StageRunId::parse(raw).map_err(|e| {
         ArchonError::Protocol(format!("agent {parent} label archon.stage_run: {e}"))
     })?;

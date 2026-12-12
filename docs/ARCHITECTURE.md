@@ -2941,6 +2941,74 @@ open findings and their IDs. A reviewer returns the IDs of confirmed fixes in
 delta reviewer fails only on a defect in the commits it reads, or an open
 finding left unfixed: a new finding in code a pass already read is
 `"blocking": false`.
+
+**Carried review scope.** That rule also holds across items on one change
+(`executor/review/carried.rs`, `review/roles/carried.rs`). A run carries the
+heads earlier reviews of its change read: the verified head (`run_review`)
+and each role verdict's head of its item's earlier runs on the same branch,
+and, for an `onto` item that is no fresh retry, those of every item that
+delivered to the `onto` pull request (`Store::items_delivered_to`) and of an
+`onto` item target. When a role verdict lists a blocker, archond takes the
+newest carried head that is the reviewed head or its ancestor as the
+baseline and the files changed since it (`git diff -z --name-only`; the delta
+is per file, so old code in a changed file still blocks). A blocking finding
+whose location names exactly one file tracked at the reviewed head and no
+file in that delta (paths compared with whitespace collapsed, and
+`path:2:7` read as `path:2:7`, `path:2` and `path`; a changed path with edge
+or repeated whitespace, which no collapsed location spells, keeps every
+finding blocking, as does a tracked filename made entirely of whitespace)
+becomes a follow-up only when its `category` is one of `FOLLOW_UP_CATEGORIES`
+(`style`, `docs`, `documentation`, `naming`, `readability`, `maintainability`,
+`simplification`, `test-coverage`, `test-gap`, `nit`; matched whole, ignoring
+case and punctuation), its summary names no crash, panic, data loss,
+corruption or security defect, and its ID is no carried open blocker. The
+follow-up summary starts with `[outside the carried review scope]`.
+The rule fails closed: a missing, unknown or any other category (such as
+`correctness`, `security`, `data-loss`, `concurrency` or `performance`, which
+may be memory exhaustion) keeps the flag, as
+does any other location. A BLOCKED verdict
+left with no blocker and no unresolved ID reads as accepted with
+recommendations. This happens when the ledger records the verdict and when
+the lead's round is read, so wording cannot reopen the scope. Every blocker
+an earlier item delivered as a draft raised is handed over with an ID scoped
+to the source item and role, even one its own reviews resolved: without the
+draft's ancestry that resolution may sit on a line its delivered head does not
+keep. Dropping a source's own blockers requires a verified pass on its newest
+run. If it recorded a delivery to this pull request, its newest matching
+delivery must also have a verified pass. Any run newer than that delivery
+without a delivery row keeps the blockers open, since a retry can push before
+recording delivery. With no matching delivery, an `onto` item target falls
+back to its newest run's review. The gate holds each
+open until a review by that role, at the reviewed head or an ancestor, names
+the handed ID resolved, fixed or rejected with a reason. A later source
+item's resolution counts the same way: only while a head it was read at is
+the reviewed head or an ancestor, so a fix amended away reopens the blocker.
+Each later resolution adds its head, and a later item raising the ID again
+reopens it.
+The handoff describes each one. A fresh retry's line has no carried head
+among its ancestors, so it is reviewed in full. The lead's objective gets a
+`Carried review scope` section naming the newest carried head, the rule and
+the carried IDs. Items on the `legacy` review strategy keep the prompt rule
+above alone.
+
+**Follow-up issues.** With `[review] follow_up_issues = "on"` (operator-only,
+default off; `executor/ship/follow_up_issues.rs`), delivery files one GitHub
+issue per non-blocking review follow-up after publishing the review note,
+through the same `gh` account as ship. Each issue carries the finding, its
+location when known, the PR, the item and the verdict class, labelled
+`archon-follow-up` (created when missing); the PR body links them. Issue text
+is built only from review findings, never from briefs or operator text, and
+is redacted of the `gh` token, credential-shaped words and local paths: any
+absolute path outside the repository (`/…`, `~/…`, `C:\…`, `\\host\…`,
+`file://`), under a known root or not; repository paths and URLs stay.
+Dedupe is a SHA-256 of repository, category, path and normalized summary,
+kept in `kv` and marked in the issue body; an open issue is reused, and
+re-shipping the same PR files nothing new. Filing is serialized per daemon.
+A GitHub failure is recorded on the item, shown by `archon queue show` and
+notified once, and never fails the delivery; only a store failure does.
+While the setting is on, a review note that fits stays in the PR body
+instead of a collected follow-up issue.
+
 Archon assigns each new finding an ID from its reviewer agent and ordinal.
 An anchored pass may settle an omitted disposition when the reviewed delta
 includes a retained, non-merge commit with that ID's `Review-Fix` trailer

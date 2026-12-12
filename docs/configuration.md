@@ -245,6 +245,21 @@ permitted model judges it, and readiness says `acceptance: not independent`,
 including a live design item's pinned judge when it shares a builder's model
 or vendor. Turning this setting on refuses these runs.
 
+`follow_up_issues` (default `"off"`) decides what becomes of a shipped pull
+request's non-blocking review follow-ups. With `"on"`, archond files one GitHub
+issue per follow-up on the repository, labelled `archon-follow-up` (the label is
+created when missing), and links the issues in the pull request body. An issue
+holds the finding, its `file:line` when the reviewer gave one, the pull request,
+the item and the reviewer's verdict; credentials and local paths are removed.
+An open issue for the same finding (repository, category, path and summary) is
+reused, and delivering the same pull request again files nothing new. A failure
+to file never fails the item: `archon queue show` reports it, one outcome
+notification says so, and the follow-ups stay in the pull request body. Issues
+are filed only for deliveries archond makes itself to pull requests on
+`github.com`. Set it here, or per repository or globally in the saved operator settings, with
+`archon settings [--repo NAME] --set '{"follow_up_issues":"on"}'`. Turning it on
+for a repository needs `ship = pr` and a `github.com` `origin`.
+
 ```toml
 [review]                       # reviewers with no explicit <stage>.review plan
 strategy = "roles"             # "roles" (default) or "legacy" (previous review gate)
@@ -253,6 +268,7 @@ default_effort = "medium"      # the default; the lead may lower it to low for a
 prefer_other_provider = true
 auto_repair = true             # one automatic retry when the review, ship record, requirement results or a fixable delivery is refused
 independent_acceptance = false # true: refuse intent acceptance with no model apart from every builder
+follow_up_issues = "off"       # "on": one GitHub issue per non-blocking follow-up of a shipped PR
 
 [models]                       # optional: leave it out to allow every ready model
 allow = ["claude-code/claude-opus-5-5", "codex/gpt-6.1-terra"]
@@ -1015,8 +1031,9 @@ See [operator authority](operator-authority.md) for commands and confirmations.
 The order is config.toml, global operator overlay, repository registry and
 operator overlay, then the repository file's autonomy limits (only lowering).
 Global overlays support autonomy defaults/ceiling, all caps, budget switches,
-and a default pipeline. Repository overlays support autonomy defaults/ceiling,
-the budget switch, per-item budget, max_per_repo and default pipeline. Other repository caps
+a default pipeline and `follow_up_issues`. Repository overlays support autonomy
+defaults/ceiling, the budget switch, per-item budget, max_per_repo, default
+pipeline and `follow_up_issues`. Other repository caps
 and full-auto are refused pending their enforcement implementation. Existing
 items retain their saved autonomy; change an item explicitly to update it.
 

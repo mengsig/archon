@@ -53,6 +53,14 @@ and pipeline pauses hold running agents with their context. It requires
   `queue_status` list the pauses that hold agents and each held agent with
   its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
   running` when Aether refused the pause) and what holds it.
+- **Follow-up issues.** `[review] follow_up_issues = "on"` (operator-only,
+  default off, per repository or global): shipping a pull request files one
+  deduplicated `archon-follow-up` GitHub issue per non-blocking review
+  follow-up and links them in its body. Issue text is redacted and never
+  carries briefs or operator text. A filing failure is shown on the item by
+  `archon queue show`, notified once, and never fails it. An issue GitHub
+  names in another case than the repository's slug (`Owner/Repo`) counts as
+  that repository's when created or reused.
 - **The operator can accept the risk of one direct item.**
   `autonomy.escalate = off` (`archon queue add --escalate off`, `/archon item
   qi_… escalate=off`, or `request_authority` citing the operator) has the
@@ -78,6 +86,23 @@ and pipeline pauses hold running agents with their context. It requires
   acceptance like the others, however long the title.
 
 ### Changed
+
+- **Review scope is frozen across items on one change.** An `onto` item, a
+  plain retry or a fix item queued onto the same pull request no longer
+  re-opens code an earlier review already read: its role reviewers are judged
+  on the delta from the newest head an earlier review of the change read. A new
+  blocking finding outside that delta is recorded as a follow-up only when its
+  `category` is a low-stakes one (style, docs, documentation, naming,
+  readability, maintainability, simplification, test-coverage, test-gap, nit)
+  and its summary names no crash, panic, data loss, corruption or security
+  defect; a missing, unknown or any other category, such as correctness or
+  performance (which may be memory exhaustion), keeps it blocking. Blockers the
+  earlier item left open carry over by ID and hold the gate until a review
+  resolves them. A fresh retry is reviewed in full. Before, such items could
+  restart on findings in old code (PR #621).
+- **A role finding's `path:line` location gives its path.** A location
+  without a `./` prefix kept its line number in the path, so scope and
+  `Review-Fix` path checks never matched it.
 
 - **A pipeline pause also holds the pipeline's running agents.** Until now it
   only kept new items from starting. Item and pipeline pauses, and the

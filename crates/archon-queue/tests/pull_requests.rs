@@ -56,6 +56,24 @@ fn runs_record_the_pull_request_they_delivered_to_and_may_share_one() {
 }
 
 #[test]
+fn the_items_a_pull_request_took_are_listed_once_oldest_first() {
+    let mut store = store();
+    let first = store.insert_item(&item(None, "first"), None).unwrap();
+    let second = store.insert_item(&item(None, "second"), None).unwrap();
+    assert!(store.items_delivered_to(&pr(9)).unwrap().is_empty());
+    let a = start(&mut store, &first.id);
+    store.record_run_pull_request(&a.id, &pr(9), None).unwrap();
+    let b = start(&mut store, &second.id);
+    store.record_run_pull_request(&b.id, &pr(9), None).unwrap();
+    store.record_run_pull_request(&b.id, &pr(9), None).unwrap();
+    assert_eq!(
+        store.items_delivered_to(&pr(9)).unwrap(),
+        vec![first.id.clone(), second.id.clone()]
+    );
+    assert!(store.items_delivered_to(&pr(10)).unwrap().is_empty());
+}
+
+#[test]
 fn a_pull_request_of_no_run_or_without_a_node_id_is_refused() {
     let mut store = store();
     let unknown = store.record_run_pull_request(&PipelineRunId::new(), &pr(1), None);

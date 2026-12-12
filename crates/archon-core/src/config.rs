@@ -215,6 +215,29 @@ pub struct ReviewConfig {
     /// Refuse approved-intent acceptance unless a permitted, connected vision
     /// model differs from every builder; off, the strongest one judges, labelled.
     pub independent_acceptance: bool,
+    /// File one GitHub issue per non-blocking follow-up of a shipped pull
+    /// request. The operator's alone: no repository file sets it.
+    pub follow_up_issues: FollowUpIssues,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpIssues {
+    #[default]
+    Off,
+    On,
 }
 
 impl Default for ReviewConfig {
@@ -226,6 +249,7 @@ impl Default for ReviewConfig {
             prefer_other_provider: true,
             auto_repair: true,
             independent_acceptance: false,
+            follow_up_issues: FollowUpIssues::Off,
         }
     }
 }

@@ -21,6 +21,8 @@ pub struct Coordination {
     pub(super) serial: Mutex<()>,
     /// Held while a delivery pushes into an existing pull request.
     pub(super) onto: super::ship::OntoLocks,
+    /// Held while follow-up issues are filed, so one fingerprint gets one.
+    pub(super) follow_up_issues: Mutex<()>,
     /// Held while a stage run is delivered what its steers owe it.
     pub(super) steering: super::steer::Locks,
     /// Serializes updates from reviewer events and the lead's completion.

@@ -43,12 +43,11 @@ pub(super) async fn result(
         }
     };
     match summary {
-        Some(summary) if is_roles => Ok(Some(role_round(
-            reviewer,
-            summary,
-            structured,
-            policy_refused,
-        ))),
+        Some(summary) if is_roles => {
+            role_round(ctx, stage, reviewer, (summary, structured), policy_refused)
+                .await
+                .map(Some)
+        }
         summary => plain_round(ctx, stage, reviewer, (summary, structured), policy_refused)
             .await
             .map(Some),
@@ -94,26 +93,39 @@ async fn plain_round(
     super::fresh::unreachable(ctx, stage, reviewer, range).await
 }
 
-/// A role reviewer's result as a verified round, or the ask for a readable one.
-fn role_round(
+/// A role reviewer's result as a verified round, its findings outside the run's
+/// carried review scope made follow-ups, or the ask for a readable one.
+async fn role_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
     reviewer: &Descendant,
-    summary: String,
-    structured: Option<serde_json::Value>,
+    (summary, structured): (String, Option<serde_json::Value>),
     policy_refused: bool,
-) -> ReviewResult {
-    match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
-        Ok(parsed) if parsed.coverage_error.is_none() => {
-            let mut verdict = parsed.to_verdict();
-            verdict.policy_refused = policy_refused;
-            let outcome = StageOutcome::Completed {
-                summary,
-                structured,
-            };
-            ReviewResult::VerifiedRound(outcome, verdict, false)
-        }
-        Ok(parsed) => reask::unreadable(&parsed.coverage_error.unwrap_or_default()),
-        Err(why) => reask::unreadable(&why),
-    }
+) -> Result<ReviewResult, ArchonError> {
+    let mut parsed =
+        match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
+            Ok(parsed) if parsed.coverage_error.is_none() => parsed,
+            Ok(parsed) => {
+                return Ok(reask::unreadable(
+                    &parsed.coverage_error.unwrap_or_default(),
+                ));
+            }
+            Err(why) => return Ok(reask::unreadable(&why)),
+        };
+    assert!(!parsed.head.is_empty(), "a readable verdict names its head");
+    let run = ctx.store.lock().await.run(&stage.run)?;
+    let head = parsed.head.clone();
+    super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
+    let mut verdict = parsed.to_verdict();
+    assert_eq!(verdict.head, head, "freezing keeps the head read");
+    // Marked after freezing: a refused reviewer's blockers left after freezing count,
+    // its pass does not.
+    verdict.policy_refused = policy_refused;
+    let outcome = StageOutcome::Completed {
+        summary,
+        structured,
+    };
+    Ok(ReviewResult::VerifiedRound(outcome, verdict, false))
 }
 
 /// The range a reviewer stated, with its assignment's head and base taking precedence.

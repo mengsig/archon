@@ -3,7 +3,7 @@
 
 use archon_core::Timestamp;
 use archon_core::error::ArchonError;
-use archon_core::id::PipelineRunId;
+use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::pull_request::PullRequestRef;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -98,6 +98,37 @@ impl Store {
         assert!(pr.number > 0, "a pull request has a number");
         let number = to_i64(pr.number, "pull request number")?;
         record_times(&self.conn, pr, number, times)
+    }
+
+    /// The items whose runs delivered to `pr`, each once, the newest start last.
+    pub fn items_delivered_to(&self, pr: &PullRequestRef) -> Result<Vec<QueueItemId>, ArchonError> {
+        assert_eq!(PullRequestRef::from_url(&pr.url()).as_ref(), Some(pr));
+        let number = to_i64(pr.number, "pull request number")?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT runs.item FROM run_pull_requests JOIN runs ON runs.id = run_pull_requests.run
+                 WHERE host = ?1 AND repository = ?2 AND number = ?3
+                 GROUP BY runs.item ORDER BY MAX(runs.started_at), runs.item",
+            )
+            .ctx("prepare the items a pull request took")?;
+        let rows = stmt
+            .query_map(params![pr.host, pr.repository, number], |row| {
+                row.get::<_, String>(0)
+            })
+            .ctx("read the items a pull request took")?;
+        let items = rows
+            .map(|row| QueueItemId::parse(&row.ctx("read an item id")?))
+            .collect::<Result<Vec<_>, ArchonError>>()?;
+        assert!(
+            items
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == items.len(),
+            "each item once"
+        );
+        Ok(items)
     }
 
     /// The pull request `run` delivered to, if it delivered to one.

@@ -297,7 +297,7 @@ async fn an_ineligible_reviewer_s_acceptance_is_voided_not_a_verdict() {
             .collect();
         assert!(!kinds.is_empty(), "{agent} is recorded: {ledger:?}");
         for record in kinds {
-            let RoleRecordKind::Ineligible { reason } = &record.kind else {
+            let RoleRecordKind::Ineligible { reason, .. } = &record.kind else {
                 panic!("an ineligible review is voided: {ledger:?}");
             };
             assert!(reason.contains(why), "{reason}");
@@ -314,6 +314,54 @@ async fn an_ineligible_reviewer_s_acceptance_is_voided_not_a_verdict() {
     );
     assert_eq!(ledger.reviewed_heads, [head.to_owned()]);
     assert!(!ledger.has_any_infra(), "a voided review is no outage");
+}
+
+/// Review 5 of #622, QA-9: an over-cap tester's BLOCKED T1 stands as blocker evidence beside
+/// an eligible code acceptance at the same head, as base kept it; only its acceptance is void.
+#[tokio::test]
+async fn an_over_cap_tester_s_blocker_stands_beside_an_eligible_acceptance() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let lead = lead_agent(&h.running().await.remove(0));
+    let built = commit_file(&run.workspace, "src/lib.rs", "pub fn v() {}", "change");
+    let head = built["commit"].as_str().unwrap();
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    let accepted = labelled(
+        head,
+        "ACCEPTED",
+        json!([]),
+        json!({"role": "code_reviewer"}),
+    );
+    h.backend.complete_delegated_with(&code, accepted);
+    let tester = h.backend.delegate(&lead, REVIEW_MODEL);
+    let marker = format!("link_over_cap_{tester}");
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&marker, "x_high:high")
+        .unwrap();
+    let t1 = json!([{"id": "T1", "blocking": true, "summary": "the suite fails"}]);
+    let blocked = labelled(head, "BLOCKED", t1, json!({"role": "tester"}));
+    h.backend.complete_delegated_with(&tester, blocked);
+    for agent in [&code, &tester] {
+        executor::reviewer_settled(&h.ctx, &lead, agent)
+            .await
+            .unwrap();
+    }
+    let raw = h.kv(&review_budget_key(&item.id)).await.unwrap();
+    let ledger = serde_json::from_str::<ReviewBudgetLedger>(&raw).unwrap();
+    assert_eq!(
+        recorded(&ledger, &tester),
+        (Some(VerificationRole::Tester), RoleOutcome::Blocked, 1),
+        "the over-cap tester's blocker stands: {ledger:?}"
+    );
+    let passed = h.state(&item.id).await;
+    assert!(
+        !matches!(passed, QueueState::Succeeded { .. }),
+        "T1 is open: {passed:?}"
+    );
 }
 
 /// The #622 merge-review probe: before the watchdog ever sees a reviewer (its

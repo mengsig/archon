@@ -3,8 +3,8 @@
 //! but every verdict line, at any depth, must agree with the outcome.
 
 use archon_core::run::{
-    LineKind, markdown_lines, message_object, strip_label, strip_list_marker, strip_nested_label,
-    strip_nesting,
+    LineKind, any_json_object, markdown_lines, message_object, strip_label, strip_list_marker,
+    strip_nested_label,
 };
 use serde_json::Value;
 
@@ -14,19 +14,21 @@ use super::{RoleOutcome, VerificationRole, commit_of, same_commit_id};
 const MAX_QUOTED_CHARS: usize = 120;
 
 /// The verdicts a summary states at top level: each labelled `Verdict:` line's in order,
-/// and the final line's when it is one. `Err` for a labelled line naming no one verdict.
-/// A list item's verdict must agree, but never states the outcome: a list may be examples.
-/// Nor does a decorated line (bold, heading): only a bare `Verdict:` line states it.
-/// `anywhere` holds every readable verdict line's at any depth, examples included.
+/// and the final line's when it is one. `unreadable` names the first labelled line naming
+/// no one verdict. A list item's verdict must agree, but never states the outcome: a list
+/// may be examples. Nor does a decorated line (bold, heading): only a bare `Verdict:` line
+/// states it. `anywhere` holds every readable verdict line's at any depth, examples included.
 pub(super) struct SummaryVerdicts {
     pub lines: Vec<RoleOutcome>,
     pub last: Option<RoleOutcome>,
     pub anywhere: Vec<RoleOutcome>,
+    pub unreadable: Option<String>,
 }
 
-pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
+pub(super) fn verdicts(summary: &str) -> SummaryVerdicts {
     let mut lines = Vec::new();
     let mut last = None;
+    let mut unreadable = None;
     for (kind, line) in markdown_lines(summary).filter(|(_, l)| !l.trim().is_empty()) {
         last = None;
         if kind != LineKind::Prose {
@@ -42,8 +44,10 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
         } else {
             verdict_word(value)
         };
-        let outcome =
-            outcome.ok_or_else(|| format!("unreadable verdict line `{}`", quoted(line)))?;
+        let Some(outcome) = outcome else {
+            unreadable.get_or_insert_with(|| format!("unreadable verdict line `{}`", quoted(line)));
+            continue;
+        };
         lines.push(outcome);
         if !listed && is_bare_label(line) {
             last = Some(outcome);
@@ -58,11 +62,12 @@ pub(super) fn verdicts(summary: &str) -> Result<SummaryVerdicts, String> {
         anywhere.len() >= lines.len(),
         "every top-level verdict line is one at some depth"
     );
-    Ok(SummaryVerdicts {
+    SummaryVerdicts {
         lines,
         last,
         anywhere,
-    })
+        unreadable,
+    }
 }
 
 /// Every `Verdict:` line's outcome at any depth (fenced, quoted, indented or listed), read
@@ -103,7 +108,9 @@ fn is_bare_label(line: &str) -> bool {
 /// line at any depth, or a blocking verdict, finding or open ID in any readable record or
 /// structured. A reviewer unable to run claims none: that is an outage.
 pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
-    if crate::review::unable_to_run(summary, structured).is_some() {
+    if crate::review::unable_to_run(summary, structured).is_some()
+        || structured.is_some_and(states_unable)
+    {
         return false;
     }
     structured.is_some_and(record_claims_blocker)
@@ -111,6 +118,15 @@ pub fn claims_blocker(summary: &str, structured: Option<&Value>) -> bool {
             .iter()
             .any(|said| !said.is_accepted())
         || summary_claims_blocker(summary)
+}
+
+/// Whether a record's `verdict` or `outcome` is `unable`: an outage, as Aether reads it.
+fn states_unable(record: &Value) -> bool {
+    ["outcome", "verdict"].iter().any(|key| {
+        record[*key]
+            .as_str()
+            .is_some_and(|said| said.trim().eq_ignore_ascii_case("unable"))
+    })
 }
 
 fn record_claims_blocker(record: &Value) -> bool {
@@ -142,47 +158,14 @@ fn leaves_id_open(record: &Value) -> bool {
         || super::parse_resolutions(Some(record)).is_ok_and(|(_, open)| !open.is_empty())
 }
 
-/// Check bare and labelled objects after stripping the Markdown prefix from each line.
+/// Whether any JSON object in the summary, at any depth and under any Markdown prefix or
+/// `Review result:` label, is a blocking record or a finding flagged blocking.
 fn summary_claims_blocker(summary: &str) -> bool {
-    let mut text = String::with_capacity(summary.len());
-    for line in summary.lines().map(strip_nesting) {
-        let body = strip_label(line, "review result")
-            .unwrap_or(line)
-            .trim_start();
-        text.push_str(body);
-        text.push('\n');
-    }
-    let mut rest = text.as_str();
-    while !rest.is_empty() {
-        if rest.starts_with('{') {
-            let mut json = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
-            if let Some(Ok(record)) = json.next() {
-                assert!(
-                    record.is_object(),
-                    "the record starts with an opening brace"
-                );
-                let end = json.byte_offset();
-                assert!(
-                    end > 0 && end < rest.len(),
-                    "the record ends before a newline"
-                );
-                rest = &rest[end..];
-                if rest
-                    .lines()
-                    .next()
-                    .is_some_and(|tail| tail.trim().is_empty())
-                    && record_claims_blocker(&record)
-                {
-                    return true;
-                }
-            }
-        }
-        // A malformed record cannot hide a later object.
-        rest = rest.split_once('\n').map_or("", |(_, next)| next);
-    }
-    message_object(summary)
-        .as_ref()
-        .is_some_and(record_claims_blocker)
+    let claims = |object: &Value| {
+        let flagged = object["blocking"] == Value::Bool(true) || object["blocking"] == "true";
+        flagged || (!states_unable(object) && record_claims_blocker(object))
+    };
+    any_json_object(summary, &claims) || message_object(summary).as_ref().is_some_and(claims)
 }
 
 /// Whether every verdict line agrees with `outcome` on accepting or blocking.
@@ -222,22 +205,49 @@ pub(super) fn records_agree(summary: &str, settled: &Settled<'_>) -> Result<(), 
 }
 
 fn records(summary: &str) -> Result<Vec<Value>, String> {
+    let lines: Vec<&str> = summary.lines().collect();
     let mut found = Vec::new();
-    for (kind, line) in markdown_lines(summary) {
+    for (at, (kind, line)) in markdown_lines(summary).enumerate() {
         if kind != LineKind::Prose {
             continue;
         }
         let Some(raw) = strip_label(line, "review result") else {
             continue;
         };
-        let record = serde_json::from_str::<Value>(raw.trim())
-            .ok()
-            .filter(Value::is_object)
+        assert_eq!(lines[at], line, "markdown lines are the summary's lines");
+        if let Some(record) = labelled_record(raw, &lines[at + 1..]) {
+            found.push(record);
+            continue;
+        }
+        // A label naming a verdict in words is checked as one; any other value is unreadable.
+        let said = leading_verdict(raw)
             .ok_or_else(|| format!("unreadable `Review result:` line `{}`", quoted(line)))?;
-        found.push(record);
+        found.push(serde_json::json!({ "outcome": said.to_string() }));
     }
     found.extend(message_object(summary));
     Ok(found)
+}
+
+/// The object a `Review result:` label's value `raw` opens, read across the lines `after`
+/// it when it is printed over several, as pretty-printed or fenced JSON is.
+fn labelled_record(raw: &str, after: &[&str]) -> Option<Value> {
+    let alone = serde_json::from_str::<Value>(raw.trim()).ok();
+    let opened = after.iter().position(|line| !line.trim().is_empty());
+    let after = match opened {
+        Some(at) if raw.trim().is_empty() && after[at].trim_start().starts_with("```") => {
+            &after[at + 1..]
+        }
+        _ => after,
+    };
+    let record = alone.or_else(|| {
+        let text = std::iter::once(raw)
+            .chain(after.iter().copied())
+            .collect::<Vec<_>>();
+        let text = text.join("\n");
+        let mut json = serde_json::Deserializer::from_str(text.trim_start()).into_iter::<Value>();
+        json.next()?.ok()
+    })?;
+    record.is_object().then_some(record)
 }
 
 fn record_agrees(record: &Value, settled: &Settled<'_>) -> Result<(), String> {

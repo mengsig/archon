@@ -31,11 +31,26 @@ pub enum RoleRecordKind {
     },
     /// A review that counts for nothing: Archon's policy voided it (it ran above the effort
     /// cap, its clamp never finished, or policy cancelled it), or its result contradicted
-    /// itself while claiming a blocker. Neither a verdict nor an outage, it excuses no
-    /// delivery without review, and its role still needs an eligible reviewer.
+    /// itself while claiming a blocker (`blocker`). Neither a verdict nor an outage, it
+    /// excuses no delivery without review, and its role still needs an eligible reviewer:
+    /// after a `blocker` claim, a later verdict of that role.
     Ineligible {
         reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blocker: bool,
     },
+}
+
+impl RoleRecordKind {
+    /// Whether this outcome is blocker evidence, which no later outcome erases: a blocking
+    /// verdict, or an unreadable result that claims a blocker.
+    pub fn carries_blocker(&self) -> bool {
+        match self {
+            Self::Verdict { outcome, .. } => !outcome.is_accepted(),
+            Self::Ineligible { blocker, .. } => *blocker,
+            Self::Infra { .. } => false,
+        }
+    }
 }
 
 /// An accepted head whose later re-checks ended only in infrastructure outcomes.
@@ -139,19 +154,20 @@ impl ReviewBudgetLedger {
         if let RoleRecordKind::Ineligible { .. } = &record.kind {
             return self.replace_with_ineligible(record) || spawned || released;
         }
-        // An outcome read while the reviewer is eligible supersedes an earlier voiding.
-        let before = self.records.len();
-        self.records.retain(|r| {
-            r.agent != record.agent || !matches!(r.kind, RoleRecordKind::Ineligible { .. })
+        // A voided review stays void: a later read of it adds only blocker evidence.
+        let voided = self.records.iter().any(|r| {
+            r.agent == record.agent && matches!(r.kind, RoleRecordKind::Ineligible { .. })
         });
-        let unvoided = self.records.len() != before;
+        if voided && !record.kind.carries_blocker() {
+            return spawned || released;
+        }
         if matches!(record.kind, RoleRecordKind::Verdict { .. })
             && record
                 .head
                 .as_ref()
                 .is_some_and(|head| !self.can_review_head(head))
         {
-            return spawned || released || unvoided;
+            return spawned || released;
         }
         if let RoleRecordKind::Verdict { .. } = &record.kind
             && let Some(head) = record.head.as_deref().filter(|h| !h.is_empty())
@@ -166,15 +182,15 @@ impl ReviewBudgetLedger {
         if self.records.iter().any(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
-            return spawned || released || unvoided;
+            return spawned || released;
         }
         self.records.push(record);
         true
     }
 
     /// Void every outcome `agent` has on record once its review turns out ineligible:
-    /// they become one [`RoleRecordKind::Ineligible`] record, and a reviewed head only
-    /// its verdicts held is released. Returns true if the ledger changed.
+    /// all but its blocker evidence become one [`RoleRecordKind::Ineligible`] record, and
+    /// a reviewed head only its voided verdicts held is released. True if the ledger changed.
     pub fn void_reviewer(&mut self, agent: &str, reason: &str) -> bool {
         assert!(!agent.is_empty(), "a voided reviewer has an agent id");
         assert!(!reason.is_empty(), "a voided review says why");
@@ -186,13 +202,15 @@ impl ReviewBudgetLedger {
             base: None,
             kind: RoleRecordKind::Ineligible {
                 reason: reason.to_owned(),
+                blocker: false,
             },
             ..latest.clone()
         };
         self.replace_with_ineligible(voided)
     }
 
-    /// Replace every record of `voided.agent` with `voided`; false when it is all there is.
+    /// Replace every record of `voided.agent` but its blocker evidence with `voided`;
+    /// false when nothing else is left to replace.
     fn replace_with_ineligible(&mut self, voided: RoleReviewRecord) -> bool {
         assert!(
             matches!(voided.kind, RoleRecordKind::Ineligible { .. }),
@@ -202,11 +220,18 @@ impl ReviewBudgetLedger {
             voided.head.is_none(),
             "an ineligible review reviewed no head"
         );
-        let mut own = self.records.iter().filter(|r| r.agent == voided.agent);
-        if own.next() == Some(&voided) && own.next().is_none() {
+        let replaced = |r: &RoleReviewRecord| r.agent == voided.agent && !r.kind.carries_blocker();
+        let kept = self.records.contains(&voided);
+        if kept
+            && self
+                .records
+                .iter()
+                .filter(|r| replaced(r))
+                .all(|r| *r == voided)
+        {
             return false;
         }
-        self.records.retain(|r| r.agent != voided.agent);
+        self.records.retain(|r| !replaced(r) && *r != voided);
         self.records.push(voided);
         let records = &self.records;
         self.reviewed_heads.retain(|head| {

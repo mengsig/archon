@@ -916,6 +916,54 @@ pub fn strip_nested_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     strip_label(strip_nesting(line), label)
 }
 
+/// Whether `claims` holds for any JSON object in `text`, at any depth: under `>` quotes,
+/// indentation, list markers or a `Review result:` label, nested under any key or in any
+/// array, printed over several lines, or inside a malformed outer value.
+pub fn any_json_object(text: &str, claims: &impl Fn(&serde_json::Value) -> bool) -> bool {
+    let mut flat = String::with_capacity(text.len());
+    for line in text.lines().map(strip_nesting) {
+        let body = strip_label(line, "review result").unwrap_or(line);
+        flat.push_str(body.trim_start());
+        flat.push('\n');
+    }
+    let mut at = 0;
+    while let Some(found) = flat[at..].find(['{', '[']) {
+        let start = at + found;
+        let mut json =
+            serde_json::Deserializer::from_str(&flat[start..]).into_iter::<serde_json::Value>();
+        // A value that does not parse may still hold one that does: try the next opening.
+        at = start + 1;
+        if let Some(Ok(value)) = json.next() {
+            assert!(
+                value.is_object() || value.is_array(),
+                "it opens with a brace or bracket"
+            );
+            if object_at_any_depth(&value, claims) {
+                return true;
+            }
+            at = start + json.byte_offset();
+        }
+        assert!(
+            at > start && at <= flat.len(),
+            "each value is read past its opening"
+        );
+    }
+    false
+}
+
+fn object_at_any_depth(
+    value: &serde_json::Value,
+    claims: &impl Fn(&serde_json::Value) -> bool,
+) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            claims(value) || fields.values().any(|v| object_at_any_depth(v, claims))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|v| object_at_any_depth(v, claims)),
+        _ => false,
+    }
+}
+
 /// `line` without the `>` quotes, indentation and list markers it is nested under.
 pub fn strip_nesting(line: &str) -> &str {
     let mut rest = line;

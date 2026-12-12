@@ -2339,8 +2339,9 @@ async fn effort_clamp_recovers_interrupt_and_resume_across_disconnect_replays() 
 }
 
 /// A reviewer that ends before its effort clamp holds (gone at the patch, ended
-/// between patch and interrupt, or idle and stopped) ran above the cap: the
-/// watchdog marks its review ineligible instead of treating the clamp as done.
+/// between patch and interrupt, idle and stopped, or live with its task already
+/// completed) ran above the cap: the watchdog marks its review ineligible instead
+/// of treating the clamp as done.
 #[tokio::test]
 async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
     let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
@@ -2374,21 +2375,35 @@ async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
             _ => Scripted::reply("interrupted", json!({"was_running": false})),
         }),
     );
+    // Review 4 of #622: agt_0125 completed its task ACCEPTED at xhigh and stays live.
+    harness.fake.set_responder(
+        "get_task",
+        Arc::new(move |cmd| {
+            let id = cmd["id"].as_str().unwrap_or_default();
+            let done = json!({"state": "completed",
+                "result": {"summary": "VERDICT: ACCEPTED", "structured": null}});
+            Scripted::reply("task", fake::task(id, Some("agt_0125"), "run_0001", done))
+        }),
+    );
     for (id, state) in [
         ("agt_0121", "running"),
         ("agt_0122", "running"),
         ("agt_0123", "completed"),
         ("agt_0124", "running"),
+        ("agt_0125", "ready"),
     ] {
         let mut a = agents.set(id, state);
         a["role"] = json!("reviewer");
         a["config"] = json!({"effort": "xhigh"});
+        if id == "agt_0125" {
+            a["current_task"] = json!("tsk_0125");
+        }
         agents.0.lock().unwrap().insert(id.to_owned(), a);
         push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     }
     pump.abort();
     assert!(harness.fake.received_named("cancel").is_empty());
-    for id in ["agt_0121", "agt_0122", "agt_0123"] {
+    for id in ["agt_0121", "agt_0122", "agt_0123", "agt_0125"] {
         assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
         assert_eq!(
             harness.kv(&format!("link_over_cap_{id}")).await.as_deref(),

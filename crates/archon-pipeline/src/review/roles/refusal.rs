@@ -78,14 +78,13 @@ fn open_work(eval: &RoleEvaluation) -> Vec<String> {
     parts
 }
 
-/// One entry per agent whose every record is an infrastructure outcome: its
-/// role when known and the latest reason its result could not be read.
+/// One entry per agent whose result could not count, with the latest reason.
 fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut latest: BTreeMap<&str, (Option<VerificationRole>, &str)> = BTreeMap::new();
     let mut readable = Vec::new();
     for record in &ledger.records {
         match &record.kind {
-            RoleRecordKind::Infra { reason } => {
+            RoleRecordKind::Infra { reason } | RoleRecordKind::PolicyRefused { reason, .. } => {
                 latest.insert(&record.agent, (record.role, reason));
             }
             RoleRecordKind::Verdict { .. } => readable.push(record.agent.as_str()),

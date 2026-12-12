@@ -291,7 +291,7 @@ impl Source {
             .iter()
             .flat_map(|record| match &record.kind {
                 RoleRecordKind::Verdict { findings, .. } => findings.as_slice(),
-                RoleRecordKind::Infra { .. } => &[],
+                RoleRecordKind::Infra { .. } | RoleRecordKind::PolicyRefused { .. } => &[],
             })
     }
 }

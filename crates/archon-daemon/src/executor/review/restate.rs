@@ -85,6 +85,10 @@ pub(in crate::executor) async fn reviewer_unreadable(
     if matches!(outcome, super::ReviewResult::Fresh(..)) {
         return Ok(());
     }
+    if matches!(&outcome, super::ReviewResult::VerifiedRound { verdict, policy_refused: true, .. } if verdict.pass)
+    {
+        return Ok(());
+    }
     if let Some(why) = task_failed(outcome.raw()) {
         return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
     }

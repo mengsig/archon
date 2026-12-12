@@ -1724,6 +1724,17 @@ impl FakeBackend {
         child.effort = effort;
     }
 
+    pub fn set_delegated_model(&self, agent: &AetherAgentId, model: &str) {
+        let mut state = self.state();
+        let child = state
+            .delegated
+            .iter_mut()
+            .find(|d| &d.agent == agent)
+            .unwrap();
+        assert_eq!(child.state, DescendantState::Live);
+        child.model = model.parse().expect("model");
+    }
+
     /// [`Self::delegate`] with the child's `role`.
     pub fn delegate_as(&self, parent: &AetherAgentId, model: &str, role: &str) -> AetherAgentId {
         let mut state = self.state();

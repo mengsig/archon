@@ -71,7 +71,15 @@ async fn plain_round(
                 let range = assigned_range(structured.as_ref());
                 return super::fresh::unreachable(ctx, stage, reviewer, range).await;
             }
-            if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
+            // A fail counts whatever range it read; only a pass must cover the assigned diff.
+            if verdict.pass
+                && !super::fresh::readable(
+                    ctx,
+                    stage,
+                    reviewer,
+                    &verdict.head,
+                    verdict.base.as_deref(),
+                )
                 .await?
             {
                 return Ok(reask::unreadable(

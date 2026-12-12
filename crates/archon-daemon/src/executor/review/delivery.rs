@@ -448,7 +448,6 @@ async fn read_reviewer(
     let Some(task) = &child.task else {
         return Ok(Err("has no review task".into()));
     };
-    let refusal = crate::pump::review_policy_refusal(ctx, child).await?;
     let read = if explicit {
         let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
         let reader = roles.as_ref().map(|r| r as _);
@@ -488,12 +487,7 @@ async fn read_reviewer(
         ReviewResult::Task(read)
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
-    let verdict = super::read_settling(result, (&child.agent, ids), open).await?;
-    // A refused reviewer's fail still counts; only its pass does not.
-    match (refusal, verdict) {
-        (Some(why), Ok(verdict)) if verdict.pass => Ok(Err(why)),
-        (_, verdict) => Ok(verdict),
-    }
+    super::read_settling(result, (&child.agent, ids), open).await
 }
 
 async fn has_blockers(

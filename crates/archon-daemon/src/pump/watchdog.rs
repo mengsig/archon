@@ -306,7 +306,41 @@ async fn violation(
     if let Some(refusal) = policy_refusal(&policy, model, &held) {
         return Ok(Some(refusal.to_string()));
     }
-    stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await
+    let refusal = stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await?;
+    if refusal.is_none() && role.eq_ignore_ascii_case(REVIEWER_ROLE) {
+        admit_reviewer(ctx, agent, &held).await?;
+    }
+    Ok(refusal)
+}
+
+/// Fix the eligibility of a reviewer that met every check at creation, so a
+/// policy tightened before its result is read cannot void its review.
+async fn admit_reviewer(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    held: &Value,
+) -> Result<(), ArchonError> {
+    assert_eq!(
+        held["id"].as_str(),
+        Some(agent.as_str()),
+        "held is this reviewer"
+    );
+    assert!(
+        matches!(child_effort(held), ChildEffort::Known(_)),
+        "its effort was checked"
+    );
+    let Some(task) = held["current_task"]
+        .as_str()
+        .filter(|task| !task.is_empty())
+    else {
+        return Ok(());
+    };
+    let judged = Eligibility {
+        task: task.to_owned(),
+        refusal: None,
+    };
+    let raw = serde_json::to_string(&judged).map_err(|e| ArchonError::Store(e.to_string()))?;
+    ctx.store.lock().await.kv_set(&eligibility_key(agent), &raw)
 }
 
 fn reviewer_config_refusal(model: &ModelRef, aliases: &Aliases, held: &Value) -> Option<String> {

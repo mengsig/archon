@@ -13,6 +13,16 @@ pub async fn adaptive_reviewer_slot(
     beneath: &[Descendant],
     owed: usize,
 ) -> Result<Option<String>, ArchonError> {
+    let reviewer = beneath.iter().find(|child| {
+        &child.agent == agent
+            && child
+                .role
+                .eq_ignore_ascii_case(archon_core::delegation::REVIEWER_ROLE)
+    });
+    if let Some(reviewer) = reviewer {
+        // Admission fixes eligibility: a policy tightened later cannot void this review.
+        crate::pump::review_policy_refusal(ctx, reviewer).await?;
+    }
     let (run, strategy) = {
         let store = ctx.store.lock().await;
         (

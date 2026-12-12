@@ -2644,7 +2644,13 @@ async fn over_cap_or_unverifiable_reviewers_are_cancelled_and_an_eligible_replac
         push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
     }
     let replacement = "agt_0106";
-    live_reviewer(&agents, replacement);
+    let mut eligible = live_reviewer(&agents, replacement);
+    eligible["current_task"] = json!("tsk_0106");
+    agents
+        .0
+        .lock()
+        .unwrap()
+        .insert(replacement.to_owned(), eligible);
     push(
         &harness,
         created(replacement, STAGE, ALLOWED),
@@ -2674,6 +2680,10 @@ async fn over_cap_or_unverifiable_reviewers_are_cancelled_and_an_eligible_replac
             .await
             .is_none()
     );
+    let judged = harness.kv(&format!("link_eligible_{replacement}")).await;
+    let judged: Value =
+        serde_json::from_str(&judged.expect("eligibility fixed at creation")).unwrap();
+    assert!(judged["refusal"].is_null(), "{judged}");
     assert!(harness.fake.received_named("update_agent").is_empty());
     assert!(harness.fake.received_named("interrupt").is_empty());
 }

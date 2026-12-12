@@ -241,10 +241,16 @@ async fn a_fresh_retry_owes_the_whole_review_again() {
             .any(|id| Some(id) == first.head.as_str())
     );
     one_delta_pass(&h, &lead, &first.head, None).await;
-    let QueueState::Succeeded { summary, .. } = h.state(&item.id).await else {
-        panic!("adaptive delivers a review it could not verify as unreviewed");
+    let QueueState::Failed { error, .. } = h.state(&item.id).await else {
+        panic!(
+            "a review it cannot verify never ships unreviewed: {:?}",
+            h.state(&item.id).await
+        );
     };
-    assert!(summary.contains("delivered unreviewed"), "{summary}");
+    assert!(
+        error.contains("Review record unreadable: reviewer "),
+        "{error}"
+    );
     assert!(
         h.ctx
             .store

@@ -104,8 +104,11 @@ pub(in crate::executor) async fn recover(
     let reported_reason = reported_reason.filter(|reason| {
         super::recovery::reported(outcome).is_none() || reports_outage(&normalized_reason(reason))
     });
-    let Some(reason) = outage(ctx, run, stage, reported_reason).await? else {
-        return Ok(None);
+    let reason = match outage(ctx, run, stage, reported_reason).await? {
+        None => return Ok(None),
+        Some(Delivery::Fail(reason)) => return Ok(Some(unreadable_failure(&reason))),
+        Some(Delivery::Note(reason)) => reason,
+        Some(Delivery::Draft) => unreachable!("the legacy gate delivers no draft"),
     };
     let Some((summary, record)) = ship_payload(outcome, committed) else {
         return Ok(None);
@@ -153,55 +156,116 @@ async fn recover_roles(
         fallback,
     ) {
         (Some(decision), _) => decision,
-        (None, Some(reason)) if ledger.records.is_empty() => RolesDelivery::Note(reason.to_owned()),
+        (None, Some(reason)) if ledger.records.is_empty() => Delivery::Note(reason.to_owned()),
         (None, _) => return Ok(None),
     };
-    let Some((summary, mut record)) = ship_payload(outcome, committed) else {
+    if let Delivery::Fail(reason) = &decision {
+        return Ok(Some(unreadable_failure(reason)));
+    }
+    let Some((summary, record)) = ship_payload(outcome, committed) else {
         return Ok(None);
     };
-    let RolesDelivery::Note(reason) = decision else {
-        let cap = CapFindings {
-            before_cap: !eval.exhausted,
-            blockers: budget::blocker_lines(&eval),
-            follow_ups: budget::recommendation_lines(&eval),
-            fix_round: false,
-        };
-        adaptive_gate::record_role_draft(&mut record, ledger.reviewed_heads.len(), cap);
-        let text = if summary.trim().is_empty() {
-            "Delivered with open blocking findings.".to_owned()
-        } else {
-            summary.to_owned()
-        };
-        return Ok(Some(StageOutcome::Completed {
-            summary: text,
-            structured: Some(record),
-        }));
+    match decision {
+        Delivery::Note(reason) => Ok(Some(completion(summary, record, &reason, false))),
+        Delivery::Draft => Ok(Some(draft(&eval, &ledger, summary, record))),
+        Delivery::Fail(_) => unreachable!("an unreadable record failed above"),
+    }
+}
+
+fn draft(
+    eval: &RoleEvaluation,
+    ledger: &ReviewBudgetLedger,
+    summary: &str,
+    mut record: Value,
+) -> StageOutcome {
+    assert!(
+        !eval.open_blockers.is_empty(),
+        "a draft lists open blockers"
+    );
+    assert!(record.is_object(), "a ship record is an object");
+    let cap = CapFindings {
+        before_cap: !eval.exhausted,
+        blockers: budget::blocker_lines(eval),
+        follow_ups: budget::recommendation_lines(eval),
+        fix_round: false,
     };
-    Ok(Some(completion(summary, record, &reason, false)))
+    adaptive_gate::record_role_draft(&mut record, ledger.reviewed_heads.len(), cap);
+    let text = if summary.trim().is_empty() {
+        "Delivered with open blocking findings.".to_owned()
+    } else {
+        summary.to_owned()
+    };
+    StageOutcome::Completed {
+        summary: text,
+        structured: Some(record),
+    }
+}
+
+/// The stage's end when a reviewer's result is unreadable and no readable verdict
+/// replaced it: a record fault fails the stage, and the change never ships unreviewed.
+pub(in crate::executor) fn unreadable_failure(reason: &str) -> StageOutcome {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !reason.is_empty(),
+        "the failure names the unreadable record"
+    );
+    let error = format!(
+        "Review record unreadable: {reason}. No readable verdict replaced it, so the change \
+         is not delivered unreviewed."
+    );
+    assert!(
+        error.contains("reviewer "),
+        "the failure names the reviewer"
+    );
+    StageOutcome::Failed {
+        error,
+        infra: false,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum RolesDelivery {
+enum Delivery {
     Draft,
     Note(String),
+    /// A reviewer's result stayed unreadable: the stage fails, naming it.
+    Fail(String),
 }
 
-/// Known open blockers give a draft; otherwise an infra-only history, or accepts whose
-/// needed re-check at `head` met only infrastructure outcomes, deliver with a note.
+/// How committed work without a passing review is delivered, if at all: a draft or
+/// an outage note, or a failed stage while a reviewer's unreadable result stands.
 fn roles_delivery(
     ledger: &ReviewBudgetLedger,
     eval: &RoleEvaluation,
     head: &str,
     reported_failure: bool,
-) -> Option<RolesDelivery> {
+) -> Option<Delivery> {
+    if let Some(unread) = unreplaced_unreadable(&ledger.records) {
+        return Some(Delivery::Fail(unread));
+    }
+    let delivery = outage_delivery(ledger, eval, head, reported_failure);
+    assert!(
+        !matches!(delivery, Some(Delivery::Fail(_))),
+        "an outage alone never fails the stage"
+    );
+    delivery
+}
+
+/// Known open blockers give a draft; otherwise an infra-only history, or accepts whose
+/// needed re-check at `head` met only infrastructure outcomes, deliver with a note.
+fn outage_delivery(
+    ledger: &ReviewBudgetLedger,
+    eval: &RoleEvaluation,
+    head: &str,
+    reported_failure: bool,
+) -> Option<Delivery> {
     assert!(!head.is_empty(), "the committed head is known");
     if !eval.open_blockers.is_empty() {
         let draft = reported_failure || ledger.has_any_infra() || eval.exhausted;
-        return draft.then_some(RolesDelivery::Draft);
+        return draft.then_some(Delivery::Draft);
     }
     if ledger.has_only_infra() {
         let reason = first_infra_reason(&ledger.records).expect("infra-only history");
-        return Some(RolesDelivery::Note(reason));
+        return Some(Delivery::Note(reason));
     }
     // Only a missing re-check is excused: the selected roles all reviewed and none blocks.
     let blocked = eval
@@ -215,7 +279,7 @@ fn roles_delivery(
     let roles: Vec<_> = accepted.roles.iter().map(|role| role.as_str()).collect();
     let infra = first_infra_reason(std::slice::from_ref(accepted.infra))
         .expect("an infrastructure outcome follows the accept");
-    Some(RolesDelivery::Note(format!(
+    Some(Delivery::Note(format!(
         "{} accepted {}; re-check at {} got no readable verdict: {infra}",
         roles.join(", "),
         short(accepted.head),
@@ -229,8 +293,28 @@ fn short(commit: &str) -> &str {
 
 fn first_infra_reason(records: &[RoleReviewRecord]) -> Option<String> {
     records.iter().find_map(|rec| match &rec.kind {
-        RoleRecordKind::Infra { reason } => Some(format!("reviewer {}: {reason}", rec.agent)),
+        RoleRecordKind::Infra { reason, .. } => Some(format!("reviewer {}: {reason}", rec.agent)),
         _ => None,
+    })
+}
+
+/// The first unreadable result no later readable verdict replaced, naming its reviewer
+/// and why. A verdict of its role replaces it, or of its reviewer when it named no role.
+pub(super) fn unreplaced_unreadable(records: &[RoleReviewRecord]) -> Option<String> {
+    records.iter().enumerate().find_map(|(at, unread)| {
+        let RoleRecordKind::Infra {
+            reason,
+            unreadable: true,
+        } = &unread.kind
+        else {
+            return None;
+        };
+        let replaced = records[at + 1..].iter().any(|later| {
+            matches!(later.kind, RoleRecordKind::Verdict { .. })
+                && (later.agent == unread.agent
+                    || unread.role.is_some() && later.role == unread.role)
+        });
+        (!replaced).then(|| format!("reviewer {}: {reason}", unread.agent))
     })
 }
 
@@ -301,7 +385,7 @@ async fn outage(
     run: &PipelineRun,
     stage: &StageRun,
     reported: Option<&str>,
-) -> Result<Option<String>, ArchonError> {
+) -> Result<Option<Delivery>, ArchonError> {
     let lead = super::lead_of(stage)?;
     assert_eq!(stage.run, run.id);
     let (explicit, tally) = {
@@ -323,18 +407,57 @@ async fn outage(
         }
         Err(error) => return Err(error),
     };
-    let (reads, broken) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
+    let (reads, broken, unread) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await
+    {
         // An unavailable rescan cannot reopen a bounded stop with recorded blockers.
         Err(ArchonError::Unavailable(_)) if tally.stopped_with_blocking_failures() => {
             return Ok(None);
         }
         result => result?,
     };
+    if let Some(unread) = unread {
+        return Ok(Some(Delivery::Fail(unread)));
+    }
     reason = reason.or(broken);
     if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
         return Ok(None);
     }
-    Ok(reason)
+    if let Some(unresolved) = unresolved_head(&run.workspace, &reads)? {
+        return Ok(Some(Delivery::Fail(unresolved)));
+    }
+    Ok(reason.map(Delivery::Note))
+}
+
+/// The first read whose head or base names no commit in `workspace`, or whose
+/// diff could not be established: it cannot vouch for an outage delivery.
+fn unresolved_head(
+    workspace: &std::path::Path,
+    reads: &[Read],
+) -> Result<Option<String>, ArchonError> {
+    assert!(
+        workspace.is_absolute(),
+        "a run workspace is an absolute path"
+    );
+    for (agent, verdict) in reads {
+        assert!(!verdict.head.is_empty(), "a read verdict names its head");
+        if let Some(error) = &verdict.coverage_error {
+            return Ok(Some(format!("reviewer {agent}: {error}")));
+        }
+        let commits = std::iter::once(("head", &verdict.head))
+            .chain(verdict.base.iter().map(|base| ("base", base)));
+        for (what, commit) in commits {
+            let spec = format!("{commit}^{{commit}}");
+            let ran = DaemonGit::sealed_in(workspace)
+                .args(["rev-parse", "--verify", "--quiet", spec.as_str()])
+                .output()?;
+            if !ran.status.success() {
+                return Ok(Some(format!(
+                    "reviewer {agent}: {what} {commit} does not resolve to a commit"
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn blocks_outage_delivery(
@@ -385,7 +508,7 @@ async fn read_reviewers(
     beneath: &[Descendant],
     tally: &rounds::Tally,
     explicit: bool,
-) -> Result<(Vec<Read>, Option<String>), ArchonError> {
+) -> Result<(Vec<Read>, Option<String>, Option<String>), ArchonError> {
     let lead = super::lead_of(stage)?;
     let ids = RecordedIds::in_tally(
         &*ctx.store.lock().await,
@@ -395,7 +518,7 @@ async fn read_reviewers(
     )?;
     let mut reads = tally.reads_for_delivery();
     let mut prior_reads = Vec::new();
-    let mut broken = None;
+    let (mut broken, mut unread) = (None, None);
     let earlier = tally.earlier.as_deref().unwrap_or_default();
     for child in confirm::reviewers(lead, beneath)
         .filter(|child| !earlier.iter().any(|id| id == child.agent.as_str()))
@@ -417,8 +540,11 @@ async fn read_reviewers(
                     reads.push((child.agent.to_string(), verdict));
                 }
             }
-            Err(error) => {
+            Err(Unread::Outage(error)) => {
                 broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
+            }
+            Err(Unread::Record(why)) => {
+                unread.get_or_insert_with(|| format!("reviewer {}: {why}", child.agent));
             }
         }
         if let Some(read) = reads
@@ -433,7 +559,14 @@ async fn read_reviewers(
             .iter()
             .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
     );
-    Ok((reads, broken))
+    Ok((reads, broken, unread))
+}
+
+/// Why a reviewer gives no verdict: an outage, or a result it gave that Archon
+/// cannot read as one, a record fault that fails the stage.
+enum Unread {
+    Outage(String),
+    Record(String),
 }
 
 async fn read_reviewer(
@@ -442,30 +575,28 @@ async fn read_reviewer(
     child: &Descendant,
     (ids, beneath, prior): (&RecordedIds, &[Descendant], &[Read]),
     explicit: bool,
-) -> Result<Result<Verdict, String>, ArchonError> {
+) -> Result<Result<Verdict, Unread>, ArchonError> {
     assert_ne!(child.agent, child.parent);
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
-    let Some(task) = &child.task else {
-        return Ok(Err("has no review task".into()));
+    // Archon asks again only after receiving a result it could not read.
+    let asked = super::restate::asked_for_record(ctx, stage, child).await?;
+    let unread_restate = |why| {
+        Unread::Record(format!(
+            "its result was unreadable and its restate gave none ({why})"
+        ))
     };
-    let read = if explicit {
-        let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
-        let reader = roles.as_ref().map(|r| r as _);
-        ctx.backend.review_outcome(&child.agent, task, reader).await
-    } else {
-        ctx.backend.task_outcome(task).await
+    let read = match reviewer_result(ctx, stage, child, explicit).await? {
+        Ok(read) => read,
+        Err(why) if asked => return Ok(Err(unread_restate(why))),
+        Err(why) => return Ok(Err(Unread::Outage(why))),
     };
-    let read = match read {
-        Ok(Some(result)) => result,
-        Ok(None) if child.state == DescendantState::Completed => {
-            return Err(ArchonError::Unavailable(format!(
-                "reviewer {} is still settling",
-                child.agent
-            )));
-        }
-        Ok(None) => return Ok(Err("stopped before giving a result".into())),
-        Err(error) if !error.is_store() => return Ok(Err(error.to_string())),
-        Err(error) => return Err(error),
+    // A reviewer that answered, other than to say it could not run, gave a record.
+    let answered = matches!(&read, StageOutcome::Completed { summary, structured }
+        if review::unable_to_run(summary, structured.as_ref()).is_none());
+    let fault = |why| match (answered, asked) {
+        (true, _) => Unread::Record(why),
+        (false, true) => unread_restate(why),
+        (false, false) => Unread::Outage(why),
     };
     let result = if explicit
         && let StageOutcome::Completed {
@@ -476,18 +607,47 @@ async fn read_reviewer(
         let (verdict, evidenced) =
             match super::reask::checked(ctx, stage, summary, structured.as_ref()).await? {
                 Ok(verdict) => verdict,
-                Err(why) => return Ok(Err(why)),
+                Err(why) => return Ok(Err(fault(why))),
             };
         let mut result = ReviewResult::VerifiedRound(read, verdict, evidenced);
         if let Err(why) = result.after_reads(prior) {
-            return Ok(Err(why));
+            return Ok(Err(fault(why)));
         }
         result
     } else {
         ReviewResult::Task(read)
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
-    super::read_settling(result, (&child.agent, ids), open).await
+    let read = super::read_settling(result, (&child.agent, ids), open).await?;
+    Ok(read.map_err(fault))
+}
+
+/// The settled `child`'s result as its review reads it; why there is none otherwise.
+async fn reviewer_result(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    child: &Descendant,
+    explicit: bool,
+) -> Result<Result<StageOutcome, String>, ArchonError> {
+    let Some(task) = &child.task else {
+        return Ok(Err("has no review task".into()));
+    };
+    let read = if explicit {
+        let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
+        let reader = roles.as_ref().map(|r| r as _);
+        ctx.backend.review_outcome(&child.agent, task, reader).await
+    } else {
+        ctx.backend.task_outcome(task).await
+    };
+    match read {
+        Ok(Some(result)) => Ok(Ok(result)),
+        Ok(None) if child.state == DescendantState::Completed => Err(ArchonError::Unavailable(
+            format!("reviewer {} is still settling", child.agent),
+        )),
+        Ok(None) => Ok(Err("stopped before giving a result".into())),
+        Err(error) if !error.is_store() => Ok(Err(error.to_string())),
+        Err(error) => Err(error),
+    }
 }
 
 async fn has_blockers(
@@ -703,6 +863,15 @@ mod tests {
         }
 
         fn infra(agent: &str, reason: &str) -> RoleReviewRecord {
+            no_verdict(agent, reason, false)
+        }
+
+        /// A reviewer that answered with a result Archon could not read as a verdict.
+        fn unread(agent: &str, reason: &str) -> RoleReviewRecord {
+            no_verdict(agent, reason, true)
+        }
+
+        fn no_verdict(agent: &str, reason: &str, unreadable: bool) -> RoleReviewRecord {
             RoleReviewRecord {
                 agent: agent.into(),
                 stage_run: "stg_1".into(),
@@ -713,19 +882,16 @@ mod tests {
                 base: None,
                 kind: RoleRecordKind::Infra {
                     reason: reason.into(),
+                    unreadable,
                 },
             }
         }
 
-        fn decide(records: Vec<RoleReviewRecord>, failed: bool) -> Option<RolesDelivery> {
+        fn decide(records: Vec<RoleReviewRecord>, failed: bool) -> Option<Delivery> {
             decide_at(records, B, failed)
         }
 
-        fn decide_at(
-            records: Vec<RoleReviewRecord>,
-            head: &str,
-            failed: bool,
-        ) -> Option<RolesDelivery> {
+        fn decide_at(records: Vec<RoleReviewRecord>, head: &str, failed: bool) -> Option<Delivery> {
             let mut ledger = ReviewBudgetLedger::default();
             for record in records {
                 ledger.record_outcome(record);
@@ -750,7 +916,7 @@ mod tests {
                 infra("agt_2", "verdict unreadable"),
                 infra("agt_3", "cancelled: reviewer infrastructure"),
             ];
-            let Some(RolesDelivery::Note(reason)) = decide(records, false) else {
+            let Some(Delivery::Note(reason)) = decide(records, false) else {
                 panic!("accepted work with an infra-only re-check must deliver with a note")
             };
             assert_eq!(
@@ -786,7 +952,7 @@ mod tests {
                 verdict("agt_1", A, RoleOutcome::Accepted),
                 verdict("agt_2", B, RoleOutcome::Blocked),
             ];
-            assert_eq!(decide(records.clone(), true), Some(RolesDelivery::Draft));
+            assert_eq!(decide(records.clone(), true), Some(Delivery::Draft));
             assert_eq!(decide(records, false), None);
         }
 
@@ -797,7 +963,7 @@ mod tests {
                 infra("agt_2", "verdict unreadable"),
                 verdict("agt_3", B, RoleOutcome::Blocked),
             ];
-            assert_eq!(decide(records, false), Some(RolesDelivery::Draft));
+            assert_eq!(decide(records, false), Some(Delivery::Draft));
         }
 
         #[test]
@@ -810,6 +976,130 @@ mod tests {
             assert_eq!(decide(records, true), None);
         }
 
+        /// The 2026-12-11 incident: one malformed resolution shipped risk-high work unreviewed.
+        #[test]
+        fn a_malformed_resolution_fails_the_stage_instead_of_shipping_unreviewed() {
+            let why = archon_pipeline::review::roles::RoleVerdict::parse(
+                "agt_cr",
+                "VERDICT: ACCEPTED",
+                Some(&json!({
+                    "role": "code_reviewer", "outcome": "ACCEPTED", "head": B, "base": A,
+                    "findings": [],
+                    "resolved_findings": [
+                        "New restack and refresh constructors clear the acceptance flag and citation."
+                    ]
+                })),
+            )
+            .unwrap_err();
+            for failed in [false, true] {
+                let Some(Delivery::Fail(reason)) = decide(vec![unread("agt_cr", &why)], failed)
+                else {
+                    panic!("an unreadable resolution must fail the stage")
+                };
+                assert_eq!(
+                    reason,
+                    "reviewer agt_cr: resolution \"New restack and refresh constructors clear \
+                     the acceptance flag and citation.\" must be a finding ID, `<ID>: \
+                     <evidence>`, or an object with `id`"
+                );
+                let StageOutcome::Failed { error, infra } = unreadable_failure(&reason) else {
+                    panic!("an unreadable record is a failure")
+                };
+                assert!(!infra, "a record fault is no outage");
+                assert!(error.starts_with("Review record unreadable: reviewer agt_cr: resolution"));
+                assert!(!error.contains("delivered unreviewed;"), "{error}");
+            }
+        }
+
+        /// The second incident: an unreadable verdict line never ships unreviewed either.
+        #[test]
+        fn an_unreadable_verdict_line_fails_even_beside_an_outage() {
+            let records = vec![
+                infra("agt_1", "reviewer timed out"),
+                unread("agt_2", "unreadable verdict line"),
+            ];
+            assert_eq!(
+                decide(records, false),
+                Some(Delivery::Fail(
+                    "reviewer agt_2: unreadable verdict line".into()
+                ))
+            );
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Accepted),
+                unread("agt_2", "unreadable verdict line"),
+            ];
+            assert_eq!(
+                decide(records, false),
+                Some(Delivery::Fail(
+                    "reviewer agt_2: unreadable verdict line".into()
+                )),
+                "an accepted head's unreadable re-check never ships the fix unreviewed"
+            );
+        }
+
+        #[test]
+        fn a_malformed_fix_recheck_after_a_blocker_fails_instead_of_a_draft() {
+            let records = vec![
+                verdict("agt_1", A, RoleOutcome::Blocked),
+                unread("agt_2", "unreadable verdict line"),
+            ];
+            assert_eq!(
+                decide(records, false),
+                Some(Delivery::Fail(
+                    "reviewer agt_2: unreadable verdict line".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn only_a_verdict_of_its_role_or_reviewer_replaces_an_unreadable_result() {
+            let mut code = unread("agt_cr", "unreadable verdict line");
+            code.role = Some(ROLE);
+            let mut tester = verdict("agt_t", B, RoleOutcome::Accepted);
+            tester.role = Some(VerificationRole::Tester);
+            let timeout = infra("agt_cr2", "reviewer timed out");
+            let records = [code.clone(), tester, timeout];
+            assert_eq!(
+                unreplaced_unreadable(&records).as_deref(),
+                Some("reviewer agt_cr: unreadable verdict line"),
+                "a tester's accept never stands in for the code review"
+            );
+            let replacement = verdict("agt_cr3", B, RoleOutcome::Accepted);
+            assert_eq!(unreplaced_unreadable(&[code.clone(), replacement]), None);
+            let earlier = verdict("agt_cr3", A, RoleOutcome::Accepted);
+            assert!(
+                unreplaced_unreadable(&[earlier, code]).is_some(),
+                "only a later verdict replaces it"
+            );
+            let unnamed = unread("agt_x", "unreadable verdict line");
+            let other = verdict("agt_y", B, RoleOutcome::Accepted);
+            assert!(unreplaced_unreadable(&[unnamed.clone(), other]).is_some());
+            let restated = verdict("agt_x", B, RoleOutcome::Accepted);
+            assert_eq!(unreplaced_unreadable(&[unnamed, restated]), None);
+        }
+
+        #[test]
+        fn an_unreadable_role_result_fails_even_with_no_draft_or_note_owed() {
+            let mut qa = unread("agt_qa", "resolution \"prose\" must be a finding ID");
+            qa.role = Some(VerificationRole::Qa);
+            let records = vec![verdict("agt_cr", B, RoleOutcome::Accepted), qa];
+            assert_eq!(
+                decide(records, true),
+                Some(Delivery::Fail(
+                    "reviewer agt_qa: resolution \"prose\" must be a finding ID".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn a_restated_readable_verdict_supersedes_its_unreadable_first_answer() {
+            let records = vec![
+                unread("agt_1", "unreadable verdict line"),
+                verdict("agt_1", B, RoleOutcome::Accepted),
+            ];
+            assert_eq!(decide(records, false), None, "a readable accept is a pass");
+        }
+
         #[test]
         fn infra_only_history_still_delivers_with_its_first_reason() {
             let records = vec![
@@ -818,7 +1108,7 @@ mod tests {
             ];
             assert_eq!(
                 decide(records, false),
-                Some(RolesDelivery::Note(
+                Some(Delivery::Note(
                     "reviewer agt_1: stopped before returning a verdict".into()
                 ))
             );

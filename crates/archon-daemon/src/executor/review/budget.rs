@@ -249,7 +249,10 @@ async fn read_role_child(
             role,
             None,
             None,
-            RoleRecordKind::Infra { reason },
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: false,
+            },
         )
     };
     let Some(task) = &child.task else {
@@ -301,14 +304,20 @@ async fn parse_role_verdict(
     summary: &str,
     structured: Option<&serde_json::Value>,
 ) -> Result<RoleReviewRecord, ArchonError> {
-    let infra = |role, reason| {
+    // A reviewer that says it could not run had an outage; any other answer that is
+    // no verdict is a fault in its record.
+    let could_not_run = archon_pipeline::review::unable_to_run(summary, structured).is_some();
+    let unreadable = |role, reason| {
         make_record(
             child,
             stage,
             role,
             None,
             None,
-            RoleRecordKind::Infra { reason },
+            RoleRecordKind::Infra {
+                reason,
+                unreadable: !could_not_run,
+            },
         )
     };
     let workspace = &run.workspace;
@@ -317,7 +326,7 @@ async fn parse_role_verdict(
             .await?
         {
             Ok(found) => found,
-            Err((role, why)) => return Ok(infra(role, why)),
+            Err((role, why)) => return Ok(unreadable(role, why)),
         };
     let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
     Ok(make_record(

@@ -309,6 +309,14 @@ async fn verify_role_review(
         review::record_check(record, Some(Err(Refusal::new(why, Remedy::Rewrite))));
         return Ok(None);
     }
+    if let Some(unread) = delivery::unreplaced_unreadable(&ledger.records) {
+        let why = format!(
+            "Review record unreadable: {unread}. Have that reviewer restate it, or a reviewer of \
+             its role give a readable verdict; the change is not delivered unreviewed."
+        );
+        review::record_check(record, Some(Err(Refusal::work(why))));
+        return Ok(None);
+    }
     let eval = budget::evaluate_at_head(ctx, run, stage, &ledger, &head).await?;
     if eval.passed {
         return record_role_pass(run, &ledger, &eval, head, record).await;

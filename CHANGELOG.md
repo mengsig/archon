@@ -145,6 +145,24 @@ and pipeline pauses hold running agents with their context. It requires
   an example, is never read. A structured record always wins. A reviewer
   with no record is asked once more, with its role, head and base, and its
   lead is told to replace it only if that answer has none either.
+- **An unreadable review never ships unreviewed.** A reviewer's result that
+  Archon received but could not read as a verdict (a resolution that names no
+  finding, an unreadable verdict line, a head or base that does not resolve, a
+  coverage error) was treated as an infrastructure outage, so risk-high work
+  was delivered with "Review could not be completed: …; delivered
+  unreviewed". Such a reviewer is now asked once more for its record, even
+  when it gave one, and its lead is told if the answer is still unreadable.
+  Unless a later readable verdict of the same role (or the same reviewer)
+  replaces it, the stage fails with `Review record unreadable: reviewer
+  <agt_…>: <why>`, under the role and legacy gates alike; it no longer ships
+  as an outage note, a draft, or a pass another role's accept carried. A
+  restate that then crashes leaves the result unread, even when Aether lost
+  the answer to the ask, and a legacy verdict whose head or base names no
+  commit cannot vouch for an outage delivery. A ledger
+  outage recorded for the same result, including one an earlier archond kept,
+  is upgraded when the result is read again. Genuine outages (a reviewer that crashed, timed out, was cancelled,
+  had no task, said `"verdict": "unable"`, or whose result Aether could not
+  show) keep their delivery with a note.
 
 ## 1.7.1
 

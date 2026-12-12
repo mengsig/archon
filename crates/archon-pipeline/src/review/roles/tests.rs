@@ -306,6 +306,7 @@ fn persistent_budget_caps_at_three_reviewed_heads_and_infra_spends_no_head() {
         base: None,
         kind: RoleRecordKind::Infra {
             reason: "crashed".into(),
+            unreadable: false,
         },
     });
     assert_eq!(ledger.reviewed_heads.len(), 0);
@@ -1145,5 +1146,87 @@ fn strict_vendor_diversity_counts_the_reviewers_a_pass_credits() {
             "{order:?}: {:?}",
             eval.selection_error
         );
+    }
+}
+
+#[test]
+fn an_unreadable_result_replaces_an_outage_recorded_for_the_same_reviewer() {
+    let no_verdict = |reason: &str, unreadable| RoleReviewRecord {
+        agent: "agt_cr".into(),
+        stage_run: "stg_1".into(),
+        role: None,
+        model: "codex/model".into(),
+        vendor: "codex".into(),
+        head: None,
+        base: None,
+        kind: RoleRecordKind::Infra {
+            reason: reason.into(),
+            unreadable,
+        },
+    };
+    // A record written before the flag existed reads as an outage.
+    let mut ledger: ReviewBudgetLedger = serde_json::from_value(serde_json::json!({
+        "reviewed_heads": [], "fix_batches": 0, "spawned_reviewers": ["agt_cr"],
+        "reservations": {}, "draft_delivered": false,
+        "records": [{"agent": "agt_cr", "stage_run": "stg_1", "model": "codex/model",
+                     "vendor": "codex", "kind": {"kind": "infra", "reason": "malformed"}}]
+    }))
+    .unwrap();
+    assert!(ledger.records[0].kind.is_outage());
+    assert!(ledger.record_outcome(no_verdict("malformed", true)));
+    assert_eq!(ledger.records.len(), 1);
+    assert!(ledger.records[0].kind.is_unreadable());
+    // An outage seen later never hides the unreadable result.
+    assert!(!ledger.record_outcome(no_verdict("result lookup failed", false)));
+    assert!(ledger.records[0].kind.is_unreadable());
+    let saved = serde_json::to_value(&ledger).unwrap();
+    assert_eq!(saved["records"][0]["kind"]["unreadable"], true);
+}
+
+#[test]
+fn a_reread_unreadable_result_moves_after_the_verdict_its_reviewer_gave_since() {
+    let no_verdict = |reason: &str, unreadable| RoleReviewRecord {
+        agent: "agt_cr".into(),
+        stage_run: "stg_1".into(),
+        role: Some(VerificationRole::CodeReviewer),
+        model: "codex/model".into(),
+        vendor: "codex".into(),
+        head: None,
+        base: None,
+        kind: RoleRecordKind::Infra {
+            reason: reason.into(),
+            unreadable,
+        },
+    };
+    let blocked = verdict_record(
+        ("agt_cr", VerificationRole::CodeReviewer, "codex"),
+        H1,
+        RoleOutcome::Blocked,
+        vec![finding(
+            "CR-1",
+            VerificationRole::CodeReviewer,
+            true,
+            "a.rs:1",
+        )],
+        vec![],
+        vec![],
+    );
+    for first in [
+        no_verdict("timed out", false),
+        no_verdict("malformed", true),
+    ] {
+        let mut ledger = ReviewBudgetLedger::default();
+        assert!(ledger.record_outcome(first));
+        assert!(ledger.record_outcome(blocked.clone()));
+        assert!(ledger.record_outcome(no_verdict("malformed re-check", true)));
+        assert_eq!(ledger.records.len(), 2);
+        assert!(matches!(
+            ledger.records[0].kind,
+            RoleRecordKind::Verdict { .. }
+        ));
+        assert!(ledger.records[1].kind.is_unreadable());
+        // Read again, it stays put after the verdict.
+        assert!(!ledger.record_outcome(no_verdict("malformed re-check", true)));
+        assert_eq!(ledger.records.len(), 2);
     }
 }

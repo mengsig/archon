@@ -1,5 +1,5 @@
-//! A completed reviewer whose result holds no verdict record at all is asked
-//! once more, in its own conversation, for the record in the exact shape;
+//! A completed reviewer whose result holds no verdict record Archon can read is
+//! asked once more, in its own conversation, for the record in the exact shape;
 //! only when that answer is unreadable too is its lead told to replace it.
 
 use archon_core::aether_ids::AetherTaskId;
@@ -50,7 +50,7 @@ impl Shape {
     }
 }
 
-/// Ask `reviewer`, whose result held no record, once more for it in `shape`, saying
+/// Ask `reviewer`, whose result held no readable record, once more for it in `shape`, saying
 /// `why`, with its task's assignment, and tell its lead to wait. `false` when it
 /// was asked before or Aether will not wake it: the lead replaces it. The ask
 /// is stored first, so one whose answer was lost is asked again, or its lead
@@ -125,6 +125,21 @@ pub(super) async fn was_asked(
         "a re-ask state says something"
     );
     Ok(state.is_some_and(|state| state != ASKING))
+}
+
+/// Whether Archon ever began asking `reviewer` of `stage` again, even if Aether's
+/// answer was lost: it begins only after receiving a result it could not read.
+pub(super) async fn was_ever_asked(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+) -> Result<bool, ArchonError> {
+    let state = ctx.store.lock().await.kv_get(&key(stage, reviewer))?;
+    assert!(
+        state.as_deref().is_none_or(|s| !s.is_empty()),
+        "a re-ask state says something"
+    );
+    Ok(state.is_some())
 }
 
 /// Tell the lead of the live `reviewer` asked again on its current task, if

@@ -4,9 +4,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::{
-    LineKind, StageOutcome, any_json_object, markdown_lines, message_object, strip_nested_label,
-};
+use archon_core::run::{StageOutcome, message_object};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -17,7 +15,7 @@ pub(super) async fn outcome(
     task: &AetherTaskId,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
-    let (completed, objective) = match client.get_task(task).await {
+    let completed = match client.get_task(task).await {
         Ok(record) => {
             if record.id != *task || record.owner.as_ref().is_some_and(|owner| owner != agent) {
                 return Err(ArchonError::Protocol(format!(
@@ -25,17 +23,14 @@ pub(super) async fn outcome(
                 )));
             }
             match task_outcome(&record) {
-                Some(done @ StageOutcome::Completed { .. }) => (
-                    Some(with_assignment(
-                        with_text_record(done, agent),
-                        &record.objective,
-                    )),
-                    record.objective,
-                ),
+                Some(done @ StageOutcome::Completed { .. }) => Some(with_assignment(
+                    with_text_record(done, agent),
+                    &record.objective,
+                )),
                 other => return Ok(other),
             }
         }
-        Err(ArchonError::NotFound(_)) => (None, String::new()),
+        Err(ArchonError::NotFound(_)) => None,
         Err(error) => return Err(error),
     };
     let mut messages = Assistant::new(client, query(agent, task, "agent.message"), agent, task);
@@ -50,9 +45,7 @@ pub(super) async fn outcome(
         });
     };
     let selected = match completed {
-        Some(completed) => {
-            latest_word(&mut messages, (completed, &objective), message, roles).await?
-        }
+        Some(completed) => latest_word(&mut messages, completed, message, roles).await?,
         None => select(None, None, &message)?,
     };
     Ok(Some(with_text_record(selected, agent)))
@@ -67,11 +60,11 @@ fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
     }
 }
 
-/// The completed task's result (with its task objective), or the later message (newest first
-/// from `latest`) whose text replaces it; under role review only a valid warm re-check does.
+/// The completed task's result, or the later message (newest first from `latest`)
+/// whose text replaces it; under role review only a valid warm re-check result does.
 async fn latest_word(
     messages: &mut Assistant<'_>,
-    (completed, objective): (StageOutcome, &str),
+    completed: StageOutcome,
     latest: Value,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<StageOutcome, ArchonError> {
@@ -95,7 +88,7 @@ async fn latest_word(
     let Some(reader) = roles else {
         return select(Some(completed), Some(order), &latest);
     };
-    let reviewed = role_review(&completed, reader, objective).await?;
+    let reviewed = role_review(&completed, reader).await?;
     match messages.past_chat(latest, reviewed, order, reader).await {
         Ok(Some((summary, data))) => Ok(StageOutcome::Completed {
             summary,
@@ -117,7 +110,6 @@ struct RoleReview {
 async fn role_review(
     completed: &StageOutcome,
     reader: &dyn RoleResultReader,
-    objective: &str,
 ) -> Result<RoleReview, ArchonError> {
     let StageOutcome::Completed {
         summary,
@@ -126,7 +118,7 @@ async fn role_review(
     else {
         unreachable!("only a completed task holds a role verdict");
     };
-    let mut reviewed = match reader.read(summary, structured.as_ref()).await? {
+    let reviewed = match reader.read(summary, structured.as_ref()).await? {
         Ok(read) => RoleReview {
             role: Some(read.role),
             anchors: vec![read.head],
@@ -136,18 +128,6 @@ async fn role_review(
             anchors: Vec::new(),
         },
     };
-    // A result that is no object carries no assigned role, so the objective's role binds it;
-    // as in the gate's role reader, the generic `reviewer` names none.
-    let range = assignment(objective);
-    let assigned = range["role"]
-        .as_str()
-        .map(str::trim)
-        .filter(|role| !role.is_empty() && !role.eq_ignore_ascii_case("reviewer"));
-    if let Some(assigned) = assigned
-        && structured.as_ref().is_some_and(no_object)
-    {
-        reviewed.role = known_role(assigned).map(str::to_owned);
-    }
     assert!(
         reviewed.anchors.iter().all(|head| !head.is_empty()),
         "an anchor is a resolved head"
@@ -195,7 +175,7 @@ async fn recheck(
             "reply with only the Review result and VERDICT lines, nothing before them".into(),
         ));
     }
-    let data = match warm_role_result(&summary, Some(role)) {
+    let data = match warm_role_result(&summary, role) {
         Ok(data) => data,
         Err(error) => return Ok(Recheck::Rejected(error.to_string())),
     };
@@ -295,8 +275,8 @@ fn commit_of(value: &str) -> &str {
     if is_commit { first } else { value }
 }
 
-/// A result with no `findings` array (and not an explicit `unable` outcome) that states only
-/// coordinates takes the review record its text holds: a plain-text agent leaves a summary.
+/// A result with no `structured` record takes the review record its text
+/// holds: an agent that ends its turn in plain text leaves only a summary.
 fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
     let StageOutcome::Completed {
         summary,
@@ -305,329 +285,33 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
     else {
         return result;
     };
-    let keep_existing = structured.as_ref().is_some_and(|data| {
-        data["findings"].is_array()
-            || ["verdict", "outcome"].iter().any(|key| {
-                data.get(*key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|word| word.trim().eq_ignore_ascii_case("unable"))
-            })
-    });
-    if keep_existing || !states_only_coordinates(structured.as_ref()) {
+    if structured.is_some() {
         return result;
     }
-    let Some(mut record) = record_in_text(summary) else {
-        return result;
-    };
-    assert!(record.is_object(), "a review record is a JSON object");
-    assert!(
-        record["findings"].is_array(),
-        "a review record lists findings"
-    );
-    // A structured statement the text contradicts stays, unreadable, and is asked again.
-    if let Err(key) = carry_existing(structured.as_ref(), &mut record) {
-        tracing::warn!(%agent, key, "the reviewer's text contradicts its structured result");
-        return result;
+    if let Some(record) = record_in_text(summary) {
+        assert!(
+            record["findings"].is_array(),
+            "a review record lists findings"
+        );
+        tracing::info!(%agent, "reading the review record from the reviewer's final text");
+        *structured = Some(record);
     }
-    tracing::info!(%agent, "reading the review record from the reviewer's final text");
-    *structured = Some(record);
     result
 }
 
-/// Whether a structured result without findings states nothing the text's record could
-/// hide: only coordinates (role, range, assignment), a risk call, or an accepting verdict,
-/// each as text. Anything nested deeper may hold a blocker, so it keeps the result as stated.
-fn states_only_coordinates(existing: Option<&Value>) -> bool {
-    const WORDS: [&str; 5] = ["role", "verification_role", "head", "base", "assigned_role"];
-    let allowed = |key: &str, value: &Value| match key {
-        _ if value.is_null() => true,
-        _ if WORDS.contains(&key) => value.is_string(),
-        "assigned_range" => only_text(value, &["head", "base"]),
-        "risk" => only_text(value, &["level", "why"]),
-        "review" => only_text(value, &["role"]),
-        "outcome" | "verdict" => value.as_str().and_then(accepts) == Some(true),
-        _ => false,
-    };
-    match existing {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(fields)) => fields.iter().all(|(key, value)| allowed(key, value)),
-        Some(_) => false,
-    }
-}
-
-/// Whether `value` is an object holding only text under `keys`.
-fn only_text(value: &Value, keys: &[&str]) -> bool {
-    value.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, said)| keys.contains(&key.as_str()) && said.is_string())
-    })
-}
-
-/// Whether a structured result is something other than an object: no assignment can bind
-/// it, so it stays as stated, unreadable.
-fn no_object(data: &Value) -> bool {
-    !data.is_null() && !data.is_object()
-}
-
-/// Removes a result's daemon-bound assignment fields. One holding more than text is a
-/// statement: it is kept as `stated_<field>`, which no lift takes for a coordinate.
-fn set_aside_assignment(data: &mut serde_json::Map<String, Value>) {
-    let mut set_aside = false;
-    for key in ["assigned_role", "assigned_range"] {
-        let Some(value) = data.remove(key) else {
-            continue;
-        };
-        let range = key == "assigned_range" && only_text(&value, &["head", "base"]);
-        if !(value.is_null() || value.is_string() || range) {
-            data.insert(format!("stated_{key}"), value);
-            set_aside = true;
-        }
-    }
-    assert!(
-        !data.contains_key("assigned_role") && !data.contains_key("assigned_range"),
-        "only the objective supplies an assignment"
-    );
-    assert!(
-        !set_aside || !states_only_coordinates(Some(&Value::Object(data.clone()))),
-        "a set-aside statement keeps the result from any text record"
-    );
-}
-
-/// Carries `existing` onto the text `record`: daemon-bound assignment fields and every
-/// statement the text leaves out. `Err` names a statement the two make differently.
-fn carry_existing(existing: Option<&Value>, record: &mut Value) -> Result<(), String> {
-    let Some(existing) = existing.filter(|data| data.is_object()) else {
-        return Ok(());
-    };
-    let fields = existing.as_object().expect("checked to be an object");
-    assert!(record.is_object(), "a review record is a JSON object");
-    let (stated_role, said_role) = (role_label(existing), role_label(record));
-    if let (Some(stated), Some(said)) = (&stated_role, &said_role)
-        && stated != said
-    {
-        return Err("role".into());
-    }
-    for key in ["assigned_role", "assigned_range"] {
-        if let Some(value) = fields.get(key) {
-            record[key] = value.clone();
-        }
-    }
-    let stated = fields.iter().filter(|(key, value)| {
-        !value.is_null() && !["assigned_role", "assigned_range"].contains(&key.as_str())
-    });
-    for (key, value) in stated {
-        let said = &record[key.as_str()];
-        if said.is_null() || more_precise_commit(key, value, said) {
-            record[key.as_str()] = value.clone();
-        } else if !same_statement(key, value, said) {
-            return Err(key.clone());
-        }
-    }
-    if stated_role.is_some() && role_label(record) != stated_role {
-        return Err("role".into());
-    }
-    assert!(
-        record["findings"].is_array(),
-        "only a text record's own findings array is kept"
-    );
-    Ok(())
-}
-
-/// Whether `stated` names the same commit as `said`, only more precisely.
-fn more_precise_commit(key: &str, stated: &Value, said: &Value) -> bool {
-    let longer = match (stated.as_str(), said.as_str()) {
-        (Some(stated), Some(said)) => stated.trim().len() > said.trim().len(),
-        _ => false,
-    };
-    longer && same_statement(key, stated, said) && ["head", "base"].contains(&key)
-}
-
-/// The verification role a result names: the first of `role`, `review.role` and
-/// `verification_role` that names a known role, as the gate's role reader takes it.
-fn role_label(data: &Value) -> Option<&'static str> {
-    let review_role = &data["review"]["role"];
-    [&data["role"], review_role, &data["verification_role"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .find_map(known_role)
-}
-
-/// Mirrors archon-pipeline's `VerificationRole::parse`, which this crate cannot depend on;
-/// a test pins the two together.
-fn known_role(raw: &str) -> Option<&'static str> {
-    fn unquoted(text: &str) -> &str {
-        text.trim().trim_matches(['`', '*', '"', '\'']).trim()
-    }
-    let cleaned = unquoted(raw);
-    role_name(cleaned).or_else(|| {
-        let name = cleaned.split(['(', ',', ';', '\u{2014}']).next()?;
-        role_name(unquoted(name))
-    })
-}
-
-fn role_name(raw: &str) -> Option<&'static str> {
-    match raw.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "code_reviewer" | "code" | "code_review" => Some("code_reviewer"),
-        "tester" | "test" => Some("tester"),
-        "qa" | "quality_assurance" => Some("qa"),
-        _ => None,
-    }
-}
-
-/// Whether two statements of `key` agree: commits when one abbreviates the other,
-/// words without case or padding.
-fn same_statement(key: &str, a: &Value, b: &Value) -> bool {
-    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
-        return a == b;
-    };
-    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
-    if ["head", "base"].contains(&key) {
-        let (short, long) = if a.len() <= b.len() {
-            (&a, &b)
-        } else {
-            (&b, &a)
-        };
-        return short.len() >= 7 && long.starts_with(short.as_str());
-    }
-    a == b
-}
-
-/// Whether `text` holds more than one `Review result:` or `VERDICT:` line, so no
-/// single verdict can be read from it, wherever it is parsed.
-fn ambiguous_verdict(text: &str) -> bool {
-    let count = |prefix: &str| {
-        text.lines()
-            .filter(|line| line.trim_start().starts_with(prefix))
-            .count()
-    };
-    count(RESULT_LINE) > 1 || count("VERDICT:") > 1
-}
-
-/// The review record `text` holds: a two-line `Review result: <JSON>` / `VERDICT:`
-/// tail, or a labelled/fenced [whole-message object](message_object), each with a
-/// `findings` array. Bare unlabelled JSON and loose/ambiguous JSON are refused.
+/// The review record `text` is: a [whole-message object](message_object) with a
+/// `findings` array. A record quoted among prose is none, so it is asked again.
 pub(super) fn record_in_text(text: &str) -> Option<Value> {
-    if ambiguous_verdict(text) {
-        return None;
-    }
-    let has_header = text
-        .find('{')
-        .is_some_and(|at| !text[..at].trim().is_empty());
-    // A bare whole-message record is read only when it blocks, as base read it.
-    let mut record = warm_role_result(text, None)
-        .ok()
-        .or_else(|| {
-            fences_closed(text)
-                .then(|| message_object(text))
-                .flatten()
-                .filter(|record| {
-                    (has_header || blocks(record)) && verdict_lines_agree(text, record)
-                })
-        })
-        .filter(|record| record["findings"].is_array())?;
-    // An acceptance is lifted only from a text that claims no blocker anywhere.
-    if !blocks(&record) && any_json_object(text, &claims_blocker) {
-        return None;
-    }
-    if let Some(fields) = record.as_object_mut() {
-        fields.remove("assigned_range");
-        fields.remove("assigned_role");
-    }
-    Some(record)
-}
-
-/// Whether every `Verdict:` line beside a whole-message `record`, at any depth (fenced,
-/// quoted, indented or listed), names one verdict and agrees with the record's.
-fn verdict_lines_agree(text: &str, record: &Value) -> bool {
-    let stated = ["outcome", "verdict"]
-        .iter()
-        .filter_map(|key| record[*key].as_str())
-        .find_map(accepts);
-    text.lines()
-        .filter_map(|line| strip_nested_label(line, "verdict"))
-        .all(|value| {
-            let value = value.trim().trim_matches(['*', '_', '`']);
-            accepts(value.trim_end_matches(['.', '!']))
-                .is_some_and(|said| stated.is_none_or(|stated| said == stated))
-        })
-}
-
-/// Whether a review record states a blocking verdict.
-fn blocks(record: &Value) -> bool {
-    ["outcome", "verdict"]
-        .iter()
-        .filter_map(|key| record[*key].as_str())
-        .find_map(accepts)
-        == Some(false)
-}
-
-/// Whether a JSON object in a reviewer's text claims a blocker: a finding flagged blocking,
-/// a verdict that neither accepts nor reports being unable, or an ID left open. At least as
-/// strict as archon-pipeline's `claims_blocker`, so no lift outruns the gate; a test pins it.
-fn claims_blocker(object: &Value) -> bool {
-    let flagged = object["blocking"] == Value::Bool(true) || object["blocking"] == "true";
-    let stated = ["outcome", "verdict"].iter().any(|key| {
-        object[*key].as_str().is_some_and(|word| {
-            accepts(word) != Some(true) && !word.trim().eq_ignore_ascii_case("unable")
-        })
-    });
-    let open = object["unresolved_findings"]
-        .as_array()
-        .is_some_and(|ids| !ids.is_empty());
-    let reopened = ["resolved_findings", "resolutions"].iter().any(|key| {
-        object[*key]
-            .as_array()
-            .is_some_and(|list| list.iter().any(left_open))
-    });
-    flagged || stated || open || reopened
-}
-
-/// Whether a resolution entry leaves its finding open: `resolved` false, or a `status`
-/// other than the words archon-pipeline's `parse_resolution` reads as resolved.
-fn left_open(entry: &Value) -> bool {
-    let status_open = entry["status"].as_str().is_some_and(|word| {
-        !matches!(
-            word.trim().to_ascii_lowercase().as_str(),
-            "resolved" | "fixed" | "withdrawn"
-        )
-    });
-    entry["resolved"] == Value::Bool(false) || entry["resolved"] == "false" || status_open
-}
-
-/// Whether a role verdict word accepts (`Some(true)`) or blocks; `None` for any other word.
-fn accepts(word: &str) -> Option<bool> {
-    let word = word.trim().to_ascii_uppercase().replace(['-', ' '], "_");
-    match word.as_str() {
-        "ACCEPTED" | "PASS" | "ACCEPTED_WITH_RECOMMENDATIONS" => Some(true),
-        "BLOCKED" | "FAIL" => Some(false),
-        _ => None,
-    }
-}
-
-/// Whether every fence `text` opens is closed: a record in an open block may be an example.
-fn fences_closed(text: &str) -> bool {
-    let open = |kind: LineKind| {
-        matches!(
-            kind,
-            LineKind::FenceOpen | LineKind::NestedFenceOpen | LineKind::Fenced
-        )
-    };
-    !markdown_lines(text)
-        .last()
-        .is_some_and(|(kind, _)| open(kind))
+    message_object(text).filter(|record| record["findings"].is_array())
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
     let StageOutcome::Completed { structured, .. } = &mut result else {
         unreachable!("only a completed task contributes review coordinates");
     };
-    // A result that is no object stays as stated, unreadable: nothing may replace it.
-    if structured.as_ref().is_some_and(no_object) {
-        return result;
-    }
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
-        set_aside_assignment(data);
+        data.remove("assigned_range");
+        data.remove("assigned_role");
     }
     let range = assignment(objective);
     if let Some(role) = range["role"].as_str().filter(|s| !s.is_empty()) {
@@ -800,25 +484,22 @@ fn select(
 
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
-// Only top-level prose ends a result: a tail in a fence, a quote or a list item is an example.
-fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value, ArchonError> {
-    let tail: Vec<(LineKind, &str)> = markdown_lines(summary)
-        .filter(|(_, line)| !line.trim().is_empty())
-        .collect();
-    let mut lines = tail
-        .iter()
-        .rev()
-        .map(|&(kind, line)| (kind == LineKind::Prose).then_some(line.trim()));
+fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
+    // The ordinary reader's whole-message rule: an indented (quoted) example is no result.
+    if message_object(summary).is_none() {
+        return Err(ArchonError::Protocol(
+            "a warm review result is the whole message, its lines unindented".into(),
+        ));
+    }
+    let mut lines = summary.trim_end().lines().rev();
     let verdict = lines
         .next()
-        .flatten()
+        .map(str::trim)
         .filter(|line| line.starts_with("VERDICT:"));
     let raw = lines
         .next()
-        .flatten()
-        .and_then(|line| line.strip_prefix("Review result: "))
-        .map(str::trim);
-    let Some(raw) = raw.filter(|_| verdict.is_some() && !ambiguous_verdict(summary)) else {
+        .and_then(|line| line.trim().strip_prefix("Review result: "));
+    let Some(raw) = raw.filter(|_| verdict.is_some()) else {
         return Err(ArchonError::Protocol(
             "warm reviewer must supply the fixed range and findings in a Review result line".into(),
         ));
@@ -831,19 +512,9 @@ fn warm_role_result(summary: &str, assigned_role: Option<&str>) -> Result<Value,
             "a warm review result names its base and head".into(),
         ));
     }
-    // A record is lifted only if every verdict line agrees: a reader may decide by the last.
-    if !verdict_lines_agree(summary, &data) {
-        return Err(ArchonError::Protocol(
-            "a verdict line disagrees with the Review result, so it is restated".into(),
-        ));
-    }
     let fields = data.as_object_mut().expect("checked to be an object");
     fields.remove("assigned_range");
-    fields.remove("assigned_role");
-    if let Some(role) = assigned_role {
-        assert!(!role.is_empty(), "an assigned warm role is non-empty");
-        fields.insert("assigned_role".into(), role.into());
-    }
+    fields.insert("assigned_role".into(), assigned_role.into());
     Ok(data)
 }
 

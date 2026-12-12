@@ -122,7 +122,7 @@ pub(super) async fn ask_while_live(
     let reader = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let roles = reader.is_some();
     let reader = reader.as_ref().map(|r| r as _);
-    let read = super::review_outcome(ctx, child, task, reader);
+    let read = ctx.backend.review_outcome(&child.agent, task, reader);
     let Some(StageOutcome::Completed {
         summary,
         structured,

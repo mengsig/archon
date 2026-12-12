@@ -323,19 +323,14 @@ async fn outage(
         }
         Err(error) => return Err(error),
     };
-    let rescan = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
+    let (reads, broken) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
         // An unavailable rescan cannot reopen a bounded stop with recorded blockers.
         Err(ArchonError::Unavailable(_)) if tally.stopped_with_blocking_failures() => {
             return Ok(None);
         }
         result => result?,
     };
-    // A policy-voided review is no outage: it owes an eligible reviewer, never delivery.
-    if rescan.voided {
-        return Ok(None);
-    }
-    let reads = rescan.reads;
-    reason = reason.or(rescan.broken);
+    reason = reason.or(broken);
     if reason.is_none() || blocks_outage_delivery(ctx, run, stage, &reads, explicit).await? {
         return Ok(None);
     }
@@ -384,22 +379,13 @@ async fn blocks_outage_delivery(
     has_blockers(ctx, run, reads, &carried, explicit).await
 }
 
-/// The reviewers' reads as an outage delivery weighs them.
-struct Rescan {
-    reads: Vec<Read>,
-    /// The first reviewer that gave no readable result, and why.
-    broken: Option<String>,
-    /// Whether Archon's policy voided a reviewer's review.
-    voided: bool,
-}
-
 async fn read_reviewers(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
     tally: &rounds::Tally,
     explicit: bool,
-) -> Result<Rescan, ArchonError> {
+) -> Result<(Vec<Read>, Option<String>), ArchonError> {
     let lead = super::lead_of(stage)?;
     let ids = RecordedIds::in_tally(
         &*ctx.store.lock().await,
@@ -410,7 +396,6 @@ async fn read_reviewers(
     let mut reads = tally.reads_for_delivery();
     let mut prior_reads = Vec::new();
     let mut broken = None;
-    let mut voided = false;
     let earlier = tally.earlier.as_deref().unwrap_or_default();
     for child in confirm::reviewers(lead, beneath)
         .filter(|child| !earlier.iter().any(|id| id == child.agent.as_str()))
@@ -421,13 +406,17 @@ async fn read_reviewers(
                 child.agent
             )));
         }
-        if let Some(why) = super::ineligible(ctx, child).await? {
-            tracing::info!(agent = %child.agent, %why, "voided review is no outage");
-            voided = true;
-            continue;
-        }
         match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_reads), explicit).await? {
-            Ok(verdict) => keep_read(&mut reads, &child.agent, verdict),
+            Ok(verdict) => {
+                if let Some(saved) = reads
+                    .iter_mut()
+                    .find(|(agent, _)| agent == child.agent.as_str())
+                {
+                    saved.1 = verdict;
+                } else {
+                    reads.push((child.agent.to_string(), verdict));
+                }
+            }
             Err(error) => {
                 broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
             }
@@ -444,28 +433,7 @@ async fn read_reviewers(
             .iter()
             .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
     );
-    Ok(Rescan {
-        reads,
-        broken,
-        voided,
-    })
-}
-
-/// `agent`'s fresh `verdict` replaces any read the tally saved for it.
-fn keep_read(
-    reads: &mut Vec<Read>,
-    agent: &archon_core::aether_ids::AetherAgentId,
-    verdict: Verdict,
-) {
-    assert!(
-        !verdict.head.is_empty(),
-        "a read names the head it reviewed"
-    );
-    match reads.iter_mut().find(|(saved, _)| saved == agent.as_str()) {
-        Some(saved) => saved.1 = verdict,
-        None => reads.push((agent.to_string(), verdict)),
-    }
-    assert!(reads.iter().any(|(saved, _)| saved == agent.as_str()));
+    Ok((reads, broken))
 }
 
 async fn read_reviewer(

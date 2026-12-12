@@ -20,7 +20,7 @@ pub(super) async fn result(
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);
-    let read = super::review_outcome(ctx, reviewer, task, reader);
+    let read = ctx.backend.review_outcome(&reviewer.agent, task, reader);
     let (summary, structured) = match read.await {
         Ok(Some(StageOutcome::Completed {
             summary,
@@ -98,10 +98,7 @@ async fn role_round(
     assert!(!parsed.head.is_empty(), "a readable verdict names its head");
     let run = ctx.store.lock().await.run(&stage.run)?;
     let head = parsed.head.clone();
-    let frozen = super::carried::freeze(ctx, &run, (&mut parsed, &summary), &head).await?;
-    if let Err(why) = frozen {
-        return Ok(reask::unreadable(&why));
-    }
+    super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
     let verdict = parsed.to_verdict();
     assert_eq!(verdict.head, head, "freezing keeps the head read");
     let outcome = StageOutcome::Completed {

@@ -66,7 +66,7 @@ impl RoleResultReader for Linear {
 
 /// The role walk over `messages`, newest first, all after the task result.
 async fn walk(completed: &StageOutcome, messages: &[Value]) -> StageOutcome {
-    let reviewed = role_review(completed, &Linear, "").await.unwrap();
+    let reviewed = role_review(completed, &Linear).await.unwrap();
     let oldest_first: Vec<_> = messages.iter().rev().cloned().collect();
     match chain(reviewed, &oldest_first, &Linear).await.unwrap() {
         Some((summary, data)) => StageOutcome::Completed {
@@ -216,7 +216,7 @@ async fn a_corrected_result_matching_the_assignment_repairs_a_mislabelled_record
         data["role"] = "tester".into();
         data["assigned_role"] = "qa".into();
     });
-    let reviewed = role_review(&mislabelled, &Linear, "").await.unwrap();
+    let reviewed = role_review(&mislabelled, &Linear).await.unwrap();
     assert!(reviewed.anchors.is_empty(), "a role conflict is unreadable");
     assert_eq!(reviewed.role.as_deref(), Some("qa"));
     let as_tester = result_text("ACCEPTED", "7654321", json!({"role": "tester"}));
@@ -368,7 +368,7 @@ async fn results_the_daemon_would_reject_never_replace_a_readable_blocker() {
         accepted(json!({"role": "tester"})),
         accepted(json!({"base": "0000000"})),
         format!(
-            "Review result: {}\nExtra commentary.\nVERDICT: ACCEPTED",
+            "Review result: {}\n\nVERDICT: ACCEPTED",
             json!({"role": "code_reviewer",
             "outcome": "ACCEPTED", "base": "1234567", "head": "7654321", "findings": []})
         ),
@@ -448,7 +448,7 @@ async fn a_reviewer_can_repair_a_summary_only_result_in_one_reply() {
         ),
     };
     assert!(
-        role_review(&unread, &Linear, "")
+        role_review(&unread, &Linear)
             .await
             .unwrap()
             .anchors
@@ -478,7 +478,7 @@ async fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
         missing_findings,
         missing_head,
     ] {
-        let reviewed = role_review(&unreadable, &Linear, "").await.unwrap();
+        let reviewed = role_review(&unreadable, &Linear).await.unwrap();
         assert!(reviewed.anchors.is_empty());
         let text = result_text("ACCEPTED", "1234567", json!({"base": "0000000"}));
         let repaired = walk(&unreadable, &[later(&text)]).await;
@@ -561,7 +561,7 @@ async fn an_unlabelled_or_described_role_still_holds_and_takes_warm_results() {
 #[tokio::test]
 async fn a_result_line_that_fails_to_parse_is_rejected_and_chat_is_not() {
     let blocked = recorded("BLOCKED", blocker());
-    let reviewed = role_review(&blocked, &Linear, "").await.unwrap();
+    let reviewed = role_review(&blocked, &Linear).await.unwrap();
     for text in [
         "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
         result_text("BLOCKED", "7654321", json!({"findings": []})),
@@ -685,7 +685,7 @@ async fn a_nested_subtype_binds_later_results_to_that_role() {
     let read = head_and_verdict(walk(&readable, &[later(&unlabelled)]).await);
     assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
     let unreadable = nested_qa("BLOCKED", json!([]));
-    let reviewed = role_review(&unreadable, &Linear, "").await.unwrap();
+    let reviewed = role_review(&unreadable, &Linear).await.unwrap();
     assert_eq!(reviewed.role.as_deref(), Some("qa"));
     let as_code_review = result_text("ACCEPTED", "1234567", json!({"base": "0000000"}));
     assert_eq!(
@@ -842,327 +842,4 @@ fn a_re_ask_carries_its_assignment_so_a_contradiction_is_refused() {
     assert!(!refused(answer("qa", "abcdef1")));
     assert!(refused(answer("code_reviewer", "abcdef1")), "another role");
     assert!(refused(answer("qa", "fedcba9")), "another range");
-}
-
-#[tokio::test]
-async fn a_prose_summary_in_two_line_format_with_blank_lines_is_accepted() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let (result_line, verdict_line) = BENCH_TEXT_END.split_once('\n').unwrap();
-    let prose = format!(
-        "Reviewed the diff and ran tests. One minor recommendation.\n\n{result_line}\n\n{verdict_line}\n"
-    );
-    for initial in [
-        text_only(&prose),
-        StageOutcome::Completed {
-            summary: prose.clone(),
-            structured: Some(json!({"outcome": "ACCEPTED_WITH_RECOMMENDATIONS"})),
-        },
-    ] {
-        let lifted = with_text_record(initial, &agent);
-        let verdict = parsed(with_assignment(lifted, BENCH_OBJECTIVE)).expect("accepted");
-        assert_eq!(verdict.head, "c612b7cb3f23fff0ab1e23e331bb45118f5ae803");
-        assert_eq!(verdict.findings.len(), 1);
-        assert!(verdict.coverage_error.is_none());
-    }
-    let blocked = recorded("BLOCKED", blocker());
-    let warm_with_blank = format!(
-        "Review result: {}\n\nVERDICT: ACCEPTED",
-        json!({"role": "code_reviewer", "outcome": "ACCEPTED",
-            "base": "1234567", "head": "7654321", "findings": []})
-    );
-    let read = head_and_verdict(walk(&blocked, &[later(&warm_with_blank)]).await);
-    assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
-}
-
-#[test]
-fn bare_json_without_label_and_loose_json_are_still_refused() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let record = json!({
-        "role": "code_reviewer",
-        "outcome": "ACCEPTED",
-        "head": "c612b7cb3f23fff0ab1e23e331bb45118f5ae803",
-        "base": "c5467de3552413976a04578ab6a5e8a805838bfe",
-        "findings": [],
-        "resolved_findings": []
-    });
-    let blocked = json!({
-        "role": "code_reviewer",
-        "outcome": "BLOCKED",
-        "head": "c612b7cb3f23fff0ab1e23e331bb45118f5ae803",
-        "base": "c5467de3552413976a04578ab6a5e8a805838bfe",
-        "findings": [{"id": "CR-1", "blocking": true, "summary": "bug"}],
-        "resolved_findings": []
-    });
-    for summary in [
-        format!("{record}\nVERDICT: ACCEPTED"),
-        format!("{record}"),
-        format!("Reviewed the change.\n{record}\nVERDICT: ACCEPTED"),
-        format!("Reviewed the change.\nVERDICT: ACCEPTED\n\n{record}"),
-        format!("Here is an example. Review result: {record}\nVERDICT: ACCEPTED"),
-        format!("Reviewed the change.\nReview result: {record} trailing\nVERDICT: ACCEPTED"),
-        format!("Reviewed the change.\nReview result: {record}\nMore prose.\nVERDICT: ACCEPTED"),
-        format!("Example:\n    Review result: {record}\n    VERDICT: ACCEPTED"),
-        format!("Reviewed the change.\nOutcome JSON: {record}\nVERDICT: ACCEPTED"),
-        format!("Review result: {blocked}\nVERDICT: BLOCKED\n\nReview result: {record}\nVERDICT: ACCEPTED"),
-        "Reviewed.\nReview result: {\"role\":\"code_reviewer\",\"outcome\":\"ACCEPTED\",\"head\":\"c612b7cb3f23fff0ab1e23e331bb45118f5ae803\",\"base\":\"c5467de3552413976a04578ab6a5e8a805838bfe\"}\nVERDICT: ACCEPTED".to_owned(),
-    ] {
-        assert_eq!(record_in_text(&summary), None, "must refuse: {summary}");
-        let read = with_text_record(text_only(&summary), &agent);
-        assert!(
-            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
-            "must fail parse: {summary}"
-        );
-    }
-    let unable = StageOutcome::Completed {
-        summary: format!("Review result: {record}\nVERDICT: ACCEPTED"),
-        structured: Some(json!({"verdict": "unable", "reason": "checkout failed"})),
-    };
-    let kept = with_text_record(unable, &agent);
-    let err = parsed(with_assignment(kept, BENCH_OBJECTIVE)).unwrap_err();
-    assert!(err.contains("checkout failed"), "unable stays infra: {err}");
-}
-
-/// The bench record with its `outcome` replaced by `outcome`.
-fn bench_record(outcome: &str) -> Value {
-    let (line, _) = BENCH_TEXT_END.split_once('\n').unwrap();
-    let raw = line.strip_prefix("Review result: ").unwrap();
-    let mut record: Value = serde_json::from_str(raw).unwrap();
-    record["outcome"] = outcome.into();
-    record
-}
-
-#[test]
-fn a_structured_blocker_is_never_replaced_by_a_lenient_text_record() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let accepted = bench_record("ACCEPTED");
-    let text = format!("Reviewed.\nReview result: {accepted}\nVERDICT: ACCEPTED");
-    for structured in [
-        json!({"outcome": "BLOCKED"}),
-        json!({"verdict": "BLOCKED"}),
-        json!({"outcome": "BLOCKED", "role": "code_reviewer"}),
-        json!({"head": "abcdef1"}),
-        json!({"base": "abcdef1"}),
-        json!({"verification_role": "qa"}),
-        json!({"review": {"role": "qa"}}),
-        json!({"role": "tester"}),
-    ] {
-        let initial = StageOutcome::Completed {
-            summary: text.clone(),
-            structured: Some(structured.clone()),
-        };
-        let read = with_text_record(initial, &agent);
-        let verdict = parsed(with_assignment(read, BENCH_OBJECTIVE));
-        assert!(
-            verdict.is_err(),
-            "{structured} must stay unreadable: {verdict:?}"
-        );
-    }
-    let agreeing = StageOutcome::Completed {
-        summary: text,
-        structured: Some(json!({"outcome": "accepted", "risk": {"level": "low"},
-            "head": "C612B7CB", "review": {"role": "Code reviewer"}})),
-    };
-    let StageOutcome::Completed {
-        structured: Some(data),
-        ..
-    } = with_text_record(agreeing, &agent)
-    else {
-        panic!("a completed review")
-    };
-    assert_eq!(
-        data["risk"]["level"], "low",
-        "statements the text omits carry"
-    );
-    let verdict = parsed(with_assignment(
-        StageOutcome::Completed {
-            summary: "VERDICT: ACCEPTED".into(),
-            structured: Some(data),
-        },
-        BENCH_OBJECTIVE,
-    ))
-    .expect("an agreeing text record is read");
-    assert!(verdict.outcome.is_accepted());
-}
-
-fn lifted_verdict(text_record: &Value, structured: Value) -> Result<RoleVerdict, String> {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let initial = StageOutcome::Completed {
-        summary: format!("Reviewed.\nReview result: {text_record}\nVERDICT: ACCEPTED"),
-        structured: Some(structured),
-    };
-    parsed(with_assignment(
-        with_text_record(initial, &agent),
-        BENCH_OBJECTIVE,
-    ))
-}
-
-#[test]
-fn an_abbreviated_text_commit_never_stands_in_for_a_different_full_one() {
-    let other = "c612b7c0000000000000000000000000000000000";
-    for key in ["head", "base"] {
-        let full = &bench_record("ACCEPTED")[key];
-        let mut text = bench_record("ACCEPTED");
-        text[key] = full.as_str().unwrap()[..7].into();
-        let verdict = lifted_verdict(&text, json!({ key: other }));
-        assert!(
-            !verdict.as_ref().is_ok_and(|v| v.coverage_error.is_none()),
-            "{key} {other} is not the assigned commit: {verdict:?}"
-        );
-        let same = lifted_verdict(&text, json!({ key: full })).expect("a readable verdict");
-        assert_eq!(same.coverage_error, None, "the assigned full {key} is read");
-    }
-}
-
-#[test]
-fn a_shared_unknown_role_label_hides_no_role_disagreement() {
-    let mut text = bench_record("ACCEPTED");
-    text["role"] = "lead".into();
-    text["review"] = json!({"role": "code"});
-    let structured = json!({"role": "lead", "verification_role": "qa"});
-    let verdict = lifted_verdict(&text, structured);
-    assert!(verdict.is_err(), "qa is no code review: {verdict:?}");
-    let agreeing = json!({"role": "lead", "verification_role": "code reviewer (logic)"});
-    assert!(lifted_verdict(&text, agreeing).is_ok());
-}
-
-#[test]
-fn the_lift_reads_role_names_as_the_gate_does() {
-    let labels = [
-        "code_reviewer",
-        "Code Reviewer",
-        "`code`",
-        "code-review",
-        "**tester**",
-        "Test",
-        "qa",
-        "quality assurance",
-        "QA (brief)",
-        "tester, edge cases",
-        "code \u{2014} logic",
-        "reviewer",
-        "lead",
-        "",
-        "  ",
-        "testers",
-        "qa;",
-        "'Quality-Assurance'",
-    ];
-    for label in labels {
-        let gate = VerificationRole::parse(label).map(VerificationRole::as_str);
-        assert_eq!(known_role(label), gate, "{label:?}");
-    }
-}
-
-#[test]
-fn an_ambiguous_verdict_is_unreadable_on_every_text_path() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let accepted = bench_record("ACCEPTED");
-    for summary in [
-        format!("VERDICT: BLOCKED\nReview result: {accepted}\nVERDICT: ACCEPTED"),
-        format!("VERDICT: BLOCKED\n\nReview result: {accepted}\n\nVERDICT: ACCEPTED"),
-        format!("Review result: {accepted}\nReview result: {accepted}\nVERDICT: ACCEPTED"),
-        format!("Summary:\nVERDICT: BLOCKED\n```json\n{accepted}\n```\nVERDICT: ACCEPTED"),
-    ] {
-        assert!(warm_role_result(&summary, None).is_err(), "{summary}");
-        assert_eq!(record_in_text(&summary), None, "must refuse: {summary}");
-        let read = with_text_record(text_only(&summary), &agent);
-        assert!(
-            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
-            "must fail parse: {summary}"
-        );
-    }
-}
-
-/// The #622 merge-review probes: a `Review result:` / `VERDICT:` tail inside an unclosed
-/// fence or lazily continuing a block quote is a quoted example, never a review record.
-#[tokio::test]
-async fn a_quoted_result_tail_is_no_record_and_replaces_nothing() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let accepted = bench_record("ACCEPTED");
-    let tail = format!("Review result: {accepted}\nVERDICT: ACCEPTED");
-    for summary in [
-        format!("I did not finish. The format is:\n```\n{tail}"),
-        format!("I did not finish. The format is:\n~~~~\n{tail}\n~~~"),
-        format!("> The format to end with is\n{tail}"),
-        format!("- an item\n  {tail}"),
-        format!("```json\n{accepted}"),
-        format!("Review result:\n~~~\n{accepted}"),
-    ] {
-        assert!(warm_role_result(&summary, None).is_err(), "{summary}");
-        assert_eq!(record_in_text(&summary), None, "quoted: {summary}");
-        let read = with_text_record(text_only(&summary), &agent);
-        assert!(
-            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
-            "a quoted tail counts as no review: {summary}"
-        );
-    }
-    let blocked = recorded("BLOCKED", blocker());
-    let warm = result_text("ACCEPTED", "7654321", json!({}));
-    for quoted in [format!("```\n{warm}"), format!("> {warm}")] {
-        assert_eq!(walk(&blocked, &[later(&quoted)]).await, blocked, "{quoted}");
-    }
-    assert!(record_in_text(&format!("Reviewed.\n{tail}")).is_some());
-    assert!(record_in_text(&format!("```json\n{accepted}\n```")).is_some());
-    for beside in [
-        format!(" VERDICT: BLOCKED\n```json\n{accepted}\n```"),
-        format!("\tVERDICT: FAIL\n{accepted}"),
-        format!("```json\n{accepted}\nVERDICT: BLOCKED\n```"),
-        format!("```json\n{accepted}\n```\n  VERDICT: BLOCKED"),
-        format!("```\nVERDICT: BLOCKED\n{accepted}\n```"),
-        format!("> VERDICT: BLOCKED\n\n{accepted}"),
-        format!("+ Verdict: BLOCKED\n\n{accepted}"),
-        format!("1. Verdict: BLOCKED\n\n```json\n{accepted}\n```"),
-    ] {
-        assert_eq!(
-            record_in_text(&beside),
-            None,
-            "a contradicted record: {beside}"
-        );
-        let read = with_text_record(text_only(&beside), &agent);
-        assert!(
-            parsed(with_assignment(read, BENCH_OBJECTIVE)).is_err(),
-            "a contradicted record is no acceptance: {beside}"
-        );
-    }
-}
-
-/// The #622 merge-review probes: a complete structured result is still checked against
-/// every verdict and record its text states, and a lifted record against its verdict lines.
-#[test]
-fn a_complete_structured_result_is_read_against_its_text() {
-    let agent = AetherAgentId::parse("agt_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let accepted = bench_record("ACCEPTED");
-    let mut elsewhere = accepted.clone();
-    elsewhere["head"] = "abcdef1234000000000000000000000000000000".into();
-    let read = |summary: &str, structured: Option<Value>| {
-        let outcome = StageOutcome::Completed {
-            summary: summary.into(),
-            structured,
-        };
-        parsed(with_assignment(
-            with_text_record(outcome, &agent),
-            BENCH_OBJECTIVE,
-        ))
-    };
-    for (summary, structured) in [
-        (
-            "VERDICT: BLOCKED\nA bug.\nVERDICT: ACCEPTED".to_owned(),
-            Some(accepted.clone()),
-        ),
-        (
-            format!("Reviewed.\nReview result: {elsewhere}\nVERDICT: ACCEPTED"),
-            Some(accepted.clone()),
-        ),
-        (format!("VERDICT: BLOCKED\n```json\n{accepted}\n```"), None),
-        (format!("VERDICT: BLOCKED\n\n{accepted}\n"), None),
-    ] {
-        let verdict = read(&summary, structured);
-        assert!(
-            verdict.is_err(),
-            "must be unreadable: {summary}\n{verdict:?}"
-        );
-    }
-    let agreeing = format!("Reviewed.\nReview result: {accepted}\nVERDICT: ACCEPTED");
-    assert!(read(&agreeing, Some(accepted.clone())).is_ok());
-    assert!(read(&agreeing, None).is_ok());
 }

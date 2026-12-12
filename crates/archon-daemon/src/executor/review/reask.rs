@@ -118,6 +118,7 @@ pub(super) async fn ask_while_live(
     stage: &StageRun,
     child: &Descendant,
 ) -> Result<(), ArchonError> {
+    assert_eq!(child.state, archon_core::ports::DescendantState::Live);
     if crate::pump::review_policy_refusal(ctx, child)
         .await?
         .is_some()

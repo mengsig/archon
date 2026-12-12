@@ -1795,6 +1795,10 @@ async fn result_of(
     ctx: &DaemonContext,
     reviewer: &Descendant,
 ) -> Result<Result<ReviewResult, String>, ArchonError> {
+    assert_ne!(
+        reviewer.agent, reviewer.parent,
+        "a child is not its own parent"
+    );
     let task = reviewer.task.as_ref().expect("picked with a task");
     let explicit = if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
         let store = ctx.store.lock().await;

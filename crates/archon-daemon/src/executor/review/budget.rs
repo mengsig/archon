@@ -139,13 +139,8 @@ pub(super) async fn role_reviewer_slot(
         return Ok(Some("Persistent review budget exhausted. Submit the ship record with the remaining blocker IDs.".into()));
     }
     if let Some((issued_stage, issued_head)) = ledger.reservations.get(agent.as_str()) {
-        if issued_stage == stage.id.as_str() && issued_head == &head {
-            return Ok(None);
-        }
-        return Ok(Some(
-            "This reviewer was assigned to another stage or head. Delegate a fresh reviewer."
-                .into(),
-        ));
+        let assigned_here = issued_stage == stage.id.as_str() && issued_head == &head;
+        return Ok((!assigned_here).then(|| "Reviewer assigned to another stage or head.".into()));
     }
     for (reserved, (issued_stage, issued_head)) in &ledger.reservations {
         if issued_stage == stage.id.as_str() && issued_head == &head {
@@ -272,18 +267,14 @@ async fn read_role_child(
     stage: &StageRun,
     child: &Descendant,
 ) -> Result<RoleReviewRecord, ArchonError> {
-    let infra = |role, reason| {
-        make_record(
-            child,
-            stage,
-            role,
-            None,
-            None,
-            RoleRecordKind::Infra { reason },
-        )
+    assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    assert_ne!(child.state, DescendantState::Live);
+    let infra = |reason| {
+        let kind = RoleRecordKind::Infra { reason };
+        make_record(child, stage, None, None, None, kind)
     };
     let Some(task) = &child.task else {
-        return Ok(infra(None, "reviewer has no task".into()));
+        return Ok(infra("reviewer has no task".into()));
     };
     if child.state != DescendantState::Completed {
         let reason = match ctx.backend.task_outcome(task).await {
@@ -291,10 +282,10 @@ async fn read_role_child(
             Ok(None) => "reviewer stopped before returning a verdict".into(),
             Err(error) => return Err(error),
         };
-        return Ok(infra(None, reason));
+        return Ok(infra(reason));
     }
     if let Some(reason) = crate::pump::review_policy_refusal(ctx, child).await? {
-        return Ok(infra(None, reason));
+        return Ok(infra(reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
     let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
@@ -315,14 +306,14 @@ async fn read_role_child(
         {
             return Err(error);
         }
-        Err(error) => return Ok(infra(None, error.to_string())),
+        Err(error) => return Ok(infra(error.to_string())),
     };
     let StageOutcome::Completed {
         summary,
         structured,
     } = outcome
     else {
-        return Ok(infra(None, outcome_infra_reason(outcome)));
+        return Ok(infra(outcome_infra_reason(outcome)));
     };
     parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await
 }

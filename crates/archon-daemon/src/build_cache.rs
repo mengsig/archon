@@ -1,11 +1,11 @@
 //! The build cache (ARCHITECTURE §13.5): where a repository's stages put
 //! cargo's output, and how lean it is. By default each item gets its own
 //! target directory under `<data>/cache/<repo>/items/<item>/`, kept across
-//! its retries and deleted when it ends; the other mode is one directory per
-//! repository. Aether cannot set an agent's environment, so cargo finds the
-//! lean profile (and the shared directory) through a `.cargo/config.toml`
-//! archond keeps above the repository's worktrees, and the stage contract
-//! names the directory for any shell cargo runs elsewhere.
+//! its retries and deleted once it ends and any kept service stops. The other
+//! mode is one directory per repository. Aether cannot set an agent's
+//! environment, so cargo finds the lean profile and shared directory through
+//! a `.cargo/config.toml` archond keeps above the repository's worktrees. The
+//! stage contract names the directory for cargo runs elsewhere.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,9 +105,14 @@ pub(crate) fn prepare(
 /// Whether nothing of `item` can still build: it is final, none of its
 /// stage runs is spawning or running, no stop of their agents or what they
 /// delegated is owed, and every run's node is retired, which waits for
-/// Aether to confirm that all recorded builders and descendants have ended (an
-/// accepted cancel is cooperative). The caller holds the run table.
-pub(crate) fn is_idle(store: &Store, item: &QueueItemId) -> Result<bool, ArchonError> {
+/// Aether to confirm that its agents have ended. Kept services can still use
+/// build output after their agents retire. The caller holds the run table.
+pub(crate) fn is_idle(
+    store: &Store,
+    item: &QueueItemId,
+    worktrees: &Path,
+) -> Result<bool, ArchonError> {
+    assert!(worktrees.is_absolute(), "the worktree root is absolute");
     if !store.item(item)?.state.is_terminal() {
         return Ok(false);
     }
@@ -117,7 +122,14 @@ pub(crate) fn is_idle(store: &Store, item: &QueueItemId) -> Result<bool, ArchonE
         }
     }
     for run in store.runs_for_item(item)? {
+        assert_eq!(&run.item, item, "the run belongs to the item");
         if !run.state.is_terminal() || !crate::executor::node_retired(store, &run.id)? {
+            return Ok(false);
+        }
+        let tree = run.team_root.as_ref().unwrap_or(&run.workspace);
+        if !run.kept_services.is_empty()
+            && !crate::reaper::kept_services(worktrees, tree, run.team_root.is_some())?.is_empty()
+        {
             return Ok(false);
         }
     }
@@ -158,11 +170,15 @@ pub(crate) fn owed_releases(store: &Store) -> Result<Vec<(QueueItemId, String)>,
 
 /// Whether gc may sweep `item`'s directory: idle, and no release owed,
 /// which the item's end itself makes once Aether confirms its agents ended.
-pub(crate) fn is_sweepable(store: &Store, item: &QueueItemId) -> Result<bool, ArchonError> {
+pub(crate) fn is_sweepable(
+    store: &Store,
+    item: &QueueItemId,
+    worktrees: &Path,
+) -> Result<bool, ArchonError> {
     let owed = store
         .kv_get(&format!("{RELEASE_KEY_PREFIX}{item}"))?
         .is_some();
-    Ok(!owed && is_idle(store, item)?)
+    Ok(!owed && is_idle(store, item, worktrees)?)
 }
 
 /// A build directory renamed aside, atomically, so a run that starts

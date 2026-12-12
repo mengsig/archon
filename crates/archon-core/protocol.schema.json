@@ -10192,6 +10192,23 @@
       ],
       "type": "object"
     },
+    "KeptService": {
+      "description": "A registered process deliberately left running at settlement.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "name"
+      ],
+      "type": "object"
+    },
     "KeyAction": {
       "description": "A key going down or up.",
       "oneOf": [
@@ -13269,6 +13286,13 @@
         },
         "item": {
           "$ref": "#/$defs/QueueItemId"
+        },
+        "kept_services": {
+          "description": "Services observed alive at settlement. Their PIDs may since have exited.",
+          "items": {
+            "$ref": "#/$defs/KeptService"
+          },
+          "type": "array"
         },
         "pipeline": {
           "type": "string"

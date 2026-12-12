@@ -43,6 +43,7 @@ fn run(item: &QueueItemId, state: RunState) -> PipelineRun {
         aether_run: None,
         workspace: "/wt/x".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/x".into(),
         state,
         cost_usd: 0.0,

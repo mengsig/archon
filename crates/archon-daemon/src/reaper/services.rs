@@ -1,7 +1,7 @@
 //! The long-lived services a stage declares for a later stage of its run:
 //! one PID per `.archon/services/<name>.pid` file in the run's worktree. A
 //! stage end spares each, its process group and its descendants; the run's
-//! end reaps them with everything else.
+//! end reaps them with everything else unless they opted into handoff.
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;

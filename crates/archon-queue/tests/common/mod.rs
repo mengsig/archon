@@ -113,6 +113,7 @@ pub fn run_for(item: &QueueItem) -> PipelineRun {
         aether_run: None,
         workspace: "/wt/alpha/x".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/x".into(),
         state: RunState::Running {
             stage_id: "implement".into(),

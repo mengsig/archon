@@ -219,6 +219,7 @@ pub(crate) struct Cleanup {
 pub(crate) struct Teardown {
     pub item: QueueItemId,
     pub tree: PathBuf,
+    pub team: bool,
     pub mark: crate::gc::Mark,
 }
 
@@ -891,15 +892,7 @@ async fn deliver_and_tidy(ctx: &DaemonContext, round: &mut Round, follow: Follow
     for shipped in lanes::run(ships, |run| async move { ship::deliver(ctx, &run).await }).await {
         round.record(shipped);
     }
-    // One per owner, as each holds its owner's mark; before the cleanups, which mark it too.
-    for Teardown { item, tree, mark } in follow.stacks {
-        let torn = crate::compose::tear_down(ctx, &item, &tree, "after its run ended").await;
-        // The services its stages declared, and whatever else they left.
-        let reaped = reap::run_end(ctx, &tree).await;
-        drop(mark);
-        round.record(torn.map(|()| FollowUp::default()));
-        round.record(reaped);
-    }
+    tear_down_runs(ctx, round, follow.stacks).await;
     for build in dedup(follow.release_builds) {
         round.record(release_item_build(ctx, build).await);
     }
@@ -909,6 +902,31 @@ async fn deliver_and_tidy(ctx: &DaemonContext, round: &mut Round, follow: Follow
     }
     for run in dedup(follow.discard) {
         round.record(discard::discard(ctx, &run).await);
+    }
+}
+
+/// Each teardown holds the owner's mark, which worktree cleanup takes next.
+async fn tear_down_runs(ctx: &DaemonContext, round: &mut Round, stacks: Vec<Teardown>) {
+    for Teardown {
+        item,
+        tree,
+        team,
+        mark,
+    } in stacks
+    {
+        assert!(
+            tree.starts_with(&ctx.paths.worktrees),
+            "teardowns use managed trees"
+        );
+        assert_ne!(
+            tree, ctx.paths.worktrees,
+            "the worktree root belongs to no run"
+        );
+        let torn = crate::compose::tear_down(ctx, &item, &tree, "after its run ended").await;
+        let reaped = reap::run_end(ctx, &tree, team).await;
+        drop(mark);
+        round.record(torn.map(|()| FollowUp::default()));
+        round.record(reaped);
     }
 }
 
@@ -986,7 +1004,7 @@ async fn release_item_build(
             crate::build_cache::forget_release(&mut store, &build.item)?;
             return Ok(FollowUp::default());
         }
-        if !crate::build_cache::is_idle(&store, &build.item)? {
+        if !crate::build_cache::is_idle(&store, &build.item, &ctx.paths.worktrees)? {
             return Ok(FollowUp::default());
         }
         let claimed = crate::build_cache::claim_item(&ctx.paths, &build.repo_name, &build.item)?;

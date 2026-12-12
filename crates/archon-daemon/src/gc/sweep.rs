@@ -202,10 +202,27 @@ fn collect_workspace(
         Ok(false) => return Verdict::Skipped(format!("not a worktree of {}", repo.display())),
         Err(e) => return Verdict::Failed(e.to_string()),
     }
+    match service_retention(path, roots, policy) {
+        Ok(Some(why)) => return Verdict::Skipped(why.into()),
+        Ok(None) => {}
+        Err(e) => return Verdict::Failed(e.to_string()),
+    }
     match action {
         Action::Remove => remove_worktree(repo, path, roots, policy),
         Action::Reclaim => reclaimed(cache::reclaim_worktree(path, &policy.cache_dirs)),
     }
+}
+
+pub(super) fn service_retention(
+    path: &Path,
+    roots: &Roots,
+    policy: &Policy,
+) -> Result<Option<&'static str>, ArchonError> {
+    if policy.force {
+        return Ok(None);
+    }
+    let services = crate::reaper::kept_services(&roots.worktrees, path, false)?;
+    Ok((!services.is_empty()).then_some("a task-required service is running"))
 }
 
 fn reclaimed(result: Result<Option<u64>, ArchonError>) -> Verdict {

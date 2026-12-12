@@ -68,8 +68,7 @@ pub(in crate::executor) async fn reviewer_unreadable(
     };
     if child.state == DescendantState::Live {
         again::told_late(ctx, &stage, child).await?;
-        let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
-        if issued.is_some_and(|spawn| spawn.explicit_reviews) {
+        if explicit_reviews(ctx, &stage).await? {
             super::reask::ask_while_live(ctx, &stage, child).await?;
         }
         return Ok(());
@@ -125,17 +124,20 @@ fn holds_no_record(outcome: &StageOutcome) -> bool {
     !carries_record(summary, structured.as_ref()) && Said::stated(summary, None).is_none()
 }
 
-/// Ask the completed `child` of an explicit review once more when its result holds
-/// no record, and have its lead replace a role reviewer that cannot give one.
+async fn explicit_reviews(ctx: &DaemonContext, stage: &StageRun) -> Result<bool, ArchonError> {
+    let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
+    Ok(issued.is_some_and(|spawn| spawn.explicit_reviews))
+}
+
+/// Ask a reviewer with no explicit record to restate it or tell the lead to replace it.
 /// `true` when nothing else is left to do for this result.
 async fn ask_for_record(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
 ) -> Result<bool, ArchonError> {
-    let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
-    let explicit = issued.is_some_and(|spawn| spawn.explicit_reviews);
-    if !explicit || child.state != DescendantState::Completed {
+    assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    if !explicit_reviews(ctx, stage).await? || child.state != DescendantState::Completed {
         return Ok(false);
     }
     let task = child.task.as_ref().expect("a settled reviewer has a task");

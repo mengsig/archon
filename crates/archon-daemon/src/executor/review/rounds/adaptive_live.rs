@@ -125,16 +125,22 @@ async fn notify_role_round(
 }
 
 fn role_instruction(head: &str, eval: &RoleEvaluation) -> (String, String) {
+    assert!(!head.is_empty(), "a role round targets a committed head");
     let roles: Vec<_> = eval
         .roles_needing_recheck
         .iter()
         .map(|r| r.as_str())
         .collect();
-    if eval.open_blockers.is_empty() {
+    let missing = eval
+        .selection_error
+        .as_deref()
+        .map(|err| format!(" Selection still requires: {err}."))
+        .unwrap_or_default();
+    let (purpose, text) = if eval.open_blockers.is_empty() {
         (
             format!("review-scope:{head}"),
             format!(
-                "Re-check the changed scope on this committed head with the affected role(s): {}. Resume the original session where possible, otherwise give a fresh reviewer the fix diff.",
+                "Re-check the changed scope on this committed head with the affected role(s): {}. Delegate a fresh reviewer for each affected role with the fix diff.{missing}",
                 roles.join(", ")
             ),
         )
@@ -147,11 +153,13 @@ fn role_instruction(head: &str, eval: &RoleEvaluation) -> (String, String) {
         (
             format!("review-findings:{head}"),
             format!(
-                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Resume the original reviewer session via messaging where possible, or spawn a fresh agent with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).",
+                "Fix all open blocking findings in one batch and commit. Re-check ONLY the blocking/invalidated role(s): {}. Delegate a fresh reviewer for each role with its finding list and the fix diff (you may swap in a stronger permitted model if a role is not converging).{missing}",
                 roles.join(", ")
             ),
         )
-    }
+    };
+    assert!(!text.is_empty(), "a role notification explains the action");
+    (purpose, text)
 }
 
 async fn notify_round(
@@ -330,4 +338,75 @@ fn forget_verdict(tally: &mut Tally, agent: &str) {
     tally.reread.retain(|read| read != agent);
     tally.fails.retain(|fail| fail.agent != agent);
     tally.other_fails.retain(|(failed, _)| failed != agent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archon_core::autonomy::ReviewLevel;
+    use archon_pipeline::review::roles::{
+        ReviewBudgetLedger, RoleFinding, RoleOutcome, RoleRecordKind, RoleReviewRecord,
+        SelectionCheck, VerificationRole, evaluate_role_rounds,
+    };
+
+    #[test]
+    fn role_instruction_directs_fresh_reviewers_and_names_missing_code_reviewer_under_strict() {
+        const FORK: &str = "0000000000000000000000000000000000000000";
+        const H1: &str = "1111111111111111111111111111111111111111";
+        let mut ledger = ReviewBudgetLedger::default();
+        ledger.record_outcome(RoleReviewRecord {
+            agent: "agt_cr".into(),
+            stage_run: "stg_1".into(),
+            role: Some(VerificationRole::CodeReviewer),
+            model: "claude-code/model".into(),
+            vendor: "claude-code".into(),
+            head: None,
+            base: None,
+            kind: RoleRecordKind::Infra {
+                reason: "include a findings array".into(),
+            },
+        });
+        ledger.record_outcome(RoleReviewRecord {
+            agent: "agt_tester".into(),
+            stage_run: "stg_1".into(),
+            role: Some(VerificationRole::Tester),
+            model: "codex/model".into(),
+            vendor: "codex".into(),
+            head: Some(H1.into()),
+            base: Some(FORK.into()),
+            kind: RoleRecordKind::Verdict {
+                outcome: RoleOutcome::Blocked,
+                findings: vec![RoleFinding {
+                    id: "T1".into(),
+                    role: VerificationRole::Tester,
+                    blocking: true,
+                    summary: "fails".into(),
+                    location: None,
+                    evidence: None,
+                }],
+                resolved_findings: Vec::new(),
+                unresolved_findings: Vec::new(),
+                scope_paths: vec!["src/lib.rs".into()],
+            },
+        });
+        let check = SelectionCheck {
+            level: ReviewLevel::Strict,
+            touches_code: true,
+            multiple_vendors_available: true,
+        };
+        let eval = evaluate_role_rounds(
+            &ledger,
+            H1,
+            check,
+            &[FORK.into()],
+            |a, b| Ok(a == b || (a == FORK && b == H1)),
+            |_, _| Ok(vec!["src/lib.rs".into()]),
+        )
+        .unwrap();
+        let (_, text) = role_instruction(H1, &eval);
+        assert!(text.contains("Delegate a fresh reviewer"), "{text}");
+        assert!(!text.contains("via messaging"), "{text}");
+        assert!(text.contains("code_reviewer"), "{text}");
+        assert!(text.contains("tester"), "{text}");
+    }
 }

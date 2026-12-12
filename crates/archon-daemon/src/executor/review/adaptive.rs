@@ -1,7 +1,7 @@
 //! Bind an adaptive review's explicit decision to the commit it read.
 
 use archon_core::error::ArchonError;
-use archon_core::ports::Descendant;
+use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::{StageOutcome, StageRun};
 use archon_pipeline::review::roles::RoleVerdict;
 
@@ -13,10 +13,13 @@ pub(super) async fn result(
     stage: &StageRun,
     reviewer: &Descendant,
 ) -> Result<Option<ReviewResult>, ArchonError> {
+    assert_eq!(stage.aether_agent.as_ref(), Some(&reviewer.parent));
     let task = reviewer
         .task
         .as_ref()
         .expect("selected reviewer has a task");
+    // A refused reviewer's result is read as any other; only its pass does not count.
+    let refusal = crate::pump::review_policy_refusal(ctx, reviewer).await?;
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);
@@ -30,7 +33,7 @@ pub(super) async fn result(
         Err(error)
             if error.is_store()
                 || matches!(error, ArchonError::Unavailable(_) | ArchonError::Io { .. })
-                || reviewer.state != archon_core::ports::DescendantState::Completed =>
+                || reviewer.state != DescendantState::Completed =>
         {
             return Err(error);
         }
@@ -39,40 +42,57 @@ pub(super) async fn result(
             (None, None)
         }
     };
+    let refusal = refusal.as_deref();
+    match summary {
+        Some(summary) if is_roles => Ok(Some(role_round(reviewer, summary, structured, refusal))),
+        summary => plain_round(ctx, stage, reviewer, (summary, structured), refusal)
+            .await
+            .map(Some),
+    }
+}
+
+async fn plain_round(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    (summary, structured): (Option<String>, Option<serde_json::Value>),
+    refusal: Option<&str>,
+) -> Result<ReviewResult, ArchonError> {
+    assert!(reviewer.task.is_some(), "a selected reviewer has a task");
+    assert!(
+        summary.is_some() || structured.is_none(),
+        "only a completed review has structured data"
+    );
     if let Some(summary) = summary {
-        if is_roles {
-            return Ok(Some(role_round(reviewer, summary, structured)));
-        }
         if let Ok((verdict, evidenced)) =
             reask::checked(ctx, stage, &summary, structured.as_ref()).await?
         {
-            if !super::fresh::readable(ctx, stage, reviewer, &verdict.head, verdict.base.as_deref())
-                .await?
-            {
-                return Ok(Some(reask::unreadable(
+            let refused_pass = verdict.pass && refusal.is_some();
+            if !super::fresh::readable(ctx, stage, reviewer, &verdict, refused_pass).await? {
+                return Ok(reask::unreadable(
                     "The replacement must cover the original assigned diff.",
-                )));
+                ));
+            }
+            if refused_pass {
+                let range = assigned_range(structured.as_ref());
+                return super::fresh::unreachable(ctx, stage, reviewer, range, true).await;
             }
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,
             };
-            return Ok(Some(ReviewResult::VerifiedRound(
-                outcome, verdict, evidenced,
-            )));
+            return Ok(ReviewResult::VerifiedRound(outcome, verdict, evidenced));
         }
         // A reviewer owed its one ask for a record is asked before it is replaced.
         let read = (summary.as_str(), structured.as_ref());
         if super::restate::record_owed(ctx, stage, reviewer, read).await? {
-            return Ok(Some(reask::unreadable(
+            return Ok(reask::unreadable(
                 "its result holds no review record; it is asked once more for one",
-            )));
+            ));
         }
     }
     let range = assigned_range(structured.as_ref());
-    super::fresh::unreachable(ctx, stage, reviewer, range)
-        .await
-        .map(Some)
+    super::fresh::unreachable(ctx, stage, reviewer, range, false).await
 }
 
 /// A role reviewer's result as a verified round, or the ask for a readable one.
@@ -80,10 +100,14 @@ fn role_round(
     reviewer: &Descendant,
     summary: String,
     structured: Option<serde_json::Value>,
+    refusal: Option<&str>,
 ) -> ReviewResult {
     match RoleVerdict::parse(reviewer.agent.as_str(), &summary, structured.as_ref()) {
         Ok(parsed) if parsed.coverage_error.is_none() => {
             let verdict = parsed.to_verdict();
+            if let Some(why) = refusal.filter(|_| verdict.pass) {
+                return reask::unreadable(why);
+            }
             let outcome = StageOutcome::Completed {
                 summary,
                 structured,

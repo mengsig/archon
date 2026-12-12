@@ -2114,6 +2114,7 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
     ] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
+        agent["model"] = json!({"provider": model.0, "model": model.1});
         agent["config"] = json!({"effort": effort});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -2231,6 +2232,7 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
     ] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!(role);
+        agent["model"] = json!({"provider": model.0, "model": model.1});
         agent["config"] = json!({"effort": "high"});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(&harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -2435,6 +2437,9 @@ async fn alias_reviewers_cancelled(harness: &Harness) -> Vec<String> {
     for (id, model) in [(CHILD, ALIAS), (CHILD_2, ALLOWED), (GRANDCHILD, DENIED)] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
+        if model == DENIED {
+            agent["model"] = json!({"provider": model.0, "model": model.1});
+        }
         agent["config"] = json!({"effort": "medium"});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -2616,6 +2621,71 @@ async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap()
         "the policy cap: {}",
         cancels[1].1
     );
+}
+
+#[tokio::test]
+async fn over_cap_or_unverifiable_reviewers_are_cancelled_and_an_eligible_replacement_runs() {
+    let (harness, stage, _repo) = reviewed_stage(true, ALLOWED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    let allowed = json!(ModelRef::new(ALLOWED.0, ALLOWED.1));
+    let denied = json!(ModelRef::new(DENIED.0, DENIED.1));
+    for (id, effort, model) in [
+        (CHILD, json!("xhigh"), allowed.clone()),
+        (CHILD_2, Value::Null, allowed),
+        (GRANDCHILD, json!("high"), Value::Null),
+        (GREAT_GRANDCHILD, json!("high"), denied),
+    ] {
+        let mut reviewer = live_reviewer(&agents, id);
+        reviewer["config"]["effort"] = effort;
+        reviewer["model"] = model;
+        agents.0.lock().unwrap().insert(id.to_owned(), reviewer);
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    }
+    let replacement = "agt_0106";
+    let mut eligible = live_reviewer(&agents, replacement);
+    eligible["current_task"] = json!("tsk_0106");
+    agents
+        .0
+        .lock()
+        .unwrap()
+        .insert(replacement.to_owned(), eligible);
+    push(
+        &harness,
+        created(replacement, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    pump.abort();
+
+    let cancels = cancelled(&harness);
+    let actual: Vec<_> = cancels
+        .iter()
+        .map(|(agent, why)| (agent.as_str(), why.as_str()))
+        .collect();
+    assert_eq!(actual.len(), 4, "{actual:?}");
+    for ((agent, reason), (expected, evidence)) in actual.into_iter().zip([
+        (CHILD, "high"),
+        (CHILD_2, "effort is missing"),
+        (GRANDCHILD, "did not verify the reviewer's model"),
+        (GREAT_GRANDCHILD, "did not verify the reviewer's model"),
+    ]) {
+        assert_eq!(agent, expected);
+        assert!(reason.contains(evidence), "{reason}");
+    }
+    assert!(
+        harness
+            .kv(&format!("link_unchecked_{replacement}"))
+            .await
+            .is_none()
+    );
+    let judged = harness.kv(&format!("link_eligible_{replacement}")).await;
+    let judged: Value =
+        serde_json::from_str(&judged.expect("eligibility fixed at creation")).unwrap();
+    assert!(judged["refusal"].is_null(), "{judged}");
+    assert!(harness.fake.received_named("update_agent").is_empty());
+    assert!(harness.fake.received_named("interrupt").is_empty());
 }
 
 /// A spawn 1.6.3 stored records no mode: its contract's words tell what it

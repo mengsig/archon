@@ -1315,6 +1315,7 @@ impl Fail {
         assert!(!self.findings.is_empty());
         Report {
             coverage_error: None,
+            policy_refused: false,
             agent: self.agent.clone(),
             model: child.map_or_else(|| "unknown".into(), |d| d.model.to_string()),
             pass: Some(false),
@@ -1784,6 +1785,7 @@ mod tests {
         assert!(tally.owes_reread(&old) && tally.owes_reread(&other));
         let blocking = Verdict {
             coverage_error: None,
+            policy_refused: false,
             pass: false,
             head: "aaaaaaa1".into(),
             base: None,

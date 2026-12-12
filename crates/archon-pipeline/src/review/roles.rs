@@ -290,6 +290,7 @@ impl RoleVerdict {
         );
         Verdict {
             coverage_error: self.coverage_error.clone(),
+            policy_refused: false,
             pass,
             head: self.head.clone(),
             base: self.base.clone(),

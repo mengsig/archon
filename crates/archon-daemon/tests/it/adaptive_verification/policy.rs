@@ -3,6 +3,7 @@
 
 use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::fake::{self, Scripted};
+use archon_core::id::QueueItemId;
 use archon_core::model::{Effort, ModelRef};
 use archon_pipeline::review::roles::{ReviewBudgetLedger, RoleOutcome, RoleRecordKind};
 
@@ -141,6 +142,7 @@ async fn a_cap_tightened_after_a_record_reask_keeps_the_code_role_required() {
     executor::reviewer_settled(&h.ctx, &lead, &qa)
         .await
         .unwrap();
+    assert_saved_qa_acceptance(&h, &item.id, &qa, &ship).await;
     h.settle_running(|_| StageOutcome::Completed {
         summary: "Done.".into(),
         structured: Some(ship.clone()),
@@ -198,6 +200,7 @@ async fn a_cap_tightened_after_alias_retirement_keeps_the_code_role_required() {
     executor::reviewer_settled(&h.ctx, &lead, &qa)
         .await
         .unwrap();
+    assert_saved_qa_acceptance(&h, &item.id, &qa, &ship).await;
     h.settle_running(|_| StageOutcome::Completed {
         summary: "Done.".into(),
         structured: Some(ship.clone()),
@@ -207,6 +210,32 @@ async fn a_cap_tightened_after_alias_retirement_keeps_the_code_role_required() {
     let state = h.state(&item.id).await;
     assert_eq!(gh.count("pr create"), 0, "{state:?}");
     assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+async fn assert_saved_qa_acceptance(
+    h: &Harness,
+    item: &QueueItemId,
+    qa: &AetherAgentId,
+    ship: &Value,
+) {
+    let raw = h.kv(&review_budget_key(item)).await.unwrap();
+    let ledger: ReviewBudgetLedger = serde_json::from_str(&raw).unwrap();
+    let head = ship["commit"].as_str().unwrap();
+    assert_eq!(ledger.reviewed_heads, [head]);
+    assert!(
+        ledger.records.iter().any(|record| {
+            record.agent == qa.as_str()
+                && record.head.as_deref() == Some(head)
+                && matches!(
+                    record.kind,
+                    RoleRecordKind::Verdict {
+                        outcome: RoleOutcome::Accepted,
+                        ..
+                    }
+                )
+        }),
+        "{ledger:?}"
+    );
 }
 
 async fn admit_then_remap_qa_alias(

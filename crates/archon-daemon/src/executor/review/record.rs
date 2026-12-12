@@ -22,6 +22,8 @@ pub(super) use previous::{prior_findings, same_run_blockers};
 pub(super) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub policy_refused: bool,
     pub agent: String,
     pub model: String,
     pub pass: Option<bool>,
@@ -46,6 +48,7 @@ impl Report {
         assert_eq!(verdict.findings.unwrap_or(0), verdict.listed_findings.len());
         Self {
             coverage_error: verdict.coverage_error.clone(),
+            policy_refused: verdict.policy_refused,
             agent: child.agent.to_string(),
             model: child.model.to_string(),
             pass: Some(verdict.pass),
@@ -59,34 +62,13 @@ impl Report {
         }
     }
 
-    pub fn refused(child: &Descendant, head: &str, seen: usize) -> Self {
-        assert!(!head.is_empty(), "a readable review identifies its head");
-        assert!(seen > 0, "the child is among those its lead had");
-        Self {
-            coverage_error: None,
-            agent: child.agent.to_string(),
-            model: child.model.to_string(),
-            pass: None,
-            head: Some(head.to_owned()),
-            base: None,
-            finding_count: None,
-            findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            trivial_commits: Vec::new(),
-            seen: Some(seen),
-        }
-    }
-
-    pub fn reviewed_head(&self) -> Option<&str> {
-        self.head
-            .as_deref()
-            .filter(|_| self.coverage_error.is_none())
-    }
-
     /// The verdict this report keeps, as the gate reads one; `None` for a
     /// report with no verdict or head.
     pub fn verdict(&self) -> Option<Verdict> {
-        let (pass, head) = (self.pass?, self.head.clone()?);
+        let head = self.head.clone()?;
+        // Earlier policy reports kept only the head and settlement position.
+        let head_only_refusal = self.pass.is_none() && self.seen.is_some();
+        let pass = self.pass.or(head_only_refusal.then_some(true))?;
         assert!(!head.is_empty(), "a kept head names a commit");
         let blocking_findings: Vec<String> = self
             .findings
@@ -100,6 +82,7 @@ impl Report {
             "blocking findings are among those counted"
         );
         Some(Verdict {
+            policy_refused: self.policy_refused || head_only_refusal,
             coverage_error: self.coverage_error.clone(),
             pass,
             head,
@@ -138,6 +121,7 @@ impl Report {
         let model = stage.current_choice();
         Some(Self {
             coverage_error: None,
+            policy_refused: false,
             agent,
             model: model.model.to_string(),
             pass,

@@ -118,7 +118,8 @@ async fn role_round(
     super::carried::freeze(ctx, &run, &mut parsed, &head).await?;
     let mut verdict = parsed.to_verdict();
     assert_eq!(verdict.head, head, "freezing keeps the head read");
-    // Marked after freezing: a refused reviewer's frozen blockers count, its pass does not.
+    // Marked after freezing: a refused reviewer's blockers left after freezing count,
+    // its pass does not.
     verdict.policy_refused = policy_refused;
     let outcome = StageOutcome::Completed {
         summary,

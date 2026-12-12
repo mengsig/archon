@@ -158,11 +158,15 @@ fn role_finding(
     clean: &impl Fn(&str) -> String,
 ) -> Option<Finding> {
     ledger.records.iter().rev().find_map(|record| {
-        let RoleRecordKind::Verdict {
-            outcome, findings, ..
-        } = &record.kind
-        else {
-            return None;
+        // A policy-refused pass keeps its findings, which the gate publishes as follow-ups.
+        let (findings, outcome) = match &record.kind {
+            RoleRecordKind::Verdict {
+                outcome, findings, ..
+            } => (findings, outcome.to_string()),
+            RoleRecordKind::PolicyRefused { findings, .. } => {
+                (findings, "accepted, refused by review policy".to_owned())
+            }
+            RoleRecordKind::Infra { .. } => return None,
         };
         let raised = findings
             .iter()
@@ -500,7 +504,9 @@ async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archon_pipeline::review::roles::{RoleFinding, VerificationRole};
+    use archon_pipeline::review::roles::{
+        RoleFinding, RoleOutcome, RoleReviewRecord, VerificationRole,
+    };
 
     fn finding(path: &str, line: u32, summary: &str) -> Finding {
         Finding {
@@ -568,6 +574,66 @@ mod tests {
         ] {
             assert!(marked_url(listed, "o/r").is_err(), "{listed}");
         }
+    }
+
+    fn record(kind: RoleRecordKind) -> RoleReviewRecord {
+        RoleReviewRecord {
+            agent: "agt_r".into(),
+            stage_run: "sr".into(),
+            role: Some(VerificationRole::CodeReviewer),
+            model: "m".into(),
+            vendor: "v".into(),
+            head: Some("1".repeat(40)),
+            base: None,
+            kind,
+        }
+    }
+
+    /// A policy-refused pass's follow-up keeps its place and dedupes with the
+    /// same finding from an eligible reviewer.
+    #[test]
+    fn a_refused_pass_follow_up_keeps_its_metadata_and_fingerprint() {
+        let raised = RoleFinding {
+            id: "REC-1".into(),
+            role: VerificationRole::CodeReviewer,
+            blocking: false,
+            summary: "Add a doc comment".into(),
+            location: Some("src/a.rs:12".into()),
+            evidence: Some("missing".into()),
+            category: Some("docs".into()),
+        };
+        let line = format!("{}: {}", raised.id, raised.display_line());
+        let refused = RoleRecordKind::PolicyRefused {
+            reason: "model outside policy".into(),
+            scope_paths: Vec::new(),
+            findings: vec![raised.clone()],
+            resolved_findings: Vec::new(),
+        };
+        let eligible = RoleRecordKind::Verdict {
+            outcome: RoleOutcome::AcceptedWithRecommendations,
+            findings: vec![raised],
+            resolved_findings: Vec::new(),
+            unresolved_findings: Vec::new(),
+            scope_paths: Vec::new(),
+        };
+        let found = |kind| {
+            let ledger = ReviewBudgetLedger {
+                records: vec![record(kind)],
+                ..ReviewBudgetLedger::default()
+            };
+            role_finding(&line, &ledger, &|text: &str| text.to_owned()).expect("found")
+        };
+        let (refused, eligible) = (found(refused), found(eligible));
+        assert_eq!(refused.category, "docs");
+        assert_eq!(
+            (refused.path.as_deref(), refused.line),
+            (Some("src/a.rs"), Some(12))
+        );
+        assert!(
+            refused.verdict.contains("refused by review policy"),
+            "{refused:?}"
+        );
+        assert_eq!(fingerprint("o/r", &refused), fingerprint("o/r", &eligible));
     }
 
     #[test]

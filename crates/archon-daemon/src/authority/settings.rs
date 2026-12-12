@@ -54,6 +54,8 @@ pub(super) async fn loosens(
             .excess(raw_old.autonomy.ceiling)
             .is_empty()
         || super::actions::caps_loosen(&raw_old.caps, &raw_new.caps)
+        // Turning it on lets archond publish issues.
+        || new.follow_up_issues > old.effective.follow_up_issues
         || !new
             .autonomy
             .default

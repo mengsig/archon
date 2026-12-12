@@ -13,6 +13,7 @@ use crate::autonomy::{
     Autonomy, AutonomyConfig, AutonomyPatch, AutonomyPolicy, MergeMode, ProposalMode, ReportMode,
     ReviewLevel, ToolsMode,
 };
+use crate::config::FollowUpIssues;
 use crate::error::ArchonError;
 use crate::queue::{Caps, format_budget_usd, format_limit};
 
@@ -56,6 +57,10 @@ pub struct OperatorSettings {
     /// How a delivered pull request's checks that never start are told.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<ChecksMode>,
+    /// GitHub issues for review follow-ups; a repository needs ship = pr and
+    /// a GitHub `origin` to turn it on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up_issues: Option<FollowUpIssues>,
 }
 
 /// How a delivered pull request's checks that never start (billing, no
@@ -254,6 +259,24 @@ pub struct Layers<'a> {
     pub repo: Option<RepoLayers<'a>>,
 }
 
+/// The repository overlay, then the global one, then `[review]`.
+pub fn follow_up_issues(
+    repo: Option<&OperatorSettings>,
+    global: &OperatorSettings,
+    config: &crate::config::Config,
+) -> (FollowUpIssues, SettingSource) {
+    if let Some(set) = repo.and_then(|r| r.follow_up_issues) {
+        return (set, SettingSource::Repo);
+    }
+    if let Some(set) = global.follow_up_issues {
+        return (set, SettingSource::Global);
+    }
+    match config.review.follow_up_issues {
+        FollowUpIssues::Off => (FollowUpIssues::Off, SettingSource::Builtin),
+        on => (on, SettingSource::Config),
+    }
+}
+
 /// The values in force for one scope, and where each came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EffectiveSettings {
@@ -262,6 +285,8 @@ pub struct EffectiveSettings {
     pub default_pipeline: Option<String>,
     #[serde(default)]
     pub checks: ChecksMode,
+    #[serde(default)]
+    pub follow_up_issues: FollowUpIssues,
     #[serde(default)]
     pub learned_stage_timeouts: bool,
     /// Field (`caps.budget_usd_daily`, `autonomy.max.merge`, …) to the
@@ -329,6 +354,12 @@ impl Layers<'_> {
         });
         let (checks, source) = self.checks();
         sources.insert("checks".into(), source);
+        let (follow_up_issues, source) = follow_up_issues(
+            self.repo.as_ref().map(|r| r.overlay),
+            self.global,
+            self.config,
+        );
+        sources.insert("follow_up_issues".into(), source);
         let limits = &self.config.limits;
         let timeout_source = match limits.learned_stage_timeouts {
             Some(_) => SettingSource::Config,
@@ -340,6 +371,7 @@ impl Layers<'_> {
             caps,
             default_pipeline,
             checks,
+            follow_up_issues,
             learned_stage_timeouts: limits.learned_stage_timeouts(),
             sources,
         }
@@ -609,6 +641,14 @@ impl SettingsView {
                 source("checks")
             ));
         }
+        let issues = match effective.follow_up_issues {
+            FollowUpIssues::On => "on",
+            FollowUpIssues::Off => "off",
+        };
+        lines.push(format!(
+            "follow-up issues {issues} ({})",
+            source("follow_up_issues")
+        ));
         let learned = if effective.learned_stage_timeouts {
             "on"
         } else {

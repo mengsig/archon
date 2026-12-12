@@ -7182,6 +7182,10 @@
             "null"
           ]
         },
+        "follow_up_issues": {
+          "$ref": "#/$defs/FollowUpIssues",
+          "default": "off"
+        },
         "learned_stage_timeouts": {
           "default": false,
           "type": "boolean"
@@ -8108,6 +8112,13 @@
         "set_aside"
       ],
       "type": "object"
+    },
+    "FollowUpIssues": {
+      "enum": [
+        "off",
+        "on"
+      ],
+      "type": "string"
     },
     "Gate": {
       "enum": [
@@ -9560,6 +9571,13 @@
           },
           "description": "How the cost of each stage run that delegated splits.",
           "type": "object"
+        },
+        "follow_up_issue_error": {
+          "description": "Why a review follow-up of its pull request got no GitHub issue.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "gates": {
           "default": [],
@@ -12809,6 +12827,17 @@
             "string",
             "null"
           ]
+        },
+        "follow_up_issues": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FollowUpIssues"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GitHub issues for review follow-ups; a repository needs ship = pr and\na GitHub `origin` to turn it on."
         },
         "full_auto": {
           "description": "Reserved: enabling is refused until full-auto exists.",

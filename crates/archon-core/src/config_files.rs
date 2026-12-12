@@ -47,6 +47,7 @@ pub const STARTER_CONFIG: &str = r#"# Archon's configuration. Every key is optio
 # prefer_other_provider = true
 # auto_repair = true   # one automatic retry when the review, ship record or requirement results are refused
 # independent_acceptance = false   # true: refuse intent acceptance with no vision model apart from every builder
+# follow_up_issues = "off"   # "on": one GitHub issue per non-blocking review follow-up of a shipped PR
 
 # [limits]
 # max_parallel_agents = 8   # running stage agents; 0 = unlimited

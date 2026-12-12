@@ -10,6 +10,7 @@ mod adaptive;
 mod adaptive_gate;
 mod adaptive_state;
 pub(in crate::executor) mod budget;
+mod carried;
 use adaptive_gate::adaptive_reads;
 pub use adaptive_gate::adaptive_reviewer_slot;
 pub use role_read::WorkspaceRoles;
@@ -47,6 +48,32 @@ use crate::context::DaemonContext;
 use crate::worktree;
 use crate::worktree::shadow::Shadow;
 use crate::worktree::stack::{self, is_commit_id};
+pub(super) use carried::handoff_text as carried_handoff;
+
+/// The IDs the role gate holds open for `run`'s newest stage at `head`.
+pub(super) async fn open_role_blockers(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    head: &str,
+) -> Result<Vec<String>, ArchonError> {
+    assert!(!head.is_empty(), "the gate reads a head");
+    let (stage, ledger) = {
+        let store = ctx.store.lock().await;
+        let stage = store.stage_runs(&run.id)?.pop();
+        (stage, budget::load(&store, &run.item)?)
+    };
+    let stage = stage.ok_or_else(|| ArchonError::NotFound(format!("a stage of run {}", run.id)))?;
+    let eval = budget::evaluate_at_head(ctx, run, &stage, &ledger, head).await?;
+    assert!(
+        eval.open_blockers.is_empty() || !eval.passed,
+        "an open blocker never passes"
+    );
+    Ok(eval
+        .open_blockers
+        .keys()
+        .map(|(_, id)| id.clone())
+        .collect())
+}
 use coverage::{Base, Held, History, Verdicts};
 pub(super) use handoff::FindingsFile;
 use record::{RecordedIds, Report, same_run_blockers};

@@ -1,6 +1,7 @@
 //! Role-based adaptive verification: roles, outcomes, selection rules,
 //! scope-aware re-check invalidation, and durable item review budgets.
 
+mod carried;
 mod evaluate;
 mod ledger;
 mod refusal;
@@ -9,6 +10,9 @@ mod result_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
+pub use carried::{
+    CARRIED_SCOPE_NOTE, CarriedScope, FOLLOW_UP_CATEGORIES, always_blocks, may_follow_up,
+};
 pub use evaluate::{RoleEvaluation, RoleStatus, evaluate_role_rounds};
 pub use ledger::{AcceptedThenInfra, ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord};
 pub use refusal::refusal_reason;
@@ -188,6 +192,9 @@ pub struct RoleFinding {
     pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// The reviewer's `category`; the carried scope frees only a [`may_follow_up`] one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 impl RoleFinding {
@@ -205,15 +212,38 @@ impl RoleFinding {
     }
 
     /// Repository-relative path portion of `location` (`path:line` -> `path`), if any.
+    /// A `path:line:column` or `path:start-end` location gives its path.
     pub fn path(&self) -> Option<&str> {
-        let loc = self.location.as_deref()?.trim();
-        let path = loc
-            .rsplit_once(':')
-            .filter(|(_, tail)| tail.chars().all(|c| c.is_ascii_digit()))
-            .map_or(loc, |(p, _)| p)
-            .strip_prefix("./")
-            .unwrap_or(loc);
-        (!path.is_empty()).then_some(path)
+        self.path_and_line().0
+    }
+
+    /// Repository-relative path and first line of `path[:line[-end]][:column]`.
+    pub fn path_and_line(&self) -> (Option<&str>, Option<u32>) {
+        let Some(loc) = self.location.as_deref().map(str::trim) else {
+            return (None, None);
+        };
+        let mut path = loc;
+        let mut line = None;
+        for _ in 0..2 {
+            let Some((prefix, suffix)) = path.rsplit_once(':').filter(|(_, suffix)| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            }) else {
+                break;
+            };
+            path = prefix;
+            line = Some(suffix);
+        }
+        assert!(path.len() <= loc.len(), "a path is part of its location");
+        assert!(
+            line.is_none() || path.len() < loc.len(),
+            "a line was cut off"
+        );
+        let path = path.strip_prefix("./").unwrap_or(path);
+        if path.is_empty() {
+            return (None, None);
+        }
+        let line = line.and_then(|suffix| suffix.split('-').next()?.parse().ok());
+        (Some(path), line)
     }
 }
 
@@ -469,6 +499,7 @@ fn parse_one_finding(
         summary,
         location,
         evidence,
+        category: str_field("category"),
     })
 }
 

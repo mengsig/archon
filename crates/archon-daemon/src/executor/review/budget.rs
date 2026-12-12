@@ -23,6 +23,7 @@ use archon_queue::Store;
 use super::{Base, confirm, coverage, rounds};
 use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
+use crate::worktree;
 use crate::worktree::daemon_git::DaemonGit;
 
 /// Load the persistent review budget ledger for the item.
@@ -313,7 +314,8 @@ async fn read_role_child(
     else {
         return Ok(infra(outcome_infra_reason(outcome)));
     };
-    let record = parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await?;
+    let record =
+        parse_role_verdict(ctx, run, stage, child, (&summary, structured.as_ref())).await?;
     let blocked = matches!(
         record.kind,
         RoleRecordKind::Verdict {
@@ -329,11 +331,11 @@ async fn read_role_child(
 }
 
 async fn parse_role_verdict(
+    ctx: &DaemonContext,
     run: &PipelineRun,
     stage: &StageRun,
     child: &Descendant,
-    summary: &str,
-    structured: Option<&serde_json::Value>,
+    (summary, structured): (&str, Option<&serde_json::Value>),
 ) -> Result<RoleReviewRecord, ArchonError> {
     let infra = |role, reason| {
         make_record(
@@ -353,7 +355,8 @@ async fn parse_role_verdict(
             Ok(found) => found,
             Err((role, why)) => return Ok(infra(role, why)),
         };
-    let (parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
+    let (mut parsed, full_head, resolved_base) = (found.verdict, found.head, found.base);
+    super::carried::freeze(ctx, run, &mut parsed, &full_head).await?;
     Ok(make_record(
         child,
         stage,
@@ -395,9 +398,10 @@ async fn evaluate_at_head_with_selection(
     let workspace = run.workspace.clone();
     let head_owned = head.to_owned();
     let ledger_cloned = ledger.clone();
+    let handed = super::carried::handed_to(&*ctx.store.lock().await, run)?;
     let eval = tokio::task::spawn_blocking(move || {
         let mut history = super::History::new(&workspace);
-        evaluate_role_rounds(
+        let mut eval = evaluate_role_rounds(
             &ledger_cloned,
             &head_owned,
             selection,
@@ -405,7 +409,22 @@ async fn evaluate_at_head_with_selection(
             |ancestor, of| history.holds(ancestor, of).map_err(|e| e.to_string()),
             |from, to| diff_names(&workspace, from, to).map_err(|e| e.to_string()),
         )
-        .map_err(ArchonError::Protocol)
+        .map_err(ArchonError::Protocol)?;
+        // A resolving commit this repository no longer has is in no reviewed head.
+        let holds = |ancestor: &str, of: &str| match worktree::commit_id(&workspace, ancestor) {
+            Ok(Some(commit)) => history.holds(&commit, of).map_err(|e| e.to_string()),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        super::carried::hold_handed(
+            (&handed.0, &handed.1),
+            &ledger_cloned,
+            &head_owned,
+            holds,
+            &mut eval,
+        )
+        .map_err(ArchonError::Protocol)?;
+        Ok::<_, ArchonError>(eval)
     })
     .await
     .map_err(|e| ArchonError::io("evaluate role reviews", std::io::Error::other(e)))??;
@@ -524,7 +543,11 @@ fn multiple_vendors(
     Ok(vendors.len() >= 2)
 }
 
-fn diff_names(workspace: &Path, from: &str, to: &str) -> Result<Vec<String>, ArchonError> {
+pub(super) fn diff_names(
+    workspace: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, ArchonError> {
     let range = format!("{from}..{to}");
     let out = DaemonGit::sealed_in(workspace)
         .args(["diff", "--name-only", &range, "--"])
@@ -588,6 +611,7 @@ mod tests {
                 summary: format!("issue {id}"),
                 location: Some("src/lib.rs:1".into()),
                 evidence: None,
+                category: None,
             })
             .collect();
         RoleReviewRecord {

@@ -658,7 +658,9 @@ pub(super) async fn get(ctx: &DaemonContext, id: &QueueItemId) -> Result<Reply, 
     let switched_to = executor::steer::switched_to(&store, &item)?;
     let message_caps = crate::agent_messages::caps(&store, Some(id))?;
     let stage_notes = executor::stage_note::read(&store, &stages)?;
+    let follow_up_issue_error = executor::follow_up_issue_error(&store, id)?;
     Ok(Reply::ItemDetail(Box::new(ItemDetail {
+        follow_up_issue_error,
         acceptance,
         plan_origins: item.model_plan.origins(&item.id),
         default_efforts,

@@ -326,6 +326,7 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
     }
@@ -824,6 +825,7 @@ fn result_branches_follow_completion_order_per_repo() {
         delegations: Default::default(),
         switched_to: None,
         merges: Vec::new(),
+        follow_up_issue_error: None,
         stage_warnings: Vec::new(),
         message_caps: Vec::new(),
     };

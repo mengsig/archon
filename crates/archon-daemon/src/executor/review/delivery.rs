@@ -448,6 +448,7 @@ async fn read_reviewer(
     let Some(task) = &child.task else {
         return Ok(Err("has no review task".into()));
     };
+    let refusal = crate::pump::review_policy_refusal(ctx, child).await?;
     let read = if explicit {
         let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
         let reader = roles.as_ref().map(|r| r as _);
@@ -487,7 +488,20 @@ async fn read_reviewer(
         ReviewResult::Task(read)
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
-    super::read_settling(result, (&child.agent, ids), open).await
+    let mut read = super::read_settling(result, (&child.agent, ids), open).await?;
+    // As in the gate, a refused reviewer's blockers count but its pass does not:
+    // no resolution it lists, and no fix inferred from it, can clear one.
+    if let (Ok(verdict), Some(_)) = (&mut read, &refusal)
+        && verdict.pass
+    {
+        verdict.pass = false;
+        verdict.resolved_findings.clear();
+    }
+    assert!(
+        refusal.is_none() || !read.as_ref().is_ok_and(|v| v.pass),
+        "a refused reviewer never passes"
+    );
+    Ok(read)
 }
 
 async fn has_blockers(
@@ -692,6 +706,7 @@ mod tests {
                             summary: "empty input panics".into(),
                             location: Some("src/lib.rs:3".into()),
                             evidence: Some("repro".into()),
+                            category: None,
                         })
                         .into_iter()
                         .collect(),

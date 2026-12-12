@@ -99,6 +99,7 @@ pub(crate) use revive::revived;
 pub(crate) use roster::prune_settled_rosters;
 pub(crate) use run_node::recover_message_node;
 pub(crate) use run_node::{is_node_agent, node_run, prune_retired_node_agents};
+pub(crate) use ship::follow_up_issue_error;
 pub(crate) use ship::{prune_finished_ships, shipped_commit, withdraw_owed_merge};
 pub(crate) use spawn::reserved_models;
 pub(crate) use spawn::{
@@ -598,6 +599,17 @@ pub async fn stage_deadline_stopped(
     };
     drop(turn);
     run_follow_up(ctx, follow).await
+}
+
+/// The IDs of the role blockers the review gate holds open for `run`'s newest
+/// stage at `head`; for tests of the gate.
+#[doc(hidden)]
+pub async fn open_role_blockers(
+    ctx: &DaemonContext,
+    run: &archon_core::run::PipelineRun,
+    head: &str,
+) -> Result<Vec<String>, ArchonError> {
+    review::open_role_blockers(ctx, run, head).await
 }
 
 /// Called by the event pump when `reviewer`, an agent `lead` delegated to, settled

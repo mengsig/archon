@@ -57,33 +57,6 @@ impl Agents {
                 },
             ),
         );
-        let table = agents.clone();
-        harness.fake.set_responder(
-            "update_agent",
-            Arc::new(move |cmd| {
-                let mut map = table.0.lock().unwrap();
-                let mut list: Vec<Value> = map.values().cloned().collect();
-                let reply = fake::update_agent(&mut list, cmd);
-                for agent in list {
-                    if let Some(id) = agent["id"].as_str() {
-                        map.insert(id.to_owned(), agent);
-                    }
-                }
-                reply
-            }),
-        );
-        let table = agents.clone();
-        harness.fake.set_responder(
-            "interrupt",
-            Arc::new(move |cmd| {
-                let id = cmd["agent"].as_str().unwrap_or_default();
-                let running = table
-                    .get(id)
-                    .is_some_and(|a| a["status"]["state"] == "running");
-                Scripted::reply("interrupted", json!({"was_running": running}))
-            }),
-        );
-        harness.fake.set_default("trigger", Scripted::ok());
         agents
     }
 
@@ -2124,43 +2097,7 @@ async fn reviewed_stage(
         );
         store.update_item(&item).unwrap();
     }
-    unreviewed_driver(&harness, &stage).await;
-    answer_reviewer_tasks(&harness);
     (harness, stage, repo)
-}
-
-/// Aether's answer for the task `reviewing` gives a reviewer: open and that reviewer's. The
-/// stage agent's own task stays unscripted.
-fn answer_reviewer_tasks(harness: &Harness) {
-    harness.fake.set_responder(
-        "get_task",
-        Arc::new(|cmd| {
-            let id = cmd["id"].as_str().unwrap_or_default();
-            if id == STAGE_TASK {
-                return Scripted::refuse("internal", "no reply scripted for get_task");
-            }
-            let owner = id.replace("tsk_", "agt_");
-            let task = fake::task(id, Some(&owner), fake::FAKE_RUN, json!({"state": "active"}));
-            Scripted::reply("task", task)
-        }),
-    );
-}
-
-/// Loads a pipeline whose `stage` owes no review and refuses none: an over-cap reviewer's
-/// clamp holds it to its stage, so that stage's pipeline must be known.
-async fn unreviewed_driver(harness: &Harness, stage: &StageRun) {
-    let mut spec = archon_pipeline::Catalog::builtin()
-        .get("direct")
-        .unwrap()
-        .clone();
-    let at = spec
-        .file
-        .stages
-        .iter_mut()
-        .find(|at| at.id == stage.stage_id)
-        .expect("direct runs the test stage");
-    at.reviewers = None;
-    install_stage_driver(harness, stage, spec).await;
 }
 
 /// Five reviewers of the lead spawned: the reasons the watchdog gave for
@@ -2177,7 +2114,7 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
     ] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
-        reviewing(&agents, &mut agent);
+        agent["model"] = json!({"provider": model.0, "model": model.1});
         agent["config"] = json!({"effort": effort});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -2185,36 +2122,13 @@ async fn reviewers_cancelled(harness: &Harness) -> Vec<(String, String)> {
     pump.abort();
     let cancels = harness.fake.received_named("cancel");
     assert!(cancels.len() <= 5, "at most every reviewer is cancelled");
-    let cancels: Vec<(String, String)> = cancels
+    cancels
         .iter()
         .map(|c| {
             let agent = c["agent"].as_str().unwrap().to_owned();
             (agent, c["reason"].as_str().unwrap().to_owned())
         })
-        .collect();
-    let updates = harness.fake.received_named("update_agent");
-    // A lead whose issuing spawn is gone cannot hold a clamped reviewer: its over-cap turn is
-    // stopped, then it is cancelled, as on base, never resumed.
-    if let Some((_, why)) = cancels.iter().find(|(agent, _)| agent == "agt_0105") {
-        assert!(why.contains("could not be checked"), "{why}");
-        assert!(updates.iter().all(|u| u["id"] == "agt_0105"), "{updates:?}");
-        assert!(harness.fake.received_named("trigger").is_empty());
-        return cancels;
-    }
-    assert_eq!(
-        updates.len(),
-        1,
-        "over-cap agt_0105 is clamped: {updates:?}"
-    );
-    assert_eq!(updates[0]["id"], "agt_0105");
-    assert_eq!(updates[0]["patch"]["effort"], "high");
-    let interrupts = harness.fake.received_named("interrupt");
-    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
-    assert_eq!(interrupts[0]["agent"], "agt_0105");
-    let triggers = harness.fake.received_named("trigger");
-    assert_eq!(triggers.len(), 1, "{triggers:?}");
-    assert_eq!(triggers[0]["agent"], "agt_0105");
-    cancels
+        .collect()
 }
 
 fn agents_of(cancels: Vec<(String, String)>) -> Vec<String> {
@@ -2225,8 +2139,8 @@ fn agents_of(cancels: Vec<(String, String)>) -> Vec<String> {
 /// though 1.6.3 recorded no rule and the resuming spawn's words tell another.
 #[tokio::test]
 async fn a_resumed_1_6_3_lead_is_held_to_the_contract_it_was_created_with() {
-    let floored = ["agt_0103", "agt_0104"];
-    let sized = ["agt_0103"];
+    let floored = ["agt_0103", "agt_0104", "agt_0105"];
+    let sized = ["agt_0103", "agt_0105"];
     for (created_with, resumed_with, expected) in [
         (FLOORED_1_6_3, SIZED_1_6_3, &floored[..]),
         (SIZED_1_6_3, FLOORED_1_6_3, &sized[..]),
@@ -2240,15 +2154,14 @@ async fn a_resumed_1_6_3_lead_is_held_to_the_contract_it_was_created_with() {
 }
 
 /// A woken lead whose first spawn is gone tells nothing: no floor and no
-/// plan holds it, only the model policy. Its over-cap reviewer is cancelled, as on
-/// base: the clamp cannot hold it to a contract it cannot read.
+/// plan holds it, only the model policy.
 #[tokio::test]
 async fn a_resumed_lead_whose_first_spawn_is_gone_is_held_to_no_floor() {
     let (harness, first, _repo) = reviewed_stage(false, ALLOWED).await;
     let resumed = link_common::resumed_stage(&harness.ctx, &first, FLOORED_1_6_3).await;
     link_common::amend_spawn(&harness.ctx, &resumed, "effort_contract", json!("floor")).await;
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
-    assert_eq!(cancelled, ["agt_0105"], "only the over-cap reviewer");
+    assert_eq!(cancelled, ["agt_0105"], "only the policy, never stricter");
 }
 
 /// The reviewers a lead's contract named are those its spawn recorded: a
@@ -2263,7 +2176,7 @@ async fn a_lead_s_reviewers_are_those_its_contract_named_not_the_plan_s_now() {
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
     assert_eq!(
         cancelled,
-        ["agt_0103", "agt_0104"],
+        ["agt_0103", "agt_0104", "agt_0105"],
         "the issued model at its floor"
     );
 }
@@ -2272,8 +2185,8 @@ async fn a_lead_s_reviewers_are_those_its_contract_named_not_the_plan_s_now() {
 /// it, not a plan edited since to name others.
 #[tokio::test]
 async fn a_1_6_3_lead_s_reviewers_are_those_its_rule_names_not_the_plan_s_now() {
-    let floored = ["agt_0103", "agt_0104"];
-    let sized = ["agt_0103"];
+    let floored = ["agt_0103", "agt_0104", "agt_0105"];
+    let sized = ["agt_0103", "agt_0105"];
     for (rule, expected) in [(FLOORED_1_6_3, &floored[..]), (SIZED_1_6_3, &sized[..])] {
         let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
         let instructions = format!("contract\n{rule}\n## Deadline\n\n- noon\n");
@@ -2291,908 +2204,7 @@ async fn a_lead_issued_policy_bounded_reviewers_is_held_to_no_plan_named_later()
     link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
     link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
     let cancelled = agents_of(reviewers_cancelled(&harness).await);
-    assert!(
-        cancelled.is_empty(),
-        "over-cap reviewer is clamped, not cancelled: {cancelled:?}"
-    );
-}
-
-fn script_clamp_disconnects(harness: &Harness, agents: &Agents) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let (c1, c2, c3) = (
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "interrupt",
-        Arc::new(move |cmd| {
-            let id = cmd["agent"].as_str().unwrap_or_default();
-            if id == "agt_0111" && c1.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Scripted::Hangup { notice: None };
-            }
-            let was_running = table
-                .get(id)
-                .is_some_and(|a| a["status"]["state"] == "running");
-            if let Some(a) = table.0.lock().unwrap().get_mut(id) {
-                a["status"]["state"] = json!("ready");
-            }
-            if id == "agt_0113" && c3.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Scripted::Hangup { notice: None };
-            }
-            Scripted::reply("interrupted", json!({"was_running": was_running}))
-        }),
-    );
-    harness.fake.set_responder(
-        "trigger",
-        Arc::new(move |cmd| {
-            if cmd["agent"] == "agt_0112" && c2.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Scripted::Hangup { notice: None };
-            }
-            Scripted::ok()
-        }),
-    );
-}
-
-/// A disconnect after `update_agent` or after `interrupt` must still finish
-/// interrupting the old turn and sending the keyed resume note on replay,
-/// without re-interrupting once the resume phase is reached. A replayed interrupt that
-/// finds no turn running cannot tell whether one is owed: that reviewer is cancelled (CR-31).
-#[tokio::test]
-async fn effort_clamp_recovers_interrupt_and_resume_across_disconnect_replays() {
-    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
-    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
-    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    script_clamp_disconnects(&harness, &agents);
-    for id in ["agt_0111", "agt_0112", "agt_0113"] {
-        let mut a = agents.set(id, "running");
-        a["role"] = json!("reviewer");
-        reviewing(&agents, &mut a);
-        a["config"] = json!({"effort": "xhigh"});
-        agents.0.lock().unwrap().insert(id.to_owned(), a);
-        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    }
-    pump.abort();
-    for id in ["agt_0111", "agt_0112"] {
-        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
-    }
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0113");
-    assert!(
-        cancelled[0].1.contains("no turn was running"),
-        "{cancelled:?}"
-    );
-    let count = |name: &str, id: &str| {
-        harness
-            .fake
-            .received_named(name)
-            .into_iter()
-            .filter(|c| c["agent"] == id || c["id"] == id)
-            .count()
-    };
-    assert_eq!(
-        (count("interrupt", "agt_0111"), count("trigger", "agt_0111")),
-        (2, 1)
-    );
-    assert_eq!(
-        (
-            count("update_agent", "agt_0112"),
-            count("interrupt", "agt_0112"),
-            count("trigger", "agt_0112"),
-        ),
-        (1, 1, 2)
-    );
-    assert_eq!(
-        (count("interrupt", "agt_0113"), count("trigger", "agt_0113")),
-        (2, 0)
-    );
-}
-
-/// A reviewer that ends before its effort clamp holds (gone at the patch, ended
-/// between patch and interrupt, idle and stopped, or live with its task already
-/// completed) is never cancelled nor resumed: its clamp ends, as base left a review
-/// that settled before the watchdog's cancel.
-#[tokio::test]
-async fn a_reviewer_that_ends_before_its_clamp_holds_ends_the_clamp() {
-    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
-    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
-    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    let (agents, pump) = running_pump(&harness).await;
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "update_agent",
-        Arc::new(move |cmd| {
-            let mut map = table.0.lock().unwrap();
-            if cmd["id"] == "agt_0121" {
-                map.remove("agt_0121");
-                return Scripted::refuse("not_found", "agent is gone");
-            }
-            let mut list: Vec<Value> = map.values().cloned().collect();
-            let reply = fake::update_agent(&mut list, cmd);
-            for agent in list {
-                if let Some(id) = agent["id"].as_str() {
-                    map.insert(id.to_owned(), agent);
-                }
-            }
-            reply
-        }),
-    );
-    let ended = agents.clone();
-    harness.fake.set_responder(
-        "interrupt",
-        Arc::new(move |cmd| match cmd["agent"].as_str() {
-            Some("agt_0122") => {
-                ended.0.lock().unwrap().get_mut("agt_0122").unwrap()["status"]["state"] =
-                    json!("completed");
-                Scripted::refuse("invalid_transition", "agent completed")
-            }
-            Some("agt_0124") => Scripted::reply("interrupted", json!({"was_running": true})),
-            _ => Scripted::reply("interrupted", json!({"was_running": false})),
-        }),
-    );
-    // Review 4 of #622: agt_0125 completed its task ACCEPTED at xhigh and stays live.
-    harness.fake.set_responder(
-        "get_task",
-        Arc::new(move |cmd| {
-            let id = cmd["id"].as_str().unwrap_or_default();
-            let owner = id.replace("tsk_", "agt_");
-            let status = match id {
-                "tsk_0125" => json!({"state": "completed",
-                    "result": {"summary": "VERDICT: ACCEPTED", "structured": null}}),
-                _ => json!({"state": "active"}),
-            };
-            Scripted::reply("task", fake::task(id, Some(&owner), "run_0001", status))
-        }),
-    );
-    for (id, state) in [
-        ("agt_0121", "running"),
-        ("agt_0122", "running"),
-        ("agt_0123", "completed"),
-        ("agt_0124", "running"),
-        ("agt_0125", "ready"),
-    ] {
-        let mut a = agents.set(id, state);
-        a["role"] = json!("reviewer");
-        reviewing(&agents, &mut a);
-        a["config"] = json!({"effort": "xhigh"});
-        agents.0.lock().unwrap().insert(id.to_owned(), a);
-        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    }
-    pump.abort();
-    assert!(harness.fake.received_named("cancel").is_empty());
-    for id in ["agt_0121", "agt_0122", "agt_0123", "agt_0124", "agt_0125"] {
-        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
-    }
-    let resumed: Vec<Value> = harness
-        .fake
-        .received_named("trigger")
-        .into_iter()
-        .map(|trigger| trigger["agent"].clone())
-        .collect();
-    assert_eq!(
-        resumed,
-        [json!("agt_0124")],
-        "only the running reviewer, interrupted at the cap, resumes"
-    );
-}
-
-/// A clamp step Aether refuses as for an ended agent that it still shows live was no end:
-/// the reviewer is cancelled, as on base, never left running with its clamp dropped.
-#[tokio::test]
-async fn a_clamp_refused_as_ended_for_a_live_reviewer_cancels_it() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness.fake.set_responder(
-        "interrupt",
-        Arc::new(|_| Scripted::refuse("invalid_transition", "agent is busy")),
-    );
-    running_reviewer(&agents, "agt_0126", "xhigh");
-    push(
-        &harness,
-        created("agt_0126", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0126");
-    assert!(cancelled[0].1.contains("refused as ended"), "{cancelled:?}");
-    assert!(harness.fake.received_named("trigger").is_empty());
-    assert_eq!(harness.kv("link_clamp_agt_0126").await, None);
-}
-
-/// An effort clamp Aether refuses (other than by losing the connection) cancels the
-/// over-cap reviewer, as base did, so it never runs on above the cap.
-#[tokio::test]
-async fn a_refused_effort_clamp_cancels_the_reviewer() {
-    let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
-    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
-    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness.fake.set_responder(
-        "update_agent",
-        Arc::new(|_| Scripted::refuse("internal", "database is locked")),
-    );
-    let mut a = agents.set("agt_0131", "running");
-    a["role"] = json!("reviewer");
-    reviewing(&agents, &mut a);
-    a["config"] = json!({"effort": "xhigh"});
-    agents.0.lock().unwrap().insert("agt_0131".to_owned(), a);
-    push(
-        &harness,
-        created("agt_0131", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled: Vec<Value> = harness
-        .fake
-        .received_named("cancel")
-        .into_iter()
-        .map(|cancel| cancel["agent"].clone())
-        .collect();
-    assert_eq!(
-        cancelled,
-        [json!("agt_0131")],
-        "the unclamped reviewer is cancelled"
-    );
-    assert_eq!(harness.kv("link_clamp_agt_0131").await, None);
-    assert!(
-        harness.fake.received_named("trigger").is_empty(),
-        "never resumed"
-    );
-}
-
-/// A running lead under a policy capping efforts at high whose issued contract names no
-/// reviewer models: an over-cap reviewer of it is clamped, not cancelled.
-async fn clamp_ready_stage() -> (Harness, StageRun, tempfile::TempDir) {
-    let (harness, stage, repo) = reviewed_stage(true, DENIED).await;
-    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
-    link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    (harness, stage, repo)
-}
-
-/// `agent` as Aether shows a reviewer at work: under the stage agent, which Aether shows live,
-/// unless another parent is set, on a task of its own.
-fn reviewing(agents: &Agents, agent: &mut Value) {
-    if agents.get(STAGE).is_none() {
-        agents.set(STAGE, "running");
-    }
-    let task = agent["id"]
-        .as_str()
-        .expect("an agent id")
-        .replace("agt_", "tsk_");
-    if agent["parent"].is_null() {
-        agent["parent"] = json!(STAGE);
-    }
-    agent["current_task"] = json!(task);
-}
-
-fn running_reviewer(agents: &Agents, id: &str, effort: &str) {
-    let mut agent = agents.set(id, "running");
-    agent["parent"] = json!(STAGE);
-    agent["role"] = json!("reviewer");
-    reviewing(agents, &mut agent);
-    agent["config"] = json!({ "effort": effort });
-    agents.0.lock().unwrap().insert(id.to_owned(), agent);
-}
-
-fn cancelled_agents(harness: &Harness) -> Vec<(Value, String)> {
-    let cancels = harness.fake.received_named("cancel");
-    let reason = |cancel: &Value| cancel["reason"].as_str().unwrap_or_default().to_owned();
-    cancels
-        .iter()
-        .map(|c| (c["agent"].clone(), reason(c)))
-        .collect()
-}
-
-/// CR-11: a known over-cap reviewer whose reviewer-slot lookup fails is cancelled, as base
-/// cancelled it, never left running above the cap.
-#[tokio::test]
-async fn an_over_cap_reviewer_whose_slot_lookup_fails_is_cancelled() {
-    let (harness, stage, _repo) = clamp_ready_stage().await;
-    standard_review_driver(&harness, &stage).await;
-    let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness.fake.set_default(
-        "list_agents",
-        Scripted::refuse("internal", "database is locked"),
-    );
-    running_reviewer(&agents, CHILD, "xhigh");
-    push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, CHILD);
-    assert!(
-        cancelled[0].1.contains("could not be checked"),
-        "{cancelled:?}"
-    );
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-29: a replay in the resume phase reads the live effort again. One changed since the
-/// patch, or unreadable, is cancelled, as base cancelled it, never patched over and resumed.
-#[tokio::test]
-async fn a_resume_replay_whose_live_effort_changed_cancels_the_reviewer() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    for (id, live) in [
-        ("agt_0141", "max"),
-        ("agt_0142", "bogus"),
-        ("agt_0143", "high"),
-        ("agt_0144", "high"),
-    ] {
-        harness
-            .set_kv(&format!("link_clamp_{id}"), "x_high:high:resume")
-            .await;
-        // CR-23: agt_0144's clamp saved no task, so the task it would resume is unproven.
-        if id != "agt_0144" {
-            let task = id.replace("agt_", "tsk_");
-            harness
-                .set_kv(&format!("link_clamp_task_{id}"), &task)
-                .await;
-        }
-        running_reviewer(&agents, id, live);
-        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    }
-    pump.abort();
-    let cancelled: Vec<Value> = cancelled_agents(&harness)
-        .into_iter()
-        .map(|c| c.0)
-        .collect();
-    assert_eq!(
-        cancelled,
-        ["agt_0141", "agt_0142", "agt_0144"],
-        "the unchanged one only resumes"
-    );
-    // CR-40: once its cancel lands, the refusal is kept by the cancel, not the clamp.
-    for id in ["agt_0141", "agt_0142", "agt_0144"] {
-        assert_eq!(
-            harness.kv(&format!("link_cancelled_{id}")).await.as_deref(),
-            Some("1")
-        );
-        assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
-    }
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    let keys: Vec<Value> = harness
-        .fake
-        .received_named("trigger")
-        .into_iter()
-        .map(|trigger| trigger["idempotency_key"].clone())
-        .collect();
-    assert_eq!(keys, ["archon:effort-clamp:agt_0143"]);
-}
-
-/// CR-40: a refused clamp whose cancel fails keeps its refusal, so a replay after its effort
-/// reads the cap again still cancels it instead of resuming it.
-#[tokio::test]
-async fn a_refused_clamp_whose_cancel_fails_is_never_resumed() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness
-        .fake
-        .set_default("cancel", Scripted::refuse("internal", "store busy"));
-    harness
-        .set_kv("link_clamp_agt_0145", "x_high:high:resume")
-        .await;
-    harness.set_kv("link_clamp_task_agt_0145", "tsk_0145").await;
-    running_reviewer(&agents, "agt_0145", "max");
-    harness.fake.push_event(created("agt_0145", STAGE, ALLOWED));
-    harness
-        .eventually("the refusal is saved", || async {
-            harness.kv("link_clamp_agt_0145").await.as_deref() == Some("refused")
-        })
-        .await;
-    running_reviewer(&agents, "agt_0145", "high");
-    harness.fake.set_default("cancel", Scripted::ok());
-    push(
-        &harness,
-        created("agt_0145", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    assert_eq!(
-        harness.kv("link_cancelled_agt_0145").await.as_deref(),
-        Some("1")
-    );
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-13: an agent reply that is no object is read again a bounded number of times and is
-/// never a panic; one that stays malformed cancels the child instead of skipping its check.
-#[tokio::test]
-async fn a_malformed_agent_reply_is_read_again_then_cancels_the_child() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    running_reviewer(&agents, "agt_0131", "high");
-    running_reviewer(&agents, "agt_0132", "high");
-    let panics = Arc::new(AtomicUsize::new(0));
-    let counted = panics.clone();
-    let previous = std::panic::take_hook();
-    // The hook is process-wide: count only the watchdog's panics, not another test's.
-    std::panic::set_hook(Box::new(move |info| {
-        if info
-            .location()
-            .is_some_and(|at| at.file().ends_with("pump/watchdog.rs"))
-        {
-            counted.fetch_add(1, Ordering::SeqCst);
-        }
-        previous(info);
-    }));
-    let passing = Arc::new(AtomicUsize::new(0));
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "get_agent",
-        Arc::new(move |cmd| {
-            let id = cmd["id"].as_str().unwrap_or_default();
-            // agt_0131 answers malformed twice; agt_0132 always, with a string to index.
-            if id == "agt_0131" && passing.fetch_add(1, Ordering::SeqCst) < 2 {
-                return Scripted::reply("agent", Value::Null);
-            }
-            if id == "agt_0132" {
-                return Scripted::reply("agent", json!("agt_0132"));
-            }
-            match table.get(id) {
-                Some(agent) => Scripted::reply("agent", agent),
-                None => Scripted::refuse("not_found", "no such agent"),
-            }
-        }),
-    );
-    for id in ["agt_0131", "agt_0132"] {
-        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    }
-    drop(std::panic::take_hook());
-    assert_eq!(
-        panics.load(Ordering::SeqCst),
-        0,
-        "a malformed reply is no panic"
-    );
-    assert!(!pump.is_finished(), "the pump survives a malformed reply");
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0132");
-    assert!(cancelled[0].1.contains("not an object"), "{cancelled:?}");
-    assert_eq!(harness.kv("link_unchecked_agt_0131").await, None);
-    assert_eq!(harness.kv("link_unchecked_agt_0132").await, None);
-}
-
-/// CR-12, CR-29: a replayed clamp whose agent shows a `config` that is no object is never a
-/// panic: its effort is unreadable, so the reviewer is cancelled, never patched over.
-#[tokio::test]
-async fn a_replayed_clamp_with_a_config_that_is_no_object_cancels_the_reviewer() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness
-        .set_kv("link_clamp_agt_0151", "x_high:high:resume:1")
-        .await;
-    running_reviewer(&agents, "agt_0151", "high");
-    agents.0.lock().unwrap().get_mut("agt_0151").unwrap()["config"] = json!("max");
-    push(
-        &harness,
-        created("agt_0151", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    assert!(!pump.is_finished(), "the pump survives the replay");
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert!(
-        cancelled[0].1.contains("came to show effort"),
-        "{cancelled:?}"
-    );
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// The reasons for every cancel when an over-cap reviewer of an unbound lead (its spawn
-/// reply not recorded yet) is created and Aether answers `lead` for that lead.
-async fn cancels_under_an_unbound_lead(lead: Value) -> Vec<(Value, String)> {
-    let mut config = Config::default();
-    config.models.max_effort = Some(Effort::High);
-    let harness = Harness::with(config, None).await;
-    let repo = tempfile::tempdir().unwrap();
-    let stage = spawning_stage(&harness.ctx, repo.path(), SPAWN_RUN, None).await;
-    let item = harness.ctx.store.lock().await.run(&stage.run).unwrap().item;
-    harness
-        .set_kv(&format!("link_stage_agent_{STAGE}"), item.as_str())
-        .await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    running_reviewer(&agents, CHILD, "max");
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "get_agent",
-        Arc::new(move |cmd| match cmd["id"].as_str().unwrap_or_default() {
-            STAGE => Scripted::reply("agent", lead.clone()),
-            id => match table.get(id) {
-                Some(agent) => Scripted::reply("agent", agent),
-                None => Scripted::refuse("not_found", "no such agent"),
-            },
-        }),
-    );
-    push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    pump.abort();
-    assert!(
-        harness.fake.received_named("trigger").is_empty(),
-        "never resumed"
-    );
-    cancelled_agents(&harness)
-}
-
-/// CR-14, CR-18: an unbound lead whose Aether reply is malformed, whose stage-run label is
-/// no string, or that names no stage run fails its reviewer's stage checks, so an over-cap
-/// reviewer of it is cancelled, as on base, never clamped.
-#[tokio::test]
-async fn an_over_cap_reviewer_of_an_unresolved_unbound_lead_is_cancelled() {
-    let mut array_label = fake::agent(STAGE, None);
-    array_label["scope"] = json!({"labels": {"archon.stage_run": []}});
-    let unlabelled = fake::agent(STAGE, None);
-    for lead in [json!([STAGE]), array_label, unlabelled] {
-        let cancelled = cancels_under_an_unbound_lead(lead.clone()).await;
-        assert_eq!(cancelled.len(), 1, "{lead}: {cancelled:?}");
-        assert_eq!(cancelled[0].0, CHILD);
-        assert!(
-            cancelled[0].1.contains("could not be checked"),
-            "{lead}: {cancelled:?}"
-        );
-    }
-}
-
-/// CR-17: an effort that changes above the cap after the read that confirmed the clamp,
-/// here while its task is looked up, is read again before the resume note and cancelled
-/// with no resume: the reviewer never starts a turn above its cap.
-#[tokio::test]
-async fn a_clamped_effort_that_changes_during_the_task_lookup_cancels_the_reviewer() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "get_task",
-        Arc::new(move |cmd| {
-            let id = cmd["id"].as_str().unwrap_or_default();
-            if let Some(agent) = table.0.lock().unwrap().get_mut("agt_0171") {
-                agent["config"]["effort"] = json!("max");
-            }
-            let active = json!({"state": "active"});
-            Scripted::reply("task", fake::task(id, Some("agt_0171"), "run_0001", active))
-        }),
-    );
-    running_reviewer(&agents, "agt_0171", "xhigh");
-    agents.0.lock().unwrap().get_mut("agt_0171").unwrap()["current_task"] = json!("tsk_0171");
-    push(
-        &harness,
-        created("agt_0171", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0171");
-    assert!(cancelled[0].1.contains("after its clamp"), "{cancelled:?}");
-    assert!(
-        harness.fake.received_named("trigger").is_empty(),
-        "never resumed above the cap"
-    );
-    assert_eq!(harness.kv("link_clamp_agt_0171").await, None);
-}
-
-/// CR-20: a numbered round-0 resume was sent under `:0` by one earlier Archon and with the
-/// unnumbered key by the next. Its key is unknown, so it is resumed under neither: its
-/// reviewer is cancelled, as base cancelled it, and no second key is ever sent.
-#[tokio::test]
-async fn a_numbered_round_zero_resume_is_never_sent_a_second_key() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness
-        .set_kv("link_clamp_agt_0191", "x_high:high:resume:0")
-        .await;
-    running_reviewer(&agents, "agt_0191", "high");
-    push(
-        &harness,
-        created("agt_0191", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0191");
-    assert!(cancelled[0].1.contains("cannot resume"), "{cancelled:?}");
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// A saved clamp Archon cannot read cancels its reviewer: only an over-cap reviewer has one,
-/// and base cancelled every over-cap reviewer.
-#[tokio::test]
-async fn an_unreadable_saved_clamp_cancels_the_reviewer() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    harness
-        .set_kv("link_clamp_agt_0192", "x_high:high:bogus")
-        .await;
-    running_reviewer(&agents, "agt_0192", "high");
-    push(
-        &harness,
-        created("agt_0192", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0192");
-    assert!(cancelled[0].1.contains("cannot resume"), "{cancelled:?}");
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    assert!(harness.fake.received_named("trigger").is_empty());
-    assert_eq!(harness.kv("link_clamp_agt_0192").await, None);
-}
-
-/// CR-21, CR-25: a clamp holds every stage check to the one stage run bound to its lead. An
-/// unbound build-only lead, named only by a stage-run label that later reads lose, has its
-/// over-cap reviewer cancelled, never resumed without its stage's restrictions.
-#[tokio::test]
-async fn a_clamped_reviewer_is_held_to_the_stage_run_its_clamp_resolved() {
-    let mut config = Config::default();
-    config.models.max_effort = Some(Effort::High);
-    let harness = Harness::with(config, None).await;
-    let repo = tempfile::tempdir().unwrap();
-    let stage = spawning_stage(&harness.ctx, repo.path(), SPAWN_RUN, None).await;
-    let item = harness.ctx.store.lock().await.run(&stage.run).unwrap().item;
-    harness
-        .set_kv(&format!("link_stage_agent_{STAGE}"), item.as_str())
-        .await;
-    let catalog = archon_pipeline::Catalog::builtin();
-    let direct = catalog.get("direct").unwrap().clone();
-    install_stage_driver(&harness, &stage, direct).await;
-    harness.set_kv(keys::CURSOR_FLEET, "0").await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    running_reviewer(&agents, CHILD, "max");
-    let mut labelled = fake::agent(STAGE, None);
-    labelled["scope"] = json!({"labels": {"archon.stage_run": stage.id.to_string()}});
-    let lead_reads = Arc::new(AtomicUsize::new(0));
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "get_agent",
-        Arc::new(move |cmd| match cmd["id"].as_str().unwrap_or_default() {
-            // Only the first read of the lead shows its label.
-            STAGE if lead_reads.fetch_add(1, Ordering::SeqCst) == 0 => {
-                Scripted::reply("agent", labelled.clone())
-            }
-            STAGE => Scripted::reply("agent", fake::agent(STAGE, None)),
-            id => match table.get(id) {
-                Some(agent) => Scripted::reply("agent", agent),
-                None => Scripted::refuse("not_found", "no such agent"),
-            },
-        }),
-    );
-    push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, CHILD);
-    assert!(
-        cancelled[0].1.contains("no stage run is bound"),
-        "{cancelled:?}"
-    );
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-23, CR-24: a clamp resumes only the reviewer its decision judged, on its own open task.
-/// One Aether shows on another model, under another parent, on no task, or on a task that is
-/// not its own is cancelled, as base cancelled it, never resumed.
-#[tokio::test]
-async fn a_clamped_reviewer_that_is_not_the_one_judged_is_cancelled() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    // CR-41: agt_0186's task is shown on it, yet Aether names another owner.
-    harness.fake.set_responder(
-        "get_task",
-        Arc::new(|cmd| {
-            let id = cmd["id"].as_str().unwrap_or_default();
-            let owner = match id {
-                "tsk_0186" => ORCH.to_owned(),
-                id => id.replace("tsk_", "agt_"),
-            };
-            let task = fake::task(id, Some(&owner), fake::FAKE_RUN, json!({"state": "active"}));
-            Scripted::reply("task", task)
-        }),
-    );
-    let drifts: [(&str, &str, Value); 6] = [
-        (
-            "agt_0193",
-            "model",
-            json!({"provider": DENIED.0, "model": DENIED.1}),
-        ),
-        ("agt_0194", "parent", json!(CHILD)),
-        ("agt_0195", "current_task", Value::Null),
-        ("agt_0196", "current_task", json!("tsk_0199")),
-        ("agt_0186", "role", json!("reviewer")),
-        // CR-37: a state Archon does not know is no proof the reviewer is live.
-        ("agt_0187", "status", json!({"state": "mystery"})),
-    ];
-    for (id, field, value) in drifts {
-        running_reviewer(&agents, id, "xhigh");
-        let table = agents.clone();
-        let (field, value) = (field.to_owned(), value.clone());
-        let drifted = id.to_owned();
-        harness.fake.set_responder(
-            "update_agent",
-            Arc::new(move |cmd| {
-                let mut map = table.0.lock().unwrap();
-                let agent = map.get_mut(cmd["id"].as_str().unwrap()).unwrap();
-                agent["config"] = json!({ "effort": cmd["patch"]["effort"] });
-                if cmd["id"] == drifted.as_str() {
-                    agent[field.as_str()] = value.clone();
-                }
-                Scripted::reply("agent", agent.clone())
-            }),
-        );
-        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
-    }
-    pump.abort();
-    let cancelled: Vec<Value> = cancelled_agents(&harness)
-        .into_iter()
-        .map(|c| c.0)
-        .collect();
-    assert_eq!(
-        cancelled,
-        [
-            "agt_0193", "agt_0194", "agt_0195", "agt_0196", "agt_0186", "agt_0187"
-        ],
-        "{:?}",
-        cancelled_agents(&harness)
-    );
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-21: a lead whose own stage-run label names another stage run than the one bound to it
-/// is no consistent evidence: its over-cap reviewer is cancelled, never resumed.
-#[tokio::test]
-async fn a_clamped_reviewer_of_a_lead_labelled_for_another_stage_is_cancelled() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    let other = archon_core::id::StageRunId::new();
-    agents.set_scope(
-        STAGE,
-        json!({"labels": {"archon.stage_run": other.to_string()}}),
-    );
-    running_reviewer(&agents, "agt_0188", "xhigh");
-    push(
-        &harness,
-        created("agt_0188", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert!(cancelled[0].1.contains("labelled"), "{cancelled:?}");
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-28: a repository whose config cannot be read leaves the policy unnarrowed, so an
-/// over-cap reviewer of its item is cancelled, as base cancelled it, never clamped under it.
-#[tokio::test]
-async fn an_over_cap_reviewer_of_an_unreadable_repository_policy_is_cancelled() {
-    let (harness, _stage, repo) = clamp_ready_stage().await;
-    let archon_dir = repo.path().join(".archon");
-    std::fs::create_dir_all(&archon_dir).unwrap();
-    std::fs::write(archon_dir.join("config.toml"), "[[[ not toml").unwrap();
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    running_reviewer(&agents, "agt_0197", "xhigh");
-    push(
-        &harness,
-        created("agt_0197", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert!(
-        cancelled[0].1.contains("could not be checked"),
-        "{cancelled:?}"
-    );
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    assert!(harness.fake.received_named("trigger").is_empty());
-}
-
-/// CR-19: a resume saved before rounds were numbered is sent again under the key it was
-/// first sent with, so Aether drops it if that note was delivered before a lost ack.
-#[tokio::test]
-async fn a_legacy_resume_replay_keeps_its_original_key() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness
-        .set_kv("link_clamp_agt_0181", "x_high:high:resume")
-        .await;
-    harness.set_kv("link_clamp_task_agt_0181", "tsk_0181").await;
-    running_reviewer(&agents, "agt_0181", "high");
-    push(
-        &harness,
-        created("agt_0181", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    assert!(harness.fake.received_named("cancel").is_empty());
-    assert!(harness.fake.received_named("update_agent").is_empty());
-    let triggers = harness.fake.received_named("trigger");
-    assert_eq!(triggers.len(), 1, "{triggers:?}");
-    assert_eq!(
-        triggers[0]["idempotency_key"],
-        "archon:effort-clamp:agt_0181"
-    );
-    assert_eq!(harness.kv("link_clamp_agt_0181").await, None);
-    assert_eq!(harness.kv("link_clamp_task_agt_0181").await, None);
-}
-
-/// CR-15: an effort that changes back above the cap between the patch and the read after
-/// the interrupt cancels the reviewer instead of resuming it at the recorded cap.
-#[tokio::test]
-async fn a_clamped_effort_that_changes_before_the_resume_cancels_the_reviewer() {
-    let (harness, _stage, _repo) = clamp_ready_stage().await;
-    let (agents, pump) = running_pump(&harness).await;
-    harness.fake.set_default("cancel", Scripted::ok());
-    let table = agents.clone();
-    harness.fake.set_responder(
-        "interrupt",
-        Arc::new(move |cmd| {
-            let id = cmd["agent"].as_str().unwrap_or_default();
-            if let Some(agent) = table.0.lock().unwrap().get_mut(id) {
-                agent["config"]["effort"] = json!("max");
-            }
-            Scripted::reply("interrupted", json!({"was_running": true}))
-        }),
-    );
-    running_reviewer(&agents, "agt_0161", "xhigh");
-    push(
-        &harness,
-        created("agt_0161", STAGE, ALLOWED),
-        keys::CURSOR_FLEET,
-    )
-    .await;
-    pump.abort();
-    let updates = harness.fake.received_named("update_agent");
-    assert_eq!(updates.len(), 1, "the patch was applied: {updates:?}");
-    let cancelled = cancelled_agents(&harness);
-    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
-    assert_eq!(cancelled[0].0, "agt_0161");
-    assert!(cancelled[0].1.contains("after its clamp"), "{cancelled:?}");
-    assert!(
-        harness.fake.received_named("trigger").is_empty(),
-        "never resumed"
-    );
-    assert_eq!(harness.kv("link_clamp_agt_0161").await, None);
+    assert_eq!(cancelled, ["agt_0105"], "only the policy's cap holds them");
 }
 
 /// With no reviewer plan on the item, a lead's reviewers are held to the
@@ -3220,6 +2232,7 @@ async fn a_reviewer_off_the_contract_s_named_models_is_cancelled() {
     ] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!(role);
+        agent["model"] = json!({"provider": model.0, "model": model.1});
         agent["config"] = json!({"effort": "high"});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(&harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -3297,7 +2310,6 @@ fn live_reviewer(agents: &Agents, id: &str) -> Value {
     let mut agent = agents.set(id, "running");
     agent["parent"] = json!(STAGE);
     agent["role"] = json!("reviewer");
-    reviewing(agents, &mut agent);
     agent["config"] = json!({"effort": "medium"});
     agents
         .0
@@ -3425,7 +2437,9 @@ async fn alias_reviewers_cancelled(harness: &Harness) -> Vec<String> {
     for (id, model) in [(CHILD, ALIAS), (CHILD_2, ALLOWED), (GRANDCHILD, DENIED)] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
-        reviewing(&agents, &mut agent);
+        if model == DENIED {
+            agent["model"] = json!({"provider": model.0, "model": model.1});
+        }
         agent["config"] = json!({"effort": "medium"});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;
@@ -3491,7 +2505,6 @@ async fn a_resumed_lead_is_not_held_to_its_resume_spawn_s_reviewers() {
     harness.fake.set_default("cancel", Scripted::ok());
     let mut agent = agents.set(CHILD, "running");
     agent["role"] = json!("reviewer");
-    reviewing(&agents, &mut agent);
     agent["config"] = json!({"effort": "high"});
     agents.0.lock().unwrap().insert(CHILD.to_owned(), agent);
     push(&harness, created(CHILD, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
@@ -3570,7 +2583,7 @@ async fn alone_cancels(reviewer_plan: bool) -> Vec<Value> {
 async fn reviewer_spawn_is_checked_against_the_items_named_model_and_effort() {
     let cancels = reviewer_cancels(true, Some(("contract", Some("floor")))).await;
     let cancelled: Vec<&str> = cancels.iter().map(|(agent, _)| agent.as_str()).collect();
-    assert_eq!(cancelled, ["agt_0103", "agt_0104"]);
+    assert_eq!(cancelled, ["agt_0103", "agt_0104", "agt_0105"]);
     let reason = |n: usize| cancels[n].1.as_str();
     assert!(
         reason(0).contains("breaks the item's reviewer plan"),
@@ -3582,19 +2595,20 @@ async fn reviewer_spawn_is_checked_against_the_items_named_model_and_effort() {
         "{}",
         reason(1)
     );
+    assert!(reason(2).contains("high"), "the policy cap: {}", reason(2));
 }
 
 /// A lead issued the rubric keeps it though the config rolled back since:
 /// the plan's reviewer effort is a default it sizes to the diff, a reviewer
-/// below or above it runs (clamped at the policy's `max_effort`); one on
-/// another model is cancelled.
+/// below or above it runs up to the policy's `max_effort`; one on another
+/// model, or above the cap, is cancelled.
 #[tokio::test]
 async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap() {
     let cancels = reviewer_cancels(false, Some(("contract", Some("rubric")))).await;
     let cancelled: Vec<&str> = cancels.iter().map(|(agent, _)| agent.as_str()).collect();
     assert_eq!(
         cancelled,
-        ["agt_0103"],
+        ["agt_0103", "agt_0105"],
         "a low reviewer of a trivial diff runs"
     );
     assert!(
@@ -3602,6 +2616,66 @@ async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap()
         "{}",
         cancels[0].1
     );
+    assert!(
+        cancels[1].1.contains("high"),
+        "the policy cap: {}",
+        cancels[1].1
+    );
+}
+
+#[tokio::test]
+async fn over_cap_or_unverifiable_reviewers_are_cancelled_and_an_eligible_replacement_runs() {
+    let (harness, stage, _repo) = reviewed_stage(true, ALLOWED).await;
+    link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
+    let (agents, pump) = running_pump(&harness).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    let allowed = json!(ModelRef::new(ALLOWED.0, ALLOWED.1));
+    let denied = json!(ModelRef::new(DENIED.0, DENIED.1));
+    for (id, effort, model) in [
+        (CHILD, json!("xhigh"), allowed.clone()),
+        (CHILD_2, Value::Null, allowed),
+        (GRANDCHILD, json!("high"), Value::Null),
+        (GREAT_GRANDCHILD, json!("high"), denied),
+    ] {
+        let mut reviewer = live_reviewer(&agents, id);
+        reviewer["config"]["effort"] = effort;
+        reviewer["model"] = model;
+        agents.0.lock().unwrap().insert(id.to_owned(), reviewer);
+        push(&harness, created(id, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    }
+    let replacement = "agt_0106";
+    live_reviewer(&agents, replacement);
+    push(
+        &harness,
+        created(replacement, STAGE, ALLOWED),
+        keys::CURSOR_FLEET,
+    )
+    .await;
+    pump.abort();
+
+    let cancels = cancelled(&harness);
+    let actual: Vec<_> = cancels
+        .iter()
+        .map(|(agent, why)| (agent.as_str(), why.as_str()))
+        .collect();
+    assert_eq!(actual.len(), 4, "{actual:?}");
+    for ((agent, reason), (expected, evidence)) in actual.into_iter().zip([
+        (CHILD, "high"),
+        (CHILD_2, "effort is missing"),
+        (GRANDCHILD, "did not verify the reviewer's model"),
+        (GREAT_GRANDCHILD, "did not verify the reviewer's model"),
+    ]) {
+        assert_eq!(agent, expected);
+        assert!(reason.contains(evidence), "{reason}");
+    }
+    assert!(
+        harness
+            .kv(&format!("link_unchecked_{replacement}"))
+            .await
+            .is_none()
+    );
+    assert!(harness.fake.received_named("update_agent").is_empty());
+    assert!(harness.fake.received_named("interrupt").is_empty());
 }
 
 /// A spawn 1.6.3 stored records no mode: its contract's words tell what it
@@ -3609,26 +2683,25 @@ async fn a_sized_reviewer_spawn_is_checked_against_the_named_model_and_the_cap()
 #[tokio::test]
 async fn a_1_6_3_spawn_is_held_to_the_contract_its_words_state() {
     let cancelled = agents_of;
-    let floored = ["agt_0103", "agt_0104"];
-    let sized = ["agt_0103"];
+    let floored = ["agt_0103", "agt_0104", "agt_0105"];
+    let sized = ["agt_0103", "agt_0105"];
     let floor = reviewer_cancels(true, Some((FLOORED_1_6_3, None))).await;
     assert_eq!(cancelled(floor), floored, "1.6.3 issued a floor");
     let rubric = reviewer_cancels(false, Some((SIZED_1_6_3, None))).await;
     assert_eq!(cancelled(rubric), sized, "1.6.3 issued the rubric");
-    let unknown = reviewer_cancels(false, Some(("contract", None))).await;
-    assert!(
-        cancelled(unknown).is_empty(),
-        "over-cap reviewer is clamped"
-    );
-    // No spawn: the over-cap reviewer cannot be held to its stage, so it is cancelled.
-    let unissued = reviewer_cancels(false, None).await;
-    assert_eq!(cancelled(unissued), ["agt_0105"]);
+    for (sizing, issued) in [(false, Some(("contract", None))), (false, None)] {
+        let unknown = reviewer_cancels(sizing, issued).await;
+        assert_eq!(
+            cancelled(unknown),
+            ["agt_0105"],
+            "nothing tells: {issued:?}"
+        );
+    }
     let both = format!("{FLOORED_1_6_3}{SIZED_1_6_3}");
     let ambiguous = reviewer_cancels(false, Some((&both, None))).await;
-    // CR-35: contradicting words tell nothing, so the over-cap reviewer is never clamped.
     assert_eq!(
         cancelled(ambiguous),
-        ["agt_0103", "agt_0105"],
+        sized,
         "contradicting words tell nothing"
     );
 }
@@ -3699,7 +2772,6 @@ async fn a_reviewer_on_the_only_allowed_model_is_kept() {
     for (id, model) in [(CHILD, ALLOWED), (CHILD_2, DENIED)] {
         let mut agent = agents.set(id, "running");
         agent["role"] = json!("reviewer");
-        reviewing(&agents, &mut agent);
         agent["config"] = json!({"effort": "medium"});
         agents.0.lock().unwrap().insert(id.to_owned(), agent);
         push(&harness, created(id, STAGE, model), keys::CURSOR_FLEET).await;

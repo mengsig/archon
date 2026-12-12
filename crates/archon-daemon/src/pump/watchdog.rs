@@ -6,24 +6,24 @@
 //! never depends on the check succeeding. A watched child is forgotten once
 //! none of its events can still arrive.
 
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use archon_aether::AetherClient;
 use archon_aether::AetherEvent;
-use archon_aether::wire::{AgentPatch, Command};
+use archon_aether::wire::Command;
 use archon_core::Timestamp;
-use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
+use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::RepoConfig;
 use archon_core::delegation::REVIEWER_ROLE;
 use archon_core::error::ArchonError;
-use archon_core::id::{PipelineRunId, QueueItemId, StageRunId};
+use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::model::{Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::notify::NotificationKind;
 use archon_core::policy::ModelPolicy;
+use archon_core::ports::Descendant;
 use archon_core::protocol::RepoRef;
 use archon_queue::Store;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::fleet;
@@ -34,8 +34,6 @@ use crate::triggers::{self, TriggerEvent};
 use crate::{executor, feed};
 
 mod contract_reviewers;
-
-use contract_reviewers::StageRead;
 
 const CHILD_KEY_PREFIX: &str = "link_child_";
 const STAGE_AGENT_KEY_PREFIX: &str = "link_stage_agent_";
@@ -63,22 +61,6 @@ fn unchecked_key(agent: &AetherAgentId) -> String {
 fn cancelled_key(agent: &AetherAgentId) -> String {
     format!("link_cancelled_{agent}")
 }
-
-/// `kv`: pending effort clamp (`"<from>:<cap>:patch"` or `"<from>:<cap>:resume"`),
-/// set before `update_agent` and cleared once the clamp finishes so an
-/// `agent.created` replay after a disconnect finishes `interrupt` and resume.
-fn clamp_key(agent: &AetherAgentId) -> String {
-    format!("link_clamp_{agent}")
-}
-
-/// `kv`: the task a clamp interrupted, saved with its clamp so a replay resumes only that
-/// task (CR-23).
-fn clamp_task_key(agent: &AetherAgentId) -> String {
-    format!("link_clamp_task_{agent}")
-}
-
-/// The clamp record of a reviewer whose clamp was refused: every replay cancels it (CR-40).
-const REFUSED_CLAMP: &str = "refused";
 
 /// `kv`: how many delegations a watched child is below a stage agent or the
 /// orchestrator, neither of which has an entry.
@@ -122,11 +104,7 @@ pub(super) async fn agent_created(
         run.is_some()
     };
     if belongs_to_run {
-        // A clamp in progress (readable or not) records its effort once it holds.
-        let clamping = ctx.store.lock().await.kv_get(&clamp_key(agent))?.is_some();
-        if !clamping {
-            record_effort(ctx, agent, parent, model).await?;
-        }
+        record_effort(ctx, agent, parent, model).await?;
         executor::lift_new_child(ctx, agent, parent).await?;
     }
     if already_checked(ctx, agent).await? {
@@ -283,8 +261,7 @@ fn depth_refusal(depth: u32, most: u32, helper: bool) -> Option<String> {
 
 /// Why the child may not run: it breaks its model policy or the reviewer
 /// models its lead was given, or it is the orchestrator's helper (no `item`)
-/// placed inside a repository. An over-cap reviewer's effort is clamped down
-/// to the policy maximum instead of cancelling the reviewer.
+/// placed inside a repository.
 async fn violation(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
@@ -299,298 +276,112 @@ async fn violation(
         "the child's model is read under these aliases"
     );
     let Some(item) = item else {
-        return helper_child_violation(ctx, (agent, parent), (model, aliases)).await;
+        let held = held_by_aether(ctx, agent).await?;
+        let refusal = helper_violation(ctx, (model, aliases), held.as_ref()).await?;
+        if let Some(ChildEffort::Known(effort)) = held.as_ref().map(child_effort) {
+            let mut store = ctx.store.lock().await;
+            store.record_delegated(agent, parent, model, Some(effort))?;
+        }
+        return Ok(refusal);
     };
-    // A replayed clamp is judged again under the policy in force, as base judged every replay.
-    let pending = match pending_clamp(&*ctx.store.lock().await, agent) {
-        Ok(pending) => pending,
-        // Only an over-cap reviewer has a clamp saved: base cancelled it.
-        Err(err) => return Ok(Some(format!("its saved effort clamp cannot resume: {err}"))),
-    };
-    let (policy, unnarrowed) = item_policy(ctx, item, aliases).await?;
+    let policy = item_policy(ctx, item, aliases).await?;
     if let Some(refusal) = model_refusal(&policy, model) {
         return Ok(Some(refusal.to_string()));
     }
-    let mut held = match held_by_aether(ctx, agent).await? {
-        Held::Agent(held) => held,
-        Held::Malformed(refusal) => return Ok(Some(refusal)),
-        Held::Gone => {
-            if let Some(pending) = pending {
-                end_clamp(ctx, agent, pending.from, pending.cap).await?;
-            }
-            return Ok(None);
-        }
+    let Some(held) = held_by_aether(ctx, agent).await? else {
+        return Ok(None);
     };
-    let clamp = match judged_clamp(&policy, model, &mut held, pending) {
-        Ok(Some(clamp)) => clamp,
-        Ok(None) => {
-            let read = StageRead::Lookup;
-            return stage_child_violation(ctx, (agent, parent), (model, aliases), &held, read)
-                .await;
-        }
-        Err(refusal) => return refuse_clamp(ctx, agent, pending.is_some(), refusal).await,
+    if held["id"].as_str() != Some(agent.as_str()) {
+        return Ok(Some("Aether did not return the expected child".into()));
+    }
+    let role = held.get("role").and_then(Value::as_str);
+    let Some(role) = role.filter(|role| !role.trim().is_empty()) else {
+        return Ok(Some("Aether did not identify the child's role".into()));
     };
-    let task = match decided_task(ctx, agent, &held, clamp, unnarrowed).await? {
-        Ok(task) => task,
-        Err(refusal) => return refuse_clamp(ctx, agent, true, refusal).await,
-    };
-    let decision = Decision {
-        agent,
-        parent,
-        item,
-        model,
-        aliases,
-        held: &held,
-        task: &task,
-    };
-    decide_clamp(ctx, &decision, clamp).await
+    if role.eq_ignore_ascii_case(REVIEWER_ROLE)
+        && let Some(refusal) = reviewer_config_refusal(model, aliases, &held)
+    {
+        return Ok(Some(refusal));
+    }
+    if let Some(refusal) = policy_refusal(&policy, model, &held) {
+        return Ok(Some(refusal.to_string()));
+    }
+    stage_child_violation(ctx, (agent, parent), (model, aliases), &held).await
 }
 
-/// Clamp the judged reviewer, or cancel it and save that refusal.
-async fn decide_clamp(
-    ctx: &DaemonContext,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-) -> Result<Option<String>, ArchonError> {
-    assert!(clamp.from > clamp.cap, "only an over-cap effort is clamped");
-    assert!(decision.held.is_object(), "Aether returns an agent object");
-    // Fail closed: a clamp resumes a reviewer only on facts read in one decision that still hold
-    // at the resume; any failed, missing, inconsistent or changed read cancels it, as base did.
-    match clamp_reviewer_effort(ctx, decision, clamp).await? {
-        Some(refusal) => refuse_clamp(ctx, decision.agent, true, refusal).await,
-        None => Ok(None),
-    }
-}
-
-/// Cancel a reviewer whose clamp was refused, saving that refusal when a clamp record
-/// `exists` so every replay cancels it too, even once its effort reads at the cap (CR-40).
-async fn refuse_clamp(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    exists: bool,
-    refusal: String,
-) -> Result<Option<String>, ArchonError> {
-    assert!(!refusal.is_empty(), "a refusal says why");
-    if exists {
-        let mut store = ctx.store.lock().await;
-        store.kv_set(&clamp_key(agent), REFUSED_CLAMP)?;
-        assert!(
-            pending_clamp(&store, agent).is_err(),
-            "a refused clamp never resumes"
-        );
-    }
-    Ok(Some(refusal))
-}
-
-/// The task the clamped reviewer works on: the one Aether shows it on, and for a replay the
-/// one its clamp saved. `Ok(Err(refusal))` when a fact is missing or changed.
-async fn decided_task(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    held: &Value,
-    clamp: Clamp,
-    unnarrowed: Option<ArchonError>,
-) -> Result<Result<AetherTaskId, String>, ArchonError> {
-    assert!(clamp.from > clamp.cap, "only an over-cap effort is clamped");
-    if let Some(err) = unnarrowed {
-        return Ok(Err(unchecked_clamp(clamp.from, clamp.cap, &err)));
-    }
-    let raw = held.get("current_task").and_then(Value::as_str);
-    let Some(task) = raw.and_then(|raw| AetherTaskId::parse(raw).ok()) else {
-        return Ok(Err(drifted_clamp(
-            agent,
-            clamp,
-            "Aether shows it on no task",
-        )));
-    };
-    if clamp.step == ClampStep::Initial {
-        return Ok(Ok(task));
-    }
-    let saved = ctx.store.lock().await.kv_get(&clamp_task_key(agent))?;
-    if saved.as_deref() != Some(task.as_str()) {
-        let why = format!("it is on task {task}, not the task {saved:?} it saved");
-        return Ok(Err(drifted_clamp(agent, clamp, &why)));
-    }
-    Ok(Ok(task))
-}
-
-/// The clamp due for `held` under `policy`, a replay judged at the effort its saved clamp
-/// lowered; `Err` is a refusal that cancels the child.
-fn judged_clamp(
-    policy: &ModelPolicy,
-    model: &ModelRef,
-    held: &mut Value,
-    pending: Option<PendingClamp>,
-) -> Result<Option<Clamp>, String> {
-    let live = child_effort(held);
-    if let Some(pending) = pending {
-        // Judge the reviewer at the effort it was created with, whatever a patch applied.
-        judge_at(held, pending.from);
-    }
-    let clamp = check_or_clamp_reviewer(policy, model, held).map_err(|e| e.to_string())?;
-    let step = clamp_step(clamp, pending, &live)?;
-    if let Some(step) = step {
-        assert_eq!(
-            child_effort(held),
-            ChildEffort::Known(step.cap),
-            "judged at the cap"
-        );
-    }
-    Ok(step)
-}
-
-/// What one clamp decision read of an over-cap reviewer: each fact must still hold at its
-/// resume note.
-struct Decision<'a> {
-    agent: &'a AetherAgentId,
-    parent: &'a AetherAgentId,
-    item: &'a QueueItemId,
-    model: &'a ModelRef,
-    aliases: &'a Aliases,
-    /// The reviewer as read, judged at its clamped effort.
-    held: &'a Value,
-    /// The task it was read on, the one its clamp interrupts and resumes.
-    task: &'a AetherTaskId,
-}
-
-/// Set `held`'s effort to `effort` for judging, replacing a `config` that is no object.
-fn judge_at(held: &mut Value, effort: Effort) {
-    let fields = held
-        .as_object_mut()
-        .expect("Aether returns an agent object");
-    let config = fields
-        .entry("config")
-        .or_insert_with(|| serde_json::json!({}));
-    if !config.is_object() {
-        *config = serde_json::json!({});
-    }
-    config["effort"] = effort.to_string().into();
-    assert_eq!(child_effort(held), ChildEffort::Known(effort));
-}
-
-/// The refusal of an orchestrator's helper (no `item`), whose effort is recorded when known.
-async fn helper_child_violation(
-    ctx: &DaemonContext,
-    (agent, parent): (&AetherAgentId, &AetherAgentId),
-    (model, aliases): (&ModelRef, &Aliases),
-) -> Result<Option<String>, ArchonError> {
-    assert_ne!(agent, parent, "an agent is not its own parent");
-    let held = match held_by_aether(ctx, agent).await? {
-        Held::Agent(held) => Some(held),
-        Held::Malformed(refusal) => return Ok(Some(refusal)),
-        Held::Gone => None,
-    };
+fn reviewer_config_refusal(model: &ModelRef, aliases: &Aliases, held: &Value) -> Option<String> {
     assert!(
-        held.as_ref().is_none_or(Value::is_object),
-        "an agent is an object"
+        held["role"]
+            .as_str()
+            .is_some_and(|role| role.eq_ignore_ascii_case(REVIEWER_ROLE)),
+        "this check applies to reviewers"
     );
-    let refusal = helper_violation(ctx, (model, aliases), held.as_ref()).await?;
-    if let Some(ChildEffort::Known(effort)) = held.as_ref().map(child_effort) {
-        let mut store = ctx.store.lock().await;
-        store.record_delegated(agent, parent, model, Some(effort))?;
-    }
-    Ok(refusal)
-}
-
-/// Why an over-cap reviewer whose stage checks failed with `err` is cancelled unclamped.
-fn unchecked_clamp(from: Effort, cap: Effort, err: &ArchonError) -> String {
-    assert!(from > cap, "only an over-cap effort is clamped");
-    tracing::warn!(%from, %cap, %err, "over-cap reviewer's stage checks failed; cancelling it");
-    format!(
-        "reviewer effort {from} is above the policy cap {cap} and could not be checked \
-         for its stage: {err}"
-    )
-}
-
-/// The clamp to run: a fresh one, or a saved one replayed at its own round. A replay runs
-/// only while the policy still clamps `from` to its saved cap and Aether shows the effort
-/// its step left (`live`); anything else is `Err`, a refusal that cancels the reviewer.
-fn clamp_step(
-    clamp: Option<(Effort, Effort)>,
-    pending: Option<PendingClamp>,
-    live: &ChildEffort,
-) -> Result<Option<Clamp>, String> {
-    let Some(saved) = pending else {
-        let Some((from, cap)) = clamp else {
-            return Ok(None);
-        };
-        let (step, round) = (ClampStep::Initial, FIRST_ROUND);
-        return Ok(Some(Clamp {
-            from,
-            cap,
-            step,
-            round,
-        }));
-    };
-    let PendingClamp { from, cap, .. } = saved;
-    assert!(from > cap, "a saved clamp lowered the effort");
-    if clamp != Some((from, cap)) {
-        return Err(format!(
-            "reviewer effort {from} is above its saved clamp's cap {cap}, and the policy \
-             changed during that clamp"
-        ));
-    }
-    let step = match (saved.resume_only, live) {
-        (true, ChildEffort::Known(now)) if *now == cap => ClampStep::ReplayResume,
-        (false, ChildEffort::Known(now)) if *now == cap || *now == from => ClampStep::ReplayPatch,
+    assert!(
+        aliases
+            .get(model)
+            .is_none_or(|canonical| canonical == model)
+    );
+    let read_model = ModelRef::deserialize(&held["model"]);
+    match read_model {
+        Ok(read) if aliases.get(&read).unwrap_or(&read) == model => {}
         _ => {
-            return Err(format!(
-                "reviewer effort {from} is above the policy cap {cap}, and during its clamp \
-                 Aether came to show effort {live:?}"
+            return Some(format!(
+                "Aether did not verify the reviewer's model {model}"
             ));
         }
-    };
-    assert_eq!(
-        saved.resume_only,
-        step == ClampStep::ReplayResume,
-        "a replay keeps its phase"
+    }
+    match child_effort(held) {
+        ChildEffort::Known(_) => None,
+        ChildEffort::Unknown => Some("reviewer effort is missing".into()),
+        ChildEffort::Unrecognised(raw) => Some(format!("reviewer effort {raw:?} is unrecognised")),
+    }
+}
+
+/// Check that the reviewer result has a model and effort the policy can verify.
+pub(crate) async fn review_policy_refusal(
+    ctx: &DaemonContext,
+    reviewer: &Descendant,
+) -> Result<Option<String>, ArchonError> {
+    assert_ne!(
+        reviewer.agent, reviewer.parent,
+        "a child has a different parent"
     );
-    Ok(Some(Clamp {
-        from,
-        cap,
-        step,
-        round: saved.round,
-    }))
+    assert!(reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE));
+    let Some(effort) = reviewer.effort else {
+        return Ok(Some("reviewer effort is missing or unrecognised".into()));
+    };
+    {
+        let store = ctx.store.lock().await;
+        if store.kv_get(&unchecked_key(&reviewer.agent))?.is_some()
+            || store.kv_get(&cancelled_key(&reviewer.agent))?.is_some()
+        {
+            return Ok(Some(
+                "reviewer did not pass the delegation policy check".into(),
+            ));
+        }
+    }
+    let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
+        return Ok(Some("reviewer's item policy cannot be determined".into()));
+    };
+    let aliases = ctx.aether.aliases();
+    let policy = item_policy(ctx, &item, &aliases).await?;
+    let model = aliases.get(&reviewer.model).unwrap_or(&reviewer.model);
+    let choice = ModelChoice::pinned(model.clone(), effort);
+    Ok(policy.check(&choice).err().map(|error| error.to_string()))
 }
 
-/// Check `model` and `held` against `policy`: an over-cap reviewer is clamped
-/// in place (`Ok(Some((from, cap)))`), while any other violation returns `Err`.
-fn check_or_clamp_reviewer(
-    policy: &ModelPolicy,
-    model: &ModelRef,
-    held: &mut Value,
-) -> Result<Option<(Effort, Effort)>, ArchonError> {
-    if let Some(refusal) = model_refusal(policy, model) {
-        return Err(refusal);
-    }
-    if let Some((from, cap)) = reviewer_over_cap(policy, held) {
-        assert!(from > cap, "only an over-cap effort is clamped");
-        held["config"]["effort"] = cap.to_string().into();
-        assert_eq!(child_effort(held), ChildEffort::Known(cap));
-        return Ok(Some((from, cap)));
-    }
-    if let Some(refusal) = policy_refusal(policy, model, held) {
-        return Err(refusal);
-    }
-    Ok(None)
-}
-
-/// Checks stage-level reviewer and worker rules on `held` (after any effort clamp), each
-/// reading its stage run as `read` says.
 async fn stage_child_violation(
     ctx: &DaemonContext,
     (agent, parent): (&AetherAgentId, &AetherAgentId),
     (model, aliases): (&ModelRef, &Aliases),
     held: &Value,
-    read: StageRead<'_>,
 ) -> Result<Option<String>, ArchonError> {
-    assert_ne!(agent, parent, "an agent is not its own parent");
-    assert!(held.is_object(), "Aether returns an agent object");
-    let build_only = contract_reviewers::build_only_violation(ctx, parent, held, read).await?;
-    if let Some(refusal) = build_only {
+    assert_ne!(agent, parent);
+    assert!(held.is_object());
+    if let Some(refusal) = contract_reviewers::build_only_violation(ctx, parent, held).await? {
         return Ok(Some(refusal));
     }
-    let lead = contract_reviewers::lead_spawn(ctx, parent, read).await?;
+    let lead = contract_reviewers::lead_spawn(ctx, parent).await?;
     let role_strategy = lead.as_ref().is_some_and(|s| {
         s.effective_review_strategy() == archon_core::config::ReviewStrategy::Roles
     });
@@ -600,620 +391,18 @@ async fn stage_child_violation(
         .flatten();
     let refusal = if let Some(named) = named {
         let named = canonical_reviewers(named, aliases);
-        let issued = match lead.as_ref().and_then(StoredSpawn::issued_effort_contract) {
-            Some(issued) => Some(issued),
-            // A clamp is never judged under a rule nothing recorded (CR-35).
-            None => read.unanswered(None, "the effort rule its lead was issued")?,
-        };
+        let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
         reviewer_refusal(&named, model, held, issued)
     } else {
-        contract_reviewers::violation(ctx, parent, (model, aliases), held, read).await?
+        contract_reviewers::violation(ctx, parent, (model, aliases), held).await?
     };
     if refusal.is_some() {
         return Ok(refusal);
     }
-    let round = contract_reviewers::round_violation(ctx, (parent, agent), held, read).await?;
-    if let Some(refusal) = round {
+    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, held).await? {
         return Ok(Some(refusal));
     }
-    contract_reviewers::alone_violation(ctx, parent, held, read).await
-}
-
-/// When `held` is a reviewer whose configured effort exceeds `policy.max_effort`,
-/// returns `(configured, cap)` so the watchdog clamps it instead of cancelling.
-fn reviewer_over_cap(policy: &ModelPolicy, held: &Value) -> Option<(Effort, Effort)> {
-    let role = held.get("role").and_then(Value::as_str).unwrap_or_default();
-    match child_effort(held) {
-        ChildEffort::Known(effort) => effort_over_cap(policy, role, effort),
-        _ => None,
-    }
-}
-
-/// `(effort, cap)` when a `role` agent at `effort` is a reviewer above `policy`'s effort cap.
-fn effort_over_cap(policy: &ModelPolicy, role: &str, effort: Effort) -> Option<(Effort, Effort)> {
-    if !role.eq_ignore_ascii_case("reviewer") {
-        return None;
-    }
-    let cap = policy.max_effort?;
-    (effort > cap).then_some((effort, cap))
-}
-
-/// Progress of a durable effort clamp across `agent.created` replays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClampStep {
-    /// First attempt: persist `patch`, patch + interrupt, then resume if running.
-    Initial,
-    /// Replayed before `resume` was persisted: re-run patch + interrupt, then resume only
-    /// a turn that interrupt stopped.
-    ReplayPatch,
-    /// Replayed after `interrupt` finished: only send the keyed resume note.
-    ReplayResume,
-}
-
-/// The round of a clamp's first interrupt. Round 0 is a clamp saved before rounds were
-/// numbered, whose resume note had the unnumbered trigger key.
-const FIRST_ROUND: u32 = 1;
-
-/// A clamp saved in `kv` before its Aether steps: `"<from>:<cap>:<patch|resume>:<round>"`,
-/// or `"<from>:<cap>:<patch|resume>"` for round 0, which keeps its unnumbered key (CR-20).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingClamp {
-    from: Effort,
-    cap: Effort,
-    /// `interrupt` finished: only the resume note is left.
-    resume_only: bool,
-    /// The interrupt the resume note answers; its trigger key names it.
-    round: u32,
-}
-
-impl PendingClamp {
-    fn encode(self) -> String {
-        assert!(self.from > self.cap, "only an over-cap effort is clamped");
-        let phase = if self.resume_only { "resume" } else { "patch" };
-        let encoded = match self.round {
-            0 => format!("{}:{}:{phase}", self.from, self.cap),
-            round => format!("{}:{}:{phase}:{round}", self.from, self.cap),
-        };
-        assert_eq!(parse_pending_clamp(&encoded).ok(), Some(self), "{encoded}");
-        encoded
-    }
-}
-
-/// The clamp `violation` runs: its efforts, step and resume round.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Clamp {
-    from: Effort,
-    cap: Effort,
-    step: ClampStep,
-    round: u32,
-}
-
-impl Clamp {
-    /// The `kv` record of this clamp, `resume_only` once its interrupt finished.
-    fn saved(self, resume_only: bool) -> String {
-        let (from, cap, round) = (self.from, self.cap, self.round);
-        let pending = PendingClamp {
-            from,
-            cap,
-            resume_only,
-            round,
-        };
-        pending.encode()
-    }
-}
-
-fn parse_pending_clamp(raw: &str) -> Result<PendingClamp, ArchonError> {
-    if raw == REFUSED_CLAMP {
-        return Err(ArchonError::Policy("it was refused before".into()));
-    }
-    let corrupt = |what: String| ArchonError::Corrupt(format!("kv clamp {raw:?}: {what}"));
-    let parts: Vec<&str> = raw.split(':').collect();
-    // A clamp saved before rounds were numbered is round 0.
-    let (from, cap, phase, round) = match parts[..] {
-        [from, cap, phase] => (from, cap, phase, "0"),
-        [from, cap, phase, round] => (from, cap, phase, round),
-        _ => return Err(corrupt("not from:cap:phase:round".into())),
-    };
-    let from = Effort::from_str(from).map_err(|e| corrupt(format!("from {from:?}: {e}")))?;
-    let cap = Effort::from_str(cap).map_err(|e| corrupt(format!("cap {cap:?}: {e}")))?;
-    let round: u32 = round
-        .parse()
-        .map_err(|e| corrupt(format!("round {round:?}: {e}")))?;
-    let resume_only = match phase {
-        "patch" => false,
-        "resume" => true,
-        _ => return Err(corrupt(format!("phase {phase:?}"))),
-    };
-    // A numbered round 0 was sent under `:0` by one earlier Archon and unnumbered by the next:
-    // its key is unknown, so it is never resumed under either (CR-20).
-    if round == 0 && parts.len() == 4 {
-        return Err(corrupt(
-            "a numbered round 0 has no single resume key".into(),
-        ));
-    }
-    if from <= cap {
-        return Err(corrupt("the saved effort is not above its cap".into()));
-    }
-    Ok(PendingClamp {
-        from,
-        cap,
-        resume_only,
-        round,
-    })
-}
-
-fn pending_clamp(
-    store: &Store,
-    agent: &AetherAgentId,
-) -> Result<Option<PendingClamp>, ArchonError> {
-    match store.kv_get(&clamp_key(agent))? {
-        Some(raw) => parse_pending_clamp(&raw).map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Lower an over-cap reviewer's effort in Aether to `cap` and update the recorded effort.
-/// Persists progress in `kv` before `update_agent` and before `trigger` so an `agent.created`
-/// replay finishes `interrupt` and the keyed resume note (ARCHITECTURE §7.1).
-/// `Ok(Some(refusal))` when a step or check failed: the reviewer is cancelled, as base did.
-async fn clamp_reviewer_effort(
-    ctx: &DaemonContext,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-) -> Result<Option<String>, ArchonError> {
-    let (agent, parent) = (decision.agent, decision.parent);
-    let (from, cap) = (clamp.from, clamp.cap);
-    assert!(from > cap, "a clamped effort exceeded the policy cap");
-    assert_ne!(agent, parent, "an agent is not its own parent");
-    assert_eq!(
-        child_effort(decision.held),
-        ChildEffort::Known(cap),
-        "judged at the cap"
-    );
-    if let Hold::Drifted(read) = raw_hold(decision) {
-        return Ok(Some(drifted_clamp(agent, clamp, &read)));
-    }
-    let client = ctx.aether.client()?;
-    // The over-cap turn stops before any slower check runs (CR-33).
-    let need_resume = match stop_over_cap_turn(ctx, &client, decision, clamp).await? {
-        ControlFlow::Continue(need_resume) => need_resume,
-        ControlFlow::Break(end) => return Ok(end),
-    };
-    let stage = match clamp_stage_checks(ctx, decision, clamp).await {
-        ControlFlow::Continue(stage) => stage,
-        ControlFlow::Break(refusal) => return Ok(Some(refusal)),
-    };
-    match clamp_hold(ctx, &client, decision, cap).await {
-        // A review that settled before the clamp held needs no resume note.
-        Ok(Hold::Settled) => return end_clamp(ctx, agent, from, cap).await.map(|()| None),
-        Ok(Hold::Holds) => {}
-        Ok(Hold::Drifted(read)) => return Ok(Some(drifted_clamp(agent, clamp, &read))),
-        Err(err) => return clamp_refused(agent, clamp, err),
-    }
-    if need_resume {
-        let resumed = resume_clamped(ctx, &client, decision, clamp, &stage).await?;
-        if let ControlFlow::Break(end) = resumed {
-            return Ok(end);
-        }
-    }
-    let mut store = ctx.store.lock().await;
-    store.record_delegated(agent, parent, decision.model, Some(cap))?;
-    store.kv_delete(&clamp_key(agent))?;
-    store.kv_delete(&clamp_task_key(agent))?;
-    let round = clamp.round;
-    tracing::info!(%agent, %from, to = %cap, need_resume, round, "clamped over-cap reviewer effort");
-    Ok(None)
-}
-
-/// Save the clamp, patch the effort and interrupt the over-cap turn. Continues with whether
-/// a resume note is due; breaks with how the reviewer ends: a refusal, or none once it ended.
-async fn stop_over_cap_turn(
-    ctx: &DaemonContext,
-    client: &AetherClient,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-) -> Result<ControlFlow<Option<String>, bool>, ArchonError> {
-    let agent = decision.agent;
-    assert!(clamp.from > clamp.cap, "only an over-cap effort is clamped");
-    if clamp.step == ClampStep::ReplayResume {
-        return Ok(ControlFlow::Continue(true));
-    }
-    let key = clamp_key(agent);
-    {
-        let mut store = ctx.store.lock().await;
-        store.kv_set(&clamp_task_key(agent), decision.task.as_str())?;
-        store.kv_set(&key, &clamp.saved(false))?;
-    }
-    let was_running = match patch_and_interrupt(client, agent, clamp.from, clamp.cap).await {
-        Ok(Some(was_running)) => was_running,
-        Ok(None) => {
-            return refused_as_ended(ctx, agent, clamp)
-                .await
-                .map(ControlFlow::Break);
-        }
-        Err(err) => return clamp_refused(agent, clamp, err).map(ControlFlow::Break),
-    };
-    if !was_running && clamp.step == ClampStep::ReplayPatch {
-        // An earlier interrupt may have stopped the turn: whether one is owed is unknown (CR-31).
-        let why = "no turn was running to resume after its replayed interrupt";
-        return Ok(ControlFlow::Break(Some(drifted_clamp(agent, clamp, why))));
-    }
-    if was_running {
-        ctx.store.lock().await.kv_set(&key, &clamp.saved(true))?;
-    }
-    assert!(was_running || clamp.step == ClampStep::Initial);
-    Ok(ControlFlow::Continue(was_running))
-}
-
-/// The stage checks of a clamped reviewer, held to the stage run bound to its lead, resolved
-/// once and pinned for every check. Continues with that stage run; breaks with a refusal.
-async fn clamp_stage_checks(
-    ctx: &DaemonContext,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-) -> ControlFlow<String, StageRunId> {
-    let Decision {
-        agent,
-        parent,
-        item,
-        model,
-        aliases,
-        held,
-        ..
-    } = *decision;
-    assert!(clamp.from > clamp.cap, "only an over-cap effort is clamped");
-    let stage = match contract_reviewers::clamp_stage(ctx, parent, item).await {
-        Ok(stage) => stage,
-        Err(err) => return ControlFlow::Break(unchecked_clamp(clamp.from, clamp.cap, &err)),
-    };
-    let read = StageRead::Pinned(&stage);
-    match stage_child_violation(ctx, (agent, parent), (model, aliases), held, read).await {
-        Ok(None) => ControlFlow::Continue(stage),
-        Ok(Some(refusal)) => ControlFlow::Break(refusal),
-        Err(err) => ControlFlow::Break(unchecked_clamp(clamp.from, clamp.cap, &err)),
-    }
-}
-
-/// Send the resume note once every check holds again right before it, then read the reviewer
-/// again: the resumed turn must run at the cap, on its task.
-async fn resume_clamped(
-    ctx: &DaemonContext,
-    client: &AetherClient,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-    pinned: &StageRunId,
-) -> Result<ControlFlow<Option<String>>, ArchonError> {
-    let agent = decision.agent;
-    assert!(clamp.from > clamp.cap, "only an over-cap effort is clamped");
-    if let ControlFlow::Break(refusal) = still_authorized(ctx, decision, clamp, pinned).await? {
-        return Ok(ControlFlow::Break(Some(refusal)));
-    }
-    match send_clamp_resume(client, agent, clamp).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return refused_as_ended(ctx, agent, clamp)
-                .await
-                .map(ControlFlow::Break);
-        }
-        Err(err) => return clamp_refused(agent, clamp, err).map(ControlFlow::Break),
-    }
-    // The effort may have changed since the last read: the resumed turn must be at the cap.
-    match hold_after_resume(client, decision, clamp.cap).await {
-        Ok(Hold::Holds | Hold::Settled) => Ok(ControlFlow::Continue(())),
-        Ok(Hold::Drifted(read)) => Ok(ControlFlow::Break(Some(drifted_clamp(agent, clamp, &read)))),
-        Err(err) => clamp_refused(agent, clamp, err).map(ControlFlow::Break),
-    }
-}
-
-/// Whether the policy and every pinned stage check still allow the clamp right before its
-/// resume note, on the stage run the first checks pinned (CR-27). Breaks with a refusal.
-async fn still_authorized(
-    ctx: &DaemonContext,
-    decision: &Decision<'_>,
-    clamp: Clamp,
-    pinned: &StageRunId,
-) -> Result<ControlFlow<String>, ArchonError> {
-    let (from, cap) = (clamp.from, clamp.cap);
-    assert!(from > cap, "only an over-cap effort is clamped");
-    let (policy, unnarrowed) = item_policy(ctx, decision.item, decision.aliases).await?;
-    let changed = match (unnarrowed, model_refusal(&policy, decision.model)) {
-        (Some(err), _) => Some(err),
-        (None, Some(refusal)) => Some(refusal),
-        (None, None) if policy.max_effort != Some(cap) => Some(ArchonError::Policy(format!(
-            "the policy cap is now {:?}",
-            policy.max_effort
-        ))),
-        (None, None) => None,
-    };
-    if let Some(err) = changed {
-        return Ok(ControlFlow::Break(unchecked_clamp(from, cap, &err)));
-    }
-    let stage = match clamp_stage_checks(ctx, decision, clamp).await {
-        ControlFlow::Continue(stage) => stage,
-        ControlFlow::Break(refusal) => return Ok(ControlFlow::Break(refusal)),
-    };
-    if stage != *pinned {
-        let moved = ArchonError::Policy(format!("stage run {pinned} became {stage}"));
-        return Ok(ControlFlow::Break(unchecked_clamp(from, cap, &moved)));
-    }
-    Ok(ControlFlow::Continue(()))
-}
-
-/// A clamp step Aether failed. A lost connection replays `agent.created`, which resumes the
-/// saved clamp; any other error cancels the reviewer, as base did, so none runs above the cap.
-fn clamp_refused(
-    agent: &AetherAgentId,
-    clamp: Clamp,
-    err: ArchonError,
-) -> Result<Option<String>, ArchonError> {
-    let Clamp { from, cap, .. } = clamp;
-    assert!(from > cap, "only an over-cap effort is clamped");
-    if matches!(err, ArchonError::Unavailable(_) | ArchonError::Io { .. }) {
-        return Err(err);
-    }
-    tracing::warn!(%agent, %from, %cap, %err, "effort clamp failed; cancelling the reviewer");
-    Ok(Some(format!(
-        "reviewer effort {from} is above the policy cap {cap} and could not be clamped: {err}"
-    )))
-}
-
-/// A clamp step Aether refused as for an ended agent: the clamp ends only if Aether shows
-/// the agent stopped, else the refusal was no end and the reviewer is cancelled, as on base.
-async fn refused_as_ended(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    clamp: Clamp,
-) -> Result<Option<String>, ArchonError> {
-    let Clamp { from, cap, .. } = clamp;
-    assert!(from > cap, "only an over-cap effort is clamped");
-    let stopped = match ctx.backend.is_stopped(agent).await {
-        Ok(stopped) => stopped,
-        Err(err) => return clamp_refused(agent, clamp, err),
-    };
-    if stopped {
-        return end_clamp(ctx, agent, from, cap).await.map(|()| None);
-    }
-    let why = ArchonError::InvalidTransition("refused as ended, yet Aether shows it live".into());
-    clamp_refused(agent, clamp, why)
-}
-
-/// The refusal of a reviewer whose clamp no longer holds after its patch: Aether shows it at
-/// an effort other than `clamp.cap`, or its task changed while the clamp read it (`read`).
-fn drifted_clamp(agent: &AetherAgentId, clamp: Clamp, read: &str) -> String {
-    let Clamp { from, cap, .. } = clamp;
-    assert!(from > cap, "only an over-cap effort is clamped");
-    assert!(!read.is_empty(), "a drift says what was read");
-    tracing::warn!(%agent, %from, %cap, read, "clamped effort changed; cancelling the reviewer");
-    format!("reviewer effort {from} is above the policy cap {cap}, and after its clamp {read}")
-}
-
-/// Whether an effort clamp holds once its patch and interrupt are done.
-#[derive(Debug, PartialEq)]
-enum Hold {
-    /// The review ended, or its task already holds a result at the cap: nothing to resume.
-    Settled,
-    /// The reviewer is live at the cap.
-    Holds,
-    /// The reviewer is live at another effort, or one Archon cannot read, or its task changed
-    /// between two reads: what was read.
-    Drifted(String),
-}
-
-/// Whether `agent`'s clamp holds right before its resume note: Aether shows the decision's
-/// reviewer at `cap` on its task, owned and still open, on reads before and after that task.
-async fn clamp_hold(
-    ctx: &DaemonContext,
-    client: &AetherClient,
-    decision: &Decision<'_>,
-    cap: Effort,
-) -> Result<Hold, ArchonError> {
-    let (agent, task) = (decision.agent, decision.task);
-    if ctx.backend.is_stopped(agent).await? {
-        return Ok(Hold::Settled);
-    }
-    let Some(first) = live_agent(client, agent).await? else {
-        return Ok(Hold::Settled);
-    };
-    if let Hold::Drifted(read) = reviewer_hold(decision, &first, cap) {
-        return Ok(Hold::Drifted(read));
-    }
-    let held_task = match client.get_task(task).await {
-        Ok(held_task) => held_task,
-        Err(ArchonError::NotFound(_)) => {
-            return Ok(Hold::Drifted(format!("Aether no longer knows task {task}")));
-        }
-        Err(err) => return Err(err),
-    };
-    assert_eq!(
-        &held_task.id, task,
-        "Aether answers for the task asked about"
-    );
-    if held_task.owner.as_ref() != Some(agent) || first.run.as_ref() != Some(&held_task.run) {
-        let (owner, run) = (&held_task.owner, &held_task.run);
-        return Ok(Hold::Drifted(format!(
-            "its task {task} is {owner:?}'s in {run}"
-        )));
-    }
-    let settled = archon_aether::backend::task_outcome(&held_task).is_some();
-    let Some(last) = live_agent(client, agent).await? else {
-        return Ok(Hold::Settled);
-    };
-    if let Hold::Drifted(read) = reviewer_hold(decision, &last, cap) {
-        return Ok(Hold::Drifted(read));
-    }
-    Ok(if settled { Hold::Settled } else { Hold::Holds })
-}
-
-/// `agent` as Aether holds it now; `None` once it ended.
-async fn live_agent(
-    client: &AetherClient,
-    agent: &AetherAgentId,
-) -> Result<Option<archon_aether::wire::Agent>, ArchonError> {
-    let held = match client.get_agent(agent).await {
-        Ok(held) => held,
-        Err(ArchonError::NotFound(_)) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    assert_eq!(&held.id, agent, "Aether answers for the agent asked about");
-    Ok(Some(held))
-}
-
-/// Whether the reviewer, read again after its resume note, is still the decision's at `cap`.
-/// An ended reviewer is `Settled`.
-async fn hold_after_resume(
-    client: &AetherClient,
-    decision: &Decision<'_>,
-    cap: Effort,
-) -> Result<Hold, ArchonError> {
-    let Some(held) = live_agent(client, decision.agent).await? else {
-        return Ok(Hold::Settled);
-    };
-    Ok(reviewer_hold(decision, &held, cap))
-}
-
-/// `Holds` when the decision's own read shows the reviewer it judged: that agent, on its model
-/// and under its parent (CR-24). Anything else is `Drifted`.
-fn raw_hold(decision: &Decision<'_>) -> Hold {
-    let held = decision.held;
-    assert!(held.is_object(), "Aether returns an agent object");
-    let read = |field: &str| held.get(field).cloned().unwrap_or(Value::Null);
-    let model = serde_json::from_value::<ModelRef>(read("model")).ok();
-    let model = model.map(|model| decision.aliases.get(&model).cloned().unwrap_or(model));
-    let parent = read("parent");
-    if read("id") != decision.agent.as_str() || parent != decision.parent.as_str() {
-        return Hold::Drifted(format!(
-            "its own read shows parent {parent}, not {}",
-            decision.parent
-        ));
-    }
-    if model.as_ref() != Some(decision.model) {
-        return Hold::Drifted(format!(
-            "its own read shows model {model:?}, not {}",
-            decision.model
-        ));
-    }
-    Hold::Holds
-}
-
-/// `Holds` when Aether shows (`read`) the reviewer the decision judged: live, on its model and
-/// task, under its parent, in the reviewer role, at `cap`. Anything else is `Drifted`.
-fn reviewer_hold(decision: &Decision<'_>, read: &archon_aether::wire::Agent, cap: Effort) -> Hold {
-    assert_eq!(
-        &read.id, decision.agent,
-        "the reviewer the clamp decided on"
-    );
-    if !archon_aether::backend::agent_is_live(read) {
-        let state = archon_aether::backend::agent_state(read);
-        return Hold::Drifted(format!("Aether shows it {state}, not live (CR-37)"));
-    }
-    if read.current_task.as_ref() != Some(decision.task) {
-        let now = &read.current_task;
-        return Hold::Drifted(format!("it is on task {now:?}, not {}", decision.task));
-    }
-    let model = decision.aliases.get(&read.model).unwrap_or(&read.model);
-    if model != decision.model {
-        return Hold::Drifted(format!("it runs on {model}, not {}", decision.model));
-    }
-    if read.parent.as_ref() != Some(decision.parent) {
-        let parent = &read.parent;
-        return Hold::Drifted(format!("its parent is {parent:?}, not {}", decision.parent));
-    }
-    if !read.role.eq_ignore_ascii_case(REVIEWER_ROLE) {
-        return Hold::Drifted(format!("its role is {:?}, not a reviewer", read.role));
-    }
-    let effort = read.config.effort.as_deref();
-    if effort.and_then(|raw| Effort::from_str(raw).ok()) != Some(cap) {
-        return Hold::Drifted(format!("Aether shows effort {effort:?}, not {cap}"));
-    }
-    Hold::Holds
-}
-
-/// The reviewer settled before its clamp took hold: nothing is left to clamp. Its review
-/// is read as base read one that settled before the watchdog cancelled it.
-async fn end_clamp(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-    from: Effort,
-    cap: Effort,
-) -> Result<(), ArchonError> {
-    assert!(from > cap, "only an over-cap effort is clamped");
-    let mut store = ctx.store.lock().await;
-    store.kv_delete(&clamp_key(agent))?;
-    store.kv_delete(&clamp_task_key(agent))?;
-    assert!(
-        pending_clamp(&store, agent)?.is_none(),
-        "the clamp is settled"
-    );
-    tracing::warn!(%agent, %from, %cap, "reviewer settled before its effort clamp held");
-    Ok(())
-}
-
-fn agent_ended(err: &ArchonError) -> bool {
-    matches!(
-        err,
-        ArchonError::NotFound(_) | ArchonError::InvalidTransition(_)
-    )
-}
-
-/// Patch `agent`'s effort to `cap` and interrupt any running turn. Returns `Ok(None)`
-/// if the agent already ended, or `Ok(Some(was_running))`.
-async fn patch_and_interrupt(
-    client: &AetherClient,
-    agent: &AetherAgentId,
-    from: Effort,
-    cap: Effort,
-) -> Result<Option<bool>, ArchonError> {
-    assert!(from > cap, "a clamped effort exceeded the policy cap");
-    let patch = AgentPatch {
-        effort: Some(cap),
-        ..Default::default()
-    };
-    match client.update_agent(agent, patch).await {
-        Ok(_) => {}
-        Err(err) if agent_ended(&err) => {
-            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp applied");
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
-    }
-    match client.interrupt(agent).await {
-        Ok(was_running) => Ok(Some(was_running)),
-        Err(err) if agent_ended(&err) => {
-            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp interrupt");
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Send the resume note after interrupting a clamped reviewer, keyed by its round so a
-/// later interrupt is resumed anew. Returns `Ok(false)` if the agent already ended.
-async fn send_clamp_resume(
-    client: &AetherClient,
-    agent: &AetherAgentId,
-    clamp: Clamp,
-) -> Result<bool, ArchonError> {
-    let Clamp {
-        from, cap, round, ..
-    } = clamp;
-    assert!(from > cap, "a clamped effort exceeded the policy cap");
-    let note = format!(
-        "Policy effort cap applied: effort clamped from {from} to {cap}. Continue your review."
-    );
-    // Round 0 keeps the unnumbered key of a clamp saved before rounds were numbered.
-    let key = match round {
-        0 => format!("archon:effort-clamp:{agent}"),
-        round => format!("archon:effort-clamp:{agent}:{round}"),
-    };
-    let payload = serde_json::json!({ "note": note });
-    match client.trigger(agent, payload, &key).await {
-        Ok(()) => Ok(true),
-        Err(err) if agent_ended(&err) => {
-            tracing::info!(%agent, %from, to = %cap, "reviewer ended before effort clamp resume note");
-            Ok(false)
-        }
-        Err(err) => Err(err),
-    }
+    contract_reviewers::alone_violation(ctx, parent, held).await
 }
 
 /// `named` under the ids the catalog gives them, as the child's model is read:
@@ -1305,13 +494,12 @@ fn floored_reviewer_refusal(
     ))
 }
 
-/// Global policy narrowed by the item's repository, as for its stages, with the error that
-/// left it unnarrowed when the repository's config is unreadable.
+/// Global policy narrowed by the item's repository, as for its stages.
 async fn item_policy(
     ctx: &DaemonContext,
     item: &QueueItemId,
     aliases: &Aliases,
-) -> Result<(ModelPolicy, Option<ArchonError>), ArchonError> {
+) -> Result<ModelPolicy, ArchonError> {
     let repo = {
         let store = ctx.store.lock().await;
         match store.item(item)?.repo {
@@ -1321,18 +509,17 @@ async fn item_policy(
     };
     let global = ctx.config.models.policy().canonicalized(aliases);
     let Some(repo) = repo else {
-        return Ok((global, None));
+        return Ok(global);
     };
     match RepoConfig::load(&repo.path) {
         Ok(config) => {
-            let overlay = config.models.policy_overlay().canonicalized(aliases);
-            Ok((global.narrowed_by(&overlay), None))
+            Ok(global.narrowed_by(&config.models.policy_overlay().canonicalized(aliases)))
         }
-        // The dispatcher refuses such a repo's new work; keep watching without its
-        // narrowing rather than stop watching, but never clamp on it (CR-28).
+        // The dispatcher refuses such a repo's new work; keep watching
+        // without its narrowing rather than stop watching.
         Err(error) => {
             tracing::warn!(repo = %repo.name, %error, "repo config unreadable; its policy is not applied");
-            Ok((global, Some(error)))
+            Ok(global)
         }
     }
 }
@@ -1415,48 +602,21 @@ enum ChildEffort {
     Unrecognised(String),
 }
 
-/// How many times a `get_agent` reply that is no object is read before the child is refused.
-const MALFORMED_READS: u32 = 3;
-const MALFORMED_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// The agent as Aether holds it, as `held_by_aether` read it.
-#[derive(Debug)]
-enum Held {
-    /// Aether's agent object.
-    Agent(Value),
-    /// Gone already (it ended, or this is a replay after it was reaped): only its model is checked.
-    Gone,
-    /// Every bounded read answered with no agent object: the refusal that cancels the child.
-    Malformed(String),
-}
-
-/// The agent as Aether holds it. A reply that is no object is read again, a few
-/// times, then refuses the child: its check is never skipped.
-async fn held_by_aether(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<Held, ArchonError> {
+/// The agent as Aether holds it. `None` when it is gone already (it ended,
+/// or this is a replay after it was reaped): only its model is checked.
+async fn held_by_aether(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+) -> Result<Option<Value>, ArchonError> {
     let client = ctx.aether.client()?;
-    let mut attempt = 1;
-    loop {
-        let command = Command::GetAgent { id: agent.clone() };
-        let held = match client.request(command, "agent").await {
-            Ok(held) => held,
-            Err(ArchonError::NotFound(why)) => {
-                tracing::info!(%agent, %why, "child gone before Aether was asked about it; checking its model only");
-                return Ok(Held::Gone);
-            }
-            Err(error) => return Err(error),
-        };
-        if held.is_object() {
-            return Ok(Held::Agent(held));
+    let command = Command::GetAgent { id: agent.clone() };
+    match client.request(command, "agent").await {
+        Ok(held) => Ok(Some(held)),
+        Err(ArchonError::NotFound(why)) => {
+            tracing::info!(%agent, %why, "child gone before Aether was asked about it; checking its model only");
+            Ok(None)
         }
-        tracing::warn!(%agent, attempt, %held, "Aether's agent reply is not an object");
-        if attempt == MALFORMED_READS {
-            return Ok(Held::Malformed(format!(
-                "Aether's agent reply for {agent} is not an object after {attempt} reads: {held}"
-            )));
-        }
-        tokio::time::sleep(MALFORMED_RETRY * attempt).await;
-        attempt += 1;
-        assert!(attempt <= MALFORMED_READS, "reads are bounded");
+        Err(error) => Err(error),
     }
 }
 
@@ -1559,8 +719,6 @@ async fn cancel_child(
     // Still Archon's (`adopt`): its spend so far, and its subtree's, counts.
     let mut store = ctx.store.lock().await;
     store.kv_set(&cancelled_key(agent), "1")?;
-    store.kv_delete(&clamp_key(agent))?;
-    store.kv_delete(&clamp_task_key(agent))?;
     store.kv_delete(&unchecked_key(agent))
 }
 
@@ -1659,8 +817,6 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     store.kv_delete(&child_key(agent))?;
     store.kv_delete(&unchecked_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
-    store.kv_delete(&clamp_key(agent))?;
-    store.kv_delete(&clamp_task_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
     store.kv_delete(&ended_key(agent))
 }
@@ -1777,245 +933,6 @@ mod reviewer_tests {
             for role in ["worker", "preview-builder", "review-assistant"] {
                 assert!(refusal(&other, &json!({"role":role})).is_none());
             }
-        }
-    }
-
-    #[test]
-    fn over_cap_reviewer_is_clamped_while_workers_and_denied_models_stay_refused() {
-        let allowed: ModelRef = "codex/gpt-6-luna".parse().unwrap();
-        let denied: ModelRef = "codex/denied".parse().unwrap();
-        let policy =
-            ModelPolicy::from_lists(&[], std::slice::from_ref(&denied), Some(Effort::High));
-        let mut rev = json!({"role": "reviewer", "config": {"effort": "x_high"}});
-        assert_eq!(
-            check_or_clamp_reviewer(&policy, &allowed, &mut rev).unwrap(),
-            Some((Effort::XHigh, Effort::High))
-        );
-        assert_eq!(rev["config"]["effort"], "high");
-        let mut at_cap = json!({"role": "reviewer", "config": {"effort": "high"}});
-        assert_eq!(
-            check_or_clamp_reviewer(&policy, &allowed, &mut at_cap).unwrap(),
-            None
-        );
-        let mut worker = json!({"role": "worker", "config": {"effort": "max"}});
-        assert!(check_or_clamp_reviewer(&policy, &allowed, &mut worker).is_err());
-        let mut bad_model = json!({"role": "reviewer", "config": {"effort": "max"}});
-        assert!(check_or_clamp_reviewer(&policy, &denied, &mut bad_model).is_err());
-        let mut bad_effort = json!({"role": "reviewer", "config": {"effort": "bogus"}});
-        assert!(check_or_clamp_reviewer(&policy, &allowed, &mut bad_effort).is_err());
-    }
-
-    fn saved(from: Effort, cap: Effort, resume_only: bool, round: u32) -> Option<PendingClamp> {
-        Some(PendingClamp {
-            from,
-            cap,
-            resume_only,
-            round,
-        })
-    }
-
-    fn planned(
-        from: Effort,
-        cap: Effort,
-        step: ClampStep,
-        round: u32,
-    ) -> Result<Option<Clamp>, String> {
-        Ok(Some(Clamp {
-            from,
-            cap,
-            step,
-            round,
-        }))
-    }
-
-    /// A replayed clamp runs at its own round only while the policy still clamps its saved
-    /// efforts: a changed cap cancels the reviewer (CR-27, CR-30, CR-32).
-    #[test]
-    fn a_replayed_clamp_runs_only_under_its_saved_cap() {
-        use ClampStep::{Initial, ReplayPatch, ReplayResume};
-        use Effort::{High, Medium, XHigh};
-        let at_cap = ChildEffort::Known(High);
-        assert_eq!(
-            clamp_step(Some((XHigh, High)), None, &ChildEffort::Known(XHigh)),
-            planned(XHigh, High, Initial, FIRST_ROUND)
-        );
-        assert_eq!(clamp_step(None, None, &at_cap), Ok(None));
-        let resume = saved(XHigh, High, true, 2);
-        assert_eq!(
-            clamp_step(Some((XHigh, High)), resume, &at_cap),
-            planned(XHigh, High, ReplayResume, 2),
-            "a resume answers the interrupt it was saved for"
-        );
-        for policy_now in [Some((XHigh, Medium)), None] {
-            let refusal = clamp_step(policy_now, resume, &at_cap).unwrap_err();
-            assert!(refusal.contains("policy changed"), "{refusal}");
-        }
-        let patch = saved(XHigh, High, false, u32::MAX);
-        for live in [ChildEffort::Known(High), ChildEffort::Known(XHigh)] {
-            assert_eq!(
-                clamp_step(Some((XHigh, High)), patch, &live),
-                planned(XHigh, High, ReplayPatch, u32::MAX),
-                "a patch replay keeps its round: {live:?}"
-            );
-        }
-    }
-
-    /// CR-29: a replay whose live effort is not one its step left cancels the reviewer, never
-    /// overwritten and resumed.
-    #[test]
-    fn a_replay_whose_live_effort_changed_cancels_the_reviewer() {
-        use Effort::{High, Max, Medium, XHigh};
-        let changed = [
-            ChildEffort::Known(Max),
-            ChildEffort::Known(Medium),
-            ChildEffort::Unknown,
-            ChildEffort::Unrecognised("bogus".into()),
-        ];
-        for phase in [true, false] {
-            for live in changed.iter().chain([&ChildEffort::Known(XHigh)]) {
-                if !phase && *live == ChildEffort::Known(XHigh) {
-                    continue;
-                }
-                let step = clamp_step(Some((XHigh, High)), saved(XHigh, High, phase, 1), live);
-                let refusal = step.unwrap_err();
-                assert!(refusal.contains("came to show effort"), "{phase} {live:?}");
-            }
-        }
-    }
-
-    /// CR-20: a round-0 clamp keeps the three-field record of the unnumbered key it was sent
-    /// with; a numbered round 0, whose key is unknown, is unreadable and cancels the reviewer.
-    #[test]
-    fn a_round_zero_clamp_keeps_its_record_and_key_across_retries() {
-        use Effort::{High, XHigh};
-        let at_cap = ChildEffort::Known(High);
-        let legacy = parse_pending_clamp("x_high:high:resume").unwrap();
-        assert_eq!(legacy, saved(XHigh, High, true, 0).unwrap());
-        assert_eq!(legacy.encode(), "x_high:high:resume", "re-saved as it was");
-        assert_eq!(
-            clamp_step(Some((XHigh, High)), Some(legacy), &at_cap),
-            planned(XHigh, High, ClampStep::ReplayResume, 0)
-        );
-        for numbered in ["x_high:high:resume:0", "x_high:high:patch:0"] {
-            assert!(parse_pending_clamp(numbered).is_err(), "{numbered}");
-        }
-        let later = saved(XHigh, High, true, 2).unwrap();
-        assert_eq!(later.encode(), "x_high:high:resume:2");
-        // CR-40: a refusal saved until the cancel lands never parses as a clamp to resume.
-        assert!(parse_pending_clamp(REFUSED_CLAMP).is_err());
-    }
-
-    /// CR-12: a replay judges an agent whose `config` is no object without panicking.
-    #[test]
-    fn judging_a_replay_replaces_a_config_that_is_no_object() {
-        for config in [json!("high"), json!(["max"]), json!(7), Value::Null] {
-            let mut held = json!({"role": "reviewer", "config": config});
-            assert_eq!(child_effort(&held), ChildEffort::Unknown);
-            judge_at(&mut held, Effort::XHigh);
-            assert_eq!(child_effort(&held), ChildEffort::Known(Effort::XHigh));
-        }
-        let mut bare = json!({"role": "reviewer"});
-        judge_at(&mut bare, Effort::Max);
-        assert_eq!(bare["config"]["effort"], "max");
-    }
-
-    #[tokio::test]
-    async fn patch_interrupt_and_resume_clamp_without_cancelling() {
-        use archon_aether::fake::{self, FakeAether, Scripted};
-        use std::sync::{Arc, Mutex};
-
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeAether::start(&dir.path().join("a.sock")).await.unwrap();
-        let (running, ready) = (
-            AetherAgentId::parse("agt_run").unwrap(),
-            AetherAgentId::parse("agt_rdy").unwrap(),
-        );
-        let mut a_run = fake::agent(running.as_str(), None);
-        a_run["config"] = json!({"effort": "x_high"});
-        let mut a_rdy = fake::agent(ready.as_str(), None);
-        a_rdy["config"] = json!({"effort": "x_high"});
-        let agents = Arc::new(Mutex::new(vec![a_run, a_rdy]));
-        let upd = Arc::clone(&agents);
-        fake.set_responder(
-            "update_agent",
-            Arc::new(move |c| fake::update_agent(&mut upd.lock().unwrap(), c)),
-        );
-        fake.set_responder(
-            "interrupt",
-            Arc::new(move |c| {
-                let was_running = c["agent"] == "agt_run";
-                Scripted::reply("interrupted", json!({"was_running": was_running}))
-            }),
-        );
-        fake.set_default("trigger", Scripted::ok());
-        fake.set_default("cancel", Scripted::ok());
-        let client = AetherClient::connect(&fake.endpoint()).await.unwrap();
-        assert_eq!(
-            patch_and_interrupt(&client, &running, Effort::XHigh, Effort::Medium)
-                .await
-                .unwrap(),
-            Some(true)
-        );
-        assert!(
-            send_clamp_resume(
-                &client,
-                &running,
-                Clamp {
-                    from: Effort::XHigh,
-                    cap: Effort::Medium,
-                    step: ClampStep::Initial,
-                    round: 0
-                }
-            )
-            .await
-            .unwrap()
-        );
-        assert_eq!(
-            patch_and_interrupt(&client, &ready, Effort::XHigh, Effort::Medium)
-                .await
-                .unwrap(),
-            Some(false)
-        );
-        assert!(fake.received_named("cancel").is_empty(), "never cancelled");
-        assert_eq!(fake.received_named("update_agent").len(), 2);
-        assert_eq!(fake.received_named("interrupt").len(), 2);
-        let triggers = fake.received_named("trigger");
-        assert_eq!(triggers.len(), 1, "only the already-running turn resumes");
-        assert_eq!(triggers[0]["agent"], "agt_run");
-        assert_eq!(
-            triggers[0]["idempotency_key"],
-            "archon:effort-clamp:agt_run"
-        );
-        let gone = AetherAgentId::parse("agt_gone").unwrap();
-        assert_eq!(
-            patch_and_interrupt(&client, &gone, Effort::XHigh, Effort::Medium)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_pending_clamp("x_high:medium:patch").unwrap(),
-            PendingClamp {
-                from: Effort::XHigh,
-                cap: Effort::Medium,
-                resume_only: false,
-                round: 0
-            }
-        );
-        let resume = PendingClamp {
-            from: Effort::XHigh,
-            cap: Effort::Medium,
-            resume_only: true,
-            round: 4,
-        };
-        assert_eq!(parse_pending_clamp(&resume.encode()).unwrap(), resume);
-        for corrupt in [
-            "x_high:medium",
-            "x_high:medium:resume:x",
-            "medium:high:patch:0",
-            "x_high:medium:wait:0",
-        ] {
-            assert!(parse_pending_clamp(corrupt).is_err(), "{corrupt}");
         }
     }
 }

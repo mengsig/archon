@@ -28,6 +28,7 @@ async fn samples_of(h: &Harness, choice: &ModelChoice, cost: f64, count: usize) 
             aether_run: None,
             workspace: h.repo.clone(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/test".into(),
             state: RunState::Running {
                 stage_id: "implement".into(),

@@ -534,6 +534,7 @@ fn assemble(
         aether_run: None,
         workspace: workspace.path,
         team_root: workspace.team_root,
+        kept_services: Vec::new(),
         branch: workspace.branch,
         state: RunState::Running {
             stage_id: driver.first_stage().to_owned(),

@@ -117,6 +117,7 @@ impl Sim {
             aether_run: None,
             workspace: base["workspace"].clone().into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/w1-fix-the-widget".into(),
             state: RunState::Running {
                 stage_id: spec.file.stages[0].id.clone(),

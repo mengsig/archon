@@ -549,8 +549,10 @@ fn mode_rule(mode: WorkspaceMode) -> &'static str {
              the task asked you to leave it running; then say in your result what still \
              runs and how to stop it. To keep a server up for a later stage, start it under \
              `setsid`, run it from your worktree, and write its PID, uncommitted, to \
-             `.archon/services/<name>.pid` there: Archon stops it when the run ends, and any \
-             other process you leave there when your stage ends."
+             `.archon/services/<name>.pid` there. Archon stops it when the run ends, and any \
+             other process you leave there when your stage ends. Only when the task itself \
+             requires a service to stay up after the run, launch it with \
+             `AETHER_KEEP_PROCESS=1` before `setsid` and register its PID the same way."
         }
         WorkspaceMode::RepoReadonly => {
             "With a repository, it is a detached snapshot of the commit the repository has \
@@ -1809,7 +1811,11 @@ mod tests {
             );
             assert!(text.contains("Work only in `/w`"), "{kind:?}");
             assert!(
-                text.contains("start it under `setsid`, run it from your worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` there: Archon stops it when the run ends"),
+                text.contains("start it under `setsid`, run it from your worktree, and write its PID, uncommitted, to `.archon/services/<name>.pid` there. Archon stops it when the run ends"),
+                "{kind:?}"
+            );
+            assert!(
+                text.contains("Only when the task itself requires a service to stay up after the run, launch it with `AETHER_KEEP_PROCESS=1` before `setsid` and register its PID the same way."),
                 "{kind:?}"
             );
             assert!(text.contains("`BLOCKED:`"), "{kind:?}");

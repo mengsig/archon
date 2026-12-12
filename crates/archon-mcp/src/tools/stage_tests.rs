@@ -234,6 +234,7 @@ fn item_detail(stage: StageRun) -> ItemDetail {
         aether_run: None,
         workspace: "/srv/wt".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: "archon/x".into(),
         state: RunState::Running {
             stage_id: "review".into(),

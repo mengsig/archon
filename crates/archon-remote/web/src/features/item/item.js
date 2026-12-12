@@ -153,6 +153,7 @@ function renderDetail(ctx, detail, state, { reload, artifacts, panels }) {
   const look = stateLook({ ...item, waiting_on: detail.waiting_on, waiting_reason: detail.waiting_reason });
   panels.details.replaceChildren(...[
     section('Details', detailsCard(detail, summary)),
+    keptServicesSection(detail),
     section('Brief', briefCard(item.brief)),
     section('Stages', stagesTimeline(detail)),
     gatesSection(detail),
@@ -217,6 +218,14 @@ function detailsCard(detail, summary) {
 
 function briefCard(brief) {
   return card(clampedMarkdown(brief ?? '', { limit: BRIEF_CLAMP_CHARS, more: 'Show full brief', className: 'brief' }));
+}
+
+function keptServicesSection(detail) {
+  const services = detail.runs.flatMap((run) => run.kept_services ?? []);
+  if (services.length === 0) return null;
+  return section('Services kept at settlement', card(
+    ...services.map((service) => row(service.name, `PID ${service.pid}`)),
+    h('div', { class: 'card-foot', text: 'Verify the PID on the host before stopping the service.' })));
 }
 
 function gatesSection(detail) {

@@ -8,12 +8,13 @@ use archon_core::error::ArchonError;
 use archon_core::id::{NotificationId, PipelineRunId, QueueItemId};
 use archon_core::model::ModelChoice;
 use archon_core::notify::{FeedEntry, Notification, NotificationKind};
-use archon_core::protocol::ItemQuery;
 use archon_core::protocol::gib;
+use archon_core::protocol::{ItemQuery, RunPlan};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::{PipelineRun, RunState, StageOutcome, StageRun, StageState, Verdict};
 use archon_queue::Store;
+use archon_queue::store::FinishedRun;
 use chrono::TimeDelta;
 
 use super::failure_class::{self, FailureClass};
@@ -75,33 +76,8 @@ pub(super) async fn finish_run(
     };
     Box::pin(delete_role_branches(ctx, &run)).await?;
     let plan = super::plan_view::finished(ctx, table, (&run, &state)).await?;
-    let now = archon_core::now();
-    let finished = {
-        let mut store = ctx.store.lock().await;
-        run.cost_usd = store.spend_for_run(&run.id, archon_core::cost::API_EQUIVALENT)?;
-        run.shipped = match &proof {
-            ShippingProof::Daemon => true,
-            ShippingProof::Stage(id) => store
-                .stage_runs(&run.id)?
-                .iter()
-                .any(|s| &s.stage_id == id && s.state == StageState::Completed),
-            ShippingProof::None => false,
-        };
-        store.kv_delete(&format!("dispatch_model_wait/{}", run.id))?;
-        run.finish(state, now)?;
-        let mut finished =
-            store.finish_run_with_plan(&run, plan.as_ref(), item_state(&run), now)?;
-        if let Some(planned) = &repair {
-            match planned.requeue(&mut store) {
-                Ok(queued) => finished.item = queued,
-                Err(error) => {
-                    tracing::error!(item = %run.item, %error, "automatic repair not queued; the item stays failed");
-                    repair = None;
-                }
-            }
-        }
-        finished
-    };
+    run.kept_services = super::reap::service_handoff(ctx, &run).await?;
+    let finished = persist_finish(ctx, &mut run, state, proof, plan.as_ref(), &mut repair).await?;
     crate::learned::finished(ctx, &run).await;
     let item = finished.item;
     frozen::discard(&ctx.paths.data_dir, &run.id);
@@ -113,19 +89,69 @@ pub(super) async fn finish_run(
     table.gates.forget(&run.id);
     crate::feed::publish(ctx, finished.answers);
     crate::reports::close_stale_questions(ctx).await?;
+    finished_follow_up(ctx, &run, &item, repair, blocker).await
+}
+
+async fn persist_finish(
+    ctx: &DaemonContext,
+    run: &mut PipelineRun,
+    state: RunState,
+    proof: ShippingProof,
+    plan: Option<&RunPlan>,
+    repair: &mut Option<Repair>,
+) -> Result<FinishedRun, ArchonError> {
+    assert!(!run.state.is_terminal(), "the run has yet to settle");
+    assert!(state.is_terminal(), "the new state settles the run");
+    let now = archon_core::now();
+    let mut store = ctx.store.lock().await;
+    run.cost_usd = store.spend_for_run(&run.id, archon_core::cost::API_EQUIVALENT)?;
+    run.shipped = match proof {
+        ShippingProof::Daemon => true,
+        ShippingProof::Stage(id) => store
+            .stage_runs(&run.id)?
+            .iter()
+            .any(|s| s.stage_id == id && s.state == StageState::Completed),
+        ShippingProof::None => false,
+    };
+    store.kv_delete(&format!("dispatch_model_wait/{}", run.id))?;
+    run.finish(state, now)?;
+    let mut finished = store.finish_run_with_plan(run, plan, item_state(run), now)?;
+    if let Some(planned) = repair.as_ref() {
+        match planned.requeue(&mut store) {
+            Ok(queued) => finished.item = queued,
+            Err(error) => {
+                tracing::error!(item = %run.item, %error, "automatic repair not queued; the item stays failed");
+                *repair = None;
+            }
+        }
+    }
+    Ok(finished)
+}
+
+async fn finished_follow_up(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    item: &QueueItem,
+    repair: Option<Repair>,
+    blocker: bool,
+) -> Result<FollowUp, ArchonError> {
+    assert!(run.state.is_terminal(), "only finished runs have cleanup");
+    assert_eq!(run.item, item.id, "the run belongs to the finished item");
     if let Some(repaired) = repair {
-        let mut follow = repaired_follow_up(ctx, &run, &repaired).await?;
-        follow.stacks.extend(stacks_of(ctx, &run).await?);
+        let mut follow = repaired_follow_up(ctx, run, &repaired).await?;
+        follow.stacks.extend(stacks_of(ctx, run).await?);
         return Ok(follow);
     }
     assert!(item.state.is_terminal(), "finish_run settles the item");
-    let pr_url = pr_url(ctx, &run).await?;
-    announce(ctx, &item, Some(&run), blocker, pr_url).await?;
+    let pr_url = pr_url(ctx, run).await?;
+    announce(ctx, item, Some(run), blocker, pr_url).await?;
     let mut follow = FollowUp::poke();
     follow.stop.push(run.id.clone());
-    follow.stacks.extend(stacks_of(ctx, &run).await?);
-    follow.cleanup.extend(cleanup_for(ctx, &item, &run).await?);
-    follow.release_builds.extend(item_build(ctx, &item).await?);
+    follow.stacks.extend(stacks_of(ctx, run).await?);
+    if run.kept_services.is_empty() {
+        follow.cleanup.extend(cleanup_for(ctx, item, run).await?);
+    }
+    follow.release_builds.extend(item_build(ctx, item).await?);
     follow.discard.push(run.id.clone());
     Ok(follow)
 }
@@ -192,6 +218,7 @@ async fn stacks_of(
     Ok(Some(Teardown {
         item: run.item.clone(),
         tree,
+        team: run.team_root.is_some(),
         mark,
     }))
 }
@@ -918,6 +945,7 @@ mod tests {
             aether_run: None,
             workspace: "/archon/worktrees/demo".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: String::new(),
             state: RunState::Failed {
                 stage_id: of.stage_id.clone(),

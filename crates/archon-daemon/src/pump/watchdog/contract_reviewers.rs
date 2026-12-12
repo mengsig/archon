@@ -8,7 +8,7 @@
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::delegation::{REVIEWER_ROLE, WorkerPolicy};
 use archon_core::error::ArchonError;
-use archon_core::id::StageRunId;
+use archon_core::id::{QueueItemId, StageRunId};
 use archon_core::model::ModelRef;
 use archon_core::ports::{Descendant, DescendantState};
 use archon_core::run::StageRun;
@@ -60,9 +60,28 @@ impl StageRead<'_> {
         }
     }
 
+    /// The agents below `lead`. A pinned stage's list must hold `agent` itself: one that
+    /// omits it is no evidence of a free reviewer slot (CR-26).
+    async fn children(
+        self,
+        ctx: &DaemonContext,
+        lead: &AetherAgentId,
+        agent: &AetherAgentId,
+    ) -> Result<Vec<Descendant>, ArchonError> {
+        assert_ne!(lead, agent, "a reviewer is a child of the lead");
+        let children = ctx.backend.descendants(lead).await?;
+        if children.iter().any(|child| child.agent == *agent) {
+            return Ok(children);
+        }
+        self.unanswered(
+            children,
+            "a list of its lead's agents that holds this reviewer",
+        )
+    }
+
     /// What a check reads when its stage's pipeline gives no answer: base's default on a
     /// lookup, a failed check (`Err`) on a pinned stage, so a clamp never runs on a guess.
-    fn unanswered<T>(self, default: T, what: &str) -> Result<T, ArchonError> {
+    pub(super) fn unanswered<T>(self, default: T, what: &str) -> Result<T, ArchonError> {
         match self {
             Self::Lookup => Ok(default),
             Self::Pinned(id) => Err(ArchonError::Policy(format!(
@@ -72,21 +91,28 @@ impl StageRead<'_> {
     }
 }
 
-/// The stage run an over-cap reviewer below `parent` is clamped under: its lead's, read
-/// once, recorded, live, bound to that lead or to none yet, with its pipeline loaded and
-/// its issuing spawn kept. Anything else is `Err`, so the reviewer is cancelled as on base.
+/// The stage run an over-cap reviewer of `parent` is clamped under: the one Archon bound
+/// to `parent` itself, live, of the reviewer's `item`, with its pipeline loaded and its
+/// issuing spawn kept. Anything else is `Err`, so the reviewer is cancelled as on base.
 pub(super) async fn clamp_stage(
     ctx: &DaemonContext,
     parent: &AetherAgentId,
+    item: &QueueItemId,
 ) -> Result<StageRunId, ArchonError> {
     let unknown = |why: String| Err(ArchonError::Policy(format!("its lead {parent}: {why}")));
-    let Some((id, lead)) = lead_stage_run_at(ctx, parent).await? else {
-        return unknown("its stage run is unknown".into());
+    let (stage, run) = {
+        let store = ctx.store.lock().await;
+        let Some(stage) = store.stage_run_by_agent(parent)? else {
+            return unknown("no stage run is bound to it".into());
+        };
+        let run = store.run(&stage.run)?;
+        (stage, run)
     };
-    let stage = ctx.store.lock().await.stage_run(&id)?;
-    assert_eq!(stage.id, id, "the stage run asked for");
-    if let Some(bound) = stage.aether_agent.as_ref().filter(|bound| **bound != lead) {
-        return unknown(format!("{lead} names stage run {id}, which is {bound}'s"));
+    let id = stage.id.clone();
+    assert_eq!(stage.aether_agent.as_ref(), Some(parent), "bound to it");
+    assert_eq!(run.id, stage.run, "the stage's own pipeline run");
+    if run.item != *item {
+        return unknown(format!("stage run {id} works for {}, not {item}", run.item));
     }
     if stage.state.is_terminal() {
         return unknown(format!("stage run {id} has ended"));
@@ -227,14 +253,14 @@ pub(super) async fn round_violation(
         .as_ref()
         .is_some_and(|parent| parent != lead)
     {
-        return Ok(None);
+        return read.unanswered(None, "the lead it is bound to");
     }
     let owed = owed_reviewers(ctx, &stage, read).await?;
     let explicit = read
         .issued(&*ctx.store.lock().await, &stage.id)?
         .is_some_and(|spawn| spawn.explicit_reviews);
     if owed > 0 && explicit && stage.aether_agent.is_some() {
-        let children = ctx.backend.descendants(lead).await?;
+        let children = read.children(ctx, lead, agent).await?;
         return executor::adaptive_reviewer_slot(
             ctx,
             &stage,
@@ -248,7 +274,7 @@ pub(super) async fn round_violation(
     if owed != 1 {
         return Ok(None);
     }
-    let children = ctx.backend.descendants(lead).await?;
+    let children = read.children(ctx, lead, agent).await?;
     if let Some(why) = standard_round_refusal(lead, agent, &children) {
         return Ok(Some(why));
     }
@@ -383,28 +409,19 @@ async fn lead_stage_run(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
 ) -> Result<Option<StageRunId>, ArchonError> {
-    Ok(lead_stage_run_at(ctx, agent).await?.map(|(id, _)| id))
-}
-
-/// [`lead_stage_run`] with the agent whose binding or label named it.
-async fn lead_stage_run_at(
-    ctx: &DaemonContext,
-    agent: &AetherAgentId,
-) -> Result<Option<(StageRunId, AetherAgentId)>, ArchonError> {
     let most = ctx.config.limits.max_delegation_depth;
     let mut at = agent.clone();
     for _ in 0..=most {
         let up = {
             let store = ctx.store.lock().await;
             if let Some(stage) = store.stage_run_by_agent(&at)? {
-                assert_eq!(stage.aether_agent.as_ref(), Some(&at), "bound to it");
-                return Ok(Some((stage.id, at)));
+                return Ok(Some(stage.id));
             }
             store.delegated_parent(&at)?
         };
         let Some(up) = up else {
             // The top agent: a stage agent whose spawn reply is not recorded yet.
-            return Ok(stage_run_of(ctx, &at).await?.map(|id| (id, at)));
+            return stage_run_of(ctx, &at).await;
         };
         assert_ne!(up, at, "an agent is not its own parent");
         at = up;
@@ -421,20 +438,16 @@ async fn stage_run_of(
     if let Some(stage) = ctx.store.lock().await.stage_run_by_agent(parent)? {
         return Ok(Some(stage.id));
     }
-    let held = match super::held_by_aether(ctx, parent).await? {
-        super::Held::Agent(held) => held,
-        super::Held::Gone => return Ok(None),
-        // A failed stage check: an over-cap reviewer whose clamp is due is cancelled.
-        super::Held::Malformed(why) => return Err(ArchonError::Protocol(why)),
-    };
-    let Some(label) = held.pointer("/scope/labels/archon.stage_run") else {
+    // Read as base read it: a reply that is no agent, or no string label, names no stage.
+    let super::Held::Agent(held) = super::held_by_aether(ctx, parent).await? else {
         return Ok(None);
     };
-    let raw = label.as_str().ok_or_else(|| {
-        ArchonError::Protocol(format!(
-            "agent {parent} label archon.stage_run is not a string: {label}"
-        ))
-    })?;
+    let Some(raw) = held
+        .pointer("/scope/labels/archon.stage_run")
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
     let id = StageRunId::parse(raw).map_err(|e| {
         ArchonError::Protocol(format!("agent {parent} label archon.stage_run: {e}"))
     })?;

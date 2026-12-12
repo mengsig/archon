@@ -6,11 +6,13 @@
 use std::collections::BTreeSet;
 
 use archon_core::autonomy::ReviewLevel;
+use archon_core::ports::{RoleRead, RoleUnread};
 use archon_pipeline::review::Verdict;
 use archon_pipeline::review::roles::{
     ReviewBudgetLedger, RoleRecordKind, RoleReviewRecord, RoleVerdict, SelectionCheck,
-    claims_blocker, evaluate_role_rounds,
+    VerificationRole, claims_blocker, evaluate_role_rounds,
 };
+use async_trait::async_trait;
 
 use super::*;
 
@@ -57,6 +59,10 @@ struct Case {
     base: Gate,
     /// Why the gate may be more permissive than base: the base fail-closed bug it fixes.
     fix: Option<&'static str>,
+    /// The role the task objective assigns, with [`H`] and [`B`]: the daemon's assignment.
+    assigned: Option<&'static str>,
+    /// A reviewer message after the task result, walked as a warm re-check.
+    later: Option<String>,
 }
 
 fn case(name: &'static str, summary: String, structured: Option<Value>) -> Case {
@@ -69,6 +75,8 @@ fn case(name: &'static str, summary: String, structured: Option<Value>) -> Case 
         expect: Gate::Refused,
         base: Gate::Refused,
         fix: None,
+        assigned: None,
+        later: None,
     }
 }
 
@@ -87,6 +95,18 @@ impl Case {
     }
     fn fixes(mut self, why: &'static str) -> Self {
         self.fix = Some(why);
+        self
+    }
+    fn assigned(mut self, role: &'static str) -> Self {
+        self.assigned = Some(role);
+        self
+    }
+    fn then_says(mut self, text: String) -> Self {
+        assert!(
+            self.assigned.is_some(),
+            "a warm re-check follows an assignment"
+        );
+        self.later = Some(text);
         self
     }
 }
@@ -177,7 +197,7 @@ fn normal_path() -> Vec<Case> {
             format!("Review result: {}\nVERDICT: BLOCKED", blocked("B1")),
             None,
         )
-        .gates(Refused, Outage),
+        .gates(Refused, Refused),
         case(
             "review-4 #6: labelled multi-line JSON beside its structured result",
             format!(
@@ -467,17 +487,167 @@ fn review_five() -> Vec<Case> {
     ]
 }
 
+/// The #622 final findings: a statement held in an assignment field (QA-1), and the
+/// objective's role binding a result kept as stated to later warm re-checks (QA-10).
+fn final_findings() -> Vec<Case> {
+    use Gate::{Outage, Refused, Ships};
+    let tail = |data: &Value| format!("Reviewed.\nReview result: {data}\nVERDICT: ACCEPTED");
+    let warm = |data: Value| format!("Review result: {data}\nVERDICT: ACCEPTED");
+    let blocking = |data: Value| format!("Review result: {data}\nVERDICT: BLOCKED");
+    let b1 = json!({"id": "B1", "blocking": true, "summary": "a bug"});
+    let t1 = json!([{"id": "T1", "blocking": true, "summary": "fails"}]);
+    let array_t1 = Some(json!([record("tester", "BLOCKED", t1.clone())]));
+    let blocked_t1 = || "T1 fails.\nVERDICT: BLOCKED".to_owned();
+    vec![
+        case(
+            "QA-1 B1 in assigned_range",
+            tail(&accepted()),
+            Some(json!({"assigned_range": b1})),
+        )
+        .assigned("code_reviewer")
+        .gates(Outage, Outage),
+        case(
+            "QA-1 B1 in assigned_role",
+            tail(&accepted()),
+            Some(json!({"assigned_role": b1})),
+        )
+        .assigned("code_reviewer")
+        .gates(Outage, Outage),
+        case(
+            "QA-1 B1 in assigned_role, tester assigned, then a code review acceptance",
+            tail(&accepted()),
+            Some(json!({"assigned_role": b1})),
+        )
+        .assigned("tester")
+        .then_says(warm(accepted()))
+        .gates(Outage, Outage),
+        case(
+            "QA-1 B1 in assigned_role beside a code review acceptance, tester assigned",
+            "Reviewed.\nVERDICT: ACCEPTED".into(),
+            Some(with(accepted(), "assigned_role", b1.clone())),
+        )
+        .assigned("tester")
+        .gates(Outage, Outage),
+        case(
+            "QA-10 array T1, tester assigned, then a code review acceptance",
+            blocked_t1(),
+            array_t1.clone(),
+        )
+        .assigned("tester")
+        .then_says(warm(accepted()))
+        .gates(Refused, Outage),
+        case(
+            "QA-10 array T1, tester assigned, then a tester acceptance",
+            blocked_t1(),
+            array_t1.clone(),
+        )
+        .assigned("tester")
+        .then_says(warm(record("tester", "ACCEPTED", json!([]))))
+        .within(Scenario::BesideAcceptance)
+        .gates(Ships, Ships),
+        case(
+            "QA-10 array T1, tester assigned, then a tester blocker",
+            blocked_t1(),
+            array_t1,
+        )
+        .assigned("tester")
+        .then_says(blocking(record("tester", "BLOCKED", t1)))
+        .gates(Refused, Refused),
+        case(
+            "CR-1 empty array, generic reviewer, then a code review blocker",
+            "Reviewed.".into(),
+            Some(json!([])),
+        )
+        .assigned("reviewer")
+        .then_says(blocking(blocked("B1")))
+        .gates(Refused, Refused),
+        case(
+            "CR-1 empty array, generic Reviewer, then a code review blocker",
+            "Reviewed.".into(),
+            Some(json!([])),
+        )
+        .assigned(" Reviewer ")
+        .then_says(blocking(blocked("B1")))
+        .gates(Refused, Refused),
+    ]
+}
+
+/// The daemon's path after the first lift: the objective's assignment, a later warm
+/// re-check when the case has one, then the lift again.
+async fn assigned_path(lifted: StageOutcome, case: &Case, agent: &AetherAgentId) -> StageOutcome {
+    let role = case
+        .assigned
+        .expect("only an assigned case takes this path");
+    let objective = format!("Review role: {role}\nReview head: {H}\nReview base: {B}");
+    let assigned = with_assignment(lifted, &objective);
+    let Some(text) = &case.later else {
+        return with_text_record(assigned, agent);
+    };
+    let reviewed = role_review(&assigned, &Corpus, &objective).await.unwrap();
+    let message = json!({"seq": 50, "kind": {"content": [{"type": "text", "text": text}]}});
+    let selected = match chain(reviewed, &[message], &Corpus).await.unwrap() {
+        Some((summary, data)) => StageOutcome::Completed {
+            summary,
+            structured: Some(data),
+        },
+        None => assigned,
+    };
+    with_text_record(selected, agent)
+}
+
+/// Reads role results as the daemon does, over the history [`B`] then [`H`].
+struct Corpus;
+
+#[async_trait]
+impl RoleResultReader for Corpus {
+    async fn read(
+        &self,
+        summary: &str,
+        structured: Option<&Value>,
+    ) -> Result<Result<RoleRead, RoleUnread>, ArchonError> {
+        let unread = |role: Option<VerificationRole>, why: String| {
+            let role = role.map(|role| role.as_str().to_owned());
+            Ok(Err(RoleUnread { role, why }))
+        };
+        let verdict = match RoleVerdict::parse(AGENT, summary, structured) {
+            Ok(verdict) => verdict,
+            Err(why) => return unread(VerificationRole::of_result(structured), why),
+        };
+        let at = |raw: &str| {
+            [B, H]
+                .iter()
+                .position(|id| raw.len() >= 7 && id.starts_with(raw))
+        };
+        let (head, base) = (at(&verdict.head), verdict.base.as_deref().map(at));
+        if verdict.coverage_error.is_some() || head.is_none() {
+            return unread(Some(verdict.role), "an unreadable range".into());
+        }
+        if base.is_some_and(|base| base.is_none_or(|base| Some(base) >= head)) {
+            return unread(Some(verdict.role), "the base is not an ancestor".into());
+        }
+        Ok(Ok(RoleRead {
+            role: verdict.role.as_str().to_owned(),
+            head: H.into(),
+            base: base.flatten().map(|_| B.to_owned()),
+        }))
+    }
+}
+
 /// What the gate decides on `case`, read as the daemon reads it.
-fn decide(case: &Case) -> Gate {
+async fn decide(case: &Case) -> Gate {
     let agent = AetherAgentId::parse(AGENT).unwrap();
     let completed = StageOutcome::Completed {
         summary: case.summary.clone(),
         structured: case.structured.clone(),
     };
+    let mut read = with_text_record(completed, &agent);
+    if case.assigned.is_some() {
+        read = assigned_path(read, case, &agent).await;
+    }
     let StageOutcome::Completed {
         summary,
         structured,
-    } = with_text_record(completed, &agent)
+    } = read
     else {
         unreachable!("the lift keeps a completed result completed");
     };
@@ -566,13 +736,14 @@ fn gate_of(ledger: &ReviewBudgetLedger) -> Gate {
     }
 }
 
-#[test]
-fn the_gate_is_never_more_permissive_than_base() {
+#[tokio::test]
+async fn the_gate_is_never_more_permissive_than_base() {
     let corpus: Vec<Case> = [
         normal_path(),
         blocking_records(),
         review_findings(),
         review_five(),
+        final_findings(),
     ]
     .into_iter()
     .flatten()
@@ -584,7 +755,7 @@ fn the_gate_is_never_more_permissive_than_base() {
             "{}: a fix entry is more permissive than base",
             case.name
         );
-        let gate = decide(case);
+        let gate = decide(case).await;
         if gate != case.expect {
             wrong.push(format!(
                 "{}: {gate:?}, expected {:?}",
@@ -640,8 +811,8 @@ fn the_lift_claims_a_blocker_wherever_the_gate_does() {
     );
 }
 
-/// Review 5, QA-1: an assignment never turns a result that is no object into an empty one
-/// a text record could then stand in for.
+/// Review 5, QA-1: an assignment never empties a result that is no object, nor drops a
+/// statement in its assignment fields, for a text record to stand in for.
 #[test]
 fn an_assignment_never_erases_a_result_that_is_no_object() {
     let agent = AetherAgentId::parse(AGENT).unwrap();
@@ -665,4 +836,30 @@ fn an_assignment_never_erases_a_result_that_is_no_object() {
     );
     let read = RoleVerdict::parse(AGENT, "VERDICT: ACCEPTED", structured.as_ref());
     assert!(read.is_err(), "an array result is unreadable: {read:?}");
+    let b1 = json!({"id": "B1", "blocking": true, "summary": "bug"});
+    for key in ["assigned_range", "assigned_role"] {
+        let completed = StageOutcome::Completed {
+            summary: format!(
+                "Reviewed.\nReview result: {}\nVERDICT: ACCEPTED",
+                accepted()
+            ),
+            structured: Some(json!({key: b1})),
+        };
+        let assigned = with_assignment(with_text_record(completed, &agent), &objective);
+        let StageOutcome::Completed { structured, .. } = with_text_record(assigned, &agent) else {
+            unreachable!("the lift keeps a completed result completed");
+        };
+        let data = structured.expect("the assignment binds the result");
+        assert_eq!(data[format!("stated_{key}")], b1, "the statement stays");
+        assert_eq!(
+            data["assigned_role"], "code_reviewer",
+            "the objective binds"
+        );
+        assert!(data["findings"].is_null(), "no text record stands in");
+        let read = RoleVerdict::parse(AGENT, "VERDICT: ACCEPTED", Some(&data));
+        assert!(
+            read.is_err(),
+            "a set-aside blocker is never a pass: {read:?}"
+        );
+    }
 }

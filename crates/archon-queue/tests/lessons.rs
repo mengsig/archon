@@ -558,10 +558,7 @@ fn distillation_rolls_back_late_errors_and_commits_its_outbox_once() {
         .unwrap()
     };
     let first = make("Migration checks catch schema drift.");
-    let invalid = (
-        make("Repeated checks catch drift."),
-        Some(archon_core::id::LessonId::new()),
-    );
+    let invalid = (make("Repeated checks. They catch drift."), None);
     assert!(
         store
             .apply_distillation(&run, vec![(first.clone(), None), invalid], Some(&proposal))

@@ -372,6 +372,20 @@ pub struct LessonDraft {
     pub item: Option<QueueItemId>,
 }
 
+/// What `archon lessons prune` deletes: retracted lessons and, when
+/// `stale_proposed_days` is set, unused proposals older than that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LessonPrune {
+    /// That repository's lessons only; every scope when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_proposed_days: Option<u32>,
+    /// List what would go without deleting it.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LessonQuery {
     /// That repository's lessons and the global ones.

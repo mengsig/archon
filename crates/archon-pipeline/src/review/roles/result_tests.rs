@@ -9,6 +9,79 @@ fn accepted() -> Value {
         "findings": [], "resolved_findings": []})
 }
 
+const BLOCKED_RECORD: &str = r#"{"outcome":"BLOCKED","findings":[{"id":"B1","blocking":true}]}"#;
+
+fn refuses_summary_blocker(body: &str) {
+    let summary = format!("{body}\n\nVERDICT: ACCEPTED");
+    let role = RoleVerdict::parse("agt_reviewer", &summary, Some(&accepted())).unwrap_err();
+    assert!(
+        role.contains("summary claims a blocking finding or outcome"),
+        "{role}"
+    );
+    let passed = json!({"verdict": "pass", "head": HEAD, "base": BASE, "findings": []});
+    let plain =
+        super::Verdict::read_result(&summary, Some(&passed), &Default::default()).unwrap_err();
+    assert!(plain.contains("lists a blocking finding"), "{plain}");
+}
+
+#[test]
+fn a_blocking_record_with_trailing_prose_disputes_acceptance() {
+    refuses_summary_blocker(&format!("> Review result: {BLOCKED_RECORD} (round 1)"));
+}
+
+#[test]
+fn a_blocking_record_in_a_fenced_array_disputes_acceptance() {
+    refuses_summary_blocker(&format!("```json\n[{BLOCKED_RECORD}]\n```"));
+}
+
+#[test]
+fn a_second_record_on_the_same_line_disputes_acceptance() {
+    refuses_summary_blocker(&format!("> {} {BLOCKED_RECORD}", accepted()));
+}
+
+#[test]
+fn a_bare_blocking_finding_disputes_acceptance() {
+    refuses_summary_blocker(r#"> {"id":"B1","blocking":true}"#);
+}
+
+#[test]
+fn a_blocked_outcome_nested_under_a_key_disputes_acceptance() {
+    refuses_summary_blocker(r#"> {"review":{"outcome":"BLOCKED"}}"#);
+}
+
+#[test]
+fn a_blocker_inside_a_malformed_outer_record_disputes_acceptance() {
+    refuses_summary_blocker(
+        "```json\n{,\n  \"outcome\": \"BLOCKED\",\n  \"findings\": [\n    {\"id\": \"B1\", \"blocking\": true}\n  ]\n}\n```",
+    );
+}
+
+#[test]
+fn nested_open_findings_dispute_acceptance() {
+    for open in [
+        r#"{"unresolved_findings":["B1"]}"#,
+        r#"{"resolved_findings":[{"id":"B1","resolved":false}]}"#,
+        r#"{"resolutions":[{"id":"B1","status":"pending"}]}"#,
+    ] {
+        refuses_summary_blocker(&format!("> {{\"review\": [\n> {open}\n> ]}}"));
+    }
+}
+
+#[test]
+fn advisory_findings_and_prose_in_a_json_string_leave_acceptance_readable() {
+    let report = json!({
+        "findings": [{"id":"A1","blocking":false,"severity":"high","summary":"An advisory"}],
+        "resolved_findings": [{"id":"B1","resolved":true,"status":"fixed"}],
+        "evidence": BLOCKED_RECORD,
+    });
+    let summary = format!("> Review result: [{report}]\n\nVERDICT: ACCEPTED");
+    let role = RoleVerdict::parse("agt_reviewer", &summary, Some(&accepted())).unwrap();
+    assert!(role.outcome.is_accepted() && role.coverage_error.is_none());
+    let passed = json!({"verdict": "pass", "head": HEAD, "base": BASE, "findings": []});
+    let plain = super::Verdict::read_result(&summary, Some(&passed), &Default::default()).unwrap();
+    assert!(plain.pass && plain.coverage_error.is_none());
+}
+
 #[test]
 fn summary_examples_and_verdicts_require_the_reviewers_structured_findings() {
     let data = accepted();

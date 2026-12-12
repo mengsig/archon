@@ -1,6 +1,7 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod blockers;
 mod explicit;
 pub mod roles;
 pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
@@ -269,7 +270,10 @@ impl Verdict {
             };
             let data = reclassified.as_ref();
             let disputed = Said::pass_disputed_beside(summary, data, &follow_up, mentions);
-            if disputed || Said::json_taken_back_reading(summary, mentions) {
+            if disputed
+                || Said::json_taken_back_reading(summary, mentions)
+                || blockers::summary_blocks(summary, &follow_up)
+            {
                 return Err(disputed_pass(summary));
             }
             return Ok(read);

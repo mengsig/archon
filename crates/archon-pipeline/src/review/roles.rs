@@ -282,6 +282,11 @@ impl RoleVerdict {
         let (findings, scope_paths) = parse_findings(agent, role, stated, structured)?;
         let (resolved_findings, unresolved_findings) = parse_resolutions(structured)?;
         let outcome = settle_outcome(stated, &findings, &unresolved_findings)?;
+        if outcome.is_accepted() && super::blockers::summary_blocks(summary, &|_| false) {
+            return Err(
+                "the summary claims a blocking finding or outcome alongside an acceptance".into(),
+            );
+        }
         Ok(Self {
             role,
             outcome,
@@ -583,10 +588,7 @@ fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, boo
         None => None,
     };
     let status = match entry.get("status") {
-        Some(Value::String(word)) => Some(matches!(
-            word.trim().to_ascii_lowercase().as_str(),
-            "resolved" | "fixed" | "withdrawn"
-        )),
+        Some(Value::String(word)) => Some(closed_resolution_status(word)),
         Some(_) => {
             return Err(format!(
                 "resolution for {id} must give `status` as a string"
@@ -601,6 +603,13 @@ fn parse_resolution(entry: &Value, listed_resolved: bool) -> Result<(String, boo
         (None, None) => return Err(format!("resolution for {id} must state resolved or not")),
     };
     Ok((id.to_owned(), is_resolved))
+}
+
+pub(super) fn closed_resolution_status(word: &str) -> bool {
+    let word = word.trim();
+    ["resolved", "fixed", "withdrawn"]
+        .into_iter()
+        .any(|closed| word.eq_ignore_ascii_case(closed))
 }
 
 /// The finding ID a string resolution names: the whole string, or the ID

@@ -9,7 +9,7 @@ const REPAIR: &str = " Delegate a fresh reviewer for each unreadable, voided or 
 not message a completed reviewer). Require its verification `role`, `outcome` (ACCEPTED, \
 ACCEPTED_WITH_RECOMMENDATIONS or BLOCKED), full `head` and `base` commits, and a `findings` \
 array (empty for none) in complete_task's top-level `structured` argument, ending its summary \
-with `Review result: <JSON>` then `VERDICT: <outcome>`. For a re-check include \
+with `VERDICT: <outcome>`. For a re-check include \
 `resolved_findings` listing each blocking ID it verified fixed. For an unanchored delta, \
 delegate a fresh whole-change read for that role from the merge base. Then submit the ship \
 record again.";
@@ -204,7 +204,7 @@ mod tests {
             why.contains("agt_r1 (code_reviewer): missing readable outcome"),
             "{why}"
         );
-        assert!(why.contains("`Review result: <JSON>`"), "{why}");
+        assert!(why.contains("`VERDICT: <outcome>`"), "{why}");
         assert!(why.contains("Delegate a fresh reviewer"), "{why}");
         assert!(
             !why.contains("send_message"),
@@ -252,10 +252,7 @@ mod tests {
         alone.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
+            RoleRecordKind::Ineligible { reason: reason() },
         ));
         assert!(
             !alone.has_only_infra() && !alone.has_any_infra(),
@@ -266,20 +263,14 @@ mod tests {
         recheck.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
+            RoleRecordKind::Ineligible { reason: reason() },
         ));
         assert_eq!(recheck.accepted_then_infra(), None, "{recheck:?}");
         let mut replaced = ReviewBudgetLedger::default();
         replaced.record_outcome(record(
             "agt_over",
             None,
-            RoleRecordKind::Ineligible {
-                reason: reason(),
-                blocker: false,
-            },
+            RoleRecordKind::Ineligible { reason: reason() },
         ));
         replaced.record_outcome(read_at(
             "agt_first",

@@ -30,26 +30,18 @@ pub enum RoleRecordKind {
         reason: String,
     },
     /// A review that counts for nothing: Archon's policy voided it (it ran above the effort
-    /// cap, its clamp never finished, or policy cancelled it), or its result contradicted
-    /// itself while claiming a blocker (`blocker`). Neither a verdict nor an outage, it
-    /// excuses no delivery without review, and its role still needs an eligible reviewer:
-    /// after a `blocker` claim, a later verdict of that role.
+    /// cap, its clamp never finished, or policy cancelled it). Neither a verdict nor an
+    /// outage, it excuses no delivery without review, and its role still needs an eligible
+    /// reviewer.
     Ineligible {
         reason: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        blocker: bool,
     },
 }
 
 impl RoleRecordKind {
-    /// Whether this outcome is blocker evidence, which no later outcome erases: a blocking
-    /// verdict, or an unreadable result that claims a blocker.
+    /// Whether this outcome is blocker evidence, which no voiding erases: a blocking verdict.
     pub fn carries_blocker(&self) -> bool {
-        match self {
-            Self::Verdict { outcome, .. } => !outcome.is_accepted(),
-            Self::Ineligible { blocker, .. } => *blocker,
-            Self::Infra { .. } => false,
-        }
+        matches!(self, Self::Verdict { outcome, .. } if !outcome.is_accepted())
     }
 }
 
@@ -202,7 +194,6 @@ impl ReviewBudgetLedger {
             base: None,
             kind: RoleRecordKind::Ineligible {
                 reason: reason.to_owned(),
-                blocker: false,
             },
             ..latest.clone()
         };

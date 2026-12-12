@@ -18,7 +18,8 @@ use crate::{feed, handlers, ops};
 const UPGRADE: &str = "/upgrade";
 const UPDATE: &str = "/update";
 const WATCH: &str = "/watch";
-const UPGRADE_USAGE: &str = "usage: `/upgrade archon|aether|both <version|latest|main> [requeue]` \
+const UPGRADE_USAGE: &str = "usage: `/upgrade [latest|version] [requeue]`, \
+     `/upgrade archon|aether|both <version|latest|main> [requeue]`, \
      or `/upgrade restart [requeue] [keep-aether]`, alone in the message";
 const WATCH_USAGE: &str = "usage: `/watch <registered repository>`, alone in the message";
 const SHARED_REFUSAL: &str = "chat commands are off while Archon shares the operator's Aether \
@@ -30,6 +31,10 @@ const MAX_NEWS_CHARS: usize = 500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Upgrade(UpgradeRequest),
+    Release {
+        version: Option<String>,
+        requeue: bool,
+    },
     Watch(RepoRef),
 }
 
@@ -38,11 +43,11 @@ pub(crate) enum Command {
 pub(crate) fn parse(message: &str) -> Option<(&'static str, Result<Command, String>)> {
     let message = message.trim();
     if let Some(args) = after_name(message, UPGRADE) {
-        return Some((UPGRADE, parse_upgrade(args).map(Command::Upgrade)));
+        return Some((UPGRADE, parse_upgrade(args)));
     }
     if let Some(args) = after_name(message, UPDATE) {
         let update = match args.trim().is_empty() {
-            true => parse_upgrade("both latest").map(Command::Upgrade),
+            true => parse_upgrade("both latest"),
             false => Err("`/update` takes no arguments; `/upgrade` picks versions".to_owned()),
         };
         return Some((UPDATE, update));
@@ -64,9 +69,46 @@ fn after_name<'a>(message: &'a str, name: &str) -> Option<&'a str> {
     (head.eq_ignore_ascii_case(name) && whole_word).then_some(rest)
 }
 
-fn parse_upgrade(args: &str) -> Result<UpgradeRequest, String> {
-    let usage = |why: String| format!("{why}; {UPGRADE_USAGE}");
+fn parse_upgrade(args: &str) -> Result<Command, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
+    if let Some(command) = release_upgrade(&words)? {
+        return Ok(command);
+    }
+    named_upgrade(&words).map(Command::Upgrade)
+}
+
+fn release_upgrade(words: &[&str]) -> Result<Option<Command>, String> {
+    let [first, options @ ..] = words else {
+        return Ok(Some(Command::Release {
+            version: None,
+            requeue: false,
+        }));
+    };
+    if first.eq_ignore_ascii_case("requeue") && options.is_empty() {
+        return Ok(Some(Command::Release {
+            version: None,
+            requeue: true,
+        }));
+    }
+    let version = match UpgradeTarget::parse(first) {
+        Ok(UpgradeTarget::Latest) => None,
+        Ok(UpgradeTarget::Version(version)) => Some(version),
+        _ => return Ok(None),
+    };
+    let requeue = match options {
+        [] => false,
+        [option] if option.eq_ignore_ascii_case("requeue") => true,
+        _ => {
+            return Err(format!(
+                "a release upgrade accepts only the requeue option; {UPGRADE_USAGE}"
+            ));
+        }
+    };
+    Ok(Some(Command::Release { version, requeue }))
+}
+
+fn named_upgrade(words: &[&str]) -> Result<UpgradeRequest, String> {
+    let usage = |why: String| format!("{why}; {UPGRADE_USAGE}");
     let mut request = UpgradeRequest {
         archon: None,
         aether: None,
@@ -74,7 +116,7 @@ fn parse_upgrade(args: &str) -> Result<UpgradeRequest, String> {
         requeue: false,
         keep_aether: false,
     };
-    let options = match words.as_slice() {
+    let options = match words {
         [first, options @ ..] if first.eq_ignore_ascii_case("restart") => options,
         [which, target, options @ ..] => {
             let target = UpgradeTarget::parse(target).map_err(|e| usage(e.to_string()))?;
@@ -124,6 +166,9 @@ async fn apply(
 ) -> Result<Result<String, String>, ArchonError> {
     let done = match command {
         Command::Upgrade(request) => ops::start(ctx, request).await,
+        Command::Release { version, requeue } => {
+            ops::start_release_update(ctx, version.as_deref(), DEFAULT_DRAIN_SECS, requeue).await
+        }
         Command::Watch(repo) => handlers::watch_repo(ctx, &repo).await,
     };
     match done {
@@ -193,8 +238,24 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_upgrades_select_the_archon_release_and_the_default_aether_update() {
+        for (message, version, requeue) in [
+            ("/upgrade", None, false),
+            ("/upgrade latest", None, false),
+            ("/upgrade requeue", None, true),
+            ("/upgrade v9.8.7 requeue", Some("9.8.7".into()), true),
+        ] {
+            assert_eq!(
+                parse(message),
+                Some((UPGRADE, Ok(Command::Release { version, requeue }))),
+                "{message}"
+            );
+        }
+        assert!(refusal("/upgrade latest keep-aether").contains("only the requeue option"));
+    }
+
+    #[test]
     fn a_malformed_upgrade_says_what_is_wrong() {
-        assert!(refusal("/upgrade").starts_with("nothing to upgrade"));
         assert!(refusal("/upgrade archon").starts_with("nothing to upgrade"));
         assert!(refusal("/upgrade archon --locked").contains("is not `latest`"));
         assert!(refusal("/upgrade lavish main").contains("is not archon, aether"));
@@ -209,7 +270,7 @@ mod tests {
             Some((UPDATE, Ok(Command::Upgrade(request)))) => {
                 assert_eq!(request.archon, Some(UpgradeTarget::Latest));
                 assert_eq!(request.aether, Some(UpgradeTarget::Latest));
-                assert!(!request.requeue, "running agents are waited for");
+                assert!(!request.requeue, "the default drain applies");
             }
             other => panic!("parsed as {other:?}"),
         }

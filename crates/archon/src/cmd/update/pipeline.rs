@@ -3,17 +3,19 @@
 mod handover;
 mod state;
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use archon_client::Principal;
 use archon_core::config::{AetherMode, Config};
 use archon_core::update_progress::{self, Phase};
+use archon_daemon::ops::system::{
+    UPDATE_ATTACH, UPDATE_READY, open_update_log, update_worker_command,
+};
 use tokio::process::Child;
 use tokio::sync::watch;
 
@@ -23,7 +25,6 @@ use crate::cli::UpdateArgs;
 
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(250);
-const ATTACH: u8 = 75;
 
 pub(super) async fn launch(
     args: &UpdateArgs,
@@ -84,13 +85,7 @@ fn updater_log(data: &Path) -> anyhow::Result<(File, u64)> {
         "the updater resolves its data directory"
     );
     let path = update_progress::log_path(data);
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let log = open_update_log(data).with_context(|| format!("opening {}", path.display()))?;
     let from = log.metadata()?.len();
     Ok((log, from))
 }
@@ -108,26 +103,22 @@ fn spawn(args: &UpdateArgs, archon: &Path, data: &Path, log: &File) -> anyhow::R
         archon.is_absolute() && data.is_absolute(),
         "the updater has resolved paths"
     );
-    let config = std::path::absolute(archon_core::paths::config_dir())?;
     let socket = std::path::absolute(archon_client::default_socket())?;
-    let mut command = archon_core::daemon_env::detached_command(archon)?;
-    command
-        .args(["_update-worker", "--yes", "--wait", &args.wait.to_string()])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?)
-        .env("ARCHON_DATA_DIR", data)
-        .env("ARCHON_CONFIG_DIR", config)
-        .env("ARCHON_SOCKET", socket);
+    let wait = args.wait.to_string();
+    let version = args
+        .version
+        .as_deref()
+        .map(str::parse::<Version>)
+        .transpose()?
+        .map(|version| version.tag());
+    let mut worker_args = vec!["--wait", &wait];
     if args.requeue {
-        command.arg("--requeue");
+        worker_args.push("--requeue");
     }
-    if let Some(version) = &args.version {
-        let version: Version = version.parse()?;
-        command.args(["--version", &version.tag()]);
+    if let Some(version) = &version {
+        worker_args.extend(["--version", version]);
     }
-    tokio::process::Command::from(command)
-        .kill_on_drop(false)
+    update_worker_command(archon, data, &socket, &worker_args, log)?
         .spawn()
         .context("starting the detached updater")
 }
@@ -145,7 +136,7 @@ impl Observer {
                 status = child.wait() => {
                     let status = status.context("waiting for the detached updater")?;
                     return match status.code() {
-                        Some(code) if code == i32::from(ATTACH) => self.attach(data).await,
+                        Some(code) if code == i32::from(UPDATE_ATTACH) => self.attach(data).await,
                         _ => Ok(status.success()),
                     };
                 }
@@ -203,7 +194,7 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
 
     let data = std::path::absolute(archon_core::paths::data_dir())?;
     let Some(_ownership) = claim(&data)? else {
-        return Ok(ExitCode::from(ATTACH));
+        return Ok(ExitCode::from(UPDATE_ATTACH));
     };
     let archon = installed_archon()?;
     let dir = archon
@@ -221,7 +212,14 @@ pub(super) async fn worker(args: UpdateArgs) -> anyhow::Result<ExitCode> {
         &installed,
     )?;
     state.save(&data)?;
-    if let Err(error) = drive(&mut state, &data, &config).await {
+    let result = async {
+        std::io::stdout()
+            .write_all(UPDATE_READY)
+            .context("acknowledging the release worker's start")?;
+        drive(&mut state, &data, &config).await
+    }
+    .await;
+    if let Err(error) = result {
         let running = handover::inventory(&state, &config).await;
         state.progress.error = Some(format!("{error:#}. {running}"));
         state.note(state.progress.describe());

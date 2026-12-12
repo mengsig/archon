@@ -367,15 +367,19 @@ pub enum Command {
     },
     /// Update archon and Aether, then restart what runs them.
     ///
-    /// After confirmation or with --yes, a detached updater verifies and
+    /// After confirmation on terminal input, or automatically with
+    /// --yes or noninteractive input, a detached updater verifies and
     /// installs the release, runs `aether update`, and hands over archond,
     /// Archon's own aetherd, the orchestrator and remote access. Running
     /// stages recover in Aether. Follow with `archon status` and resume with
     /// `archon update --yes`. Use --no-restart for a binary-only install.
     /// Exit 0: up to date or updated; 10 with --check: a newer release
     /// exists; 1: error.
-    #[command(after_help = "Examples:\n  archon update --check || archon update\n  \
-                            archon update --yes --wait 600")]
+    #[command(
+        visible_alias = "upgrade",
+        after_help = "Examples:\n  archon update --check || archon update\n  \
+                            archon update --yes --wait 600"
+    )]
     Update(UpdateArgs),
     /// Run a confirmed update in the detached updater session.
     #[command(name = "_update-worker", hide = true)]
@@ -1173,14 +1177,13 @@ pub enum DaemonCommand {
         #[arg(long, conflicts_with_all = ["keep_aether", "wait", "requeue"])]
         cancel: bool,
     },
-    /// Install archon and/or aether, then restart as `archon daemon restart`
-    /// does. A cargo build is rebuilt with `cargo install --git`; an
-    /// installer's binary updates itself with `<program> update`.
-    #[command(after_help = "Examples:\n  archon daemon upgrade --archon latest\n  \
+    /// Run the complete release update. Explicit program targets install
+    /// the named programs and restart the daemons.
+    #[command(after_help = "Examples:\n  archon daemon upgrade\n  \
                             archon daemon upgrade --archon main --aether 1.0.7 --wait 600")]
     Upgrade {
         /// What archon to install: a release such as 1.2.3, latest, or main.
-        #[arg(long, value_name = "TARGET", required_unless_present = "aether")]
+        #[arg(long, value_name = "TARGET")]
         archon: Option<String>,
         /// What aether to install: a release, latest, or main (dedicated
         /// mode only: in shared mode the aetherd is the operator's).
@@ -1502,13 +1505,27 @@ mod tests {
         assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
         assert!(!drain.requeue && !keep_aether);
         for args in [
-            vec!["daemon", "upgrade"],
             vec!["daemon", "upgrade", "--archon"],
             vec!["daemon", "restart", "--wait", "later"],
             vec!["daemon", "restart", "--archon", "latest"],
         ] {
             assert!(Cli::try_parse_from([vec!["archon"], args].concat()).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_upgrade_without_targets_requests_the_full_release() {
+        let Command::Daemon(DaemonCommand::Upgrade {
+            archon,
+            aether,
+            drain,
+        }) = parse(&["daemon", "upgrade"])
+        else {
+            panic!("daemon upgrade");
+        };
+        assert_eq!((archon, aether), (None, None));
+        assert_eq!(drain.wait, archon_core::ops::DEFAULT_DRAIN_SECS);
+        assert!(!drain.requeue);
     }
 
     #[test]

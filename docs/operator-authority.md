@@ -88,8 +88,8 @@ loosening from GitHub, explicit or not, asks for confirmation first.
 | Undo an authority change | — | `/archon undo N` | same; the undone change must be in scope | `undo_authority` | same rules as the inverse change; guarded by unchanged state |
 | Say something as the operator (`say`) | `archon say` | — | — | no | — |
 | Restart / attach the orchestrator | `archon orchestrator restart`, `attach` | not implemented | not implemented | no | — |
-| Drained daemon upgrade / restart | `archon daemon upgrade` | `/upgrade` (existing dedicated-TUI command) | no | no | explicit command only |
-| One-command update | `archon update` or the offer at launch | `/upgrade both latest` restarts the daemons | no | no | explicit confirmation, `--yes` or `[update] auto_update` |
+| Targeted daemon upgrade / restart | `archon daemon upgrade --archon` or `archon daemon restart` | `/upgrade <program> <target>` or `/upgrade restart` | no | no | explicit command only |
+| One-command update | `archon update`, `archon daemon upgrade` or the offer at launch | `/upgrade [latest\|version]` or `/update` in dedicated mode | no | no | accepted prompt, explicit unattended command or `[update] auto_update` |
 | Shutdown, setup, destructive GC | CLI only | no | no | no | — |
 
 ### Decisions on a stage agent

@@ -489,16 +489,17 @@ async fn read_reviewer(
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
     let mut read = super::read_settling(result, (&child.agent, ids), open).await?;
-    // As in the gate, a refused reviewer's blockers count but its pass resolves none.
+    // As in the gate, a refused reviewer's blockers count but its pass does not:
+    // no resolution it lists, and no fix inferred from it, can clear one.
     if let (Ok(verdict), Some(_)) = (&mut read, &refusal)
         && verdict.pass
     {
+        verdict.pass = false;
         verdict.resolved_findings.clear();
     }
-    let resolving_pass = |v: &Verdict| v.pass && !v.resolved_findings.is_empty();
     assert!(
-        refusal.is_none() || !read.as_ref().is_ok_and(resolving_pass),
-        "a refused pass resolves nothing"
+        refusal.is_none() || !read.as_ref().is_ok_and(|v| v.pass),
+        "a refused reviewer never passes"
     );
     Ok(read)
 }

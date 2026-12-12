@@ -217,12 +217,14 @@ impl Source {
             let RoleRecordKind::Verdict {
                 findings,
                 resolved_findings,
+                unresolved_findings,
                 ..
             } = &record.kind
             else {
                 continue;
             };
             let role = record.role.expect("a validated verdict has a role");
+            let head = record.head.as_ref();
             for id in resolved_findings {
                 let local = (role, id.as_str());
                 let bare_barred = !self.passed || own_ids.contains(&local);
@@ -232,15 +234,15 @@ impl Source {
                     settled.entry(key).or_default().insert(head.clone());
                 }
             }
+            // A blocker left unresolved by ID is raised again as much as a repeated finding.
+            for id in unresolved_findings {
+                let handoff = (&mut *open, &mut *settled_out);
+                raise_again(handoff, (&mut settled, reraised), (role, id, head));
+            }
             for finding in findings.iter().filter(|f| f.blocking) {
-                if inherited(open, settled_out, &finding.id).is_some_and(|f| f.role == role) {
-                    let at = reraised.entry(finding.id.clone()).or_default();
-                    at.insert(record.head.clone());
-                    settled.remove(&finding.id);
-                    if let Some(reopened) = settled_out.remove(&finding.id) {
-                        open.insert(finding.id.clone(), reopened.finding);
-                    }
-                } else if !self.passed {
+                let handoff = (&mut *open, &mut *settled_out);
+                let again = (role, finding.id.as_str(), head);
+                if !raise_again(handoff, (&mut settled, reraised), again) && !self.passed {
                     raised.insert((role, finding.id.as_str()), finding);
                 }
             }
@@ -292,6 +294,29 @@ impl Source {
                 RoleRecordKind::Infra { .. } => &[],
             })
     }
+}
+
+/// Raise the inherited blocker `id` of `role` again at `head`: it reopens, leaves the
+/// source's own settlements and keeps that head. False when no such blocker is inherited.
+fn raise_again(
+    (open, settled_out): HandoffMut<'_>,
+    (settled, reraised): (&mut BTreeMap<String, BTreeSet<String>>, &mut Reraised),
+    (role, id, head): (VerificationRole, &str, Option<&String>),
+) -> bool {
+    if !inherited(open, settled_out, id).is_some_and(|f| f.role == role) {
+        return false;
+    }
+    reraised
+        .entry(id.to_owned())
+        .or_default()
+        .insert(head.cloned());
+    settled.remove(id);
+    if let Some(reopened) = settled_out.remove(id) {
+        open.insert(id.to_owned(), reopened.finding);
+    }
+    assert!(open.contains_key(id), "a blocker raised again is open");
+    assert!(!settled.contains_key(id), "and no longer settled here");
+    true
 }
 
 /// The inherited blocker `id` names, open or settled by an earlier source.

@@ -1025,6 +1025,33 @@ mod gathered {
 
     #[test]
     fn an_older_resolution_landing_late_never_settles_a_newer_raise() {
+        late_resolution_stays_open(|head, id| {
+            let again = finding(id, "src/old.rs:2", Some("crash"));
+            record(head, vec![again], &[])
+        });
+    }
+
+    #[test]
+    fn an_older_resolution_landing_late_never_settles_a_newer_unresolved_report() {
+        late_resolution_stays_open(|head, id| {
+            let mut left_open = record(head, vec![], &[]);
+            let super::RoleRecordKind::Verdict {
+                outcome,
+                unresolved_findings,
+                ..
+            } = &mut left_open.kind
+            else {
+                unreachable!("a verdict record");
+            };
+            *outcome = super::RoleOutcome::Blocked;
+            unresolved_findings.push(id.to_owned());
+            left_open
+        });
+    }
+
+    /// A draft whose newer head leaves a handed blocker open, recorded before its
+    /// older head's resolution, hands it over open for the next item.
+    fn late_resolution_stays_open(newer_report: fn(&str, &str) -> super::RoleReviewRecord) {
         let mut store = Store::open_in_memory().unwrap();
         let (fix, older, newer, next) = (
             "1".repeat(40),
@@ -1035,15 +1062,11 @@ mod gathered {
         let source = delivered_crash(&mut store, &fix, "src/old.rs:2").item;
         let id = &handed_id(&source, VerificationRole::CodeReviewer, "CR-1");
         let draft = enqueue(&mut store, Some(onto_pr(&fix)));
-        let again = finding(id, "src/old.rs:2", Some("crash"));
         // The newer head's re-raise is recorded before the older head's resolution.
         delivered(
             &mut store,
             &draft,
-            vec![
-                record(&newer, vec![again], &[]),
-                record(&older, vec![], &[id]),
-            ],
+            vec![newer_report(&newer, id), record(&older, vec![], &[id])],
         );
 
         let last = enqueue(&mut store, Some(onto_pr(&newer)));

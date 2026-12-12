@@ -17,7 +17,7 @@ pub(super) async fn outcome(
     task: &AetherTaskId,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<Option<StageOutcome>, ArchonError> {
-    let completed = match client.get_task(task).await {
+    let (completed, objective) = match client.get_task(task).await {
         Ok(record) => {
             if record.id != *task || record.owner.as_ref().is_some_and(|owner| owner != agent) {
                 return Err(ArchonError::Protocol(format!(
@@ -25,14 +25,17 @@ pub(super) async fn outcome(
                 )));
             }
             match task_outcome(&record) {
-                Some(done @ StageOutcome::Completed { .. }) => Some(with_assignment(
-                    with_text_record(done, agent),
-                    &record.objective,
-                )),
+                Some(done @ StageOutcome::Completed { .. }) => (
+                    Some(with_assignment(
+                        with_text_record(done, agent),
+                        &record.objective,
+                    )),
+                    record.objective,
+                ),
                 other => return Ok(other),
             }
         }
-        Err(ArchonError::NotFound(_)) => None,
+        Err(ArchonError::NotFound(_)) => (None, String::new()),
         Err(error) => return Err(error),
     };
     let mut messages = Assistant::new(client, query(agent, task, "agent.message"), agent, task);
@@ -47,7 +50,9 @@ pub(super) async fn outcome(
         });
     };
     let selected = match completed {
-        Some(completed) => latest_word(&mut messages, completed, message, roles).await?,
+        Some(completed) => {
+            latest_word(&mut messages, (completed, &objective), message, roles).await?
+        }
         None => select(None, None, &message)?,
     };
     Ok(Some(with_text_record(selected, agent)))
@@ -62,11 +67,11 @@ fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
     }
 }
 
-/// The completed task's result, or the later message (newest first from `latest`)
-/// whose text replaces it; under role review only a valid warm re-check result does.
+/// The completed task's result (with its task objective), or the later message (newest first
+/// from `latest`) whose text replaces it; under role review only a valid warm re-check does.
 async fn latest_word(
     messages: &mut Assistant<'_>,
-    completed: StageOutcome,
+    (completed, objective): (StageOutcome, &str),
     latest: Value,
     roles: Option<&dyn RoleResultReader>,
 ) -> Result<StageOutcome, ArchonError> {
@@ -90,7 +95,7 @@ async fn latest_word(
     let Some(reader) = roles else {
         return select(Some(completed), Some(order), &latest);
     };
-    let reviewed = role_review(&completed, reader).await?;
+    let reviewed = role_review(&completed, reader, objective).await?;
     match messages.past_chat(latest, reviewed, order, reader).await {
         Ok(Some((summary, data))) => Ok(StageOutcome::Completed {
             summary,
@@ -112,6 +117,7 @@ struct RoleReview {
 async fn role_review(
     completed: &StageOutcome,
     reader: &dyn RoleResultReader,
+    objective: &str,
 ) -> Result<RoleReview, ArchonError> {
     let StageOutcome::Completed {
         summary,
@@ -120,7 +126,7 @@ async fn role_review(
     else {
         unreachable!("only a completed task holds a role verdict");
     };
-    let reviewed = match reader.read(summary, structured.as_ref()).await? {
+    let mut reviewed = match reader.read(summary, structured.as_ref()).await? {
         Ok(read) => RoleReview {
             role: Some(read.role),
             anchors: vec![read.head],
@@ -130,6 +136,14 @@ async fn role_review(
             anchors: Vec::new(),
         },
     };
+    // A result that is no object carries no assigned role, so the objective's role binds it.
+    let range = assignment(objective);
+    let assigned = range["role"].as_str().filter(|role| !role.is_empty());
+    if let Some(assigned) = assigned
+        && structured.as_ref().is_some_and(no_object)
+    {
+        reviewed.role = known_role(assigned).map(str::to_owned);
+    }
     assert!(
         reviewed.anchors.iter().all(|head| !head.is_empty()),
         "an anchor is a resolved head"
@@ -321,13 +335,6 @@ fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOut
 /// each as text. Anything nested deeper may hold a blocker, so it keeps the result as stated.
 fn states_only_coordinates(existing: Option<&Value>) -> bool {
     const WORDS: [&str; 5] = ["role", "verification_role", "head", "base", "assigned_role"];
-    let only_text = |value: &Value, keys: &[&str]| {
-        value.as_object().is_some_and(|fields| {
-            fields
-                .iter()
-                .all(|(key, said)| keys.contains(&key.as_str()) && said.is_string())
-        })
-    };
     let allowed = |key: &str, value: &Value| match key {
         _ if value.is_null() => true,
         _ if WORDS.contains(&key) => value.is_string(),
@@ -342,6 +349,45 @@ fn states_only_coordinates(existing: Option<&Value>) -> bool {
         Some(Value::Object(fields)) => fields.iter().all(|(key, value)| allowed(key, value)),
         Some(_) => false,
     }
+}
+
+/// Whether `value` is an object holding only text under `keys`.
+fn only_text(value: &Value, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, said)| keys.contains(&key.as_str()) && said.is_string())
+    })
+}
+
+/// Whether a structured result is something other than an object: no assignment can bind
+/// it, so it stays as stated, unreadable.
+fn no_object(data: &Value) -> bool {
+    !data.is_null() && !data.is_object()
+}
+
+/// Removes a result's daemon-bound assignment fields. One holding more than text is a
+/// statement: it is kept as `stated_<field>`, which no lift takes for a coordinate.
+fn set_aside_assignment(data: &mut serde_json::Map<String, Value>) {
+    let mut set_aside = false;
+    for key in ["assigned_role", "assigned_range"] {
+        let Some(value) = data.remove(key) else {
+            continue;
+        };
+        let range = key == "assigned_range" && only_text(&value, &["head", "base"]);
+        if !(value.is_null() || value.is_string() || range) {
+            data.insert(format!("stated_{key}"), value);
+            set_aside = true;
+        }
+    }
+    assert!(
+        !data.contains_key("assigned_role") && !data.contains_key("assigned_range"),
+        "only the objective supplies an assignment"
+    );
+    assert!(
+        !set_aside || !states_only_coordinates(Some(&Value::Object(data.clone()))),
+        "a set-aside statement keeps the result from any text record"
+    );
 }
 
 /// Carries `existing` onto the text `record`: daemon-bound assignment fields and every
@@ -573,15 +619,11 @@ fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
         unreachable!("only a completed task contributes review coordinates");
     };
     // A result that is no object stays as stated, unreadable: nothing may replace it.
-    if structured
-        .as_ref()
-        .is_some_and(|data| !data.is_null() && !data.is_object())
-    {
+    if structured.as_ref().is_some_and(no_object) {
         return result;
     }
     if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
-        data.remove("assigned_range");
-        data.remove("assigned_role");
+        set_aside_assignment(data);
     }
     let range = assignment(objective);
     if let Some(role) = range["role"].as_str().filter(|s| !s.is_empty()) {

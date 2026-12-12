@@ -66,7 +66,7 @@ impl RoleResultReader for Linear {
 
 /// The role walk over `messages`, newest first, all after the task result.
 async fn walk(completed: &StageOutcome, messages: &[Value]) -> StageOutcome {
-    let reviewed = role_review(completed, &Linear).await.unwrap();
+    let reviewed = role_review(completed, &Linear, "").await.unwrap();
     let oldest_first: Vec<_> = messages.iter().rev().cloned().collect();
     match chain(reviewed, &oldest_first, &Linear).await.unwrap() {
         Some((summary, data)) => StageOutcome::Completed {
@@ -216,7 +216,7 @@ async fn a_corrected_result_matching_the_assignment_repairs_a_mislabelled_record
         data["role"] = "tester".into();
         data["assigned_role"] = "qa".into();
     });
-    let reviewed = role_review(&mislabelled, &Linear).await.unwrap();
+    let reviewed = role_review(&mislabelled, &Linear, "").await.unwrap();
     assert!(reviewed.anchors.is_empty(), "a role conflict is unreadable");
     assert_eq!(reviewed.role.as_deref(), Some("qa"));
     let as_tester = result_text("ACCEPTED", "7654321", json!({"role": "tester"}));
@@ -448,7 +448,7 @@ async fn a_reviewer_can_repair_a_summary_only_result_in_one_reply() {
         ),
     };
     assert!(
-        role_review(&unread, &Linear)
+        role_review(&unread, &Linear, "")
             .await
             .unwrap()
             .anchors
@@ -478,7 +478,7 @@ async fn a_valid_result_on_the_same_head_repairs_an_unreadable_verdict() {
         missing_findings,
         missing_head,
     ] {
-        let reviewed = role_review(&unreadable, &Linear).await.unwrap();
+        let reviewed = role_review(&unreadable, &Linear, "").await.unwrap();
         assert!(reviewed.anchors.is_empty());
         let text = result_text("ACCEPTED", "1234567", json!({"base": "0000000"}));
         let repaired = walk(&unreadable, &[later(&text)]).await;
@@ -561,7 +561,7 @@ async fn an_unlabelled_or_described_role_still_holds_and_takes_warm_results() {
 #[tokio::test]
 async fn a_result_line_that_fails_to_parse_is_rejected_and_chat_is_not() {
     let blocked = recorded("BLOCKED", blocker());
-    let reviewed = role_review(&blocked, &Linear).await.unwrap();
+    let reviewed = role_review(&blocked, &Linear, "").await.unwrap();
     for text in [
         "Review result: {not json\nVERDICT: ACCEPTED".to_owned(),
         result_text("BLOCKED", "7654321", json!({"findings": []})),
@@ -685,7 +685,7 @@ async fn a_nested_subtype_binds_later_results_to_that_role() {
     let read = head_and_verdict(walk(&readable, &[later(&unlabelled)]).await);
     assert_eq!(read, ("7654321".into(), "VERDICT: ACCEPTED".into()));
     let unreadable = nested_qa("BLOCKED", json!([]));
-    let reviewed = role_review(&unreadable, &Linear).await.unwrap();
+    let reviewed = role_review(&unreadable, &Linear, "").await.unwrap();
     assert_eq!(reviewed.role.as_deref(), Some("qa"));
     let as_code_review = result_text("ACCEPTED", "1234567", json!({"base": "0000000"}));
     assert_eq!(

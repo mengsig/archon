@@ -1812,6 +1812,11 @@ async fn result_of(
     let result = if let Some(stage) = explicit {
         adaptive::result(ctx, &stage, reviewer).await
     } else {
+        if reviewer.role.eq_ignore_ascii_case(REVIEWER_ROLE)
+            && let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await?
+        {
+            return Ok(Ok(reask::unreadable(&reason)));
+        }
         ctx.backend
             .task_outcome(task)
             .await

@@ -17,6 +17,9 @@ pub(super) async fn result(
         .task
         .as_ref()
         .expect("selected reviewer has a task");
+    if let Some(reason) = crate::pump::review_policy_refusal(ctx, reviewer).await? {
+        return Ok(Some(reask::unreadable(&reason)));
+    }
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
     let is_roles = roles.is_some();
     let reader = roles.as_ref().map(|r| r as _);

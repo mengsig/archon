@@ -135,7 +135,12 @@ async fn ask_for_record(
 ) -> Result<bool, ArchonError> {
     let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
     let explicit = issued.is_some_and(|spawn| spawn.explicit_reviews);
-    if !explicit || child.state != DescendantState::Completed {
+    if !explicit
+        || child.state != DescendantState::Completed
+        || crate::pump::review_policy_refusal(ctx, child)
+            .await?
+            .is_some()
+    {
         return Ok(false);
     }
     let task = child.task.as_ref().expect("a settled reviewer has a task");

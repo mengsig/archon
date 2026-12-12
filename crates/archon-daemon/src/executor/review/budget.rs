@@ -138,8 +138,14 @@ pub(super) async fn role_reviewer_slot(
     if !ledger.can_review_head(&head) {
         return Ok(Some("Persistent review budget exhausted. Submit the ship record with the remaining blocker IDs.".into()));
     }
-    if ledger.reservations.contains_key(agent.as_str()) {
-        return Ok(None);
+    if let Some((issued_stage, issued_head)) = ledger.reservations.get(agent.as_str()) {
+        if issued_stage == stage.id.as_str() && issued_head == &head {
+            return Ok(None);
+        }
+        return Ok(Some(
+            "This reviewer was assigned to another stage or head. Delegate a fresh reviewer."
+                .into(),
+        ));
     }
     for (reserved, (issued_stage, issued_head)) in &ledger.reservations {
         if issued_stage == stage.id.as_str() && issued_head == &head {
@@ -285,6 +291,9 @@ async fn read_role_child(
             Ok(None) => "reviewer stopped before returning a verdict".into(),
             Err(error) => return Err(error),
         };
+        return Ok(infra(None, reason));
+    }
+    if let Some(reason) = crate::pump::review_policy_refusal(ctx, child).await? {
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());

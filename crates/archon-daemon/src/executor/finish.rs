@@ -701,6 +701,11 @@ fn failure_notice(item: &QueueItem, run: Option<&PipelineRun>, stages: &[StageRu
         .or(fallback)
         .unwrap_or(error.as_str());
     let title = item.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    // After the clip, as `outcome_text` has it, so a long title never drops it.
+    let title = match &item.risk_acceptance {
+        Some(accepted) => format!("{} [{}]", clip(&title, 120), accepted.line()),
+        None => clip(&title, 120),
+    };
     let cause = notice_sentence(cause);
     let punctuation = if cause.ends_with(['.', '!', '?', '…']) {
         ""
@@ -708,8 +713,7 @@ fn failure_notice(item: &QueueItem, run: Option<&PipelineRun>, stages: &[StageRu
         "."
     };
     format!(
-        "Failed: {} — {stage}: {cause}{punctuation} Full detail: archon queue show {} --full",
-        clip(&title, 120),
+        "Failed: {title} — {stage}: {cause}{punctuation} Full detail: archon queue show {} --full",
         item.id
     )
 }
@@ -769,12 +773,16 @@ async fn local_notice(ctx: &DaemonContext, item: &QueueItem) -> Option<String> {
 }
 
 pub(super) fn outcome_text(item: &QueueItem) -> String {
+    let title = match &item.risk_acceptance {
+        Some(accepted) => format!("{} [{}]", item.title, accepted.line()),
+        None => item.title.clone(),
+    };
     let text = match &item.state {
-        QueueState::Succeeded { summary, .. } => format!("Done: {}. {summary}", item.title),
-        QueueState::Failed { error, .. } => format!("Failed: {}. {error}", item.title),
-        QueueState::Cancelled { reason: Some(r) } => format!("Cancelled: {}. {r}", item.title),
-        QueueState::Cancelled { reason: None } => format!("Cancelled: {}.", item.title),
-        other => format!("{}: {} is {}.", item.id, item.title, other.kind()),
+        QueueState::Succeeded { summary, .. } => format!("Done: {title}. {summary}"),
+        QueueState::Failed { error, .. } => format!("Failed: {title}. {error}"),
+        QueueState::Cancelled { reason: Some(r) } => format!("Cancelled: {title}. {r}"),
+        QueueState::Cancelled { reason: None } => format!("Cancelled: {title}."),
+        other => format!("{}: {title} is {}.", item.id, other.kind()),
     };
     text.trim().to_owned()
 }
@@ -927,6 +935,29 @@ mod tests {
             started_at: of.started_at,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn the_outcome_post_says_the_operator_accepted_the_risk() {
+        use archon_core::autonomy::ReviewLevel;
+        use archon_core::queue::QueueState;
+        use archon_core::risk_acceptance::RiskAcceptance;
+
+        let mut item = crate::knobs::tests::queued_on("direct", ReviewLevel::None);
+        item.title = "Open the socket".into();
+        item.state = QueueState::Succeeded {
+            run: archon_core::id::PipelineRunId::new(),
+            summary: "Opened it.".into(),
+        };
+        assert_eq!(
+            super::outcome_text(&item),
+            "Done: Open the socket. Opened it."
+        );
+        item.set_risk_acceptance(Some(RiskAcceptance::from_cli(archon_core::now())));
+        assert_eq!(
+            super::outcome_text(&item),
+            "Done: Open the socket [risk accepted by operator (operator CLI)]. Opened it."
+        );
     }
 
     #[test]

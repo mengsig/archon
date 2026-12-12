@@ -61,6 +61,7 @@ async fn prepare_member(
     let repo = ctx.store.lock().await.repo(&member.repo)?;
     let env = RepoEnv::new(Some(repo))?;
     let mut patch = member.autonomy;
+    patch.refuse_item_only("an initiative member's autonomy")?;
     if initiative.atomic {
         if patch.merge == Some(MergeMode::Auto) {
             return Err(ArchonError::Invalid(
@@ -126,6 +127,9 @@ async fn prepare_member(
         provider_switch: None,
         initiative: Some(initiative.id.clone()),
         risk: None,
+        risk_accepted: false,
+        risk_acceptance: None,
+        imported_from: None,
         state: QueueState::Queued,
         created_at: initiative.created_at,
         updated_at: initiative.created_at,

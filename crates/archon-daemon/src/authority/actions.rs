@@ -1,10 +1,12 @@
 //! The finite set of commands delegated operator authority can reach.
 
 use archon_core::authority::OperatorMessage;
+use archon_core::autonomy::EscalateMode;
 use archon_core::error::ArchonError;
 use archon_core::protocol::{ClientKind, PauseTarget, Reply, RepoPatch, Request};
-use archon_core::queue::Caps;
+use archon_core::queue::{Caps, QueueItem};
 use archon_core::repo::{Repo, ShipMode};
+use archon_core::risk_acceptance::RiskAcceptance;
 use serde_json::{Value, json};
 
 use crate::{context::DaemonContext, handlers, resolve::RepoEnv};
@@ -61,6 +63,8 @@ pub(super) async fn check_channel(
             let mut rest = patch.clone();
             rest.autonomy.take().is_some() && rest == Default::default()
         }
+        // The operator's citation turns `autonomy.escalate` off as the item is made or retried.
+        Request::Enqueue(_) | Request::RetryItem { .. } => turns_escalate_off(action),
         Request::SteerItem { .. } => false,
         action => action.changes_authority_state(),
     };
@@ -68,6 +72,17 @@ pub(super) async fn check_channel(
         return Err(ArchonError::Forbidden("this action is not available through operator authority; host lifecycle, destructive GC and nested requests stay excluded".into()));
     }
     Ok(())
+}
+
+/// Whether `action` is an enqueue or retry asking for `escalate = off`, the
+/// one reason either goes through operator authority.
+pub(super) fn turns_escalate_off(action: &Request) -> bool {
+    let autonomy = match action {
+        Request::Enqueue(enqueue) => Some(&enqueue.autonomy),
+        Request::RetryItem { autonomy, .. } => autonomy.as_ref(),
+        _ => None,
+    };
+    autonomy.is_some_and(|knobs| knobs.escalate == Some(EscalateMode::Off))
 }
 
 pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Value, ArchonError> {
@@ -78,9 +93,17 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
         Request::UpdateItem { item, .. } => {
             let item = ctx.store.lock().await.item(item)?;
             let policy = RepoEnv::load(ctx, item.repo.as_ref()).await?.autonomy(ctx);
-            Ok(
-                json!({"item":item.id,"autonomy":item.autonomy,"state":item.state,"ceiling":policy.ceiling}),
-            )
+            let mut snapshot = json!({
+                "item": item.id,
+                "autonomy": item.autonomy,
+                "state": item.state,
+                "ceiling": policy.ceiling,
+            });
+            // Only when held, so a snapshot of an item that never had one reads as before 1.7.2.
+            if let Some(accepted) = &item.risk_acceptance {
+                snapshot["risk_acceptance"] = serde_json::to_value(accepted)?;
+            }
+            Ok(snapshot)
         }
         Request::RepoUpdate { repo, .. } | Request::RepoRemove { repo } => {
             match ctx.store.lock().await.repo(repo) {
@@ -113,6 +136,48 @@ pub(super) async fn snapshot(ctx: &DaemonContext, action: &Request) -> Result<Va
     }
 }
 
+/// Refuse escalate=off for `item` before the operator is asked to confirm
+/// what would be refused anyway: another pipeline, an external request, a started build.
+async fn refuse_before_asking(ctx: &DaemonContext, item: &QueueItem) -> Result<(), ArchonError> {
+    use crate::handlers::risk_accept::{Provenance, check_unstarted, decide_for};
+    let operator = Provenance::Operator(RiskAcceptance::from_cli(archon_core::now()));
+    let change = decide_for(ctx, item, Some(EscalateMode::Off), &operator).await?;
+    check_unstarted(item, &change)
+}
+
+/// [`refuse_before_asking`] for an enqueue or retry: what the request itself
+/// shows would be refused; the rest is checked again as it applies.
+async fn refuse_new_before_asking(
+    ctx: &DaemonContext,
+    action: &Request,
+) -> Result<(), ArchonError> {
+    use crate::handlers::risk_accept::DIRECT_ONLY;
+    assert!(turns_escalate_off(action), "only an escalate=off request");
+    match action {
+        Request::Enqueue(enqueue) if enqueue.origin.is_some() => Err(ArchonError::Forbidden(
+            "an item queued for an external request never gets escalate=off; enqueue the work \
+             without that origin"
+                .into(),
+        )),
+        Request::Enqueue(enqueue) => match enqueue.pipeline.as_deref() {
+            Some(pipeline) if pipeline != archon_pipeline::builtin::DEFAULT_PIPELINE => Err(
+                ArchonError::Invalid(format!("{DIRECT_ONLY}; this request names {pipeline:?}")),
+            ),
+            _ => Ok(()),
+        },
+        // A retry starts a new run, so the item's own state is no refusal.
+        Request::RetryItem { item, .. } => {
+            use crate::handlers::risk_accept::{Provenance, decide_for};
+            let item = ctx.store.lock().await.item(item)?;
+            let operator = Provenance::Operator(RiskAcceptance::from_cli(archon_core::now()));
+            decide_for(ctx, &item, Some(EscalateMode::Off), &operator)
+                .await
+                .map(|_| ())
+        }
+        other => unreachable!("not an enqueue or retry: {}", handlers::command_name(other)),
+    }
+}
+
 pub(super) async fn needs_confirmation(
     ctx: &DaemonContext,
     action: &Request,
@@ -120,6 +185,14 @@ pub(super) async fn needs_confirmation(
 ) -> Result<bool, ArchonError> {
     match action {
         Request::Pause(_) | Request::SetDirective { .. } => Ok(false),
+        // Accepting risk loosens: it is confirmed, and refused where GitHub may not loosen.
+        Request::Enqueue(_) | Request::RetryItem { .. } => {
+            if !turns_escalate_off(action) {
+                return Ok(false);
+            }
+            refuse_new_before_asking(ctx, action).await?;
+            Ok(true)
+        }
         Request::SetSettings { repo, settings, .. } => {
             super::settings::loosens(ctx, repo, settings, before).await
         }
@@ -132,6 +205,10 @@ pub(super) async fn needs_confirmation(
             let (base, _) = crate::knobs::item_specs(&env, &item)?;
             let policy = env.autonomy(ctx);
             let autonomy = patch.autonomy.as_ref().expect("allowlisted autonomy patch");
+            if autonomy.escalate == Some(EscalateMode::Off) {
+                refuse_before_asking(ctx, &item).await?;
+                return Ok(true);
+            }
             let after = crate::knobs::revise(&base, item.autonomy, autonomy, &policy)?;
             Ok(crate::knobs::check_raised(&policy, &env, &base, item.autonomy, after).is_err())
         }
@@ -218,14 +295,24 @@ fn higher(old: f64, new: f64) -> bool {
     old != 0.0 && (new == 0.0 || new > old)
 }
 
-pub(super) async fn apply(ctx: &DaemonContext, action: Request) -> Result<Reply, ArchonError> {
+/// Apply `action`; `cited`, the operator message behind it, decides any
+/// `autonomy.escalate` it carries.
+pub(super) async fn apply(
+    ctx: &DaemonContext,
+    action: Request,
+    cited: RiskAcceptance,
+) -> Result<Reply, ArchonError> {
     if let Request::UpdateItem { item, patch } = action {
         return handlers::update_item_autonomy_above_ceiling(
             ctx,
             &item,
             patch.autonomy.expect("allowlisted autonomy patch"),
+            cited,
         )
         .await;
+    }
+    if turns_escalate_off(&action) {
+        return Box::pin(handlers::route_cited(ctx, action, cited)).await;
     }
     // Only callers that checked the finite allowlist and verified authority
     // reach this internal router. No socket identity is fabricated.

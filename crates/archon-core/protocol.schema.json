@@ -602,6 +602,17 @@
       "additionalProperties": false,
       "description": "Some knobs; unset ones come from elsewhere. Used for configured\ndefaults and ceilings, a repository's registry ceiling, and enqueues.",
       "properties": {
+        "escalate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EscalateMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per item only (`off` needs the operator); no ceiling or default reads it."
+        },
         "merge": {
           "anyOf": [
             {
@@ -7538,6 +7549,14 @@
       ],
       "type": "object"
     },
+    "EscalateMode": {
+      "description": "Whether a direct item's build escalates risky work (`on`, the default)\nor builds it because the operator accepted the risk (`off`). Per item\nand operator-only: never a ceiling, default or inherited knob.",
+      "enum": [
+        "on",
+        "off"
+      ],
+      "type": "string"
+    },
     "FailReason": {
       "description": "Why a note failed.",
       "oneOf": [
@@ -9904,6 +9923,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -10032,6 +10062,22 @@
             }
           ],
           "description": "The risk level its last delivery labelled its pull request with."
+        },
+        "risk_acceptance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskAcceptance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The operator citation behind `risk_accepted`."
+        },
+        "risk_accepted": {
+          "default": false,
+          "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+          "type": "boolean"
         },
         "routed_provider": {
           "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -13986,6 +14032,17 @@
         "id": {
           "$ref": "#/$defs/QueueItemId"
         },
+        "imported_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GithubRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+        },
         "initiative": {
           "anyOf": [
             {
@@ -14085,6 +14142,22 @@
             }
           ],
           "description": "The risk level its last delivery labelled its pull request with."
+        },
+        "risk_acceptance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskAcceptance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The operator citation behind `risk_accepted`."
+        },
+        "risk_accepted": {
+          "default": false,
+          "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+          "type": "boolean"
         },
         "routed_provider": {
           "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -14949,6 +15022,17 @@
                 "id": {
                   "$ref": "#/$defs/QueueItemId"
                 },
+                "imported_from": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/GithubRef"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The GitHub issue `import_issue` made it from, whose title and body\nare its brief: like an external origin, it never gets escalate=off."
+                },
                 "initiative": {
                   "anyOf": [
                     {
@@ -15054,6 +15138,22 @@
                     }
                   ],
                   "description": "The risk level its last delivery labelled its pull request with."
+                },
+                "risk_acceptance": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RiskAcceptance"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The operator citation behind `risk_accepted`."
+                },
+                "risk_accepted": {
+                  "default": false,
+                  "description": "Read-only: true only while the operator turned `autonomy.escalate`\noff; always `risk_acceptance.is_some()`, set with it.",
+                  "type": "boolean"
                 },
                 "routed_provider": {
                   "description": "The provider `[models] provider_weights` routed its tier-only choices\nto, chosen once from its id; stages keep it unless their floor rules\nit out. `None` while no weights are set.",
@@ -20625,6 +20725,50 @@
       "required": [
         "reviewed",
         "passed"
+      ],
+      "type": "object"
+    },
+    "RiskAcceptance": {
+      "description": "Who accepted the risk, where and when, as archond verified it.",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/OperatorChannel",
+          "description": "Where the operator said it."
+        },
+        "inbox": {
+          "description": "The operator inbox sequence cited; `None` from the operator's CLI.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quote": {
+          "description": "The operator's words, verbatim and in full, as archond verified them.",
+          "type": "string"
+        },
+        "said_at": {
+          "description": "When the operator said it.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "set_at": {
+          "description": "When archond recorded it on the item.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "who": {
+          "description": "`operator`, or the GitHub login with operator standing.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "quote",
+        "who",
+        "said_at",
+        "set_at"
       ],
       "type": "object"
     },

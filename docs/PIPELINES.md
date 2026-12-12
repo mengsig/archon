@@ -1609,6 +1609,49 @@ alone is no risk. Explicit constraints in the request override the default
 process, and the lead re-reads the request and what it cites, rule by rule
 against its diff and tests, before it commits.
 
+The operator can accept that risk for one item with
+`autonomy.escalate = off` (default `on`; `archon queue add --escalate off`,
+or `/archon item qi_… escalate=off`). The lead then builds risky work
+(security, concurrency, migration, public API) and lists each such risk under
+"Risks accepted by the operator" in the PR body and its summary; it still
+escalates for scope beyond the task, missing access, blocked dependencies or
+a contract it cannot meet. The prompt rewritten is the build's, whatever its
+file is named: the one stage that can commit, a `work` stage, chosen by its
+kind and never by `[pipeline.ship]`. The shipped stage may be that build or a
+later one-agent `review` or `test` stage, whose prompt stays as written. A
+repository override of `direct` that leaves the build ambiguous is refused:
+no `[pipeline.ship]` (so a legacy override whose `kind = "ship"` agent ships
+is refused), a workspace other than `worktree`, more than one `work` or
+`team` stage (such as a shipped `work` report after the build), a `team`
+build, or a build sharing its prompt file with another stage. Granting
+`escalate=off` does not check the override: the refusal comes at run start,
+where the item fails before its run begins, with the reason as its error and
+no prompt rewritten. Only the operator
+can turn it off: their CLI, an `/archon` command, or `request_authority` with
+their citation; anyone can turn
+it `on`. The item shows `risk_accepted` and the citation (`risk_acceptance`),
+and `archon queue show`, the outcome post (a failed one too) and the PR body
+say so. The build prompt names only where the operator said it (`inbox 14,
+Aether operator chat`, a GitHub thread or `operator CLI`); the quote stays in
+the item's citation and the Authority feed, whose `escalate=off` entry names
+the item it was stored on. An item queued for an external GitHub request, an
+item imported from a GitHub issue (`import_issue` records the issue as
+`imported_from`; an earlier import is known by its `imported` link or its
+`github:` import key, a prefix reserved for `import_issue`), an initiative
+member, and a restack fix or refresh archond queued refuse it from every
+caller: enqueue the work afresh as a standalone item. A set stored without
+its Authority entry gets it at daemon start, before its build starts (or the
+build does not start) and before a clear's own entry. It applies
+to `direct` only: any switch (to `direct` too) or inserted stage clears it in
+the steer's own write, and such a steer sets no `escalate` of its own; an item
+a steer reshaped refuses it. A build keeps the prompt it started with, so
+`escalate` changes only while the item is queued or with `retry_item`; a
+steer that changes it lands whole or not at all, so a build that started
+meanwhile gets none of it (no note, no model or effort); a running item that
+holds it is not reshaped. Retries
+keep it; new, dependent and `onto` items, restack fixes and refreshes never
+inherit it.
+
 ### `adaptive`
 
 Use `adaptive` for a repository change where one lead that keeps its

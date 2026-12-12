@@ -126,6 +126,7 @@ mod review_only;
 mod review_policy;
 mod review_rounds;
 mod reviewer_unable;
+mod risk_accepted;
 mod risk_label;
 mod server;
 mod services;

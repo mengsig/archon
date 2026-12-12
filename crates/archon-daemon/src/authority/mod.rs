@@ -46,7 +46,7 @@ pub(crate) async fn request(
         return answer_gate(ctx, &message, question, text).await;
     }
     let _changes = ctx.authority_changes.lock().await;
-    perform(ctx, &message, action, false).await
+    perform(ctx, (&message, quote), action, false).await
 }
 
 pub(crate) async fn command(
@@ -59,7 +59,7 @@ pub(crate) async fn command(
     let _changes = ctx.authority_changes.lock().await;
     let action = commands::parse(ctx, text).await?;
     Some(match action {
-        Ok(action) => perform(ctx, message, action, true).await,
+        Ok(action) => perform(ctx, (message, &message.text), action, true).await,
         Err(error) => Err(error),
     })
 }
@@ -88,12 +88,14 @@ pub(crate) async fn socket_settings(
         at: entry.at,
     };
     let before = actions::snapshot(ctx, &action).await?;
-    apply_audited(ctx, &evidence, action, before).await
+    let quote = evidence.text.clone();
+    apply_audited(ctx, (&evidence, &quote), action, before).await
 }
 
+/// Check and apply `action`, which `message` authorizes in the words `quote`.
 async fn perform(
     ctx: &DaemonContext,
-    message: &OperatorMessage,
+    (message, quote): (&OperatorMessage, &str),
     action: Request,
     explicit: bool,
 ) -> Result<Reply, ArchonError> {
@@ -107,9 +109,9 @@ async fn perform(
                 "GitHub loosening is disabled by authority.github_may_loosen".into(),
             ));
         }
-        return confirmations::ask(ctx, message, action, before).await;
+        return confirmations::ask(ctx, (message, quote), action, before).await;
     }
-    apply_audited(ctx, message, action, before).await
+    apply_audited(ctx, (message, quote), action, before).await
 }
 
 async fn answer_gate(
@@ -160,13 +162,17 @@ async fn answer_gate(
     Ok(Reply::Question(answered))
 }
 
+/// Apply `action` under `message`'s authority, quoted as `quote`, and
+/// record it in the Authority feed.
 pub(crate) async fn apply_audited(
     ctx: &DaemonContext,
-    message: &OperatorMessage,
+    (message, quote): (&OperatorMessage, &str),
     action: Request,
     before: Value,
 ) -> Result<Reply, ArchonError> {
     let label = crate::handlers::command_name(&action);
+    let cited =
+        archon_core::risk_acceptance::RiskAcceptance::cited(message, quote, archon_core::now())?;
     audit(
         ctx,
         message,
@@ -176,7 +182,7 @@ pub(crate) async fn apply_audited(
         serde_json::to_value(&action)?,
     )
     .await?;
-    match actions::apply(ctx, action.clone()).await {
+    match actions::apply(ctx, action.clone(), cited).await {
         Ok(reply) => {
             let after = actions::snapshot(ctx, &action).await?;
             history::record(ctx, message, &action, before, after).await?;

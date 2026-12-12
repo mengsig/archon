@@ -29,7 +29,9 @@ pub(super) fn notices(item: &QueueItem) -> Vec<EnqueueNotice> {
     let title = item.title.to_lowercase();
     let brief = item.brief.to_lowercase();
     let mut notices = Vec::new();
-    if item.pipeline == DEFAULT_PIPELINE && (describes_risk(&title) || describes_risk(&brief)) {
+    // The operator accepted the risk on purpose: no advice to move it.
+    let advisable = item.pipeline == DEFAULT_PIPELINE && !item.risk_accepted;
+    if advisable && (describes_risk(&title) || describes_risk(&brief)) {
         notices.push(EnqueueNotice::DirectRisk);
     }
     if bundles_fixes(&title, &brief) {

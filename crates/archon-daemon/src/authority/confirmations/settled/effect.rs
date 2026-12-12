@@ -8,8 +8,14 @@ use crate::{context::DaemonContext, github, handlers};
 /// `true` means the change is in force. `false` includes effects we cannot
 /// prove from a read, such as confirming a lesson or creating feedback.
 pub(super) async fn check(ctx: &DaemonContext, action: &Request) -> Result<bool, ArchonError> {
-    assert!(action.changes_authority_state(), "only confirmable actions");
+    let escalate_off = crate::authority::actions::turns_escalate_off(action);
+    assert!(
+        action.changes_authority_state() || escalate_off,
+        "only confirmable actions"
+    );
     match action {
+        // A new item or run is never in force before the "yes" makes it.
+        Request::Enqueue(_) | Request::RetryItem { .. } => Ok(false),
         Request::SetSettings {
             repo,
             settings,

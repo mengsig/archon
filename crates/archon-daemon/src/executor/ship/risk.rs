@@ -79,18 +79,10 @@ pub(crate) async fn label(
     assert!(!labelling.against.is_empty(), "the diff's base is named");
     let binary = &ctx.config.github.binary;
     let mut shown = view(binary, repo, url).await;
-    if let (Some(item), Ok(shown)) = (item, &mut shown) {
-        let item = ctx.store.lock().await.item(item)?;
-        if item.intent.is_some() {
-            let readiness =
-                super::super::acceptance::readiness(ctx, &item, crate::readers::ReadOn::Writer)
-                    .await?;
-            shown.body = acceptance_body(
-                &shown.body,
-                &super::super::acceptance::readiness_text(&readiness, item.autonomy.proposal),
-            );
-        }
-    }
+    let accepted = match (item, &mut shown) {
+        (Some(item), Ok(shown)) => item_says(ctx, item, shown).await?,
+        _ => None,
+    };
     let mut assessment = labelling.assessment.clone();
     if labelling.onto {
         let before = shown
@@ -118,6 +110,7 @@ pub(crate) async fn label(
                 assessment: &assessment,
                 labelling: &labelling,
                 label: &label_note,
+                accepted: accepted.as_deref(),
             };
             write_sections(ctx, repo, url, &shown.body, sections).await
         }
@@ -135,12 +128,41 @@ pub(crate) async fn label(
     Ok(note)
 }
 
+/// Add the readiness of an item with an intent to `shown`'s body; the line
+/// saying the operator accepted the item's risk, if they did.
+async fn item_says(
+    ctx: &DaemonContext,
+    item: &QueueItemId,
+    shown: &mut Shown,
+) -> Result<Option<String>, ArchonError> {
+    let item = ctx.store.lock().await.item(item)?;
+    assert_eq!(
+        item.risk_accepted,
+        item.risk_acceptance.is_some(),
+        "risk accepted exactly when it is cited"
+    );
+    if item.intent.is_some() {
+        let readiness =
+            super::super::acceptance::readiness(ctx, &item, crate::readers::ReadOn::Writer).await?;
+        shown.body = acceptance_body(
+            &shown.body,
+            &super::super::acceptance::readiness_text(&readiness, item.autonomy.proposal),
+        );
+    }
+    Ok(item
+        .risk_acceptance
+        .as_ref()
+        .map(|accepted| accepted.line()))
+}
+
 /// What Archon writes into a pull request body besides the label.
 struct Sections<'a> {
     assessment: &'a Assessment,
     labelling: &'a Labelling<'a>,
     /// How setting the label went, in one sentence.
     label: &'a str,
+    /// That the operator accepted the item's risk, citing them.
+    accepted: Option<&'a str>,
 }
 
 /// Upload the evidence's screenshots, then write `body` with Archon's
@@ -168,7 +190,10 @@ async fn write_sections(
 fn composed(body: &str, sections: &Sections<'_>, hosted: &Hosted) -> (String, Option<String>) {
     let (labelling, outcome) = (sections.labelling, sections.labelling.outcome);
     let level = sections.assessment.level;
-    let summary = layout::summary_section(level, outcome.by, outcome.summary);
+    let summary = match sections.accepted {
+        Some(line) => layout::accepted_summary_section(level, outcome.by, outcome.summary, line),
+        None => layout::summary_section(level, outcome.by, outcome.summary),
+    };
     let evidence = shown::section(outcome.evidence, outcome.by, hosted);
     let facts = Evidence {
         diff: labelling.diff,
@@ -377,6 +402,48 @@ mod tests {
             acceptance_body(&body, "Passed"),
             body.replace("Pending", "Passed")
         );
+    }
+
+    #[test]
+    fn a_risk_accepted_item_says_so_in_the_pull_request_body() {
+        let evidence = shown::Evidence::default();
+        let assessment = Assessment {
+            level: RiskLevel::High,
+            decided: "implement proposed it".into(),
+            why: "touches the socket's permissions".into(),
+        };
+        let labelling = Labelling {
+            assessment: assessment.clone(),
+            onto: false,
+            preserve_body: false,
+            diff: None,
+            against: "main".into(),
+            checks: &[],
+            review: None,
+            outcome: Outcome {
+                by: "implement",
+                summary: Some("Opened the socket to the group."),
+                evidence: &evidence,
+                source: None,
+            },
+        };
+        let mut sections = Sections {
+            assessment: &assessment,
+            labelling: &labelling,
+            label: "`risk: high` is set.",
+            accepted: None,
+        };
+        let (plain, _) = composed("Body text.", &sections, &Hosted::new());
+        assert!(!plain.contains("risk accepted"), "{plain}");
+        sections.accepted = Some("risk accepted by operator (inbox 14)");
+        let (body, _) = composed("Body text.", &sections, &Hosted::new());
+        let summary = &body[..body.find("## What changed").expect("the summary")];
+        assert!(summary.contains("Risk level: high"), "{body}");
+        assert!(
+            summary.contains("**risk accepted by operator (inbox 14).**"),
+            "{body}"
+        );
+        assert!(body.contains("Body text."), "{body}");
     }
 
     #[test]

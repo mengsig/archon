@@ -42,14 +42,35 @@ pub fn wrap(start: &str, end: &str, inner: &str) -> String {
 /// The summary section: the risk level, then what changed at a high level
 /// as stage `by` said in `summary`, or that it said nothing.
 pub fn summary_section(level: RiskLevel, by: &str, summary: Option<&str>) -> String {
+    let inner = format!("Risk level: {level}\n\n{}", what_changed(by, summary));
+    wrap(SUMMARY_START, SUMMARY_END, &inner)
+}
+
+/// [`summary_section`] for an item whose operator accepted its risk:
+/// `accepted` says so, citing them, under the level.
+pub fn accepted_summary_section(
+    level: RiskLevel,
+    by: &str,
+    summary: Option<&str>,
+    accepted: &str,
+) -> String {
+    let accepted = accepted.trim();
+    assert!(!accepted.is_empty(), "the acceptance is said");
+    assert!(!accepted.contains('\n'), "one line: {accepted:?}");
+    let what = what_changed(by, summary);
+    let inner = format!("Risk level: {level}\n\n**{accepted}.**\n\n{what}");
+    wrap(SUMMARY_START, SUMMARY_END, &inner)
+}
+
+/// The "What changed" heading and `by`'s summary under it.
+fn what_changed(by: &str, summary: Option<&str>) -> String {
     assert!(!by.is_empty(), "a stage wrote the change");
     let summary = summary.map(str::trim).filter(|s| !s.is_empty());
     let what = match summary {
         Some(summary) => summary.to_owned(),
         None => format!("_No high-level summary: `{by}` gave no `pr.summary`._"),
     };
-    let inner = format!("Risk level: {level}\n\n## What changed\n\n{what}");
-    wrap(SUMMARY_START, SUMMARY_END, &inner)
+    format!("## What changed\n\n{what}")
 }
 
 /// `body` with `top` sections above its own text and `bottom` ones below,

@@ -29,7 +29,7 @@ pub(super) use owed::{Locks, tell};
 pub(crate) use owed::{deliver, owed};
 pub(crate) use plan::started_stages;
 pub(crate) use shape::{Current, Sources, kept_shape};
-pub(crate) use shape::{correct_shaped, reshape, shaped, shaped_in, switched_to};
+pub(crate) use shape::{correct_shaped, reshape, reshaped, shaped, shaped_in, switched_to};
 
 use owed::Delivery;
 use plan::{Change, Tune};

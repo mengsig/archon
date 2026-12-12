@@ -247,6 +247,7 @@ pub(super) fn plan_field_count(conn: &Connection) -> Result<PlanFieldCount, Arch
 /// Rewrites every derived column from `item`, so columns and `data` agree.
 pub(super) fn write_columns(conn: &Connection, item: &QueueItem) -> Result<(), ArchonError> {
     let item = &*as_stored(item);
+    super::risk_audit::record(conn, item)?;
     let changed = conn
         .execute(
             "UPDATE items SET repo = ?2, pipeline = ?3, priority = ?4, state = ?5, tags = ?6,
@@ -505,6 +506,7 @@ fn insert_requested_in(
     stored.supersedes = supersedes(tx, &stored)?;
     let item = &stored;
     check_dependencies(tx, &item.id, &item.dependencies)?;
+    super::risk_audit::record(tx, item)?;
     tx.execute(
         "INSERT INTO items (id, repo, pipeline, priority, state, tags, idempotency_key,
                             request, created_at, updated_at, data, initiative_id)

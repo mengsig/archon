@@ -37,7 +37,7 @@ pub(crate) fn user(text: &str) -> Value {
     json!({"kind":"message","from":{"actor":"user"},"content":[{"type":"text","text":text}]})
 }
 
-async fn deliver_at(h: &Harness, seq: u64, kind: Value, at: archon_core::Timestamp) {
+pub(crate) async fn deliver_at(h: &Harness, seq: u64, kind: Value, at: archon_core::Timestamp) {
     let event = parse_event(json!({"seq":seq,"at":at,"agent_id":ORCHESTRATOR,
         "kind":{"type":"inbox.delivered","item":{"seq":seq,"kind":kind}}}))
     .unwrap();

@@ -75,6 +75,7 @@ loosening from GitHub, explicit or not, asks for confirmation first.
 | Verification tiers (`integration_branch`, `release_branch`, fast and full checks, the confirmed committed fast check) | `archon repo set --integration-branch …` | — | — | `repo_update` | any change |
 | Saved defaults, ceiling, budgets and pipeline | `archon settings [--repo R] --set JSON` / `--reset` | `/archon set [--repo R] key=value` / `reset` | this thread's repository only (`--repo R`); global **refused** | `set_settings`, `reset_settings` | when effective or stored permission rises, a budget loosens, or the default pipeline changes |
 | Item autonomy after enqueue / delivery | socket `update_item` | `/archon item qi_… merge=auto` | items of this thread's repository only | autonomy-only `update_item` | when a changed knob exceeds its ceiling |
+| Accept risk on a direct item (`autonomy.escalate=off`) | `archon queue add --escalate off`, socket `update_item` | `/archon item qi_… escalate=off` | items of this thread's repository only | `enqueue`, `retry_item` or autonomy-only `update_item` with the citation | always for a cited request; an explicit `/archon` command applies at once (GitHub: refused with `github_may_loosen=false`) |
 | Caps and budgets (`set_caps`) | `archon queue caps` | `/archon apply {…}` | **refused** (global) | `set_caps` | when any limit rises, is cleared (zero) or budgets are turned off |
 | Hard pause | `archon pause --hard` | `/archon pause --hard` | **refused** (global) | `pause` | no |
 | Hard resume | `archon resume --hard` | `/archon resume --hard` | **refused** (global) | `resume` | always |
@@ -347,6 +348,29 @@ still owed locally; an attempt already in flight can still reach GitHub. It
 does **not** disable auto-merge already enabled there. Atomic-initiative
 members remain manual even after success and even with a ceiling override.
 Stage-changing autonomy cannot be combined with `model_plan` in one update.
+
+`autonomy.escalate=off` (direct pipeline only) is operator-only and is no
+ceiling knob: it never raises a ceiling and no default or maximum can set it.
+`request_authority` can `enqueue` or `retry_item` with it, or `update_item`
+an item to it, citing the operator; accepting risk loosens, so the operator
+confirms it, and GitHub is refused when `github_may_loosen` is off. An item
+whose build has started or succeeded keeps its `escalate`. A call without that citation, an agent,
+relay or stage message, or a web observer is refused. An item queued for an
+external GitHub request, an item imported from a GitHub issue (by its
+`imported_from`, `imported` link or `github:` import key), an initiative
+member, and a restack fix or refresh archond queued refuse it from every
+caller, the operator's CLI and
+comments on that thread included: enqueue the work afresh as a standalone
+item. A whole-message command is trimmed once, so the evidence quotes the
+words it was parsed from; a citation that quotes no words is refused, and a
+GitHub command whose words start past the first 4000 characters, which its
+evidence keeps, is ignored. Every
+stored set writes an `escalate=off` Authority entry naming its item (a cited
+enqueue's new item too) and the citation, besides the request's own entry,
+once, in one transaction with a per-item marker. Daemon start, build start
+(or the build does not start) and a clear restore a missing entry.
+`escalate=on` is a tightening anyone may set; it clears the
+acceptance. See [the `direct` pipeline](PIPELINES.md#direct).
 
 An item ceiling exception is saved atomically with its knobs. It covers only
 the exact approved values of explicitly named knobs on that item, survives

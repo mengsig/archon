@@ -195,6 +195,14 @@ pub fn item_detail(detail: &ItemDetail, names: &RepoNames, full: bool) -> String
         archon_core::cost::format_usd(detail.spent_usd)
     );
     let _ = writeln!(out, "autonomy: {}", item.autonomy.describe());
+    if let Some(accepted) = &item.risk_acceptance {
+        let _ = writeln!(
+            out,
+            "escalate: off, {} — {}",
+            sanitize_line(&accepted.line()),
+            sanitize_line(&accepted.describe())
+        );
+    }
     if let Some(provider) = &item.routed_provider {
         let _ = writeln!(out, "routed provider: {}", sanitize_line(provider));
     }
@@ -584,6 +592,9 @@ mod tests {
             model_reasons: None,
             budget_usd: None,
             risk: None,
+            risk_accepted: false,
+            risk_acceptance: None,
+            imported_from: None,
             state: QueueState::Queued,
             autonomy: Autonomy::default(),
             origin: None,
@@ -751,6 +762,20 @@ mod tests {
         let text = item_detail(&detail, &RepoNames::new(), false);
         assert!(text.contains(&format!("supersedes: {prior}")), "{text}");
         assert!(text.contains(detail.item.id.as_str()), "{text}");
+    }
+
+    #[test]
+    fn item_detail_says_the_operator_accepted_the_risk() {
+        let mut detail = detail_with_stages();
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        assert!(!text.contains("risk accepted"), "{text}");
+        let accepted = archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now());
+        detail.item.set_risk_acceptance(Some(accepted));
+        let text = item_detail(&detail, &RepoNames::new(), false);
+        assert!(
+            text.contains("escalate: off, risk accepted by operator (operator CLI) — operator CLI, operator at"),
+            "{text}"
+        );
     }
 
     #[test]

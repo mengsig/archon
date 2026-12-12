@@ -472,10 +472,9 @@ impl Eligibility {
             self.refusal.is_none(),
             "admitted configuration passed the check"
         );
-        let same_model = match aliases.get(model) {
-            Some(canonical) => canonical == &admitted.model,
-            None => model == &admitted.model || admitted.reported_aliases.contains(model),
-        };
+        let same_model = model == &admitted.model
+            || admitted.reported_aliases.contains(model)
+            || aliases.get(model) == Some(&admitted.model);
         same_model && effort == admitted.effort
     }
 
@@ -996,6 +995,36 @@ pub(crate) async fn prune_stage_agents(
 mod reviewer_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reviewer_admission_keeps_exact_spellings_when_aliases_are_remapped() {
+        let model: ModelRef = "codex/canonical".parse().unwrap();
+        let reported: ModelRef = "codex/reported".parse().unwrap();
+        let replacement: ModelRef = "codex/replacement".parse().unwrap();
+        let new_alias: ModelRef = "codex/new-alias".parse().unwrap();
+        let task = AetherTaskId::parse("tsk_review").unwrap();
+        let admission = Eligibility {
+            task: None,
+            refusal: None,
+            admitted: Some(ReviewerAdmission {
+                model: model.clone(),
+                effort: Effort::Medium,
+                reported_aliases: vec![reported.clone()],
+            }),
+        };
+        let aliases = Aliases::from([
+            (reported.clone(), replacement.clone()),
+            (new_alias.clone(), model.clone()),
+        ]);
+
+        assert!(admission.applies(&task, (&reported, Effort::Medium), &aliases));
+        assert!(admission.applies(&task, (&new_alias, Effort::Medium), &aliases));
+        assert!(!admission.applies(&task, (&replacement, Effort::Medium), &aliases));
+        assert!(!admission.applies(&task, (&reported, Effort::High), &aliases));
+
+        let aliases = Aliases::from([(model.clone(), replacement)]);
+        assert!(admission.applies(&task, (&model, Effort::Medium), &aliases));
+    }
 
     #[test]
     fn named_reviewers_are_held_to_their_model_and_at_least_their_effort() {

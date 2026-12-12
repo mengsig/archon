@@ -108,12 +108,18 @@ pub(super) async fn adaptive_reads(
     stage: &StageRun,
     beneath: &[Descendant],
 ) -> Result<Vec<Read>, ArchonError> {
-    Ok(ordered_reads(ctx, stage, beneath, &[]).await?.0)
+    Ok(ordered_reads(ctx, stage, beneath, &[]).await?.reads)
 }
 
 pub(super) enum Delivery {
     Ordinary(Option<review::CapFindings>),
     Draft,
+}
+
+struct OrderedReads {
+    reads: Vec<Read>,
+    unknown_order: bool,
+    incomplete_saved_pass: bool,
 }
 
 // Coverage can drop a pass when the target advances. Enumerate the attempt before
@@ -123,7 +129,7 @@ async fn ordered_reads(
     stage: &StageRun,
     beneath: &[Descendant],
     verified: &[Read],
-) -> Result<(Vec<Read>, bool), ArchonError> {
+) -> Result<OrderedReads, ArchonError> {
     let tally = rounds::load_from(&*ctx.store.lock().await, &stage.id)?;
     let earlier = tally.earlier.unwrap_or_default();
     let children = confirm::reviewers(lead_of(stage)?, beneath)
@@ -134,9 +140,10 @@ async fn ordered_reads(
         .reports
         .iter()
         .filter(|r| !beneath.iter().any(|c| c.agent.as_str() == r.agent))
-        .filter_map(|r| Some((r.agent.as_str(), r.verdict()?)))
+        .filter_map(|r| Some((r.agent.as_str(), (r, r.verdict()?))))
         .collect();
     let has_missing = !saved.is_empty();
+    let incomplete_saved_pass = saved.values().any(|(report, _)| report.head_only_refusal());
     let mut unknown_order = false;
     if has_missing {
         let positions: BTreeMap<_, _> = tally
@@ -159,7 +166,7 @@ async fn ordered_reads(
     }
     let mut reads = Vec::with_capacity(ordered.len());
     for (agent, child) in ordered {
-        let verdict = if let Some(stored) = saved.remove(agent) {
+        let verdict = if let Some((_, stored)) = saved.remove(agent) {
             stored
         } else if !has_missing
             && let Some((_, verdict)) = verified.iter().find(|(id, _)| id == agent)
@@ -175,7 +182,11 @@ async fn ordered_reads(
         reads.push((agent.to_owned(), verdict));
     }
     assert!(saved.is_empty(), "each retained report was placed");
-    Ok((reads, unknown_order))
+    Ok(OrderedReads {
+        reads,
+        unknown_order,
+        incomplete_saved_pass,
+    })
 }
 
 async fn current_verdict(
@@ -207,7 +218,11 @@ pub(super) async fn record_delivery(
     record: &mut serde_json::Value,
 ) -> Result<Delivery, ArchonError> {
     let verified = found.as_ref().map_or(&[][..], |pass| pass.reads.as_slice());
-    let (reads, unknown_order) = ordered_reads(ctx, stage, beneath, verified).await?;
+    let OrderedReads {
+        reads,
+        unknown_order,
+        incomplete_saved_pass,
+    } = ordered_reads(ctx, stage, beneath, verified).await?;
     let head = super::super::restatement::corrections::head_of(&run.workspace).await?;
     let stages = ctx.store.lock().await.stage_runs(&stage.run)?;
     let prior = review::previous_cap_draft(&stages, stage);
@@ -223,25 +238,19 @@ pub(super) async fn record_delivery(
     let heads = decision.heads;
     let mut cap = delivery_findings(&run.workspace, &head, &reads, prior, decision)?;
     cap.before_cap = !capped;
-    let pending = trivial::pending(&run.workspace, &head, &reads, |verdict| verdict.pass)?;
-    if capped {
-        for sha in pending {
-            let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
-            if !cap.blockers.contains(&blocker) {
-                cap.blockers.push(blocker);
-            }
-        }
-    } else if !pending.is_empty() {
-        let why = format!(
-            "A subsequent reviewer must verify these trivial commits: {}",
-            pending.join(", ")
-        );
-        *found = Err(Refusal::new(why, Remedy::FinalReview));
+    if let Some(refusal) = record_trivial_obligations(&run.workspace, &head, &reads, &mut cap)? {
+        *found = Err(refusal);
     }
     if fresh::pending(&*ctx.store.lock().await, stage)?.is_some() {
         return Ok(Delivery::Ordinary(None));
     }
     if found.is_ok() && cap.blockers.is_empty() {
+        if incomplete_saved_pass {
+            *found = Err(Refusal::work(
+                "A saved reviewer result contains only its head. Its trivial commit declarations could not be checked.",
+            ));
+            return Ok(Delivery::Ordinary(None));
+        }
         if let Some(why) = trivial::refused_verification(&run.workspace, &head, &reads)? {
             *found = Err(Refusal::work(why));
             return Ok(Delivery::Ordinary(None));
@@ -259,6 +268,29 @@ pub(super) async fn record_delivery(
     }
     record_findings(record, heads, cap);
     Ok(Delivery::Draft)
+}
+
+fn record_trivial_obligations(
+    workspace: &std::path::Path,
+    head: &str,
+    reads: &[Read],
+    cap: &mut review::CapFindings,
+) -> Result<Option<Refusal>, ArchonError> {
+    let pending = trivial::pending(workspace, head, reads, |verdict| verdict.pass)?;
+    if cap.before_cap && !pending.is_empty() {
+        let why = format!(
+            "A subsequent reviewer must verify these trivial commits: {}",
+            pending.join(", ")
+        );
+        return Ok(Some(Refusal::new(why, Remedy::FinalReview)));
+    }
+    for sha in pending {
+        let blocker = format!("trivial-{sha}: independently verify trivial commit {sha}");
+        if !cap.blockers.contains(&blocker) {
+            cap.blockers.push(blocker);
+        }
+    }
+    Ok(None)
 }
 
 fn delivery_findings(

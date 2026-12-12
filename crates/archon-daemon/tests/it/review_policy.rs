@@ -5,7 +5,7 @@ use archon_aether::events::{AetherEvent, EventKind};
 use archon_aether::fake::{self, Scripted};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::model::Effort;
-use archon_core::run::{StageOutcome, StageRun};
+use archon_core::run::{StageOutcome, StageRun, review_tally_key};
 use archon_daemon::executor::{adaptive_reviewer_slot, reviewer_settled};
 
 use crate::common::delivery::{FakeGh, blocker, change, closure};
@@ -209,6 +209,15 @@ async fn a_pruned_pass_does_not_reclassify_an_unread_outage_blocker() {
 
 #[tokio::test]
 async fn a_refused_pass_retains_independent_trivial_commit_verification() {
+    check_trivial_commit_delivery(false).await;
+}
+
+#[tokio::test]
+async fn a_pruned_legacy_refusal_without_commit_metadata_holds_delivery() {
+    check_trivial_commit_delivery(true).await;
+}
+
+async fn check_trivial_commit_delivery(head_only: bool) {
     let h = Harness::new().await;
     let gh = FakeGh::install(&h);
     let item = adaptive_item(&h).await;
@@ -232,6 +241,9 @@ async fn a_refused_pass_retains_independent_trivial_commit_verification() {
         json!([h2["commit"]])
     );
     assert_eq!(tally["reports"][0]["policy_refused"], true);
+    if head_only {
+        prune_head_only_refusal(&h, &stage, first.agent.unwrap(), tally).await;
+    }
     h.repo_config("[models]\nmax_effort = \"high\"\n");
     let second = fail(
         &h,
@@ -253,6 +265,10 @@ async fn a_refused_pass_retains_independent_trivial_commit_verification() {
     handle(&h, &third).await;
     finish(&h, &h3, &[third.agent.unwrap()]).await;
     h.dispatch().await;
+    if head_only {
+        assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+        return;
+    }
     assert_eq!(gh.count("pr create"), 1, "{:?}", h.state(&item.id).await);
     assert!(gh.is_draft(1), "{:?}", gh.calls());
     let (_, body) = gh.pr_labels(1);
@@ -260,6 +276,29 @@ async fn a_refused_pass_retains_independent_trivial_commit_verification() {
         body.contains(&format!("trivial-{}", h2["commit"].as_str().unwrap())),
         "{body}"
     );
+}
+
+async fn prune_head_only_refusal(
+    h: &Harness,
+    stage: &StageRun,
+    reviewer: AetherAgentId,
+    mut tally: Value,
+) {
+    let old_report = tally["reports"][0].as_object_mut().unwrap();
+    assert_eq!(old_report["agent"], reviewer.as_str());
+    assert!(old_report["seen"].is_number());
+    old_report.remove("policy_refused");
+    old_report.remove("trivial_commits");
+    old_report.insert("pass".into(), Value::Null);
+    old_report.insert("finding_count".into(), Value::Null);
+    tally["read"] = json!([]);
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&review_tally_key(&stage.id), &tally.to_string())
+        .unwrap();
+    h.backend.forget_delegated(&reviewer);
 }
 
 #[tokio::test]

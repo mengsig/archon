@@ -86,9 +86,6 @@ impl Found {
             !self.reviewers.is_empty(),
             "a verified review counts reviewers"
         );
-        if self.policy_refusal.is_some() {
-            return None;
-        }
         let agents: Vec<_> = self.reads.iter().map(|(agent, _)| agent).collect();
         (agents.len() <= MAX_NAMED_REVIEWERS)
             .then(|| serde_json::json!({"verdict": "pass", "reviewers": agents}))
@@ -563,6 +560,9 @@ fn review_rewrite(found: Finding, original: Refusal) -> Refusal {
     let Ok(found) = found else {
         return original;
     };
+    if let Some(why) = found.policy_refusal {
+        return Refusal::work(why);
+    }
     let Some(review) = found.submission() else {
         return original;
     };
@@ -709,12 +709,12 @@ pub(crate) async fn standard_review_already_read(
     let names: Vec<_> = reads.into_iter().map(|(agent, _)| agent).collect();
     let checked = reviewers(ctx, &run, stage, Selection::Named(&names), 1, None).await?;
     Ok(checked.ok().and_then(|found| {
-        if let Some(why) = &found.policy_refusal {
-            return Some(format!("this head already has its standard review. {why}"));
-        }
-        found.submission().map(|record| format!(
-            "this head already has its standard review. Set `structured.review` to `{record}`, call `submit_verdict`, then complete the task with the accepted record"
-        ))
+        found.submission().map(|record| match &found.policy_refusal {
+            Some(why) => format!("this head already has its standard review. {why}"),
+            None => format!(
+                "this head already has its standard review. Set `structured.review` to `{record}`, call `submit_verdict`, then complete the task with the accepted record"
+            ),
+        })
     }))
 }
 

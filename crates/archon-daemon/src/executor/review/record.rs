@@ -66,8 +66,7 @@ impl Report {
     /// report with no verdict or head.
     pub fn verdict(&self) -> Option<Verdict> {
         let head = self.head.clone()?;
-        // Earlier policy reports kept only the head and settlement position.
-        let head_only_refusal = self.pass.is_none() && self.seen.is_some();
+        let head_only_refusal = self.head_only_refusal();
         let pass = self.pass.or(head_only_refusal.then_some(true))?;
         assert!(!head.is_empty(), "a kept head names a commit");
         let blocking_findings: Vec<String> = self
@@ -94,6 +93,10 @@ impl Report {
             resolved_findings: self.resolved_findings.clone(),
             trivial_commits: self.trivial_commits.clone(),
         })
+    }
+
+    pub(super) fn head_only_refusal(&self) -> bool {
+        self.pass.is_none() && self.head.is_some() && self.seen.is_some()
     }
 
     fn standalone(stage: &StageRun) -> Option<Self> {

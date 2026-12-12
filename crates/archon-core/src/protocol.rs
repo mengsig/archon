@@ -730,6 +730,8 @@ pub enum Request {
     LessonStats {
         repo: Option<RepoRef>,
     },
+    /// CLI only: delete retracted and, if asked, stale proposed lessons.
+    PruneLessons(crate::lesson::LessonPrune),
 
     /// CLI only: the operator corrects one stage of a finished run.
     LearningCorrect(CorrectionRequest),
@@ -1308,6 +1310,7 @@ impl Request {
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }
             | Self::UpdateLesson { .. }
+            | Self::PruneLessons(_)
             | Self::LearningCorrect(_)
             | Self::LearningUndo { .. }
             | Self::LearningRestoreMemory { .. }
@@ -3609,6 +3612,9 @@ mod tests {
             patch: LessonPatch::default(),
         };
         assert!(edit.is_operator_only() && !edit.is_read_only());
+        let prune = Request::PruneLessons(crate::lesson::LessonPrune::default());
+        assert!(prune.is_operator_only() && !prune.is_read_only());
+        assert!(!prune.changes_authority_state());
         let merge = RepoAdd {
             path: "/r".into(),
             name: None,

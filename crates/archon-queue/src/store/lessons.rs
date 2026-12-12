@@ -2,6 +2,7 @@
 mod consolidation;
 mod holdout;
 mod provenance;
+mod prune;
 mod scoring;
 mod selection;
 
@@ -14,7 +15,10 @@ pub(super) use holdout::lift as holdout_lift;
 use rusqlite::{Connection, OptionalExtension, params};
 pub(super) use scoring::{rescore_failed_runs, score_run};
 
+/// Active and proposed lessons a repository (or the global scope) may hold.
 const MAX_SCOPE_LESSONS: usize = 100;
+/// Proposed lessons distillation may leave in a scope, so it never fills one.
+const MAX_SCOPE_PROPOSED: usize = 40;
 
 impl Store {
     pub fn lesson(&self, id: &LessonId) -> Result<Lesson, ArchonError> {
@@ -275,15 +279,57 @@ fn record_on(conn: &Connection, mut lesson: Lesson) -> Result<Lesson, ArchonErro
             )));
         }
         return reinforced(conn, known.clone(), lesson);
-    } else if existing.len() >= MAX_SCOPE_LESSONS {
+    } else if live_count(&existing) >= MAX_SCOPE_LESSONS {
         return Err(ArchonError::Invalid(format!(
-            "lesson scope limit is {MAX_SCOPE_LESSONS}; edit existing lessons"
+            "lesson scope limit is {MAX_SCOPE_LESSONS} active or proposed lessons; \
+             run `archon lessons prune` or retract or edit lessons"
         )));
     }
     assert!(lesson.wins <= lesson.uses);
     write(conn, &lesson)?;
     consolidation::consolidate(conn, &lesson.scope)?;
     load(conn, &lesson.id)
+}
+
+/// Lessons that hold a scope slot: retracted ones do not.
+fn live_count(lessons: &[Lesson]) -> usize {
+    lessons
+        .iter()
+        .filter(|l| l.state != LessonState::Retracted)
+        .count()
+}
+
+/// Why distillation must skip `lesson`, when it would add a row to a scope
+/// whose proposals reached their cap or whose slots are all taken.
+fn distillation_skip(conn: &Connection, lesson: &Lesson) -> Result<Option<String>, ArchonError> {
+    assert_eq!(lesson.source, LessonSource::Distilled);
+    let existing = scoped(conn, lesson.scope.repo.as_ref())?;
+    let mut probe = lesson.clone();
+    probe.text = archon_core::lesson::sanitized_text(&lesson.text)?;
+    let text = normalized(&probe.text);
+    let known = existing
+        .iter()
+        .any(|l| l.scope == probe.scope && normalized(&l.text) == text);
+    if known || consolidation::near_duplicate(&probe, &existing).is_some() {
+        return Ok(None);
+    }
+    let proposed = existing
+        .iter()
+        .filter(|l| l.state == LessonState::Proposed)
+        .count();
+    let live = live_count(&existing);
+    assert!(proposed <= live);
+    if proposed >= MAX_SCOPE_PROPOSED {
+        return Ok(Some(format!(
+            "the scope already holds {proposed} proposed lessons (cap {MAX_SCOPE_PROPOSED})"
+        )));
+    }
+    if live >= MAX_SCOPE_LESSONS {
+        return Ok(Some(format!(
+            "the scope is full at {MAX_SCOPE_LESSONS} active or proposed lessons"
+        )));
+    }
+    Ok(None)
 }
 
 fn record_provenance(conn: &Connection, lesson: &mut Lesson) -> Result<(), ArchonError> {
@@ -370,6 +416,10 @@ impl Store {
                 if prior.source == LessonSource::Operator || prior.pinned {
                     continue;
                 }
+            }
+            if let Some(reason) = distillation_skip(&tx, &lesson)? {
+                tracing::info!(%run, lesson = %lesson.id, "distillation skipped a lesson: {reason}");
+                continue;
             }
             let proposed = lesson.id.clone();
             let recorded = record_on(&tx, lesson)?;

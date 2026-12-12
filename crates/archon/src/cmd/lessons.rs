@@ -1,7 +1,9 @@
 //! Inspect and edit durable learned advice.
 use super::{emit, to_json};
 use archon_core::id::{LessonId, QueueItemId};
-use archon_core::lesson::{Lesson, LessonDraft, LessonKind, LessonPatch, LessonQuery, LessonState};
+use archon_core::lesson::{
+    Lesson, LessonDraft, LessonKind, LessonPatch, LessonPrune, LessonQuery, LessonState,
+};
 use archon_core::protocol::{Reply, RepoRef, Request};
 use clap::{Args, Subcommand};
 use std::process::ExitCode;
@@ -63,6 +65,15 @@ pub enum LessonCommand {
     },
     /// Summarize outcome, correction and routing evidence.
     Stats,
+    /// Delete retracted lessons no run used, and stale proposals if asked.
+    Prune {
+        /// Also delete proposed lessons with no uses older than DAYS.
+        #[arg(long, value_name = "DAYS")]
+        stale_proposed: Option<u32>,
+        /// List what would be deleted without deleting it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// The lesson `retract` names, when it is retracted already.
@@ -92,10 +103,18 @@ pub async fn run(args: LessonsArgs, json: bool) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let show_all = args.all;
+    let pruning = match &args.command {
+        Some(LessonCommand::Prune { dry_run, .. }) => Some(*dry_run),
+        _ => None,
+    };
     let request = request(args)?;
     let reply = send(request).await?;
     let (value, text) = match reply {
         Reply::Lesson(lesson) => (to_json(&lesson)?, line(&lesson)),
+        Reply::Lessons(lessons) if pruning.is_some() => (
+            to_json(&lessons)?,
+            prune_text(&lessons, pruning == Some(true)),
+        ),
         Reply::Lessons(mut lessons) => {
             if !show_all {
                 lessons.retain(|lesson| {
@@ -220,6 +239,14 @@ fn request(args: LessonsArgs) -> anyhow::Result<Request> {
             item: QueueItemId::parse(&item)?,
         },
         Some(LessonCommand::Stats) => Request::LessonStats { repo },
+        Some(LessonCommand::Prune {
+            stale_proposed,
+            dry_run,
+        }) => Request::PruneLessons(LessonPrune {
+            repo,
+            stale_proposed_days: stale_proposed,
+            dry_run,
+        }),
         Some(command) => {
             let (id, patch) = patch(command);
             Request::UpdateLesson {
@@ -260,7 +287,7 @@ fn patch(command: LessonCommand) -> (String, LessonPatch) {
                 ..Default::default()
             },
         ),
-        _ => unreachable!("list/add/why/stats handled above"),
+        _ => unreachable!("list/add/why/stats/prune handled above"),
     }
 }
 
@@ -308,6 +335,15 @@ fn line(l: &archon_core::lesson::Lesson) -> String {
         l.uses,
         crate::wrap::sanitize_line(&l.text)
     )
+}
+
+/// What `prune` deleted, or with `--dry-run` would delete.
+fn prune_text(pruned: &[Lesson], dry_run: bool) -> String {
+    if pruned.is_empty() {
+        return "Nothing to prune: no unused retracted or stale proposed lessons.".into();
+    }
+    let verb = if dry_run { "Would delete" } else { "Deleted" };
+    format!("{verb} {} lessons:\n{}", pruned.len(), lesson_lines(pruned))
 }
 
 /// The proposed lessons, each with the commands that settle it.
@@ -384,6 +420,24 @@ async fn send(request: Request) -> anyhow::Result<Reply> {
 #[cfg(test)]
 mod proposed_tests {
     use super::*;
+
+    #[test]
+    fn prune_says_whether_it_deleted_or_only_listed() {
+        assert!(prune_text(&[], false).starts_with("Nothing to prune"));
+        let lesson = Lesson::new(
+            archon_core::lesson::LessonScope::default(),
+            LessonKind::Practice,
+            "Check migrations against old stores.",
+            archon_core::lesson::LessonSource::Operator,
+            LessonState::Retracted,
+            archon_core::now(),
+        )
+        .unwrap();
+        let listed = prune_text(std::slice::from_ref(&lesson), true);
+        assert!(listed.starts_with("Would delete 1 lessons:\n"), "{listed}");
+        assert!(listed.contains(lesson.id.as_str()), "{listed}");
+        assert!(prune_text(&[lesson], false).starts_with("Deleted 1 lessons:"));
+    }
 
     #[test]
     fn no_proposed_lessons_says_so_and_a_list_says_how_to_settle_them() {

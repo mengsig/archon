@@ -202,6 +202,8 @@ archon lessons edit lsn_ID "Check both upgrades and fresh databases."
 archon lessons pin lsn_ID
 archon lessons retract lsn_ID
 archon lessons accept lsn_ID
+archon lessons prune --dry-run --stale-proposed 30
+archon lessons prune --repo my-repo
 archon lessons why qi_ID
 archon lessons stats --repo my-repo --json
 archon pipelines proposals
@@ -245,7 +247,21 @@ history and can revoke lesson wins.
 The orchestrator's lessons require a source item and stay scoped to its repository.
 Archon records the item's latest known failure class when it records the advice.
 They begin Proposed with low weight until a confirming win or your acceptance.
-Distilled proposals wait for `archon lessons accept`. Lessons are one plain sentence
+Distilled proposals wait for `archon lessons accept`.
+
+Each repository, and the global scope, holds at most 100 active or proposed
+lessons; retracted ones hold no slot. Distillation stops proposing in a scope
+that already holds 40 proposed lessons, or is full, and logs that it skipped,
+so the orchestrator's own lessons keep room. When a scope is full, recording a
+lesson fails and names the way out: `archon lessons prune` deletes retracted
+lessons, and `--stale-proposed DAYS` also deletes proposed lessons with no
+uses created more than DAYS days ago. `--repo` limits it to one repository's
+lessons; without it every scope is pruned. `--dry-run` lists what it would
+delete; otherwise it prints what it deleted. Pinned lessons, lessons a run used
+or held out, and lessons a kept lesson was superseded by stay, so their
+evidence survives. Pruning is operator-only: agents cannot call it.
+
+Lessons are one plain sentence
 without markup, links, external paths or instruction overrides. Use `lessons --all`
 to inspect proposed advice. Read-only lessons commands also work with the daemon
 stopped and do not start Aether.

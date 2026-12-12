@@ -3402,6 +3402,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
           "description": "CLI only: the operator corrects one stage of a finished run.",
           "properties": {
             "cause": {
@@ -10578,6 +10592,36 @@
         "text": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LessonPrune": {
+      "description": "What `archon lessons prune` deletes: retracted lessons and, when\n`stale_proposed_days` is set, unused proposals older than that.",
+      "properties": {
+        "dry_run": {
+          "default": false,
+          "description": "List what would go without deleting it.",
+          "type": "boolean"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "That repository's lessons only; every scope when unset."
+        },
+        "stale_proposed_days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -18637,6 +18681,20 @@
                   "type": "null"
                 }
               ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
             }
           },
           "required": [

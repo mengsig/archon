@@ -656,6 +656,7 @@ async fn handle_adaptive(
         Request::UpdateLesson { lesson, patch } => lessons::update(ctx, &lesson, patch).await,
         Request::LessonsWhy { item } => lessons::why(ctx, &item).await,
         Request::LessonStats { repo } => lessons::stats(ctx, repo.as_ref()).await,
+        Request::PruneLessons(prune) => lessons::prune(ctx, &prune).await,
         Request::LearningCorrect(correction) => learning::correct(ctx, correction).await,
         Request::LearningWhy { item } => learning::why(ctx, &item).await,
         Request::LearningUndo { feedback } => learning::undo(ctx, &feedback).await,

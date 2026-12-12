@@ -137,12 +137,7 @@ async fn ask_for_record(
     child: &Descendant,
 ) -> Result<bool, ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
-    if !explicit_reviews(ctx, stage).await?
-        || child.state != DescendantState::Completed
-        || crate::pump::review_policy_refusal(ctx, child)
-            .await?
-            .is_some()
-    {
+    if !explicit_reviews(ctx, stage).await? || child.state != DescendantState::Completed {
         return Ok(false);
     }
     let task = child.task.as_ref().expect("a settled reviewer has a task");

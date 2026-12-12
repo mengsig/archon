@@ -448,9 +448,6 @@ async fn read_reviewer(
     let Some(task) = &child.task else {
         return Ok(Err("has no review task".into()));
     };
-    if let Some(reason) = crate::pump::review_policy_refusal(ctx, child).await? {
-        return Ok(Err(reason));
-    }
     let read = if explicit {
         let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
         let reader = roles.as_ref().map(|r| r as _);

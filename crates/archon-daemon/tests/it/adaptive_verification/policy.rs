@@ -1,0 +1,167 @@
+//! A role reviewer is judged by the model policy it was admitted under: a cap
+//! tightened before its result is read keeps the protections the merge base had.
+
+use archon_core::model::Effort;
+
+use super::*;
+
+const LOW_CAP: &str = "[models]\nmax_effort = \"low\"\n";
+
+/// Admit `reviewer` through the reservation, as the watchdog does at creation.
+async fn admit(h: &Harness, stage: &StageRun, lead: &AetherAgentId, reviewer: &AetherAgentId) {
+    let children = h.ctx.backend.descendants(lead).await.unwrap();
+    let slot = executor::adaptive_reviewer_slot(&h.ctx, stage, lead, reviewer, &children, 1);
+    assert_eq!(slot.await.unwrap(), None, "{reviewer} is admitted");
+}
+
+/// QA alone accepted a code change: code review is still required, as at the base.
+#[tokio::test]
+async fn a_cap_tightened_after_admission_keeps_the_code_role_required() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let h1 = commit_file(&run.workspace, "src/lib.rs", "pub fn x() {}\n", "code");
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    admit(&h, &stage, &lead, &qa).await;
+    let head = h1["commit"].as_str().unwrap();
+    let accepted = role_outcome(
+        "qa",
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([]),
+        json!([]),
+    );
+    h.backend.complete_delegated_with(&qa, accepted);
+    h.repo_config(LOW_CAP);
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(h1.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert_eq!(gh.count("pr create"), 0, "{state:?}");
+    assert!(!matches!(state, QueueState::Succeeded { .. }), "{state:?}");
+}
+
+/// QA on H1 and code review on H2 share no initial head: the gate holds.
+#[tokio::test]
+async fn a_cap_tightened_after_admission_keeps_the_shared_initial_head_required() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let h1 = commit_file(&run.workspace, "src/lib.rs", "pub fn x() {}\n", "code");
+    let qa = h.backend.delegate(&lead, REVIEW_MODEL);
+    admit(&h, &stage, &lead, &qa).await;
+    let h2 = commit_file(
+        &run.workspace,
+        "src/lib.rs",
+        "pub fn y() {}\n",
+        "code followup",
+    );
+    let code = h.backend.delegate(&lead, MODEL);
+    admit(&h, &stage, &lead, &code).await;
+    let at = |ship: &Value| ship["commit"].as_str().unwrap().to_owned();
+    let none = || json!([]);
+    let code_accept = role_outcome(
+        "code_reviewer",
+        "ACCEPTED",
+        &at(&h2),
+        None,
+        none(),
+        none(),
+        none(),
+    );
+    h.backend.complete_delegated_with(&code, code_accept);
+    executor::reviewer_settled(&h.ctx, &lead, &code)
+        .await
+        .unwrap();
+    let qa_accept = role_outcome("qa", "ACCEPTED", &at(&h1), None, none(), none(), none());
+    h.backend.complete_delegated_with(&qa, qa_accept);
+    h.repo_config(LOW_CAP);
+    executor::reviewer_settled(&h.ctx, &lead, &qa)
+        .await
+        .unwrap();
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(h2.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert_eq!(gh.count("pr create"), 0, "{state:?}");
+}
+
+/// R1 is blocked on H1, resolved by a whole read of H2, then an H1→H3 delta
+/// accepts without resolving it: R1 stays open, as at the base.
+#[tokio::test]
+async fn a_cap_tightened_before_a_late_delta_is_read_keeps_its_blocker_open() {
+    let mut config = roles_config();
+    config.models.max_effort = Some(Effort::High);
+    let h = Harness::with_config(config).await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let fork = git(&run.workspace, &["rev-parse", "HEAD"]);
+    let blocker =
+        json!([{"id": "R1", "blocking": true, "location": "src/lib.rs:1", "summary": "data loss"}]);
+    let mut first = String::new();
+    let mut ship = Value::Null;
+    for round in 1..=3 {
+        let text = format!("pub fn x() -> u8 {{ {round} }}\n");
+        ship = commit_file(&run.workspace, "src/lib.rs", &text, "work");
+        let head = ship["commit"].as_str().unwrap().to_owned();
+        let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+        admit(&h, &stage, &lead, &reviewer).await;
+        let (base, outcome, findings, resolved) = match round {
+            1 => (&fork, "BLOCKED", blocker.clone(), json!([])),
+            2 => (&fork, "ACCEPTED", json!([]), json!(["R1"])),
+            _ => (&first, "ACCEPTED", json!([]), json!([])),
+        };
+        let scope = json!(["src/lib.rs"]);
+        let verdict = role_outcome(
+            "code_reviewer",
+            outcome,
+            &head,
+            Some(base),
+            findings,
+            resolved,
+            scope,
+        );
+        h.backend.complete_delegated_with(&reviewer, verdict);
+        if round == 1 {
+            first = head;
+        }
+        if round == 3 {
+            h.repo_config(LOW_CAP);
+        }
+        executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+            .await
+            .unwrap();
+    }
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Done.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    let held = gh.count("pr create") == 0;
+    assert!(
+        held || gh.is_draft(1) && gh.pr_labels(1).1.contains("R1"),
+        "{state:?}"
+    );
+}

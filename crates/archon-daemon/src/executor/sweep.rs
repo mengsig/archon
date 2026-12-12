@@ -24,14 +24,25 @@ const DEADLINE_GRACE_SECS: i64 = 60;
 /// How often the review of a stage that waits on nothing is counted again.
 const REVIEW_RECOUNT_EVERY: Duration = Duration::from_secs(60);
 
-/// Bring Aether in line with the pause ledger; what lags is asked again next sweep.
+/// Bring Aether in line with the pause ledger.
 async fn settle_pauses(ctx: &DaemonContext) -> Result<(), ArchonError> {
-    let holds = super::agent_hold::reconcile(ctx).await?;
+    let holds = match super::agent_hold::reconcile(ctx).await {
+        Ok(holds) => holds,
+        Err(error) if error.is_store() => return Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "pause ledger reconciliation failed");
+            return Ok(());
+        }
+    };
     assert!(holds.asked <= holds.failures.len(), "each asked is named");
+    assert!(
+        holds.failures.len() <= holds.agents,
+        "only reconciled agents fail"
+    );
     if holds.asked > 0 {
         tracing::warn!(
             failures = %holds.failures.join("; "),
-            "Aether has not followed every pause or resume yet; asked again next sweep"
+            "Aether has not followed every pause or resume yet"
         );
     }
     Ok(())

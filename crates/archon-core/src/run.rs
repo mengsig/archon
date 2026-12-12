@@ -1750,6 +1750,13 @@ impl OperatorGate {
     }
 }
 
+/// A registered process deliberately left running at settlement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct KeptService {
+    pub pid: i32,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PipelineRun {
     pub id: PipelineRunId,
@@ -1767,6 +1774,9 @@ pub struct PipelineRun {
     /// set only for pipelines with a team stage; the run node's scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_root: Option<std::path::PathBuf>,
+    /// Services observed alive at settlement. Their PIDs may since have exited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_services: Vec<KeptService>,
     pub branch: String,
     pub state: RunState,
     pub cost_usd: f64,
@@ -3241,6 +3251,7 @@ mod tests {
             aether_run: None,
             workspace: "/archon/worktrees/x".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/x".into(),
             state: RunState::Running {
                 stage_id: "implement".into(),

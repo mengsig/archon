@@ -3,7 +3,9 @@
 {{task.brief}}
 
 Work in `{{workspace}}`, on `{{branch}}`, for `{{repo.name}}`. Do not touch
-the operator's checkout at `{{repo.path}}`. Attempt {{attempt}}.
+the operator's checkout at `{{repo.path}}`. For absolute paths under
+`{{repo.path}}` in the brief, use the same relative paths in your worktree.
+Attempt {{attempt}}.
 
 {{feedback}}
 

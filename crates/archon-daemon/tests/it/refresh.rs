@@ -2126,6 +2126,7 @@ async fn learn_implement_route_at(
             aether_run: None,
             workspace: h.repo.clone(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/seeded".into(),
             state: RunState::Running {
                 stage_id: "build".into(),

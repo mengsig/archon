@@ -1,16 +1,20 @@
 //! The real [`OpsPort`]: the programs on this machine, run without a shell
 //! under a time limit, and the detached `archon daemon relaunch` helper.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use archon_core::error::ArchonError;
-use tokio::process::Command;
+use archon_core::{error::ArchonError, paths, update_progress};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{Child, Command};
 
 use super::install::{InstallStep, Program};
 use super::{OpsPort, RestartPlan};
+use crate::context::DaemonPaths;
 use crate::executor::clip;
 
 /// Most one install may take: `cargo install` builds Archon from source.
@@ -21,6 +25,48 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DETAIL_CHARS: usize = 1_500;
 /// `<program> update --check` exits with this when a newer release exists.
 const UPDATE_AVAILABLE: i32 = 10;
+/// The worker found an updater that already owns the changes.
+pub const UPDATE_ATTACH: u8 = 75;
+/// A worker sends this after claiming ownership and saving its checkpoint.
+pub const UPDATE_READY: &[u8] = b"Release worker ready\n";
+const UPDATE_START_WAIT: Duration = Duration::from_secs(5);
+
+pub fn open_update_log(data: &Path) -> io::Result<File> {
+    assert!(data.is_absolute(), "the update data directory is resolved");
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .mode(0o600)
+        .open(update_progress::log_path(data))
+}
+
+/// Both the terminal and the chat start the same worker with resolved instance paths.
+pub fn update_worker_command(
+    archon: &Path,
+    data: &Path,
+    socket: &Path,
+    args: &[&str],
+    log: &File,
+) -> io::Result<Command> {
+    assert!(archon.is_absolute(), "the installed binary is named whole");
+    assert!(
+        data.is_absolute() && socket.is_absolute(),
+        "the worker uses resolved instance paths"
+    );
+    let config = std::path::absolute(paths::config_dir())?;
+    let mut command = archon_core::daemon_env::detached_command(archon)?;
+    command
+        .args(["_update-worker", "--yes"])
+        .args(args)
+        .env("ARCHON_DATA_DIR", data)
+        .env("ARCHON_CONFIG_DIR", config)
+        .env("ARCHON_SOCKET", socket)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?);
+    Ok(Command::from(command))
+}
 
 #[derive(Debug, Clone)]
 pub struct SystemOps {
@@ -130,11 +176,16 @@ impl OpsPort for SystemOps {
         archon_core::paths::cargo_bin_dir()
     }
 
-    async fn install(&self, step: &InstallStep) -> Result<(), ArchonError> {
+    async fn install(&self, step: &InstallStep) -> Result<Option<String>, ArchonError> {
         let args: Vec<&str> = step.args.iter().map(String::as_str).collect();
         let ran = self.run(&step.command, &args, INSTALL_TIMEOUT).await?;
         if ran.code == Some(0) {
-            return Ok(());
+            let notes = if step.program == Program::Aether && args.first() == Some(&"update") {
+                aether_update_notes(&ran.stdout).map(str::to_owned)
+            } else {
+                None
+            };
+            return Ok(notes);
         }
         let said = format!("{}{}", ran.stderr.trim(), ran.stdout.trim());
         Err(ArchonError::Unavailable(format!(
@@ -179,6 +230,56 @@ impl OpsPort for SystemOps {
         latest_in(&ran.stdout).map(Some)
     }
 
+    async fn start_release_worker(
+        &self,
+        paths: &DaemonPaths,
+        version: Option<&str>,
+        wait: u64,
+        requeue: bool,
+    ) -> Result<(), ArchonError> {
+        let data = &paths.data_dir;
+        assert_eq!(
+            self.archon_bin, paths.archon_bin,
+            "upgrade the running installation"
+        );
+        assert!(
+            (1..=archon_core::ops::MAX_DRAIN_SECS).contains(&wait),
+            "the drain wait is validated"
+        );
+        let log = open_update_log(data).map_err(|error| {
+            ArchonError::io(
+                format!("opening {}", update_progress::log_path(data).display()),
+                error,
+            )
+        })?;
+        let wait = wait.to_string();
+        let version = version.map(|v| format!("v{v}"));
+        let mut args = vec!["--wait", &wait];
+        if requeue {
+            args.push("--requeue");
+        }
+        if let Some(version) = &version {
+            args.extend(["--version", version]);
+        }
+        let mut child = update_worker_command(&self.archon_bin, data, &paths.socket, &args, &log)
+            .and_then(|mut command| {
+                command
+                    .stdout(Stdio::piped())
+                    .current_dir(&self.workdir)
+                    .spawn()
+            })
+            .map_err(|error| ArchonError::io("starting the release updater", error))?;
+        let result =
+            tokio::time::timeout(UPDATE_START_WAIT, wait_for_worker(&mut child, data)).await;
+        reap_update_worker(child, update_progress::log_path(data));
+        result.map_err(|_| {
+            update_start_error(
+                data,
+                "The release updater did not acknowledge its start in time",
+            )
+        })?
+    }
+
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError> {
         let mut child = self
             .restart_command(plan, std::process::id())?
@@ -193,6 +294,67 @@ impl OpsPort for SystemOps {
         });
         Ok(())
     }
+}
+
+async fn wait_for_worker(child: &mut Child, data: &Path) -> Result<(), ArchonError> {
+    assert!(data.is_absolute(), "the update checkpoint is resolved");
+    let mut stdout = child
+        .stdout
+        .take()
+        .expect("chat captures the worker's acknowledgement");
+    let mut ready = [0; UPDATE_READY.len()];
+    match stdout.read_exact(&mut ready).await {
+        Ok(_) if ready.as_slice() == UPDATE_READY => Ok(()),
+        Ok(_) => Err(update_start_error(
+            data,
+            "The release updater sent an unexpected acknowledgement",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            let status = child
+                .wait()
+                .await
+                .map_err(|error| ArchonError::io("waiting for the release updater", error))?;
+            if status.code() == Some(i32::from(UPDATE_ATTACH)) {
+                return Err(ArchonError::Unavailable(
+                    "A release update is already running. Follow it with `archon status`.".into(),
+                ));
+            }
+            Err(update_start_error(
+                data,
+                format!("The release updater exited with {status} before acknowledging its start"),
+            ))
+        }
+        Err(error) => Err(update_start_error(
+            data,
+            format!("Could not read the release updater's acknowledgement ({error})"),
+        )),
+    }
+}
+
+fn update_start_error(data: &Path, reason: impl std::fmt::Display) -> ArchonError {
+    ArchonError::Unavailable(format!(
+        "{reason}. See {} and retry with `archon update --yes`.",
+        update_progress::log_path(data).display()
+    ))
+}
+
+fn reap_update_worker(mut child: Child, log: PathBuf) {
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) if status.success() || status.code() == Some(i32::from(UPDATE_ATTACH)) => {}
+            Ok(status) => tracing::error!(%status, path = %log.display(), "release updater failed"),
+            Err(error) => {
+                tracing::error!(%error, path = %log.display(), "waiting for the release updater")
+            }
+        }
+    });
+}
+
+/// Aether prints these sections between the release summary and the download URL.
+pub fn aether_update_notes(stdout: &str) -> Option<&str> {
+    let (release, _) = stdout.split_once("\nDownloading ")?;
+    let start = release.find("\nBefore updating to ")?;
+    Some(release[start..].trim())
 }
 
 /// The release a `<program> update --check --json` names: archon's
@@ -242,6 +404,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archon_core::ops::UpgradeTarget;
 
     #[test]
     fn the_latest_release_is_read_from_either_programs_check() {
@@ -294,6 +457,44 @@ esac"#;
     }
 
     #[tokio::test]
+    async fn an_aether_release_install_confirms_migration_without_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+[ "$1" = update ] || exit 2
+for arg in "$@"; do
+    if [ "$arg" = --yes ]; then
+        printf '%s\n' 'Updating aether to 1.5.5.' '' 'What 1.5.5 brings:' '' 'Release summary.' '' \
+            'Before updating to 1.5.5:' '' 'The store migrates one way. Backups go in migration-backups/.' '' \
+            'Downloading https://example.invalid/archive' 'Installed aether 1.5.5.'
+        exit 0
+    fi
+done
+echo 'migration not confirmed' >&2
+exit 1
+"#;
+        let aether = script(dir.path(), "aether", body);
+        let ops = ops(dir.path(), dir.path().join("archon"));
+        for target in [
+            UpgradeTarget::Latest,
+            UpgradeTarget::Version("1.5.5".into()),
+        ] {
+            let step =
+                super::super::install::plan(Program::Aether, &target, &aether, None).unwrap();
+            assert_eq!(step.command, aether);
+            let notes = tokio::time::timeout(Duration::from_secs(2), ops.install(&step))
+                .await
+                .expect("the fake installer exits promptly")
+                .unwrap();
+            assert_eq!(
+                notes.as_deref(),
+                Some(
+                    "Before updating to 1.5.5:\n\nThe store migrates one way. Backups go in migration-backups/."
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_probe_that_stalls_returns_a_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let ops = ops(dir.path(), script(dir.path(), "stall", "sleep 60"));
@@ -309,6 +510,55 @@ esac"#;
             "{error}"
         );
         assert!(PROBE_TIMEOUT < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn a_chat_worker_gets_resolved_paths_and_reports_an_exit_before_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+printf '%s\n' "$*" "$ARCHON_DATA_DIR" "$ARCHON_CONFIG_DIR" "$ARCHON_SOCKET" >&2
+test -z "${AETHER_BACKGROUND_JOB:-}" || exit 62
+exit 23
+"#;
+        let archon = script(dir.path(), "archon", body);
+        let ops = ops(dir.path(), archon.clone());
+        let mut paths = DaemonPaths::resolve(&archon_core::config::Config::default(), archon);
+        paths.data_dir = dir.path().to_owned();
+        paths.socket = dir.path().join("archond.sock");
+        let error = ops
+            .start_release_worker(&paths, Some("1.7.1"), 30, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("exit status: 23") && error.contains("archon update --yes"),
+            "{error}"
+        );
+        let log = std::fs::read_to_string(update_progress::log_path(dir.path())).unwrap();
+        assert_eq!(
+            log.lines().next(),
+            Some("_update-worker --yes --wait 30 --requeue --version v1.7.1")
+        );
+        assert_eq!(log.lines().nth(1), paths.data_dir.to_str());
+        assert_eq!(log.lines().nth(3), paths.socket.to_str());
+    }
+
+    #[tokio::test]
+    async fn a_chat_pin_is_refused_when_another_worker_owns_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("exit {UPDATE_ATTACH}");
+        let archon = script(dir.path(), "archon", &body);
+        let ops = ops(dir.path(), archon.clone());
+        let mut paths = DaemonPaths::resolve(&archon_core::config::Config::default(), archon);
+        paths.data_dir = dir.path().to_owned();
+        paths.socket = dir.path().join("archond.sock");
+        let error = ops
+            .start_release_worker(&paths, Some("1.7.1"), 30, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already running"), "{error}");
+        assert!(error.contains("`archon status`"), "{error}");
     }
 
     #[tokio::test]

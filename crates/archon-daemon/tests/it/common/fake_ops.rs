@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use archon_core::error::ArchonError;
+use archon_daemon::context::DaemonPaths;
 use archon_daemon::ops::{InstallStep, OpsPort, OpsState, Program, RestartPlan};
 
 /// How often a test's drain counts what still runs.
@@ -26,10 +27,12 @@ pub struct FakeOpsState {
     pub latest: BTreeMap<Program, String>,
     /// Why every install fails; `None` lets them pass.
     pub install_fails: Option<String>,
+    pub install_notes: Option<String>,
     pub install_barrier: Option<Arc<tokio::sync::Barrier>>,
     pub restart_fails: bool,
     pub installs: Vec<InstallStep>,
     pub restarts: Vec<RestartPlan>,
+    pub release_updates: Vec<(Option<String>, u64, bool)>,
     pub latest_checks: u32,
     pub probe_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -60,19 +63,20 @@ impl OpsPort for FakeOps {
         self.snapshot().cargo_bin
     }
 
-    async fn install(&self, step: &InstallStep) -> Result<(), ArchonError> {
-        let (barrier, failure) = {
+    async fn install(&self, step: &InstallStep) -> Result<Option<String>, ArchonError> {
+        let (barrier, result) = {
             let mut state = self.state.lock().expect("fake ops");
             state.installs.push(step.clone());
-            (state.install_barrier.clone(), state.install_fails.clone())
+            let result = match &state.install_fails {
+                Some(why) => Err(ArchonError::Unavailable(why.clone())),
+                None => Ok(state.install_notes.clone()),
+            };
+            (state.install_barrier.clone(), result)
         };
         if let Some(barrier) = barrier {
             barrier.wait().await;
         }
-        match failure {
-            Some(why) => Err(ArchonError::Unavailable(why)),
-            None => Ok(()),
-        }
+        result
     }
 
     async fn installed_version(&self, program: Program) -> Result<Option<String>, ArchonError> {
@@ -93,6 +97,20 @@ impl OpsPort for FakeOps {
             barrier.wait().await;
         }
         Ok(snapshot.latest.get(&program).cloned())
+    }
+
+    async fn start_release_worker(
+        &self,
+        _paths: &DaemonPaths,
+        version: Option<&str>,
+        wait: u64,
+        requeue: bool,
+    ) -> Result<(), ArchonError> {
+        let mut state = self.state.lock().expect("fake ops");
+        state
+            .release_updates
+            .push((version.map(str::to_owned), wait, requeue));
+        Ok(())
     }
 
     fn spawn_restart(&self, plan: &RestartPlan) -> Result<(), ArchonError> {

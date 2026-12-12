@@ -8,6 +8,7 @@ use std::path::Path;
 use archon_core::error::ArchonError;
 use archon_core::id::StageRunId;
 use archon_core::notify::FeedEntry;
+use archon_core::run::{KeptService, PipelineRun};
 
 use super::FollowUp;
 use crate::context::DaemonContext;
@@ -31,13 +32,13 @@ pub(super) async fn stage_end(
             siblings_live |= live && !super::spawn::never_sent(&store, &s.id)?;
         }
         let keep = match (run.state.is_terminal(), run.team_root.is_some()) {
-            (true, _) => Keep::Nothing,
+            (true, team) => Keep::Deliverables { team },
             (false, false) => Keep::Worktree,
             (false, true) => Keep::TeamWorktrees,
         };
         let workspace = run.team_root.unwrap_or(run.workspace);
         // Only the trees Archon made are reaped, never a checkout elsewhere.
-        if siblings_live || !workspace.starts_with(&ctx.paths.worktrees) {
+        if siblings_live || !managed(ctx, &workspace) {
             return Ok(FollowUp::default());
         }
         (workspace, keep)
@@ -72,17 +73,13 @@ pub(super) async fn stage_end(
 }
 
 /// Reap `tree`, a team run's whole directory or else its worktree, once its
-/// run ended: the services it declared go too. Told in the feed only.
-pub(super) async fn run_end(ctx: &DaemonContext, tree: &Path) -> Result<FollowUp, ArchonError> {
-    assert!(
-        tree.starts_with(&ctx.paths.worktrees),
-        "only Archon's trees are reaped"
-    );
-    assert!(
-        tree != ctx.paths.worktrees,
-        "a run's tree lies below the root"
-    );
-    let report = reap(ctx, tree, Keep::Nothing).await?;
+/// run ended. Only deliverable services stay. Cleanup is told in the feed.
+pub(super) async fn run_end(
+    ctx: &DaemonContext,
+    tree: &Path,
+    team: bool,
+) -> Result<FollowUp, ArchonError> {
+    let report = reap(ctx, tree, Keep::Deliverables { team }).await?;
     if report.is_empty() {
         return Ok(FollowUp::default());
     }
@@ -102,8 +99,8 @@ pub(super) async fn run_end(ctx: &DaemonContext, tree: &Path) -> Result<FollowUp
 
 /// Which services a reap of a run's tree keeps.
 enum Keep {
-    /// None: the run ended.
-    Nothing,
+    /// Task-required services registered with the keep flag.
+    Deliverables { team: bool },
     /// Those declared in the tree, a run worktree.
     Worktree,
     /// Those declared in any worktree under the tree, a team run's root.
@@ -117,14 +114,14 @@ async fn reap(
     keep: Keep,
 ) -> Result<crate::reaper::Report, ArchonError> {
     assert!(tree.is_absolute(), "worktrees are absolute");
-    assert!(
-        tree.starts_with(&ctx.paths.worktrees),
-        "only Archon's trees are reaped"
-    );
+    assert!(managed(ctx, tree), "only Archon's run trees are reaped");
     let (root, tree) = (ctx.paths.worktrees.clone(), tree.to_path_buf());
     let reaped = tokio::task::spawn_blocking(move || {
         let kept = match keep {
-            Keep::Nothing => BTreeSet::new(),
+            Keep::Deliverables { team } => crate::reaper::kept_services(&root, &tree, team)?
+                .into_iter()
+                .map(|service| service.pid)
+                .collect::<BTreeSet<_>>(),
             Keep::Worktree => crate::reaper::services::declared(&tree)?,
             Keep::TeamWorktrees => crate::reaper::services::declared_in_team(&tree)?,
         };
@@ -133,4 +130,31 @@ async fn reap(
     reaped
         .await
         .map_err(|e| ArchonError::io("process reaping task", std::io::Error::other(e)))?
+}
+
+pub(super) async fn service_handoff(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+) -> Result<Vec<KeptService>, ArchonError> {
+    let tree = run.team_root.as_ref().unwrap_or(&run.workspace);
+    if !managed(ctx, tree) {
+        return Ok(Vec::new());
+    }
+    assert!(tree.is_absolute(), "run trees are absolute");
+    assert!(
+        run.workspace.starts_with(tree),
+        "the run belongs to its tree"
+    );
+    let (root, tree, team) = (
+        ctx.paths.worktrees.clone(),
+        tree.clone(),
+        run.team_root.is_some(),
+    );
+    tokio::task::spawn_blocking(move || crate::reaper::kept_services(&root, &tree, team))
+        .await
+        .map_err(|e| ArchonError::io("service handoff task", std::io::Error::other(e)))?
+}
+
+fn managed(ctx: &DaemonContext, tree: &Path) -> bool {
+    tree != ctx.paths.worktrees && tree.starts_with(&ctx.paths.worktrees)
 }

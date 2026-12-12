@@ -8,7 +8,7 @@
 //! Selection is conservative: same user, started for an agent (Aether's
 //! engine tag in its environment), never pid 1, never this process,
 //! Archon's or Aether's daemons, their ancestors or their descendants, nor
-//! at a stage end the services the run declared ([`services`]). A
+//! services declared for the run or kept for handoff ([`services`]). A
 //! live engine and its tools descend from Aether, which reaps them itself;
 //! what escaped was reparented away. An operator's shell or editor in a
 //! worktree carries no tag and is left alone. Off Linux nothing is scanned
@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use archon_core::error::ArchonError;
+use archon_core::run::KeptService;
 
 pub mod services;
 
@@ -43,6 +44,7 @@ const DAEMON_NAMES: [&str; 4] = ["archon", "archond", "aether", "aetherd"];
 /// (`aether_engine::orphans`, since Aether 1.2.3); an older Aether's tools
 /// carry none, so nothing is reaped under it.
 const ENGINE_TAG: &[u8] = b"AETHER_ENGINE_RUN=";
+const KEEP_ENTRY: &[u8] = b"AETHER_KEEP_PROCESS=1";
 
 /// Bounds the ancestor walk; a deeper chain is spared as untraceable.
 const MAX_DEPTH: usize = 256;
@@ -145,6 +147,67 @@ pub fn reap(root: &Path, worktree: &Path, kept: &BTreeSet<i32>) -> Result<Report
 #[cfg(not(target_os = "linux"))]
 pub fn reap(_root: &Path, _worktree: &Path, _kept: &BTreeSet<i32>) -> Result<Report, ArchonError> {
     Ok(Report::default())
+}
+
+/// Live, registered services started with Aether's keep flag in this run's tree.
+#[cfg(target_os = "linux")]
+pub fn kept_services(
+    root: &Path,
+    tree: &Path,
+    team: bool,
+) -> Result<Vec<KeptService>, ArchonError> {
+    assert!(tree.is_absolute(), "run trees are absolute");
+    let tree = match std::fs::symlink_metadata(tree) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ArchonError::io(
+                format!("inspecting {}", tree.display()),
+                error,
+            ));
+        }
+        Ok(_) => resolve_within(root, tree)?,
+    };
+    let declared = if team {
+        services::declared_in_team(&tree)?
+    } else {
+        services::declared(&tree)?
+    };
+    let scan = Scan {
+        proc_root: Path::new("/proc"),
+        worktree: tree,
+        kept: &declared,
+        uid: rustix::process::getuid().as_raw(),
+        me: std::process::id() as i32,
+    };
+    let mut kept = Vec::new();
+    for &pid in &declared {
+        if pid == scan.me || scan.matches(pid, Some(KEEP_ENTRY)).is_none() {
+            continue;
+        }
+        let Some(handle) = PidFds.open(pid)? else {
+            continue;
+        };
+        if let Some(name) = scan.matches(pid, Some(KEEP_ENTRY))
+            && !is_daemon(&name)
+            && !PidFds.exited(&handle)
+        {
+            kept.push(KeptService { pid, name });
+        }
+    }
+    assert!(
+        kept.len() <= declared.len(),
+        "only registered services are kept"
+    );
+    Ok(kept)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn kept_services(
+    _root: &Path,
+    _tree: &Path,
+    _team: bool,
+) -> Result<Vec<KeptService>, ArchonError> {
+    Ok(Vec::new())
 }
 
 /// [`reap`] before `worktree` is removed: what was running is ended and
@@ -369,7 +432,7 @@ impl Scan<'_> {
         let spared = self.ancestors_of_roots()?;
         let mut found = Vec::new();
         for pid in pids(self.proc_root)? {
-            if pid <= 1 || spared.contains(&pid) || self.matches(pid).is_none() {
+            if pid <= 1 || spared.contains(&pid) || self.matches(pid, None).is_none() {
                 continue;
             }
             let Some(handle) = signaller.open(pid)? else {
@@ -377,7 +440,7 @@ impl Scan<'_> {
             };
             // Checked again under the handle, and the lineage as it is now:
             // a live engine's tool forked a moment ago is spared too.
-            let Some(name) = self.matches(pid) else {
+            let Some(name) = self.matches(pid, None) else {
                 continue;
             };
             if self.descends_from_root(pid) || self.serves(pid) || signaller.exited(&handle) {
@@ -398,7 +461,12 @@ impl Scan<'_> {
         Ok(found)
     }
 
-    fn matches(&self, pid: i32) -> Option<String> {
+    fn matches(&self, pid: i32, required_entry: Option<&[u8]>) -> Option<String> {
+        assert!(pid > 1, "process 1 is never selected");
+        assert!(
+            self.worktree.is_absolute(),
+            "the scan uses a canonical worktree"
+        );
         let dir = self.proc_root.join(pid.to_string());
         if status_field(&dir, "Uid:")?.split_whitespace().next()? != self.uid.to_string() {
             return None;
@@ -411,7 +479,7 @@ impl Scan<'_> {
         if !under("cwd") && !under("exe") {
             return None;
         }
-        if !started_for_an_agent(&dir) {
+        if !matches_environment(&dir, required_entry) {
             return None;
         }
         Some(name_of(&dir))
@@ -501,13 +569,12 @@ impl Scan<'_> {
     }
 }
 
-/// Whether the process's environment carries Aether's engine tag; one that
-/// cannot be read does not.
-fn started_for_an_agent(dir: &Path) -> bool {
+/// Whether the environment carries Aether's engine tag and the requested entry.
+fn matches_environment(dir: &Path, required_entry: Option<&[u8]>) -> bool {
     std::fs::read(dir.join("environ")).is_ok_and(|environ| {
-        environ
-            .split(|&byte| byte == 0)
-            .any(|var| var.starts_with(ENGINE_TAG))
+        let entries = || environ.split(|&byte| byte == 0);
+        entries().any(|var| var.starts_with(ENGINE_TAG))
+            && required_entry.is_none_or(|entry| entries().any(|var| var == entry))
     })
 }
 

@@ -13,7 +13,9 @@ say how sure you are. You do not change anything.
 - Workspace: `{{workspace}}`. When a repository is attached (`{{repo.name}}`),
   this is a detached snapshot of the commit it has checked out, made for this
   question and deleted afterwards. Uncommitted changes in the operator's
-  checkout are not in it. It is read-only: do not edit, create or delete files
+  checkout are not in it. For absolute paths under `{{repo.path}}` in the
+  brief, use the same relative paths in the snapshot.
+  It is read-only: do not edit, create or delete files
   there, and do not run commands that write to it, such as builds that write
   into the tree, formatters, installers, or `git checkout`, `stash` or `commit`.
   When no repository is attached, this is an empty scratch directory.

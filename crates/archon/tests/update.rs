@@ -174,12 +174,12 @@ fn wait_for_partial_archive(installed: &Installed) -> PathBuf {
     }
 }
 
-/// Start `archon update`, send it `signal` in the middle of the archive's
+/// Start a binary-only update, send it `signal` in the middle of the archive's
 /// download, and return how it ended.
 fn update_interrupted_by(installed: &Installed, signal: &str) -> Output {
     installed.server.stall(".tar.gz");
     let update = installed
-        .command(&installed.archon(), &["update"])
+        .command(&installed.archon(), &["update", "--no-restart"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -280,14 +280,14 @@ fn check_exits_10_for_a_newer_release_and_0_when_up_to_date() {
         text(&out.stdout).trim(),
         format!("archon {CURRENT} is up to date.")
     );
-    let out = installed.update(&[]);
+    let out = installed.update(&["--no-restart"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(installed.unchanged(), "an up-to-date archon is left alone");
     assert_eq!(installed.installed_files(), ["archon"]);
 }
 
 #[test]
-fn update_replaces_the_binary_with_the_latest_release() {
+fn a_binary_only_update_replaces_archon_with_the_latest_release() {
     let installed = Installed::new();
     publish(
         &installed.releases(),
@@ -296,7 +296,7 @@ fn update_replaces_the_binary_with_the_latest_release() {
         &archon_script("9.9.9"),
         true,
     );
-    let out = installed.update(&[]);
+    let out = installed.update(&["--no-restart"]);
     let stdout = text(&out.stdout);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(installed.version(), "archon 9.9.9");
@@ -348,7 +348,7 @@ fn a_running_archond_and_an_old_aether_are_named_with_what_to_run() {
     );
     write_script(&installed.path("tools/aether"), &aether_script(12, 13));
     let daemon = archond::serve(&installed.socket(), 1, Vec::new());
-    let out = installed.update(&["--json"]);
+    let out = installed.update(&["--no-restart", "--json"]);
     assert!(out.status.success(), "{out:?}");
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["status"], "updated");
@@ -367,7 +367,7 @@ fn a_running_archond_and_an_old_aether_are_named_with_what_to_run() {
     );
     write_script(&installed.path("tools/aether"), &aether_script(12, 13));
     let daemon = archond::serve(&installed.socket(), 1, Vec::new());
-    let stdout = text(&installed.update(&[]).stdout);
+    let stdout = text(&installed.update(&["--no-restart"]).stdout);
     daemon.join().unwrap();
     let pid = std::process::id();
     assert!(
@@ -401,7 +401,10 @@ fn yes_updates_aether_and_restarts_nothing_when_archond_is_not_running() {
 case "$1" in
 --version)
     if [ -f "$0.updated" ]; then echo "aether 1.5.1"; else echo "aether 1.5.0"; fi ;;
-update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;
+update)
+    [ "$*" = "update --yes --version v1.5.1" ] || exit 65
+    printf '\nBefore updating to v1.5.1:\n\nAether backs up the store before migrating.\nDownloading archive\n'
+    touch "$0.updated" ;;
 *) exit 64 ;;
 esac"#;
     write_script(&installed.path("tools/aether"), updating);
@@ -413,9 +416,53 @@ esac"#;
         stdout.contains("Updated Aether from aether 1.5.0 to aether 1.5.1."),
         "{stdout}"
     );
+    let checkpoint = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        checkpoint
+            .lines
+            .iter()
+            .any(|line| line.contains("Aether backs up the store before migrating.")),
+        "{checkpoint:?}"
+    );
     assert!(
         stdout.contains("archond is not running; nothing to restart."),
         "{stdout}"
+    );
+}
+
+#[test]
+fn an_old_aether_updates_to_the_latest_release_in_one_run() {
+    let installed = Installed::new();
+    publish(
+        &installed.releases(),
+        "v9.9.9",
+        &target(),
+        &archon_script("9.9.9").replace("0.9.0", "1.5.4"),
+        true,
+    );
+    let updating = r#"#!/bin/sh
+case "$*" in
+--version)
+    if [ -f "$0.updated" ]; then echo "aether 1.5.5"; else echo "aether 1.2.11"; fi ;;
+'update --check --json') echo '{"latest":"1.5.5"}'; exit 10 ;;
+'update --yes --version v1.5.5') touch "$0.updated" ;;
+*) echo "unexpected Aether command: $*" >&2; exit 2 ;;
+esac"#;
+    write_script(&installed.path("tools/aether"), updating);
+    let output = installed.update(&["--yes", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let checkpoint = update_progress::read(&installed.path("data"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(checkpoint.phase, Phase::Done, "{checkpoint:?}");
+    assert!(
+        checkpoint
+            .lines
+            .iter()
+            .any(|line| line.contains("from aether 1.2.11 to aether 1.5.5")),
+        "{checkpoint:?}"
     );
 }
 
@@ -624,6 +671,100 @@ fn shared_handover_fixture_with(prelude: impl Fn(&Installed) -> String) -> Insta
     )
     .unwrap();
     installed
+}
+
+#[test]
+fn an_invalid_worker_pin_leaves_nothing_to_resume() {
+    let installed = shared_handover_fixture();
+    std::fs::create_dir(installed.path("data")).unwrap();
+    let rejected = installed
+        .command(
+            &installed.archon(),
+            &["_update-worker", "--yes", "--version", "v1.2"],
+        )
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let error = text(&rejected.stderr);
+    assert!(error.contains("is not a version like v1.2.3"), "{error}");
+    assert!(
+        update_progress::read(&installed.path("data"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(installed.server.requests().is_empty());
+    let next = installed.update(&["--yes", "--json"]);
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(installed.version(), "archon 9.9.9");
+}
+
+#[test]
+fn terminal_input_can_decline_an_update_with_json_or_redirected_stdout() {
+    for json in [true, false] {
+        let installed = Installed::new();
+        let archon = installed.archon();
+        let mut run = if json {
+            installed.command(&archon, &["update", "--json"])
+        } else {
+            installed.command(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "exec \"$1\" update >/dev/null",
+                    "sh",
+                    archon.to_str().unwrap(),
+                ],
+            )
+        };
+        let terminal = Terminal::open();
+        let mut session = terminal.start(&mut run);
+        session.type_line("n");
+        let out = session.finish();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            text(&out.stderr).contains("hand over the running daemons? [Y/n]"),
+            "{out:?}"
+        );
+        assert!(installed.server.requests().is_empty());
+        assert!(
+            update_progress::read(&installed.path("data"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn unattended_upgrade_commands_complete_the_release_handover() {
+    for args in [
+        &["update", "--wait", "1", "--requeue"][..],
+        &["upgrade", "--wait", "1", "--requeue", "--json"],
+        &["daemon", "upgrade", "--wait", "1", "--requeue"],
+    ] {
+        let installed = shared_handover_fixture();
+        let daemon = old_compatible_archond(&installed, true);
+        let mut command = installed.command(&installed.archon(), args);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = exit_within(child, Duration::from_secs(12));
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        daemon.join().unwrap();
+        assert_eq!(installed.version(), "archon 9.9.9");
+        let checkpoint = update_progress::read(&installed.path("data"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.phase, Phase::Done, "{args:?}: {checkpoint:?}");
+        let progress = text(&output.stderr);
+        assert!(progress.contains("Updating Aether"), "{progress}");
+        assert!(
+            progress.contains("Restarted and briefed orchestrator generation 2"),
+            "{progress}"
+        );
+    }
 }
 
 #[test]
@@ -1193,7 +1334,7 @@ fn a_pinned_older_release_is_installed_as_a_downgrade() {
         &archon_script("0.9.0"),
         false,
     );
-    let out = installed.update(&["--version", "0.9.0"]);
+    let out = installed.update(&["--no-restart", "--version", "0.9.0"]);
     let stdout = text(&out.stdout);
     assert!(out.status.success(), "{out:?}");
     assert!(
@@ -1225,7 +1366,7 @@ fn only_archon_is_installed_from_an_archive_that_carries_the_licence_files() {
         true,
     );
     assert_eq!(archive_members(&archive), ARCHIVE_MEMBERS);
-    let out = installed.update(&[]);
+    let out = installed.update(&["--no-restart"]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(installed.version(), "archon 9.9.9");
     assert_eq!(
@@ -1248,7 +1389,7 @@ fn a_checksum_mismatch_is_refused_and_changes_nothing() {
     let name = archive.file_name().unwrap().to_str().unwrap().to_owned();
     let wrong = format!("{}  {name}\n", "0".repeat(64));
     std::fs::write(archive.with_file_name(format!("{name}.sha256")), wrong).unwrap();
-    let out = installed.update(&[]);
+    let out = installed.update(&["--no-restart"]);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stderr.contains("checksum mismatch"), "{stderr}");
@@ -1315,7 +1456,7 @@ fn an_update_interrupted_while_it_asks_aether_has_replaced_nothing() {
         &silent_aether_script(&asked),
     );
     let update = installed
-        .command(&installed.archon(), &["update"])
+        .command(&installed.archon(), &["update", "--no-restart"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1366,7 +1507,7 @@ fn a_killed_update_leaves_staging_that_a_later_update_removes() {
     assert!(installed.unchanged());
 
     // An update soon after keeps it: it might belong to one still running.
-    let soon = installed.update(&["--version", "v7.7.7"]);
+    let soon = installed.update(&["--no-restart", "--version", "v7.7.7"]);
     assert_eq!(soon.status.code(), Some(1), "{soon:?}");
     assert_eq!(installed.installed_files(), left);
 
@@ -1375,7 +1516,7 @@ fn a_killed_update_leaves_staging_that_a_later_update_removes() {
     let stale = std::fs::File::open(installed.path("bin").join(&left[0])).unwrap();
     let two_hours = Duration::from_secs(2 * 60 * 60);
     stale.set_modified(SystemTime::now() - two_hours).unwrap();
-    let later = installed.update(&["--version", "v7.7.7"]);
+    let later = installed.update(&["--no-restart", "--version", "v7.7.7"]);
     assert_eq!(later.status.code(), Some(1), "{later:?}");
     assert_eq!(installed.installed_files(), ["archon"]);
     assert!(installed.unchanged());
@@ -1392,7 +1533,7 @@ fn a_release_that_cannot_be_used_changes_nothing() {
         &archon_script("9.9.8"),
         true,
     );
-    let out = installed.update(&[]);
+    let out = installed.update(&["--no-restart"]);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(
@@ -1401,7 +1542,7 @@ fn a_release_that_cannot_be_used_changes_nothing() {
     );
     assert!(installed.unchanged());
 
-    let missing = installed.update(&["--version", "v7.7.7"]);
+    let missing = installed.update(&["--no-restart", "--version", "v7.7.7"]);
     let stderr = text(&missing.stderr);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
     assert!(stderr.contains("/download/v7.7.7/"), "{stderr}");
@@ -1415,7 +1556,7 @@ fn a_release_that_cannot_be_used_changes_nothing() {
         "<html>not a version</html>\n",
     )
     .unwrap();
-    let garbled = installed.update(&[]);
+    let garbled = installed.update(&["--no-restart"]);
     let stderr = text(&garbled.stderr);
     assert_eq!(garbled.status.code(), Some(1), "{garbled:?}");
     assert!(stderr.contains("does not name a release"), "{stderr}");

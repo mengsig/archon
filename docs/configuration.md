@@ -338,6 +338,7 @@ hung_check_minutes = 60        # the same for a known long check (`make ci`, `ca
 # default = { review = "standard", proposal = "off", report = "off", merge = "manual", tools = "guarded" }
 #   the default review never applies to `direct`, the quick build: it always runs at "none"
 # max = { merge = "manual", tools = "guarded" }   # the ceiling only the operator raises; values in ARCHITECTURE §18.1
+#   `escalate` is per item and operator-only: neither default nor max takes it
 
 [dispatcher]
 tick_secs = 15                 # how often the queue is scanned

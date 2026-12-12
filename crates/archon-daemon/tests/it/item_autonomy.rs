@@ -397,8 +397,12 @@ async fn a_succeeded_item_above_the_ceiling_writes_nothing() {
     assert!(merge_calls(&gh).is_empty());
     assert_eq!(h.item(&item.id).await.autonomy.merge, MergeMode::Manual);
 
-    let confirmed =
-        handlers::update_item_autonomy_above_ceiling(&h.ctx, &item.id, knobs("merge=auto"));
+    let confirmed = handlers::update_item_autonomy_above_ceiling(
+        &h.ctx,
+        &item.id,
+        knobs("merge=auto"),
+        archon_core::risk_acceptance::RiskAcceptance::from_cli(archon_core::now()),
+    );
     let Ok(Reply::Item(auto)) = confirmed.await else {
         panic!("a confirmed request lifts the ceiling");
     };

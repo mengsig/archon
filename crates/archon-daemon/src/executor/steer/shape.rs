@@ -353,6 +353,11 @@ pub(crate) fn switched_to(store: &Store, item: &QueueItem) -> Result<Option<Stri
     Ok(name.filter(|name| name != &item.pipeline))
 }
 
+/// Whether a steer gave `item` a stage list of its own (a switch or an insert).
+pub(crate) fn reshaped(store: &Store, item: &QueueItem) -> Result<bool, ArchonError> {
+    Ok(store.kv_get(&key(&item.id))?.is_some())
+}
+
 /// Mark a run that starts with an edited shape: it is
 /// no evidence for the pipeline it is named after (ARCHITECTURE §19).
 pub(crate) fn correct_shaped(store: &Store, run: &PipelineRun) -> Result<(), ArchonError> {

@@ -58,7 +58,7 @@ pub(super) async fn record(
         Request::UpdateItem { item, .. } => Some(Request::UpdateItem {
             item: item.clone(),
             patch: archon_core::protocol::ItemPatch {
-                autonomy: Some(serde_json::from_value(before["autonomy"].clone())?),
+                autonomy: Some(restored_autonomy(&before, &after)?),
                 ..Default::default()
             },
         }),
@@ -122,6 +122,25 @@ pub(super) async fn record(
     drop(store);
     feed::publish(ctx, vec![item]);
     Ok(())
+}
+
+/// The knobs an item had in `before`, with `escalate` too when the change
+/// turned it on or off, so an undo restores it.
+fn restored_autonomy(
+    before: &Value,
+    after: &Value,
+) -> Result<archon_core::autonomy::AutonomyPatch, ArchonError> {
+    use archon_core::autonomy::EscalateMode;
+    let mut knobs: archon_core::autonomy::AutonomyPatch =
+        serde_json::from_value(before["autonomy"].clone())?;
+    let accepted = |snapshot: &Value| !snapshot["risk_acceptance"].is_null();
+    if accepted(before) != accepted(after) {
+        knobs.escalate = Some(match accepted(before) {
+            true => EscalateMode::Off,
+            false => EscalateMode::On,
+        });
+    }
+    Ok(knobs)
 }
 
 fn optional<T>(value: Option<T>) -> Clearable<T> {

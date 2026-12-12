@@ -31,6 +31,7 @@ pub(crate) fn approved(patch: AutonomyPatch, after: Autonomy, ceiling: Autonomy)
         report: above(patch.report, after.report, ceiling.report),
         merge: above(patch.merge, after.merge, ceiling.merge),
         tools: above(patch.tools, after.tools, ceiling.tools),
+        escalate: None,
     }
 }
 
@@ -58,6 +59,7 @@ pub(crate) fn save(
         report: keep(old.report, before.report, after.report, approved.report),
         merge: keep(old.merge, before.merge, after.merge, approved.merge),
         tools: keep(old.tools, before.tools, after.tools, approved.tools),
+        escalate: None,
     };
     store.update_item_with_kv(item, &[(&key(&item.id), &serde_json::to_string(&grant)?)])
 }

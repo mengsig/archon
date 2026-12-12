@@ -195,6 +195,8 @@ impl Store {
         fix.initiative = None;
         fix.origin = None;
         fix.supersedes = None;
+        // The operator accepted the risk of the child's work only, never of this new work.
+        fix.set_risk_acceptance(None);
         fix.state = QueueState::Queued;
         fix.created_at = archon_core::now();
         fix.updated_at = fix.created_at;
@@ -266,6 +268,8 @@ impl Store {
         fix.initiative = None;
         fix.origin = None;
         fix.supersedes = None;
+        // The operator accepted the risk of the owner's work only, never of this new work.
+        fix.set_risk_acceptance(None);
         fix.fresh_retries = 0;
         fix.state = QueueState::Queued;
         fix.created_at = archon_core::now();

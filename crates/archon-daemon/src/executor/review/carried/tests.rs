@@ -22,7 +22,7 @@ fn commit_file(repo: &Path, path: &str, text: &str) -> String {
     std::fs::create_dir_all(full.parent().unwrap()).unwrap();
     std::fs::write(full, text).unwrap();
     git(repo, &["add", "-A"]);
-    git(repo, &["commit", "-qm", path]);
+    git(repo, &["commit", "-qm", &format!("update {path:?}")]);
     git(repo, &["rev-parse", "HEAD"])
 }
 
@@ -135,6 +135,55 @@ fn an_onto_items_old_code_finding_is_a_follow_up_but_a_crash_still_blocks() {
         .collect();
     assert_eq!(blocking, ["agt_r:2", "agt_r:3", "agt_r:4", "agt_r:5"]);
     assert_eq!(read.outcome, RoleOutcome::Blocked);
+}
+
+#[test]
+fn a_changed_newline_filename_keeps_the_review_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    commit_file(path, ":7", "unchanged\n");
+    commit_file(path, "\n spaced \n", "unchanged\n");
+    let baseline = commit_file(path, "\n", "before\n");
+    let head = commit_file(path, "\n", "after\n");
+    let carried = Carried {
+        heads: vec![baseline],
+        ..Carried::default()
+    };
+    let scope = scope_in(path, &carried, &head).unwrap().unwrap();
+    let mut read = blocked(&head, vec![finding("agt_r:1", "\n:7", Some("style"))]);
+    let freed = read.freeze(&scope);
+    assert_eq!(read.outcome, RoleOutcome::Blocked);
+    assert!(freed.is_empty());
+    assert_eq!(scope.delta_paths, BTreeSet::from(["\n".to_owned()]));
+    assert_eq!(
+        scope.tracked_paths,
+        BTreeSet::from(["\n".to_owned(), ":7".to_owned(), "\n spaced \n".to_owned()])
+    );
+}
+
+#[test]
+fn a_location_that_could_name_an_unchanged_whitespace_only_file_keeps_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    commit_file(path, ":7", "unchanged\n");
+    let baseline = commit_file(path, "\n", "unchanged\n");
+    let head = commit_file(path, "changed", "new\n");
+    let carried = Carried {
+        heads: vec![baseline],
+        ..Carried::default()
+    };
+    let scope = scope_in(path, &carried, &head).unwrap().unwrap();
+    for location in [":7", "", "\n"] {
+        let mut read = blocked(&head, vec![finding("agt_r:1", location, Some("style"))]);
+        assert!(
+            freeze_findings(&mut read, &scope).is_empty(),
+            "{location:?}"
+        );
+        assert!(read.findings[0].blocking);
+        assert_eq!(read.outcome, RoleOutcome::Blocked);
+    }
 }
 
 #[test]

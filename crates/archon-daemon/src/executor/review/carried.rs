@@ -436,8 +436,8 @@ pub(super) fn scope_in(
     Ok(None)
 }
 
-/// The NUL-separated paths a git command lists, unquoted. A path that is not
-/// UTF-8 is left out: no finding's location can name it.
+/// The NUL-separated paths a git command lists, with whitespace intact. A path
+/// that is not UTF-8 is left out: no finding's location can name it.
 fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError> {
     assert!(args.contains(&"-z"), "paths are read NUL-separated");
     let ran = crate::worktree::daemon_git::DaemonGit::sealed_in(workspace)
@@ -446,10 +446,11 @@ fn git_paths(workspace: &Path, args: &[&str]) -> Result<Vec<String>, ArchonError
     if !ran.status.success() {
         return Err(ran.failure());
     }
-    let paths: Vec<String> = (ran.stdout.split(|b| *b == 0))
-        .filter_map(|p| std::str::from_utf8(p).ok())
-        .map(|p| p.trim_matches('\n'))
+    let paths: Vec<String> = ran
+        .stdout
+        .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
+        .filter_map(|p| std::str::from_utf8(p).ok())
         .map(str::to_owned)
         .collect();
     assert!(
@@ -484,17 +485,36 @@ pub(super) async fn freeze(
     let Some(scope) = scope else {
         return Ok(Vec::new());
     };
-    let freed = verdict.freeze(&scope);
+    let freed = freeze_findings(verdict, &scope);
+    if !freed.is_empty() {
+        tracing::info!(run = %run.id, baseline = %scope.baseline, ?freed, "findings outside the carried review scope are follow-ups");
+    }
+    Ok(freed)
+}
+
+fn freeze_findings(verdict: &mut RoleVerdict, scope: &CarriedScope) -> Vec<String> {
+    // A whitespace-only path can collapse to an empty path, leaving a location
+    // like `:7` that appears to name a different file.
+    if scope
+        .tracked_paths
+        .iter()
+        .any(|path| path.trim().is_empty())
+    {
+        return Vec::new();
+    }
+    let outcome = verdict.outcome;
+    let freed = verdict.freeze(scope);
     assert!(
         freed
             .iter()
             .all(|id| verdict.findings.iter().any(|f| f.id == *id && !f.blocking)),
         "each freed finding is listed as a follow-up"
     );
-    if !freed.is_empty() {
-        tracing::info!(run = %run.id, baseline = %scope.baseline, ?freed, "findings outside the carried review scope are follow-ups");
-    }
-    Ok(freed)
+    assert!(
+        !freed.is_empty() || verdict.outcome == outcome,
+        "the outcome only changes when a finding is freed"
+    );
+    freed
 }
 
 /// Hold each blocker other items handed over open in `eval` until a review in

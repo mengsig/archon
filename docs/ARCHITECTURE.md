@@ -2956,12 +2956,13 @@ whose location names exactly one file tracked at the reviewed head and no
 file in that delta (paths compared with whitespace collapsed, and
 `path:2:7` read as `path:2:7`, `path:2` and `path`; a changed path with edge
 or repeated whitespace, which no collapsed location spells, keeps every
-finding blocking) becomes a follow-up, its summary marked `[outside the carried review scope]`,
-only when its `category` is one of `FOLLOW_UP_CATEGORIES` (`style`, `docs`,
-`documentation`, `naming`, `readability`, `maintainability`,
-`simplification`, `test-coverage`, `test-gap`, `nit`; case and punctuation
-aside, matched whole), its summary names no crash, panic, data loss,
-corruption or security defect, and its ID is no carried open blocker.
+finding blocking, as does a tracked filename made entirely of whitespace)
+becomes a follow-up only when its `category` is one of `FOLLOW_UP_CATEGORIES`
+(`style`, `docs`, `documentation`, `naming`, `readability`, `maintainability`,
+`simplification`, `test-coverage`, `test-gap`, `nit`; matched whole, ignoring
+case and punctuation), its summary names no crash, panic, data loss,
+corruption or security defect, and its ID is no carried open blocker. The
+follow-up summary starts with `[outside the carried review scope]`.
 The rule fails closed: a missing, unknown or any other category (such as
 `correctness`, `security`, `data-loss`, `concurrency` or `performance`, which
 may be memory exhaustion) keeps the flag, as
@@ -2977,11 +2978,11 @@ item's resolution counts the same way: only while a head it was read at is
 the reviewed head or an ancestor, so a fix amended away reopens the blocker.
 Each later resolution adds its head, and a later item raising the ID again
 reopens it.
-The handoff describes each one. A fresh retry's line has no carried head among its ancestors, so it
-is reviewed in full. The
-lead's objective gets a `Carried review scope` section naming the newest
-carried head, the rule and the carried IDs. Items on the `legacy` review
-strategy keep the prompt rule above alone.
+The handoff describes each one. A fresh retry's line has no carried head
+among its ancestors, so it is reviewed in full. The lead's objective gets a
+`Carried review scope` section naming the newest carried head, the rule and
+the carried IDs. Items on the `legacy` review strategy keep the prompt rule
+above alone.
 
 **Follow-up issues.** With `[review] follow_up_issues = "on"` (operator-only,
 default off; `executor/ship/follow_up_issues.rs`), delivery files one GitHub

@@ -20,7 +20,6 @@ use archon_core::id::{PipelineRunId, QueueItemId};
 use archon_core::model::{Effort, EffortContract, ModelChoice, ModelRef};
 use archon_core::notify::NotificationKind;
 use archon_core::policy::ModelPolicy;
-use archon_core::ports::{Descendant, DescendantState};
 use archon_core::protocol::RepoRef;
 use archon_queue::Store;
 use serde_json::Value;
@@ -66,94 +65,6 @@ fn cancelled_key(agent: &AetherAgentId) -> String {
 /// `agent.created` replay after a disconnect finishes `interrupt` and resume.
 fn clamp_key(agent: &AetherAgentId) -> String {
     format!("link_clamp_{agent}")
-}
-
-/// `kv`: `"<from>:<cap>"` for a reviewer that ended before its effort clamp took hold,
-/// so its review ran above the policy cap and never counts toward the gate.
-fn over_cap_key(agent: &AetherAgentId) -> String {
-    format!("link_over_cap_{agent}")
-}
-
-/// Why `agent`'s review never counts toward the gate: it ran above the policy effort
-/// cap, its clamp has not finished, or Archon's policy cancelled it (maybe after it completed).
-pub(crate) fn ineligible_review(
-    store: &Store,
-    agent: &AetherAgentId,
-) -> Result<Option<String>, ArchonError> {
-    if store.kv_get(&cancelled_key(agent))?.is_some() {
-        return Ok(Some(
-            "Archon's policy cancelled this reviewer; its review does not count. \
-             Delegate a fresh reviewer that meets the policy"
-                .into(),
-        ));
-    }
-    let pending = pending_clamp(store, agent)?.map(|(from, cap, _)| (from, cap));
-    let over_cap = match store.kv_get(&over_cap_key(agent))? {
-        Some(raw) => Some(parse_over_cap(&raw)?),
-        None => pending,
-    };
-    let Some((from, cap)) = over_cap else {
-        return Ok(None);
-    };
-    assert!(from > cap, "only an over-cap effort is ineligible");
-    Ok(Some(format!(
-        "reviewer ran at effort {from}, above the policy cap {cap}, before its clamp took \
-         hold; its review does not count. Delegate a fresh reviewer at effort {cap} or lower"
-    )))
-}
-
-/// Marks an ended `reviewer` over cap when Aether still holds it above the policy effort cap
-/// and no clamp is on record, so a review read before its `agent.created` (as when a
-/// reconnect settles stages before the fleet replay) never counts. A clamp that took hold
-/// lowered Aether's effort to the cap, so an ended reviewer above it ran there.
-pub(crate) async fn mark_unclamped_over_cap(
-    ctx: &DaemonContext,
-    reviewer: &Descendant,
-) -> Result<(), ArchonError> {
-    assert_ne!(
-        reviewer.agent, reviewer.parent,
-        "an agent is not its own parent"
-    );
-    let Some(effort) = reviewer.effort else {
-        return Ok(());
-    };
-    // A live reviewer may still be clamped; its result is not read until it ends.
-    if reviewer.state == DescendantState::Live || !reviewer.role.eq_ignore_ascii_case("reviewer") {
-        return Ok(());
-    }
-    let agent = &reviewer.agent;
-    {
-        let store = ctx.store.lock().await;
-        let settled = store.kv_get(&over_cap_key(agent))?.is_some()
-            || store.kv_get(&cancelled_key(agent))?.is_some()
-            || pending_clamp(&store, agent)?.is_some();
-        if settled {
-            return Ok(());
-        }
-    }
-    let Some(Some(item)) = parent_item(ctx, &reviewer.parent).await? else {
-        return Ok(());
-    };
-    // The effort cap names no model, so no catalog aliases are needed to read it.
-    let policy = item_policy(ctx, &item, &Aliases::new()).await?;
-    let Some((from, cap)) = effort_over_cap(&policy, &reviewer.role, effort) else {
-        return Ok(());
-    };
-    mark_over_cap(ctx, agent, from, cap).await?;
-    let store = ctx.store.lock().await;
-    assert!(
-        ineligible_review(&store, agent)?.is_some(),
-        "a reviewer marked over cap is ineligible"
-    );
-    Ok(())
-}
-
-fn parse_over_cap(raw: &str) -> Result<(Effort, Effort), ArchonError> {
-    let corrupt = || ArchonError::Corrupt(format!("kv over-cap = {raw:?}"));
-    let (from, cap) = raw.split_once(':').ok_or_else(corrupt)?;
-    let from = Effort::from_str(from).map_err(|_| corrupt())?;
-    let cap = Effort::from_str(cap).map_err(|_| corrupt())?;
-    Ok((from, cap))
 }
 
 /// `kv`: how many delegations a watched child is below a stage agent or the
@@ -554,11 +465,11 @@ async fn clamp_reviewer_effort(
                 .await
                 .kv_set(&key, &format!("{from}:{cap}:patch"))?;
             let Some(was_running) = patch_and_interrupt(&client, agent, from, cap).await? else {
-                return mark_over_cap(ctx, agent, from, cap).await;
+                return end_clamp(ctx, agent, from, cap).await;
             };
-            // A review that settled before the patch and interrupt held ran above the cap.
+            // A review that settled before the clamp held needs no resume note.
             if settled_before_clamp(ctx, &client, agent).await? {
-                return mark_over_cap(ctx, agent, from, cap).await;
+                return end_clamp(ctx, agent, from, cap).await;
             }
             was_running || step == ClampStep::ReplayPatch
         }
@@ -569,7 +480,7 @@ async fn clamp_reviewer_effort(
             .await
             .kv_set(&key, &format!("{from}:{cap}:resume"))?;
         if !send_clamp_resume(&client, agent, from, cap).await? {
-            return mark_over_cap(ctx, agent, from, cap).await;
+            return end_clamp(ctx, agent, from, cap).await;
         }
     }
     let mut store = ctx.store.lock().await;
@@ -580,8 +491,7 @@ async fn clamp_reviewer_effort(
 }
 
 /// Whether `agent`'s review settled before its clamp took hold: the agent ended, or its
-/// task already holds a result, as when it stays live after completing it. Asked once the
-/// running turn is interrupted, so no later result can have settled above the cap.
+/// task already holds a result, as when it stays live after completing it.
 async fn settled_before_clamp(
     ctx: &DaemonContext,
     client: &AetherClient,
@@ -607,18 +517,22 @@ async fn settled_before_clamp(
     }
 }
 
-/// The reviewer ended before its clamp took hold: whatever it reviewed ran above `cap`.
-async fn mark_over_cap(
+/// The reviewer settled before its clamp took hold: nothing is left to clamp. Its review
+/// is read as base read one that settled before the watchdog cancelled it.
+async fn end_clamp(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     from: Effort,
     cap: Effort,
 ) -> Result<(), ArchonError> {
-    assert!(from > cap, "only an over-cap effort is marked");
+    assert!(from > cap, "only an over-cap effort is clamped");
     let mut store = ctx.store.lock().await;
-    store.kv_set(&over_cap_key(agent), &format!("{from}:{cap}"))?;
     store.kv_delete(&clamp_key(agent))?;
-    tracing::warn!(%agent, %from, %cap, "reviewer ended above the effort cap; its review is ineligible");
+    assert!(
+        pending_clamp(&store, agent)?.is_none(),
+        "the clamp is settled"
+    );
+    tracing::warn!(%agent, %from, %cap, "reviewer settled before its effort clamp held");
     Ok(())
 }
 
@@ -1101,7 +1015,6 @@ async fn forget_child(ctx: &DaemonContext, agent: &AetherAgentId) -> Result<(), 
     store.kv_delete(&unchecked_key(agent))?;
     store.kv_delete(&cancelled_key(agent))?;
     store.kv_delete(&clamp_key(agent))?;
-    store.kv_delete(&over_cap_key(agent))?;
     store.kv_delete(&depth_key(agent))?;
     store.kv_delete(&ended_key(agent))
 }

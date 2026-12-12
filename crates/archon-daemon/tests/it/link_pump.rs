@@ -2340,10 +2340,10 @@ async fn effort_clamp_recovers_interrupt_and_resume_across_disconnect_replays() 
 
 /// A reviewer that ends before its effort clamp holds (gone at the patch, ended
 /// between patch and interrupt, idle and stopped, or live with its task already
-/// completed) ran above the cap: the watchdog marks its review ineligible instead
-/// of treating the clamp as done.
+/// completed) is never cancelled nor resumed: its clamp ends, as base left a review
+/// that settled before the watchdog's cancel.
 #[tokio::test]
-async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
+async fn a_reviewer_that_ends_before_its_clamp_holds_ends_the_clamp() {
     let (harness, stage, _repo) = reviewed_stage(true, DENIED).await;
     link_common::issued_spawn(&harness.ctx, &stage, "contract", Some("rubric")).await;
     link_common::amend_spawn(&harness.ctx, &stage, "issued_reviewers", json!([])).await;
@@ -2403,19 +2403,19 @@ async fn a_reviewer_that_ends_before_its_clamp_holds_is_marked_over_cap() {
     }
     pump.abort();
     assert!(harness.fake.received_named("cancel").is_empty());
-    for id in ["agt_0121", "agt_0122", "agt_0123", "agt_0125"] {
+    for id in ["agt_0121", "agt_0122", "agt_0123", "agt_0124", "agt_0125"] {
         assert_eq!(harness.kv(&format!("link_clamp_{id}")).await, None, "{id}");
-        assert_eq!(
-            harness.kv(&format!("link_over_cap_{id}")).await.as_deref(),
-            Some("x_high:high"),
-            "{id} ended above the cap"
-        );
     }
-    assert_eq!(harness.kv("link_clamp_agt_0124").await, None);
+    let resumed: Vec<Value> = harness
+        .fake
+        .received_named("trigger")
+        .into_iter()
+        .map(|trigger| trigger["agent"].clone())
+        .collect();
     assert_eq!(
-        harness.kv("link_over_cap_agt_0124").await,
-        None,
-        "a running reviewer interrupted and resumed at the cap counts"
+        resumed,
+        [json!("agt_0124")],
+        "only the running reviewer, interrupted at the cap, resumes"
     );
 }
 

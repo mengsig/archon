@@ -10,7 +10,6 @@ use std::os::unix::fs::PermissionsExt;
 use archon_core::autonomy::{AutonomyPatch, ReviewLevel};
 use archon_core::error::ArchonError;
 use archon_core::merge::{MergeAuthority, MergeRequest, MergeState};
-use archon_core::model::Effort;
 use archon_core::notify::NotificationKind;
 use archon_core::protocol::{EnqueueRequest, Reply, RepoPatch, RepoRef, Request};
 use archon_core::pull_request::OntoTarget;
@@ -171,88 +170,6 @@ async fn pass_review(h: &Harness, item: &QueueItem, head: &str) {
     };
     h.settle_running(|_| passed.clone()).await;
     h.dispatch().await;
-}
-
-/// A named reviewer whose review the watchdog found ineligible (it ran above the
-/// effort cap) passes nothing, though its own verdict is a pass, even one whose words
-/// read as a blocker claim to the role reader (review 5 of #622, QA-2).
-#[tokio::test]
-async fn an_over_cap_named_reviewer_passes_nothing() {
-    for extra in [
-        json!({}),
-        json!({"outcome": "approved"}),
-        json!({"unresolved_findings": ["X1"]}),
-    ] {
-        let state = over_cap_pass(&extra).await;
-        assert!(
-            !matches!(state, QueueState::Succeeded { .. }),
-            "an over-cap review with {extra} passed the gate: {state:?}"
-        );
-    }
-}
-
-/// The state a review-only item reaches when its one reviewer, marked over the effort
-/// cap, passes with `extra` fields beside its plain verdict.
-async fn over_cap_pass(extra: &serde_json::Value) -> QueueState {
-    let (h, _gh, head) = fork_pull_request().await;
-    let item = review_item(&h, &head, ReviewLevel::Standard).await;
-    let lead = h.running().await.remove(0);
-    let reviewer = h
-        .backend
-        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
-    let marker = format!("link_over_cap_{reviewer}");
-    h.ctx
-        .store
-        .lock()
-        .await
-        .kv_set(&marker, "x_high:high")
-        .unwrap();
-    let workspace = h.run(&item.id).await.workspace;
-    let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
-    let mut verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
-    for (key, value) in extra.as_object().expect("extra fields are an object") {
-        verdict[key] = value.clone();
-    }
-    h.backend.complete_delegated(&reviewer, verdict);
-    let passed = StageOutcome::Completed {
-        summary: format!("Reviewed {FORK_PR} at {head}; checks green"),
-        structured: Some(json!({"review": {"verdict": "pass", "reviewers": [reviewer.as_str()]}})),
-    };
-    h.settle_running(|_| passed.clone()).await;
-    h.dispatch().await;
-    h.state(&item.id).await
-}
-
-/// The #622 merge-review probe: a named reviewer Aether still holds above the
-/// repository's effort cap, read before the watchdog ever checked it (as at a
-/// reconnect, which reconciles before replaying `agent.created`), passes nothing.
-#[tokio::test]
-async fn a_named_reviewer_above_the_effort_cap_passes_nothing_before_the_watchdog_runs() {
-    let (h, _gh, head) = fork_pull_request().await;
-    let item = review_item(&h, &head, ReviewLevel::Standard).await;
-    let lead = h.running().await.remove(0);
-    h.repo_config("[models]\nmax_effort = \"high\"\n");
-    let reviewer = h
-        .backend
-        .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
-    h.backend.set_delegated_effort(&reviewer, Effort::XHigh);
-    let workspace = h.run(&item.id).await.workspace;
-    let base = git(&workspace, &["merge-base", "HEAD", "origin/main"]);
-    let verdict = json!({"verdict": "pass", "head": head, "base": base, "findings": []});
-    h.backend.complete_delegated(&reviewer, verdict);
-    let passed = StageOutcome::Completed {
-        summary: format!("Reviewed {FORK_PR} at {head}; checks green"),
-        structured: Some(json!({"review": {"verdict": "pass", "reviewers": [reviewer.as_str()]}})),
-    };
-    h.settle_running(|_| passed.clone()).await;
-    h.dispatch().await;
-    let state = h.state(&item.id).await;
-    assert!(
-        !matches!(state, QueueState::Succeeded { .. }),
-        "an over-cap review passed the gate: {state:?}"
-    );
-    let marker = h.kv(&format!("link_over_cap_{reviewer}")).await;
-    assert_eq!(marker.as_deref(), Some("x_high:high"), "voided durably");
 }
 
 /// A succeeded review of #200 that passed `head`, with merges granted.

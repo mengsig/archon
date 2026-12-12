@@ -94,77 +94,18 @@ async fn sync_role_ledger_except(
         .filter(|c| skip.is_none_or(|id| c.agent != *id))
         .filter(|c| c.state != DescendantState::Live)
     {
-        observations.push((&child.agent, read_role_child(ctx, run, stage, child).await?));
+        observations.push(read_role_child(ctx, run, stage, child).await?);
     }
     let mut store = ctx.store.lock().await;
     let mut ledger = load(&store, &run.item)?;
-    if record_observations(&store, &mut ledger, observations)? {
+    let mut changed = false;
+    for record in observations {
+        changed |= ledger.record_outcome(record);
+    }
+    if changed {
         save(&mut store, &run.item, &ledger)?;
     }
     Ok(ledger)
-}
-
-/// Records `observations` into `ledger` under the store lock, after voiding every verdict
-/// the watchdog has since found ineligible. Returns true if the ledger changed.
-fn record_observations(
-    store: &Store,
-    ledger: &mut ReviewBudgetLedger,
-    observations: Vec<(&AetherAgentId, RoleReviewRecord)>,
-) -> Result<bool, ArchonError> {
-    let mut changed = void_ineligible(store, ledger)?;
-    for (agent, mut record) in observations {
-        assert_eq!(
-            record.agent,
-            agent.as_str(),
-            "an observation is its agent's"
-        );
-        // A policy-voided review is no outage either: its role still needs an eligible
-        // reviewer. Blocker evidence it gave stands.
-        if !record.kind.carries_blocker()
-            && let Some(reason) = crate::pump::ineligible_review(store, agent)?
-        {
-            record.head = None;
-            record.base = None;
-            record.kind = RoleRecordKind::Ineligible { reason };
-        }
-        changed |= ledger.record_outcome(record);
-    }
-    Ok(changed)
-}
-
-/// Voids every recorded outcome but blocker evidence, from any attempt or round, whose
-/// reviewer the watchdog has since found ineligible. Returns true if one was voided.
-fn void_ineligible(store: &Store, ledger: &mut ReviewBudgetLedger) -> Result<bool, ArchonError> {
-    let void: BTreeSet<&str> = ledger
-        .records
-        .iter()
-        .filter(|r| matches!(r.kind, RoleRecordKind::Ineligible { .. }))
-        .map(|r| r.agent.as_str())
-        .collect();
-    let owners: BTreeSet<&str> = ledger
-        .records
-        .iter()
-        .map(|r| r.agent.as_str())
-        .filter(|agent| !void.contains(agent))
-        .collect();
-    let mut voided = Vec::new();
-    for owner in owners {
-        let agent = AetherAgentId::parse(owner)
-            .map_err(|e| ArchonError::Corrupt(format!("review ledger agent {owner:?}: {e}")))?;
-        if let Some(reason) = crate::pump::ineligible_review(store, &agent)? {
-            voided.push((owner.to_owned(), reason));
-        }
-    }
-    let mut changed = false;
-    for (owner, reason) in &voided {
-        changed |= ledger.void_reviewer(owner, reason);
-    }
-    assert_eq!(
-        changed,
-        !voided.is_empty(),
-        "every ineligible owner held an outcome that counted"
-    );
-    Ok(changed)
 }
 
 /// Enforce persistent review budget and role re-check rules when a lead spawns a reviewer.
@@ -335,8 +276,6 @@ async fn read_role_child(
             RoleRecordKind::Infra { reason },
         )
     };
-    // Held to the cap before any outcome: a stopped over-cap reviewer is voided, no outage.
-    crate::pump::mark_unclamped_over_cap(ctx, child).await?;
     let Some(task) = &child.task else {
         return Ok(infra(None, "reviewer has no task".into()));
     };
@@ -349,8 +288,7 @@ async fn read_role_child(
         return Ok(infra(None, reason));
     }
     let roles = super::role_read::WorkspaceRoles::new(run.workspace.clone());
-    // Read whatever its eligibility: `record_observations` voids all but blocker evidence.
-    let read = super::raw_review_outcome(ctx, child, task, Some(&roles));
+    let read = ctx.backend.review_outcome(&child.agent, task, Some(&roles));
     let outcome = match read.await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
@@ -658,57 +596,6 @@ mod tests {
                 scope_paths: vec!["src/lib.rs".into()],
             },
         }
-    }
-
-    /// A policy mark voids every acceptance it covers, recorded or just read, but blocker
-    /// evidence stands: review 4 of #622 found a voided blocker let another role ship.
-    #[test]
-    fn a_policy_mark_voids_acceptances_it_covers_but_never_a_blocker() {
-        let mut store = Store::open_in_memory().unwrap();
-        let (persisted, observed) = (
-            AetherAgentId::parse("agt_persisted").unwrap(),
-            AetherAgentId::parse("agt_observed").unwrap(),
-        );
-        let mut ledger = ReviewBudgetLedger::default();
-        let mut old = blocked_record(persisted.as_str(), VerificationRole::Qa, "a", &[]);
-        old.kind = RoleRecordKind::Verdict {
-            outcome: RoleOutcome::Accepted,
-            findings: Vec::new(),
-            resolved_findings: Vec::new(),
-            unresolved_findings: Vec::new(),
-            scope_paths: Vec::new(),
-        };
-        assert!(ledger.record_outcome(old));
-        assert_eq!(ledger.reviewed_heads, [H1]);
-        store
-            .kv_set(&format!("link_over_cap_{persisted}"), "x_high:high")
-            .unwrap();
-        store
-            .kv_set(&format!("link_cancelled_{observed}"), "1")
-            .unwrap();
-        let mut read = blocked_record(observed.as_str(), VerificationRole::Tester, "b", &["Y"]);
-        read.head = Some(H2.into());
-        assert!(record_observations(&store, &mut ledger, vec![(&observed, read.clone())]).unwrap());
-        let kinds = |agent: &AetherAgentId| -> Vec<RoleRecordKind> {
-            let own = ledger.records.iter().filter(|r| r.agent == agent.as_str());
-            own.map(|r| r.kind.clone()).collect()
-        };
-        assert!(
-            matches!(kinds(&persisted)[..], [RoleRecordKind::Ineligible { .. }]),
-            "a marked acceptance is void, and no outage: {ledger:?}"
-        );
-        assert_eq!(kinds(&observed), [read.kind.clone()], "the blocker stands");
-        assert_eq!(ledger.reviewed_heads, [H2], "{ledger:?}");
-        assert!(void_ineligible(&store, &mut ledger).unwrap());
-        assert!(
-            ledger.records.iter().any(|r| r.kind == read.kind),
-            "voiding its reviewer keeps the blocker: {ledger:?}"
-        );
-        assert!(
-            !void_ineligible(&store, &mut ledger).unwrap(),
-            "voided once"
-        );
-        assert!(!ledger.has_any_infra() && ledger.validate().is_ok());
     }
 
     fn eval_on(

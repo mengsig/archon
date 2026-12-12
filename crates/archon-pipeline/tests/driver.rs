@@ -1801,6 +1801,10 @@ fn adaptive_keeps_one_build_lead_and_archond_ships_its_reviewed_change() {
         lead.prompt
             .contains("never to touch the operator's checkout at `")
     );
+    assert!(lead.prompt.contains(
+        "For absolute paths under `/src/demo` in the brief, use the same relative\n\
+         paths in your worktree. Make requested repository changes there."
+    ));
     assert!(lead.instructions.contains("## Review on record"));
     assert!(
         lead.instructions

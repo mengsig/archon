@@ -11,6 +11,8 @@ and define the measurable success criterion before optimization starts.
 - Workspace: `{{workspace}}`, branch `{{branch}}`, based on `{{base_branch}}`
   in repository `{{repo.name}}`.
 - `{{repo.path}}` is the operator's checkout. Do not touch it.
+  For absolute paths under that root in the brief, use the same relative
+  paths in your worktree.
 - This is attempt {{attempt}}.
 
 ## Feedback to address (empty on the first attempt)

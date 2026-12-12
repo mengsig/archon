@@ -544,7 +544,9 @@ fn mode_rule(mode: WorkspaceMode) -> &'static str {
     match mode {
         WorkspaceMode::Worktree => {
             "It is this run's own git worktree, shared with its other stages. Never touch \
-             another worktree, another branch or the operator's own checkout. Before you \
+             another worktree, another branch or the operator's own checkout. \
+             For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in your worktree. Make permitted repository changes there. Before you \
              finish, stop every server and Compose stack you started, unless whoever gave you \
              the task asked you to leave it running; then say in your result what still \
              runs and how to stop it. To keep a server up for a later stage, start it under \
@@ -557,7 +559,9 @@ fn mode_rule(mode: WorkspaceMode) -> &'static str {
         WorkspaceMode::RepoReadonly => {
             "With a repository, it is a detached snapshot of the commit the repository has \
              checked out, made for this run and deleted when it ends; the operator's own \
-             checkout is elsewhere, and its uncommitted changes are not in it. It is \
+             checkout is elsewhere, and its uncommitted changes are not in it. \
+             For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in the snapshot. It is \
              READ-ONLY for you: do not create, edit or delete files, do not switch branches, \
              commit or stash, and do not run commands that write into it (formatters, \
              installers, in-tree builds). Put any scratch files in your own temporary \
@@ -725,7 +729,9 @@ const DELEGATE_CHILD_RULES: &str = "\
 only the `objective` and `instructions` you pass to `delegate`. In every child's \
 `instructions`, state each rule below that applies to its role:\n  \
 - work only in the workspace it is given, and never touch other worktrees, other \
-branches or the operator's own checkout;\n  \
+branches or the operator's own checkout. In a worktree or repo snapshot, map absolute \
+paths under the registered repository root in the brief to the same relative paths \
+there, and make any permitted repository changes there;\n  \
 - do not push;\n  \
 - never override the git identity: no `git -c user.name` or `user.email`, no \
 `--author`, no `GIT_AUTHOR_*` or `GIT_COMMITTER_*`, no identity taken from injected \
@@ -2455,7 +2461,10 @@ mod tests {
                 "only the `objective` and `instructions` you pass to `delegate`",
                 "In every child's `instructions`, state each rule below that applies to its role",
                 "\n  - work only in the workspace it is given, and never touch other worktrees, \
-                 other branches or the operator's own checkout;",
+                 other branches or the operator's own checkout.",
+                "In a worktree or repo snapshot, map absolute paths under the registered \
+                 repository root in the brief to the same relative paths there, and make \
+                 any permitted repository changes there;",
                 "\n  - do not push;",
                 "\n  - never override the git identity:",
                 "`--author`, no `GIT_AUTHOR_*` or `GIT_COMMITTER_*`",
@@ -3179,6 +3188,27 @@ mod tests {
     }
 
     #[test]
+    fn worktree_contract_maps_absolute_repository_paths() {
+        for kind in [StageKind::Work, StageKind::Review] {
+            let text = instructions(
+                &stage(kind, Gate::None, 1),
+                WorkspaceMode::Worktree,
+                "/w",
+                TeamPart::Solo,
+                Owed::default(),
+                None,
+            );
+            assert!(text.contains(
+                "Never touch another worktree, another branch or the operator's own checkout."
+            ));
+            assert!(text.contains(
+                "For absolute paths under the registered repository root in the brief, use the \
+                 same relative paths in your worktree. Make permitted repository changes there."
+            ));
+        }
+    }
+
+    #[test]
     fn readonly_mode_forbids_edits() {
         let text = instructions(
             &stage(StageKind::Work, Gate::None, 1),
@@ -3189,6 +3219,10 @@ mod tests {
             None,
         );
         assert!(text.contains("READ-ONLY"));
+        assert!(text.contains(
+            "For absolute paths under the registered repository root in the brief, use the \
+             same relative paths in the snapshot."
+        ));
         assert!(
             text.contains("snapshot"),
             "it is not the operator's checkout"

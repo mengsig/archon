@@ -20,7 +20,9 @@ verification and design review follow; their failures return here.
 ## Where you are
 
 - Workspace: `{{workspace}}`, branch `{{branch}}`, based on `{{base_branch}}`,
-  for repository `{{repo.name}}`. Do not touch `{{repo.path}}`.
+  for repository `{{repo.name}}`. Do not touch `{{repo.path}}`. For absolute
+  paths under that root in the brief, use the same relative paths in your
+  worktree. Make requested repository changes there.
 - This is attempt {{attempt}}. Read `git log {{base_commit}}..HEAD` and
   `git diff {{base_commit}}...HEAD`; prior commits are already here.
 

@@ -48,6 +48,8 @@ pub struct RoleEvaluation {
     pub selection_error: Option<String>,
     /// Distinct roles with a readable whole-change read of `head` itself.
     pub whole_roles_at_head: BTreeSet<VerificationRole>,
+    /// Completed whole-change reads, including repeat reads of one role.
+    pub whole_reviews_at_head: usize,
     pub has_infra: bool,
     /// True when review history holds only infra outcomes (at least one infra, zero open blockers).
     pub infra_only: bool,
@@ -76,36 +78,7 @@ where
         invalidate_accepted_scopes(&mut folded.role_states, head, changed_paths_between)?;
     roles_needing_recheck.extend(folded.open_blockers.values().map(|f| f.role));
     roles_needing_recheck.extend(&folded.replacement_roles);
-    let assignments: Vec<RoleAssignment> = folded
-        .role_states
-        .keys()
-        .map(|role| RoleAssignment {
-            role: *role,
-            vendor: folded.role_vendors.get(role).cloned().unwrap_or_default(),
-        })
-        .collect();
-    let selection_error = validate_selection(&assignments, selection_check)
-        .err()
-        .or_else(|| {
-            let shared = folded
-                .rounds
-                .values()
-                .any(|roles| assignments.iter().all(|a| roles.contains(&a.role)));
-            (!shared && !assignments.is_empty())
-                .then(|| "initial verification roles must review the same committed head".into())
-        });
-    let whole_roles_at_head: BTreeSet<VerificationRole> = folded
-        .rounds
-        .iter()
-        .filter(|(round, _)| same_commit_id(round, head))
-        .flat_map(|(_, roles)| roles.iter().copied())
-        .collect();
-    assert!(
-        whole_roles_at_head
-            .iter()
-            .all(|role| folded.role_vendors.contains_key(role)),
-        "a whole read of head is a readable review of its role"
-    );
+    let selection_error = selection_error(&folded, selection_check);
     let exhausted = ledger.is_exhausted() || ledger.spawns_exhausted();
     let infra_only = ledger.has_only_infra();
     let passed = !ledger.draft_delivered
@@ -132,12 +105,62 @@ where
         open_blockers: folded.open_blockers,
         recommendations: folded.recommendations,
         selection_error,
-        whole_roles_at_head,
+        whole_roles_at_head: folded.whole_roles_at_head,
+        whole_reviews_at_head: folded.whole_reviews_at_head,
         has_infra: folded.has_infra,
         infra_only,
         unanchored: folded.unanchored,
         passed,
     })
+}
+
+fn selection_error(folded: &FoldedRecords, check: SelectionCheck) -> Option<String> {
+    assert_eq!(folded.role_states.len(), folded.role_vendors.len());
+    let assignments: Vec<_> = folded
+        .role_vendors
+        .iter()
+        .map(|(role, vendor)| RoleAssignment {
+            role: *role,
+            vendor: vendor.clone(),
+        })
+        .collect();
+    validate_selection(&assignments, check)
+        .err()
+        .or_else(|| eligible_selection_error(folded, &assignments, check))
+        .or_else(|| {
+            let shared = folded
+                .rounds
+                .values()
+                .any(|roles| assignments.iter().all(|a| roles.contains(&a.role)));
+            (!shared && !assignments.is_empty())
+                .then(|| "initial verification roles must review the same committed head".into())
+        })
+}
+
+fn eligible_selection_error(
+    folded: &FoldedRecords,
+    assignments: &[RoleAssignment],
+    check: SelectionCheck,
+) -> Option<String> {
+    assert_eq!(assignments.len(), folded.role_states.len());
+    assert!(folded.eligible_vendors.len() <= assignments.len());
+    if assignments
+        .iter()
+        .all(|assignment| folded.eligible_vendors.get(&assignment.role) == Some(&assignment.vendor))
+    {
+        return None;
+    }
+    let eligible: Vec<_> = assignments
+        .iter()
+        .filter_map(|assignment| {
+            let vendor = folded.eligible_vendors.get(&assignment.role)?.clone();
+            Some(RoleAssignment {
+                role: assignment.role,
+                vendor,
+            })
+        })
+        .collect();
+    validate_selection(&eligible, check).err()
 }
 
 /// A blocker's identity: its role and finding ID.
@@ -147,7 +170,10 @@ type BlockerKey = (VerificationRole, String);
 struct FoldedRecords {
     role_states: BTreeMap<VerificationRole, RoleStatus>,
     role_vendors: BTreeMap<VerificationRole, String>,
+    eligible_vendors: BTreeMap<VerificationRole, String>,
     rounds: BTreeMap<String, BTreeSet<VerificationRole>>,
+    whole_roles_at_head: BTreeSet<VerificationRole>,
+    whole_reviews_at_head: usize,
     replacement_roles: BTreeSet<VerificationRole>,
     open_blockers: BTreeMap<BlockerKey, RoleFinding>,
     recommendations: Vec<RoleFinding>,
@@ -161,6 +187,7 @@ struct Review<'a> {
     role: VerificationRole,
     head: &'a str,
     accepted: bool,
+    policy_refused: bool,
     findings: &'a [RoleFinding],
     resolved: &'a [String],
     unresolved: &'a [String],
@@ -185,15 +212,24 @@ impl<'a> Review<'a> {
     where
         A: FnMut(&str, &str) -> Result<bool, String>,
     {
-        let RoleRecordKind::Verdict {
-            outcome,
-            findings,
-            resolved_findings,
-            unresolved_findings,
-            scope_paths,
-        } = &record.kind
-        else {
-            unreachable!("only a verdict is a review");
+        let (accepted, findings, resolved, unresolved, scope_paths) = match &record.kind {
+            RoleRecordKind::Verdict {
+                outcome,
+                findings,
+                resolved_findings,
+                unresolved_findings,
+                scope_paths,
+            } => (
+                outcome.is_accepted(),
+                findings.as_slice(),
+                resolved_findings.as_slice(),
+                unresolved_findings.as_slice(),
+                scope_paths.as_slice(),
+            ),
+            RoleRecordKind::PolicyRefused { scope_paths, .. } => {
+                (true, &[][..], &[][..], &[][..], scope_paths.as_slice())
+            }
+            RoleRecordKind::Infra { .. } => unreachable!("an infrastructure outcome read no diff"),
         };
         let (Some(commit), Some(role)) = (record.head.as_deref(), record.role) else {
             return Err("verdict missing its role or reviewed head".into());
@@ -210,10 +246,11 @@ impl<'a> Review<'a> {
             record,
             role,
             head: commit,
-            accepted: outcome.is_accepted(),
+            accepted,
+            policy_refused: matches!(record.kind, RoleRecordKind::PolicyRefused { .. }),
             findings,
-            resolved: resolved_findings,
-            unresolved: unresolved_findings,
+            resolved,
+            unresolved,
             scope_paths,
             in_history,
             in_line,
@@ -251,16 +288,26 @@ where
     let mut out = FoldedRecords::default();
     let mut reviews = Vec::with_capacity(records.len());
     for record in records {
-        let RoleRecordKind::Verdict { findings, .. } = &record.kind else {
-            out.has_infra |= matches!(record.kind, RoleRecordKind::Infra { .. });
+        if matches!(record.kind, RoleRecordKind::Infra { .. }) {
+            out.has_infra = true;
             continue;
-        };
-        fold_recommendations(findings, &mut out.recommendations);
-        reviews.push(Review::locate(record, head, forks, is_ancestor)?);
+        }
+        let review = Review::locate(record, head, forks, is_ancestor)?;
+        fold_recommendations(review.findings, &mut out.recommendations);
+        reviews.push(review);
     }
     mark_anchored(&mut reviews, is_ancestor)?;
     out.replacement_roles = replacement_roles(records, &reviews, head, is_ancestor)?;
     for review in reviews.iter().filter(|r| r.whole) {
+        if same_commit_id(review.head, head) {
+            out.whole_reviews_at_head += 1;
+            if !review.policy_refused {
+                out.whole_roles_at_head.insert(review.role);
+            }
+        }
+        if review.policy_refused {
+            continue;
+        }
         out.rounds
             .entry(review.head.to_owned())
             .or_default()
@@ -268,12 +315,14 @@ where
     }
     out.open_blockers = open_blockers(&reviews, head, is_ancestor)?;
     for role in VerificationRole::ALL {
-        let Some((status, vendor)) = role_state(role, &reviews, &out.open_blockers, is_ancestor)?
-        else {
+        let Some(state) = role_state(role, &reviews, &out.open_blockers, is_ancestor)? else {
             continue;
         };
-        out.role_states.insert(role, status);
-        out.role_vendors.insert(role, vendor);
+        out.role_states.insert(role, state.status);
+        out.role_vendors.insert(role, state.vendor.to_owned());
+        if let Some(vendor) = state.eligible_vendor {
+            out.eligible_vendors.insert(role, vendor.to_owned());
+        }
     }
     out.unanchored = unanchored(&reviews, &out.role_states, is_ancestor)?;
     assert_eq!(
@@ -312,7 +361,10 @@ where
             continue;
         }
         let mut replaced = false;
-        for review in reviews.iter().filter(|r| r.readable && r.role == role) {
+        for review in reviews
+            .iter()
+            .filter(|r| r.readable && r.role == role && !r.policy_refused)
+        {
             if is_ancestor(at, review.head)?
                 && (review.whole || review.base() == refused.base.as_deref())
             {
@@ -450,6 +502,9 @@ where
     let mut reads = Vec::new();
     for review in reviews.iter().filter(|r| r.readable && r.role == *role) {
         reads.push(review.head);
+        if review.policy_refused {
+            continue;
+        }
         // A verdict with no base may be a delta, so only one that names its range resolves.
         let Some(base) = review.base() else {
             continue;
@@ -608,14 +663,20 @@ where
     Ok(newest)
 }
 
+struct RoleAtHead<'a> {
+    status: RoleStatus,
+    vendor: &'a str,
+    eligible_vendor: Option<&'a str>,
+}
+
 /// The role's state and vendor from its newest readable reviews: blocked when one
 /// of them blocked or a blocker of the role is open, else accepted with their scopes.
-fn role_state<A>(
+fn role_state<'a, A>(
     role: VerificationRole,
-    reviews: &[Review],
+    reviews: &[Review<'a>],
     open_blockers: &BTreeMap<BlockerKey, RoleFinding>,
     is_ancestor: &mut A,
-) -> Result<Option<(RoleStatus, String)>, String>
+) -> Result<Option<RoleAtHead<'a>>, String>
 where
     A: FnMut(&str, &str) -> Result<bool, String>,
 {
@@ -655,13 +716,21 @@ where
         at_head.iter().all(|r| r.role == role && r.readable),
         "a role's state rests on its own readable reviews"
     );
-    // The vendor of the newest recorded review at the head, the one a pass credits.
     let vendor = at_head
         .last()
         .map(|r| r.record.vendor.as_str())
         .expect("the newest head has a review");
+    let eligible_vendor = at_head
+        .iter()
+        .rev()
+        .find(|r| !r.policy_refused)
+        .map(|r| r.record.vendor.as_str());
     let status = RoleStatus::reviewed(!blocked, head, &scope_paths);
-    Ok(Some((status, vendor.to_owned())))
+    Ok(Some(RoleAtHead {
+        status,
+        vendor,
+        eligible_vendor,
+    }))
 }
 
 /// Agents whose delta in history no readable review anchors, unless a newer

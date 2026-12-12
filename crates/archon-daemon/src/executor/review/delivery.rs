@@ -329,12 +329,15 @@ async fn outage(
         }
         Err(error) => return Err(error),
     };
-    let (reads, broken) = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
+    let scanned = match read_reviewers(ctx, stage, &beneath, &tally, explicit).await {
         // An unavailable rescan cannot reopen a bounded stop with recorded blockers.
         Err(ArchonError::Unavailable(_)) if tally.stopped_with_blocking_failures() => {
             return Ok(None);
         }
         result => result?,
+    };
+    let Some((reads, broken)) = scanned else {
+        return Ok(None);
     };
     reason = reason.or(broken);
     if reason.is_none()
@@ -387,13 +390,15 @@ async fn blocks_outage_delivery(
     has_blockers(ctx, run, reads, &carried, tally).await
 }
 
+type OutageReads = (Vec<Read>, Option<String>);
+
 async fn read_reviewers(
     ctx: &DaemonContext,
     stage: &StageRun,
     beneath: &[Descendant],
     tally: &rounds::Tally,
     explicit: bool,
-) -> Result<(Vec<Read>, Option<String>), ArchonError> {
+) -> Result<Option<OutageReads>, ArchonError> {
     let lead = super::lead_of(stage)?;
     let ids = RecordedIds::in_tally(
         &*ctx.store.lock().await,
@@ -415,7 +420,7 @@ async fn read_reviewers(
             )));
         }
         match read_reviewer(ctx, stage, child, (&ids, beneath, &prior_reads), explicit).await? {
-            Ok(verdict) => {
+            Ok(Some(verdict)) => {
                 if let Some(saved) = reads
                     .iter_mut()
                     .find(|(agent, _)| agent == child.agent.as_str())
@@ -425,6 +430,7 @@ async fn read_reviewers(
                     reads.push((child.agent.to_string(), verdict));
                 }
             }
+            Ok(None) => return Ok(None),
             Err(error) => {
                 broken.get_or_insert_with(|| format!("reviewer {}: {error}", child.agent));
             }
@@ -441,7 +447,7 @@ async fn read_reviewers(
             .iter()
             .all(|(agent, verdict)| !agent.is_empty() && !verdict.head.is_empty())
     );
-    Ok((reads, broken))
+    Ok(Some((reads, broken)))
 }
 
 async fn read_reviewer(
@@ -450,7 +456,7 @@ async fn read_reviewer(
     child: &Descendant,
     (ids, beneath, prior): (&RecordedIds, &[Descendant], &[Read]),
     explicit: bool,
-) -> Result<Result<Verdict, String>, ArchonError> {
+) -> Result<Result<Option<Verdict>, String>, ArchonError> {
     assert_ne!(child.agent, child.parent);
     assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
     let Some(task) = &child.task else {
@@ -486,21 +492,30 @@ async fn read_reviewer(
                 Ok(verdict) => verdict,
                 Err(why) => return Ok(Err(why)),
             };
+        let policy_refused = crate::pump::review_policy_refusal(ctx, child)
+            .await?
+            .is_some();
         let mut result = ReviewResult::VerifiedRound {
             outcome: read,
             verdict,
             evidenced,
-            policy_refused: false,
+            policy_refused,
         };
         if let Err(why) = result.after_reads(prior) {
             return Ok(Err(why));
+        }
+        if matches!(&result, ReviewResult::VerifiedRound { verdict, policy_refused: true, .. } if verdict.pass)
+        {
+            return Ok(Ok(None));
         }
         result
     } else {
         ReviewResult::Task(read)
     };
     let open = super::open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
-    super::read_settling(result, (&child.agent, ids), open).await
+    super::read_settling(result, (&child.agent, ids), open)
+        .await
+        .map(|value| value.map(Some))
 }
 
 async fn has_blockers(

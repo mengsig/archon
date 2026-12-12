@@ -344,7 +344,9 @@ async fn record_role_pass(
             .records
             .iter()
             .rev()
-            .find(|rec| rec.role == Some(*role) && rec.head.as_ref() == Some(head))
+            .find(|rec| {
+                rec.kind.accepted() && rec.role == Some(*role) && rec.head.as_ref() == Some(head)
+            })
             .expect("a passing role has a recorded verdict");
         reviewers.push(Reviewer {
             agent: rec.agent.clone(),

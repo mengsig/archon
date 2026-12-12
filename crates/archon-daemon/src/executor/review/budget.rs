@@ -194,16 +194,14 @@ fn role_capacity(
         );
     }
     // Nobody is left to wait for, so a refusal would deadlock an unmet gate.
-    if live == 0 && !eval.passed {
-        return None;
-    }
-    // Only whole reads of this head fill a selection slot; settled deltas do not.
     let completed = if is_initial {
-        eval.whole_roles_at_head.len()
+        eval.whole_reviews_at_head
     } else {
         0
     };
-    assert!(completed <= MAX_VERIFICATION_ROLES, "one slot per role");
+    if live == 0 && !eval.passed && completed < allowed {
+        return None;
+    }
     if live >= allowed.saturating_sub(completed) {
         return Some(format!(
             "This head already has its {allowed} role reviewer(s). Wait for them or submit the ship record."
@@ -319,11 +317,21 @@ async fn read_role_child(
         return Ok(infra(outcome_infra_reason(outcome)));
     };
     let mut record = parse_role_verdict(run, stage, child, &summary, structured.as_ref()).await?;
-    if let (Some(reason), RoleRecordKind::Verdict { outcome, .. }) = (refusal, &record.kind)
+    if let (
+        Some(reason),
+        RoleRecordKind::Verdict {
+            outcome,
+            scope_paths,
+            ..
+        },
+    ) = (refusal, &record.kind)
         && outcome.is_accepted()
     {
         assert!(record.role.is_some() && record.head.is_some());
-        record.kind = RoleRecordKind::PolicyRefused { reason };
+        record.kind = RoleRecordKind::PolicyRefused {
+            reason,
+            scope_paths: scope_paths.clone(),
+        };
     }
     Ok(record)
 }

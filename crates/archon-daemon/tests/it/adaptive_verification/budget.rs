@@ -5,6 +5,137 @@ use archon_pipeline::review::roles::{
 
 use super::*;
 
+async fn accept_role(
+    h: &Harness,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+    ship: &Value,
+    role: &str,
+    scopes: &[&str],
+) {
+    let head = ship["commit"].as_str().unwrap();
+    assert!(!role.is_empty());
+    let accepted = role_outcome(
+        role,
+        "ACCEPTED",
+        head,
+        None,
+        json!([]),
+        json!([]),
+        json!(scopes),
+    );
+    h.backend.complete_delegated_with(reviewer, accepted);
+    executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_reviewer_cannot_remove_the_strict_vendor_requirement() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Strict).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    seed_role_acceptances(&h, &lead, &ship, &[]).await;
+    submit_role_ship(&h, &ship).await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+#[tokio::test]
+async fn a_refused_qa_read_still_contributes_scope_to_invalidation() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let before = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    seed_role_acceptances(&h, &lead, &before, &["src/special.rs"]).await;
+    let after = commit_file(
+        &run.workspace,
+        "src/special.rs",
+        "pub fn b() {}",
+        "change QA scope",
+    );
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    accept_role(&h, &lead, &code, &after, "code_reviewer", &[]).await;
+    assert_ne!(before["commit"], after["commit"]);
+    submit_role_ship(&h, &after).await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
+}
+
+async fn seed_role_acceptances(h: &Harness, lead: &AetherAgentId, ship: &Value, qa_scope: &[&str]) {
+    let code = h.backend.delegate(lead, REVIEW_MODEL);
+    accept_role(h, lead, &code, ship, "code_reviewer", &[]).await;
+    let qa = h.backend.delegate(lead, MODEL);
+    accept_role(h, lead, &qa, ship, "qa", &[]).await;
+    let other = h.backend.delegate(lead, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&other, None);
+    accept_role(h, lead, &other, ship, "qa", qa_scope).await;
+}
+
+async fn submit_role_ship(h: &Harness, ship: &Value) {
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "Reviewed.".into(),
+        structured: Some(ship.clone()),
+    })
+    .await;
+    h.dispatch().await;
+}
+
+#[tokio::test]
+async fn publication_names_the_eligible_review_even_if_a_refused_record_is_later() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    let code = h.backend.delegate(&lead, REVIEW_MODEL);
+    accept_role(&h, &lead, &code, &ship, "code_reviewer", &[]).await;
+    let refused = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&refused, None);
+    accept_role(&h, &lead, &refused, &ship, "code_reviewer", &[]).await;
+    submit_role_ship(&h, &ship).await;
+    assert_eq!(gh.count("pr create"), 1, "{:?}", h.state(&item.id).await);
+    let saved = h.ctx.store.lock().await.stage_run(&stage.id).unwrap();
+    assert_eq!(
+        saved.structured.unwrap()["review"]["reviewers"],
+        json!([code])
+    );
+}
+
+#[tokio::test]
+async fn three_whole_reads_of_one_role_fill_the_initial_capacity() {
+    let h = roles_harness().await;
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let run = h.run(&item.id).await;
+    let ship = commit_file(&run.workspace, "src/lib.rs", "pub fn a() {}", "work");
+    for _ in 0..3 {
+        let code = h.backend.delegate(&lead, REVIEW_MODEL);
+        let children = h.ctx.backend.descendants(&lead).await.unwrap();
+        assert_eq!(
+            executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &code, &children, 1)
+                .await
+                .unwrap(),
+            None
+        );
+        accept_role(&h, &lead, &code, &ship, "code_reviewer", &[]).await;
+    }
+    let fourth = h.backend.delegate(&lead, REVIEW_MODEL);
+    let children = h.ctx.backend.descendants(&lead).await.unwrap();
+    let refusal = executor::adaptive_reviewer_slot(&h.ctx, &stage, &lead, &fourth, &children, 1)
+        .await
+        .unwrap();
+    assert!(refusal.is_some_and(|why| why.contains("already has its 3 role reviewer(s)")));
+}
+
 #[tokio::test]
 async fn a_legacy_qa_pass_refused_under_a_tighter_cap_cannot_ship_code_without_review() {
     legacy_qa_refusal_holds(false).await;

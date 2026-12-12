@@ -84,7 +84,7 @@ fn unreadable(ledger: &ReviewBudgetLedger) -> Vec<String> {
     let mut readable = Vec::new();
     for record in &ledger.records {
         match &record.kind {
-            RoleRecordKind::Infra { reason } | RoleRecordKind::PolicyRefused { reason } => {
+            RoleRecordKind::Infra { reason } | RoleRecordKind::PolicyRefused { reason, .. } => {
                 latest.insert(&record.agent, (record.role, reason));
             }
             RoleRecordKind::Verdict { .. } => readable.push(record.agent.as_str()),

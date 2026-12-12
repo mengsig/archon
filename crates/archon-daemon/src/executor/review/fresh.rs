@@ -23,9 +23,19 @@ struct Replacement {
     exhausted: bool,
     #[serde(default)]
     pass_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    present_at_settle: Option<Vec<String>>,
 }
 
 impl Replacement {
+    fn follows_settle(&self, (agent, at): (&str, usize)) -> bool {
+        self.present_at_settle
+            .as_ref()
+            .map_or(at >= self.seen, |present| {
+                !present.iter().any(|id| id == agent)
+            })
+    }
+
     fn covers(&self, head: &str, base: Option<&str>) -> bool {
         same_commit(&self.head, head)
             && match (self.base.as_deref(), base) {
@@ -79,12 +89,14 @@ pub(super) fn policy_pending(store: &Store, stage: &StageRun) -> Result<bool, Ar
 
 fn replacement_slot<'a>(
     list: &'a mut [Replacement],
-    at: usize,
+    candidate: (&str, usize),
     head: &str,
     base: Option<&str>,
     pass_only: bool,
 ) -> Option<&'a mut Replacement> {
-    let eligible = |r: &Replacement| r.pass_only == pass_only && r.reader.is_none() && at >= r.seen;
+    let eligible = |r: &Replacement| {
+        r.pass_only == pass_only && r.reader.is_none() && r.follows_settle(candidate)
+    };
     let index = list
         .iter()
         .position(|r| eligible(r) && r.covers(head, base))
@@ -123,7 +135,10 @@ pub(super) async fn readable(
     }
     if covers && !verdict.pass && ordered {
         // A readable FAIL starts the fix path without a refused PASS's range.
-        for r in list.iter_mut().filter(|r| r.pass_only && at >= r.seen) {
+        for r in list
+            .iter_mut()
+            .filter(|r| r.pass_only && r.follows_settle((child.agent.as_str(), at)))
+        {
             if r.reader.is_none() || r.exhausted {
                 r.reader = Some(child.agent.to_string());
                 r.exhausted = false;
@@ -170,13 +185,12 @@ fn bind_reader(
         }
         return (true, false);
     }
-    if list
-        .iter()
-        .any(|r| r.pass_only == pass_only && r.exhausted && at >= r.seen)
-    {
+    if list.iter().any(|r| {
+        r.pass_only == pass_only && r.exhausted && r.follows_settle((child.agent.as_str(), at))
+    }) {
         return (false, false);
     }
-    if let Some(r) = replacement_slot(list, at, head, base, pass_only) {
+    if let Some(r) = replacement_slot(list, (child.agent.as_str(), at), head, base, pass_only) {
         let covers = r.covers(head, base);
         r.reader = Some(child.agent.to_string());
         r.exhausted = !covers;
@@ -234,7 +248,8 @@ pub(super) async fn unreachable(
     pass_only: bool,
 ) -> Result<String, ArchonError> {
     let beneath = ctx.backend.descendants(&child.parent).await?;
-    let at = own_children(&child.parent, &beneath)
+    let children = own_children(&child.parent, &beneath);
+    let at = children
         .iter()
         .position(|id| **id == child.agent)
         .ok_or_else(|| {
@@ -242,12 +257,13 @@ pub(super) async fn unreachable(
         })?;
     let seen = match seen_when_settled(ctx, child, &beneath).await {
         Ok(seen) => seen,
-        Err(ArchonError::NotFound(_)) => own_children(&child.parent, &beneath).len(),
+        Err(ArchonError::NotFound(_)) => children.len(),
         Err(error) => return Err(error),
     };
     assert!(at < seen, "the original reader existed when it settled");
     let range = repair_range(ctx, stage, &range).await?;
-    let instruction = replacement_note(ctx, stage, child, at, seen, range, pass_only).await?;
+    let present = pass_only.then(|| children[..seen].iter().map(|id| id.to_string()).collect());
+    let instruction = replacement_note(ctx, stage, child, at, seen, range, present).await?;
     let key = if instruction == EXHAUSTED {
         format!("archon:fresh-review-exhausted:{}", stage.id)
     } else {
@@ -275,7 +291,7 @@ pub(super) async fn failed_assignment(
     let task = child.task.as_ref().expect("a failed reviewer had a task");
     let assignment = ctx.backend.review_assignment(task).await?;
     let range = repair_range(ctx, stage, &assignment).await?;
-    let note = replacement_note(ctx, stage, child, at, seen, range, false).await?;
+    let note = replacement_note(ctx, stage, child, at, seen, range, None).await?;
     if stop && note != EXHAUSTED {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
@@ -297,10 +313,11 @@ async fn replacement_note(
     at: usize,
     seen: usize,
     (head, base): (String, Option<String>),
-    pass_only: bool,
+    present_at_settle: Option<Vec<String>>,
 ) -> Result<String, ArchonError> {
     assert!(at < seen, "the original reader existed when it settled");
     assert!(!head.is_empty());
+    let pass_only = present_at_settle.is_some();
     let instruction = {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
@@ -319,7 +336,13 @@ async fn replacement_note(
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref(), pass_only) {
+        } else if let Some(r) = replacement_slot(
+            &mut list,
+            (child.agent.as_str(), at),
+            &head,
+            base.as_deref(),
+            pass_only,
+        ) {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;
@@ -333,6 +356,7 @@ async fn replacement_note(
                 reader: None,
                 exhausted: false,
                 pass_only,
+                present_at_settle,
             };
             let note = request.instruction();
             list.push(request);

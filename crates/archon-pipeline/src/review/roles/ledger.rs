@@ -31,12 +31,48 @@ pub enum RoleRecordKind {
     },
     PolicyRefused {
         reason: String,
+        #[serde(default)]
+        scope_paths: Vec<String>,
     },
 }
 
 impl RoleRecordKind {
+    pub fn accepted(&self) -> bool {
+        matches!(self, Self::Verdict { outcome, .. } if outcome.is_accepted())
+    }
+
     fn counts_head(&self) -> bool {
         matches!(self, Self::Verdict { .. } | Self::PolicyRefused { .. })
+    }
+
+    fn merge_policy_refusal(&mut self, observed: Self) -> bool {
+        let Self::PolicyRefused {
+            reason,
+            mut scope_paths,
+        } = observed
+        else {
+            return false;
+        };
+        let previous = match self {
+            Self::Verdict {
+                outcome,
+                scope_paths,
+                ..
+            } if outcome.is_accepted() => scope_paths,
+            Self::PolicyRefused {
+                scope_paths: previous,
+                ..
+            } if scope_paths.iter().any(|path| !previous.contains(path)) => previous,
+            _ => return false,
+        };
+        scope_paths.extend(previous.iter().cloned());
+        scope_paths.sort();
+        scope_paths.dedup();
+        *self = Self::PolicyRefused {
+            reason,
+            scope_paths,
+        };
+        true
     }
 }
 
@@ -158,13 +194,7 @@ impl ReviewBudgetLedger {
         if let Some(existing) = self.records.iter_mut().find(|r| {
             r.agent == record.agent && same_opt_commit(r.head.as_deref(), record.head.as_deref())
         }) {
-            if matches!(record.kind, RoleRecordKind::PolicyRefused { .. })
-                && matches!(&existing.kind, RoleRecordKind::Verdict { outcome, .. } if outcome.is_accepted())
-            {
-                existing.kind = record.kind;
-                return true;
-            }
-            return spawned || released;
+            return existing.kind.merge_policy_refusal(record.kind) || spawned || released;
         }
         if matches!(record.kind, RoleRecordKind::PolicyRefused { .. }) {
             self.records.retain(|r| {

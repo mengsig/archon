@@ -18,6 +18,15 @@ const LOW_CAP: &str = "[models]\nmax_effort = \"low\"\n";
 
 #[tokio::test]
 async fn a_later_fail_does_not_refund_the_refused_pass_head() {
+    check_refused_head_budget(false).await;
+}
+
+#[tokio::test]
+async fn a_refused_reader_pruned_before_the_fail_does_not_consume_the_fix_review() {
+    check_refused_head_budget(true).await;
+}
+
+async fn check_refused_head_budget(forget_early: bool) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let stage = h.running().await.remove(0);
@@ -37,6 +46,10 @@ async fn a_later_fail_does_not_refund_the_refused_pass_head() {
             .iter()
             .any(|(_, text)| { text.contains("one fresh reviewer for the same diff") })
     );
+    let refused = first.agent.unwrap();
+    if forget_early {
+        h.backend.forget_delegated(&refused);
+    }
     h.repo_config("[models]\nmax_effort = \"high\"\n");
     let h2 = change(&workspace);
     let second = fail(
@@ -71,12 +84,63 @@ async fn a_later_fail_does_not_refund_the_refused_pass_head() {
         .await
         .unwrap();
     assert!(refusal.is_some_and(|why| why.contains("Three reviewed heads")));
-    h.backend.forget_delegated(&first.agent.unwrap());
+    if forget_early {
+        return;
+    }
+    h.backend.forget_delegated(&refused);
     let children = h.ctx.backend.descendants(parent).await.unwrap();
     let refusal = adaptive_reviewer_slot(&h.ctx, &stage, parent, &fourth, &children, 1)
         .await
         .unwrap();
     assert!(refusal.is_some_and(|why| why.contains("Three reviewed heads")));
+}
+
+#[tokio::test]
+async fn an_outage_cannot_use_a_refused_pass_to_clear_an_eligible_blocker() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = adaptive_item(&h).await;
+    let stage = h.running().await.remove(0);
+    let parent = stage.aether_agent.as_ref().unwrap();
+    let workspace = h.run(&item.id).await.workspace;
+    let fork = crate::common::delivery::record(&workspace);
+    let h1 = change(&workspace);
+    let first = fail(
+        &h,
+        &stage,
+        &h1["commit"],
+        None,
+        json!([blocker("loses writes")]),
+    );
+    handle(&h, &first).await;
+    let blocker_id = format!("{}:1", first.agent.unwrap());
+    assert_eq!(
+        read_tally(&h, &stage).await["fails"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let h2 = change(&workspace);
+    let refused = h.backend.delegate(parent, REVIEW_MODEL);
+    h.backend.set_delegated_effort(&refused, None);
+    let mut minor = blocker("incorrect diagnostic");
+    minor["severity"] = json!("minor");
+    h.backend.complete_delegated(
+        &refused,
+        json!({
+            "verdict": "fail", "head": h2["commit"], "findings": [minor],
+            "assigned_range": {"head": h2["commit"], "base": fork["commit"]},
+            "resolved_findings": [closure(&blocker_id, &h2["commit"])],
+        }),
+    );
+    h.settle_running(|_| StageOutcome::Failed {
+        error: "REVIEWER INFRASTRUCTURE: worker lost".into(),
+        infra: false,
+    })
+    .await;
+    h.dispatch().await;
+    assert_eq!(gh.count("pr create"), 0, "{:?}", h.state(&item.id).await);
 }
 
 #[tokio::test]

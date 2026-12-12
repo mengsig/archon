@@ -1,17 +1,61 @@
 //! A role reviewer is judged by the model policy it was admitted under: a cap
 //! tightened before its result is read keeps the protections the merge base had.
 
+use archon_aether::events::{AetherEvent, EventKind};
+use archon_aether::fake::{self, Scripted};
 use archon_core::model::Effort;
 
 use super::*;
 
 const LOW_CAP: &str = "[models]\nmax_effort = \"low\"\n";
 
-/// Admit `reviewer` through the reservation, as the watchdog does at creation.
+/// The fleet event can arrive before get_agent reports the reviewer's task.
 async fn admit(h: &Harness, stage: &StageRun, lead: &AetherAgentId, reviewer: &AetherAgentId) {
     let children = h.ctx.backend.descendants(lead).await.unwrap();
-    let slot = executor::adaptive_reviewer_slot(&h.ctx, stage, lead, reviewer, &children, 1);
-    assert_eq!(slot.await.unwrap(), None, "{reviewer} is admitted");
+    let child = children
+        .iter()
+        .find(|child| &child.agent == reviewer)
+        .unwrap();
+    let model = child.model.clone();
+    let mut held = fake::agent(reviewer.as_str(), None);
+    held["role"] = json!("reviewer");
+    held["model"] = json!(model);
+    held["config"]["effort"] = json!(child.effort.unwrap());
+    h.catalog_server
+        .script("get_agent", Scripted::reply("agent", held));
+    let event = AetherEvent {
+        seq: 1,
+        at: archon_core::now(),
+        agent: Some(reviewer.clone()),
+        task: None,
+        parent: Some(lead.clone()),
+        run: None,
+        kind: EventKind::AgentCreated {
+            model,
+            name: reviewer.to_string(),
+        },
+    };
+    crate::review_rounds::handle(h, &event).await;
+    let store = h.ctx.store.lock().await;
+    let item = store.run(&stage.run).unwrap().item;
+    let ledger: Value =
+        serde_json::from_str(&store.kv_get(&review_budget_key(&item)).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ledger["reservations"][reviewer.as_str()][0],
+        stage.id.as_str()
+    );
+    assert!(
+        store
+            .kv_get(&format!("link_unchecked_{reviewer}"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .kv_get(&format!("link_cancelled_{reviewer}"))
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// QA alone accepted a code change: code review is still required, as at the base.
@@ -159,9 +203,8 @@ async fn a_cap_tightened_before_a_late_delta_is_read_keeps_its_blocker_open() {
     .await;
     h.dispatch().await;
     let state = h.state(&item.id).await;
-    let held = gh.count("pr create") == 0;
-    assert!(
-        held || gh.is_draft(1) && gh.pr_labels(1).1.contains("R1"),
-        "{state:?}"
-    );
+    assert_eq!(gh.count("pr create"), 1, "{state:?}");
+    assert!(gh.is_draft(1), "{state:?}");
+    let (_, body) = gh.pr_labels(1);
+    assert!(body.contains("R1"), "{body}");
 }

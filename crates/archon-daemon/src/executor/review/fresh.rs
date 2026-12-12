@@ -3,6 +3,7 @@
 use archon_core::error::ArchonError;
 use archon_core::ports::Descendant;
 use archon_core::run::StageRun;
+use archon_pipeline::review::Verdict;
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +21,8 @@ struct Replacement {
     reader: Option<String>,
     #[serde(default)]
     exhausted: bool,
+    #[serde(default)]
+    pass_only: bool,
 }
 
 impl Replacement {
@@ -73,8 +76,9 @@ fn replacement_slot<'a>(
     at: usize,
     head: &str,
     base: Option<&str>,
+    pass_only: bool,
 ) -> Option<&'a mut Replacement> {
-    let eligible = |r: &Replacement| r.reader.is_none() && at >= r.seen;
+    let eligible = |r: &Replacement| r.pass_only == pass_only && r.reader.is_none() && at >= r.seen;
     let index = list
         .iter()
         .position(|r| eligible(r) && r.covers(head, base))
@@ -86,10 +90,11 @@ pub(super) async fn readable(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-    head: &str,
-    base: Option<&str>,
+    verdict: &Verdict,
+    refused_pass: bool,
 ) -> Result<bool, ArchonError> {
-    assert!(!head.is_empty());
+    assert!(!verdict.head.is_empty());
+    assert!(!refused_pass || verdict.pass);
     if read(&*ctx.store.lock().await, stage)?.is_empty() {
         return Ok(true);
     }
@@ -102,40 +107,75 @@ pub(super) async fn readable(
     })?;
     let mut store = ctx.store.lock().await;
     let mut list = read(&store, stage)?;
+    let range = (verdict.head.as_str(), verdict.base.as_deref());
+    let (mut covers, mut changed) = bind_reader(&mut list, (child, at), range, false);
+    if covers && verdict.pass && !refused_pass {
+        let (bound, updated) = bind_reader(&mut list, (child, at), range, true);
+        covers = bound;
+        changed |= updated;
+    }
+    if covers && !verdict.pass {
+        // A readable FAIL starts the fix path without a refused PASS's range.
+        for r in list.iter_mut().filter(|r| r.pass_only && at >= r.seen) {
+            if r.reader.is_none() || r.exhausted {
+                r.reader = Some(child.agent.to_string());
+                r.exhausted = false;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save(&mut store, stage, &list)?;
+    }
+    Ok(covers)
+}
+
+fn bind_reader(
+    list: &mut [Replacement],
+    (child, at): (&Descendant, usize),
+    (head, base): (&str, Option<&str>),
+    pass_only: bool,
+) -> (bool, bool) {
+    assert!(!head.is_empty());
+    assert_ne!(child.agent, child.parent);
     if let Some(r) = list.iter_mut().find(|r| {
-        r.reader.as_deref() == Some(child.agent.as_str()) || r.original == child.agent.as_str()
+        r.pass_only == pass_only
+            && (r.reader.as_deref() == Some(child.agent.as_str())
+                || r.original == child.agent.as_str())
     }) {
         if r.reader
             .as_deref()
             .is_some_and(|id| id != child.agent.as_str())
         {
-            return Ok(false);
+            return (false, false);
         }
         if !r.covers(head, base) {
             if r.reader.is_some() && !r.exhausted {
                 r.exhausted = true;
-                save(&mut store, stage, &list)?;
+                return (false, true);
             }
-            return Ok(false);
+            return (false, false);
         }
         if r.exhausted || r.reader.is_none() {
             r.reader = Some(child.agent.to_string());
             r.exhausted = false;
-            save(&mut store, stage, &list)?;
+            return (true, true);
         }
-        return Ok(true);
+        return (true, false);
     }
-    if list.iter().any(|r| r.exhausted && at >= r.seen) {
-        return Ok(false);
+    if list
+        .iter()
+        .any(|r| r.pass_only == pass_only && r.exhausted && at >= r.seen)
+    {
+        return (false, false);
     }
-    if let Some(r) = replacement_slot(&mut list, at, head, base) {
+    if let Some(r) = replacement_slot(list, at, head, base, pass_only) {
         let covers = r.covers(head, base);
         r.reader = Some(child.agent.to_string());
         r.exhausted = !covers;
-        save(&mut store, stage, &list)?;
-        return Ok(covers);
+        return (covers, true);
     }
-    Ok(true)
+    (true, false)
 }
 
 async fn repair_range(
@@ -184,6 +224,7 @@ pub(super) async fn unreachable(
     stage: &StageRun,
     child: &Descendant,
     range: Value,
+    pass_only: bool,
 ) -> Result<ReviewResult, ArchonError> {
     let beneath = ctx.backend.descendants(&child.parent).await?;
     let at = own_children(&child.parent, &beneath)
@@ -199,7 +240,7 @@ pub(super) async fn unreachable(
     };
     assert!(at < seen, "the original reader existed when it settled");
     let range = repair_range(ctx, stage, &range).await?;
-    let instruction = replacement_note(ctx, stage, child, at, seen, range).await?;
+    let instruction = replacement_note(ctx, stage, child, at, seen, range, pass_only).await?;
     let key = if instruction == EXHAUSTED {
         format!("archon:fresh-review-exhausted:{}", stage.id)
     } else {
@@ -227,13 +268,13 @@ pub(super) async fn failed_assignment(
     let task = child.task.as_ref().expect("a failed reviewer had a task");
     let assignment = ctx.backend.review_assignment(task).await?;
     let range = repair_range(ctx, stage, &assignment).await?;
-    let note = replacement_note(ctx, stage, child, at, seen, range).await?;
+    let note = replacement_note(ctx, stage, child, at, seen, range, false).await?;
     if stop && note != EXHAUSTED {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
         let original = list
             .iter_mut()
-            .find(|r| r.original == child.agent.as_str())
+            .find(|r| !r.pass_only && r.original == child.agent.as_str())
             .expect("the failed assignment was recorded");
         original.exhausted = true;
         save(&mut store, stage, &list)?;
@@ -249,23 +290,29 @@ async fn replacement_note(
     at: usize,
     seen: usize,
     (head, base): (String, Option<String>),
+    pass_only: bool,
 ) -> Result<String, ArchonError> {
+    assert!(at < seen, "the original reader existed when it settled");
+    assert!(!head.is_empty());
     let instruction = {
         let mut store = ctx.store.lock().await;
         let mut list = read(&store, stage)?;
-        if list.iter().any(|r| r.exhausted) {
+        if list.iter().any(|r| r.pass_only == pass_only && r.exhausted) {
             return Ok(EXHAUSTED.to_owned());
         }
-        if let Some(r) = list.iter().find(|r| r.original == child.agent.as_str()) {
+        if let Some(r) = list
+            .iter()
+            .find(|r| r.pass_only == pass_only && r.original == child.agent.as_str())
+        {
             r.instruction()
         } else if let Some(r) = list
             .iter_mut()
-            .find(|r| r.reader.as_deref() == Some(child.agent.as_str()))
+            .find(|r| r.pass_only == pass_only && r.reader.as_deref() == Some(child.agent.as_str()))
         {
             r.exhausted = true;
             save(&mut store, stage, &list)?;
             return Ok(EXHAUSTED.to_owned());
-        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref()) {
+        } else if let Some(r) = replacement_slot(&mut list, at, &head, base.as_deref(), pass_only) {
             r.reader = Some(child.agent.to_string());
             r.exhausted = true;
             save(&mut store, stage, &list)?;
@@ -278,6 +325,7 @@ async fn replacement_note(
                 seen,
                 reader: None,
                 exhausted: false,
+                pass_only,
             };
             let note = request.instruction();
             list.push(request);

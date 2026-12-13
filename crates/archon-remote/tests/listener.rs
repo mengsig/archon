@@ -529,23 +529,22 @@ async fn a_session_needs_the_cookie_and_a_forged_one_is_cleared() {
     );
 }
 
-/// The web app may speak 23 to 27; 28 is refused with the range accepted.
 #[tokio::test]
-async fn the_web_app_connects_at_23_to_27_and_28_is_refused_with_the_range() {
+async fn the_web_app_connects_at_supported_versions_and_refuses_a_newer_one() {
+    const OLDEST_WEB_VERSION: u32 = 23;
     let listener = Listener::start().await;
     let cookie = listener.pair().await;
-    for (version, features) in [
-        (23, serde_json::json!([])),
-        (24, serde_json::json!(["changes", "enqueue_advice"])),
-        (25, serde_json::json!(["changes", "enqueue_advice"])),
-        (26, serde_json::json!(["changes", "enqueue_advice"])),
-        (27, serde_json::json!(["changes", "enqueue_advice"])),
-    ] {
+    for version in OLDEST_WEB_VERSION..=PROTOCOL_VERSION {
         let mut socket = listener.upgrade(&cookie).await;
         let welcome = exchange(&mut socket, hello(version)).await;
         let data = &welcome["result"]["Ok"]["data"];
         assert_eq!(data["protocol_version"], version, "{welcome}");
         assert_eq!(data["min_protocol_version"], MIN_WEB_PROTOCOL_VERSION);
+        let features = if version >= 24 {
+            serde_json::json!(["changes", "enqueue_advice"])
+        } else {
+            serde_json::json!([])
+        };
         assert_eq!(data["features"], features, "{welcome}");
         let named = data.get("device").is_some();
         assert_eq!(
@@ -559,7 +558,8 @@ async fn the_web_app_connects_at_23_to_27_and_28_is_refused_with_the_range() {
     let error = &refusal["result"]["Err"];
     assert_eq!(error["code"], "incompatible", "{refusal}");
     let message = error["message"].as_str().unwrap();
-    assert!(message.contains("accepts 23 to 27"), "{message}");
+    let expected_range = format!("accepts {OLDEST_WEB_VERSION} to {PROTOCOL_VERSION}");
+    assert!(message.contains(&expected_range), "{message}");
     assert_eq!(close_code(&mut socket).await, 1008);
 }
 

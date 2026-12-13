@@ -42,8 +42,8 @@ struct Unread {
     pending_nudge: Option<nudge::PendingNudge>,
 }
 
-/// Unread items not kept one by one: their lowest and highest sequence
-/// numbers with delivery times, and how many there are at most.
+/// Unread items not kept one by one: sequence bounds, delivery times,
+/// and how many there are at most.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Overflow {
     first: (u64, Timestamp),
@@ -52,12 +52,21 @@ struct Overflow {
 }
 
 impl Overflow {
+    fn earliest_seq(&self) -> u64 {
+        if self.first.0 == self.last.0 && self.count > 1 {
+            // Older records retained only the newest sequence after partial consumption.
+            return 1;
+        }
+        self.first.0
+    }
+
     fn covers(&self, seq: u64) -> bool {
-        (self.first.0..=self.last.0).contains(&seq)
+        (self.earliest_seq()..=self.last.0).contains(&seq)
     }
 
     fn add(&mut self, seq: u64, at: Timestamp) {
         assert!(!self.covers(seq), "a replay was filtered out");
+        self.first.0 = self.earliest_seq();
         if seq < self.first.0 {
             self.first = (seq, at);
         } else {
@@ -72,12 +81,12 @@ impl Overflow {
         if self.last.0 <= up_to {
             return None;
         }
-        if up_to < self.first.0 {
+        if up_to < self.earliest_seq() {
             return Some(self);
         }
         let most = u32::try_from(self.last.0 - up_to).unwrap_or(u32::MAX);
         Some(Self {
-            first: self.last,
+            first: (up_to + 1, self.last.1),
             last: self.last,
             count: self.count.min(most),
         })

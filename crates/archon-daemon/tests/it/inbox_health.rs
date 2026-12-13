@@ -6,8 +6,9 @@ use crate::common;
 use archon_aether::fake::{FakeAether, Scripted, agent};
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
-use archon_core::protocol::{Reply, Request, StageWarning};
+use archon_core::protocol::{PauseTarget, Reply, Request, StageWarning};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageRun};
 use common::{Harness, completed, verdict};
@@ -198,6 +199,110 @@ async fn stage_health_retries_the_same_nudge_after_a_lost_reply() {
     let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
     fake.script("trigger", Scripted::Hangup { notice: None });
     retry_nudge(&h, &fake, &lead, true).await;
+}
+
+#[tokio::test]
+async fn stage_health_waits_out_an_archon_pause_before_sending_a_nudge() {
+    for already_pending in [false, true] {
+        let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+        if already_pending {
+            fake.script("trigger", Scripted::refuse("busy", "try again"));
+            h.dispatch().await;
+        }
+        let attempts = usize::from(already_pending);
+        assert_eq!(fake.received_named("trigger").len(), attempts);
+        let stage = h.running().await.remove(0);
+        assert_eq!(stage.aether_agent.as_ref(), Some(&lead));
+        let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
+        let target = PauseTarget::Item { item };
+        h.backend
+            .fail_next_pause(ArchonError::Invalid("fixture refuses pause".into()));
+        let refused = h.cli(Request::Pause(target.clone())).await;
+        assert!(matches!(refused, Err(ArchonError::Unavailable(_))));
+
+        h.dispatch().await;
+        assert_eq!(
+            fake.received_named("trigger").len(),
+            attempts,
+            "the pause is still in force"
+        );
+        h.cli(Request::Resume(target))
+            .await
+            .expect("lift the pause");
+        h.dispatch().await;
+        assert_eq!(
+            fake.received_named("trigger").len(),
+            attempts + 1,
+            "the wake proceeds after the lift"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage_health_nudges_for_a_partially_consumed_inbox_overflow() {
+    nudge_from_overflow(false).await;
+}
+
+#[tokio::test]
+async fn stage_health_nudges_for_a_legacy_inbox_overflow() {
+    nudge_from_overflow(true).await;
+}
+
+async fn nudge_from_overflow(legacy: bool) {
+    let status = waiting_for_both_reviews();
+    let (h, fake, lead) = lead_with_unread_reviews(status.clone(), 2).await;
+    for seq in 3..=65 {
+        deliver(&h, &lead, seq, 1).await;
+    }
+    let at = archon_core::now() - chrono::Duration::minutes(1);
+    let result = json!({
+        "id": "inb_66", "agent_id": lead, "seq": 66, "delivered_at": at,
+        "kind": {"kind": "task_completed", "agent": "agt_reviewer_qa", "task": "tsk_review_qa",
+                 "result": {"summary": "reviewed", "artifacts": []}},
+    });
+    send(
+        &h,
+        &lead,
+        json!({"type": "inbox.delivered", "item": result}),
+        at,
+    )
+    .await;
+    deliver(&h, &lead, 67, 1).await;
+    send(
+        &h,
+        &lead,
+        json!({"type": "inbox.consumed", "up_to": 65}),
+        archon_core::now(),
+    )
+    .await;
+    if legacy {
+        let mut stored = unread_wake_record(&h, &lead).await;
+        assert_eq!(stored["overflow"]["count"], json!(2));
+        stored["overflow"]["first"] = stored["overflow"]["last"].clone();
+        assert_eq!(stored["overflow"]["first"][0], json!(67));
+        let mut store = h.ctx.store.lock().await;
+        store
+            .kv_set(&format!("inbox_unread_{lead}"), &stored.to_string())
+            .unwrap();
+    }
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = status;
+    view["inbox_cursor"] = json!(65);
+    fake.script("get_agent", Scripted::reply("agent", view.clone()));
+    fake.script("get_agent", Scripted::reply("agent", view));
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([result])));
+
+    h.dispatch().await;
+    let nudges = fake.received_named("trigger");
+    assert_eq!(nudges.len(), 1, "result 66 is still unread");
+    assert_eq!(
+        nudges[0]["idempotency_key"],
+        format!("inbox-health:{lead}:66")
+    );
+    assert_eq!(
+        unread_wake_record(&h, &lead).await["nudged_through"],
+        json!(66)
+    );
 }
 
 #[tokio::test]

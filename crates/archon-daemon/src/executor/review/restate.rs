@@ -17,6 +17,7 @@
 //! the stage as `REVIEWER INFRASTRUCTURE:`.
 
 mod again;
+mod deferred;
 mod unable;
 
 use archon_core::aether_ids::AetherAgentId;
@@ -35,11 +36,20 @@ use super::{open_before_reviewer, own_children, read_settling, result_of, seen_w
 use crate::context::DaemonContext;
 use crate::executor::resume;
 
+pub(in crate::executor) use deferred::retry_deferred;
+
 /// Unreadable reviewers one stage attempt's lead is told about; later ones are left to the gate.
 pub(in crate::executor) const MAX_NOTES: usize = 2;
 
 /// The key segment of the notes on a reviewer that does not count.
 const TOPIC: &str = "restate";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordAction {
+    Handled,
+    Continue,
+    Deferred,
+}
 
 /// The role a lead delegates its reviewers with, as its contract asks.
 const REVIEWER_ROLE: &str = "reviewer";
@@ -62,54 +72,85 @@ pub(in crate::executor) async fn reviewer_unreadable(
     let Some(stage) = owing_stage(ctx, lead).await? else {
         return Ok(());
     };
+    deferred::restate_reviewer(ctx, &stage, lead, reviewer).await
+}
+
+async fn read_reviewer(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    lead: &AetherAgentId,
+    reviewer: &AetherAgentId,
+) -> Result<RecordAction, ArchonError> {
     let beneath = ctx.backend.descendants(lead).await?;
     let Some(child) = reviewer_child(&beneath, lead, reviewer) else {
-        return Ok(());
+        return Ok(RecordAction::Handled);
     };
     if child.state == DescendantState::Live {
-        again::told_late(ctx, &stage, child).await?;
+        again::told_late(ctx, stage, child).await?;
         let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
         if issued.is_some_and(|spawn| spawn.explicit_reviews) {
-            super::reask::ask_while_live(ctx, &stage, child).await?;
+            super::reask::ask_while_live(ctx, stage, child).await?;
         }
-        return Ok(());
+        return Ok(RecordAction::Handled);
     }
+    read_settled_reviewer(ctx, stage, &beneath, child).await
+}
+
+async fn read_settled_reviewer(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    beneath: &[Descendant],
+    child: &Descendant,
+) -> Result<RecordAction, ArchonError> {
+    assert_ne!(child.state, DescendantState::Live, "the reviewer settled");
+    assert_eq!(stage.aether_agent.as_ref(), Some(&child.parent));
+    let lead = &child.parent;
     // Before anything reads a recordless result as lost, its reviewer is asked once.
-    if ask_for_record(ctx, &stage, child).await? {
-        return Ok(());
+    let action = ask_for_record(ctx, stage, child).await?;
+    if action != RecordAction::Continue {
+        return Ok(action);
     }
     // Aether could not show the result: that is no shape a reviewer can fix.
     let Ok(outcome) = result_of(ctx, child).await? else {
-        return Ok(());
+        return Ok(RecordAction::Handled);
     };
     // An explicit review's unreadable result was dealt with as it was read.
     if matches!(outcome, super::ReviewResult::Fresh(..)) {
-        return Ok(());
+        return Ok(RecordAction::Handled);
     }
     if let Some(why) = task_failed(outcome.raw()) {
-        return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
+        tell_unable(ctx, stage, (lead, beneath), child, &why).await?;
+        return Ok(RecordAction::Handled);
     }
     // A reviewer stopped otherwise (cancelled, out of budget) was stopped on purpose.
     if child.state != DescendantState::Completed {
-        return Ok(());
+        return Ok(RecordAction::Handled);
     }
     let recordless = holds_no_record(outcome.raw());
-    let recorded = RecordedIds::of(&*ctx.store.lock().await, &stage, &beneath)?;
-    let open = open_before_reviewer(ctx, (&stage, &beneath), &child.agent, None);
+    let recorded = RecordedIds::of(&*ctx.store.lock().await, stage, beneath)?;
+    let open = open_before_reviewer(ctx, (stage, beneath), &child.agent, None);
     let why = match read_settling(outcome, (&child.agent, &recorded), open).await? {
-        Ok(_) => return replaced_unable(ctx, &stage.id, &beneath, child).await,
+        Ok(_) => {
+            replaced_unable(ctx, &stage.id, beneath, child).await?;
+            return Ok(RecordAction::Handled);
+        }
         Err(why) => why,
     };
     assert!(!why.is_empty(), "a refusal says why");
     if why.starts_with(UNABLE_REFUSAL) {
-        return tell_unable(ctx, &stage, (lead, &beneath), child, &why).await;
+        tell_unable(ctx, stage, (lead, beneath), child, &why).await?;
+        return Ok(RecordAction::Handled);
     }
     // Asked once when the result holds no record at all, whatever its refusal says.
     let missing = recordless || why.starts_with(NO_RECORD);
-    if missing && again::ask(ctx, &stage, child, &why, Shape::Verdict).await? {
-        return Ok(());
+    if missing {
+        let action = again::ask(ctx, stage, child, &why, Shape::Verdict).await?;
+        if action != RecordAction::Continue {
+            return Ok(action);
+        }
     }
-    tell(ctx, &stage, lead, reviewer, (&why, Shape::Verdict)).await
+    tell(ctx, stage, lead, &child.agent, (&why, Shape::Verdict)).await?;
+    Ok(RecordAction::Handled)
 }
 
 /// Whether a reviewer's completed result states no verdict in any form:
@@ -127,16 +168,16 @@ fn holds_no_record(outcome: &StageOutcome) -> bool {
 
 /// Ask the completed `child` of an explicit review once more when its result holds
 /// no record, and have its lead replace a role reviewer that cannot give one.
-/// `true` when nothing else is left to do for this result.
+/// Continue the ordinary result read only when a re-ask or a replacement did nothing.
 async fn ask_for_record(
     ctx: &DaemonContext,
     stage: &StageRun,
     child: &Descendant,
-) -> Result<bool, ArchonError> {
+) -> Result<RecordAction, ArchonError> {
     let issued = crate::executor::issuing_spawn(&*ctx.store.lock().await, &stage.id)?;
     let explicit = issued.is_some_and(|spawn| spawn.explicit_reviews);
     if !explicit || child.state != DescendantState::Completed {
-        return Ok(false);
+        return Ok(RecordAction::Continue);
     }
     let task = child.task.as_ref().expect("a settled reviewer has a task");
     let roles = super::role_read::WorkspaceRoles::of(ctx, stage).await?;
@@ -149,7 +190,7 @@ async fn ask_for_record(
         })) => (summary, structured),
         Err(error) if super::transient(&error) => return Err(error),
         // The ordinary read reports what Aether could not show.
-        Ok(_) | Err(_) => return Ok(false),
+        Ok(_) | Err(_) => return Ok(RecordAction::Continue),
     };
     let recorded = carries_record(&summary, structured.as_ref());
     // A reviewer asked while it ran had its one ask.
@@ -157,31 +198,34 @@ async fn ask_for_record(
     let Some(roles) = roles else {
         // A standalone review's verdict line counts only where its gate reads it alone.
         if clarified || recorded {
-            return Ok(false);
+            return Ok(RecordAction::Continue);
         }
         let read = super::reask::checked(ctx, stage, &summary, structured.as_ref()).await?;
         let Err(unread) = read else {
-            return Ok(false);
+            return Ok(RecordAction::Continue);
         };
         let why = format!("{NO_RECORD}: {unread}");
         return again::ask(ctx, stage, child, &why, Shape::Explicit).await;
     };
     // Read as the gate reads it, so a head that does not resolve is unreadable too.
     let why = match roles.read(&summary, structured.as_ref()).await? {
-        Ok(_) => return Ok(false),
+        Ok(_) => return Ok(RecordAction::Continue),
         Err(unread) => unread.why,
     };
     assert!(!why.is_empty(), "an unreadable role result says why");
     let shape = Shape::Role(assigned_role(ctx, child).await?);
-    if !recorded && !clarified && again::ask(ctx, stage, child, &why, shape).await? {
-        return Ok(true);
+    if !recorded && !clarified {
+        let action = again::ask(ctx, stage, child, &why, shape).await?;
+        if action != RecordAction::Continue {
+            return Ok(action);
+        }
     }
     // A record wrong in its content, never asked for again, is left to the gate.
     if recorded && !clarified && !again::was_asked(ctx, stage, child).await? {
-        return Ok(false);
+        return Ok(RecordAction::Continue);
     }
     tell(ctx, stage, &child.parent, &child.agent, (&why, shape)).await?;
-    Ok(true)
+    Ok(RecordAction::Handled)
 }
 
 /// Whether the completed `reviewer` of an explicit review is still owed its

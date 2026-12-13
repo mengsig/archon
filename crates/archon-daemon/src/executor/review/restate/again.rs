@@ -9,9 +9,9 @@ use archon_core::run::StageRun;
 use archon_pipeline::review::assignment_lines;
 use archon_pipeline::review::roles::VerificationRole;
 
-use super::SHAPE;
+use super::{RecordAction, SHAPE};
 use crate::context::DaemonContext;
-use crate::executor::resume;
+use crate::executor::{agent_hold, resume};
 
 /// The record a reviewer is asked again for: a verdict, a standalone explicit
 /// review's final `VERDICT:` line, or under the role strategy its role's record.
@@ -51,8 +51,8 @@ impl Shape {
 }
 
 /// Ask `reviewer`, whose result held no record, once more for it in `shape`, saying
-/// `why`, with its task's assignment, and tell its lead to wait. `false` when it
-/// was asked before or Aether will not wake it: the lead replaces it. The ask
+/// `why`, with its task's assignment, and tell its lead to wait. The lead
+/// replaces it when it was already asked or Aether will not wake it. The ask
 /// is stored first, so one whose answer was lost is asked again, or its lead
 /// told once the reviewer is seen live.
 pub(super) async fn ask(
@@ -61,7 +61,7 @@ pub(super) async fn ask(
     reviewer: &Descendant,
     why: &str,
     shape: Shape,
-) -> Result<bool, ArchonError> {
+) -> Result<RecordAction, ArchonError> {
     assert!(!why.is_empty(), "the reviewer is told why");
     let task = reviewer
         .task
@@ -71,9 +71,16 @@ pub(super) async fn ask(
     let key = key(stage, reviewer);
     let retried = {
         let mut store = ctx.store.lock().await;
+        let current = store.stage_run(&stage.id)?;
+        if current.state.is_terminal() || current.aether_task != stage.aether_task {
+            return Ok(RecordAction::Handled);
+        }
+        if agent_hold::held_by(&store, &current)?.is_some() {
+            return Ok(RecordAction::Deferred);
+        }
         let state = store.kv_get(&key)?;
         if state.as_deref().is_some_and(|state| state != ASKING) {
-            return Ok(false);
+            return Ok(RecordAction::Continue);
         }
         store.kv_set(&key, ASKING)?;
         state.is_some()
@@ -84,20 +91,33 @@ pub(super) async fn ask(
          the same review; do not review anew. {}",
         shape.text()
     );
+    reopen(ctx, stage, reviewer, &key, &text, retried).await
+}
+
+async fn reopen(
+    ctx: &DaemonContext,
+    stage: &StageRun,
+    reviewer: &Descendant,
+    key: &str,
+    text: &str,
+    retried: bool,
+) -> Result<RecordAction, ArchonError> {
+    assert!(reviewer.task.is_some(), "the reviewer has a finished task");
+    assert_eq!(stage.aether_agent.as_ref(), Some(&reviewer.parent));
     let delivery = format!("archon:review-again:{}:{}", stage.id, reviewer.agent);
-    let woken = match ctx.backend.reopen(&reviewer.agent, &text, &delivery).await {
+    let woken = match ctx.backend.reopen(&reviewer.agent, text, &delivery).await {
         Ok(woken) => woken,
         Err(error) if resume::unanswered(&error) || error.is_store() => return Err(error),
         Err(refusal) => {
             tracing::warn!(stage = %stage.id, reviewer = %reviewer.agent, %refusal, "reviewer not asked again for its record");
-            ctx.store.lock().await.kv_set(&key, "refused")?;
-            return Ok(false);
+            ctx.store.lock().await.kv_set(key, "refused")?;
+            return Ok(RecordAction::Continue);
         }
     };
     if retried && Some(&woken.task) == reviewer.task.as_ref() {
         // The lost ask was answered already, and unreadably: replace it.
-        ctx.store.lock().await.kv_set(&key, ANSWERED)?;
-        return Ok(false);
+        ctx.store.lock().await.kv_set(key, ANSWERED)?;
+        return Ok(RecordAction::Continue);
     }
     if Some(&woken.task) == reviewer.task.as_ref() {
         return Err(ArchonError::Protocol(format!(
@@ -108,9 +128,9 @@ pub(super) async fn ask(
     ctx.store
         .lock()
         .await
-        .kv_set(&key, &format!("{ASKED}{}", woken.task))?;
+        .kv_set(key, &format!("{ASKED}{}", woken.task))?;
     tell_lead(ctx, stage, reviewer, &woken.task).await?;
-    Ok(true)
+    Ok(RecordAction::Handled)
 }
 
 /// Whether `reviewer` of `stage` was already asked again, or the wake refused.

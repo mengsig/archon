@@ -185,29 +185,8 @@ impl WorktreeManager {
     }
 
     pub(crate) fn check_fresh_services(&self, root: &Path) -> Result<(), ArchonError> {
-        assert!(
-            root.starts_with(&self.root),
-            "fresh retries use managed worktrees"
-        );
-        assert!(
-            root != self.root,
-            "the item's root is below the worktree root"
-        );
         let team = !team::present(&root.join(".git"))?;
-        let services = crate::reaper::kept_services(&self.root, root, team)?;
-        if services.is_empty() {
-            return Ok(());
-        }
-        let pids = services
-            .iter()
-            .map(|service| service.pid.to_string())
-            .collect::<Vec<_>>();
-        Err(ArchonError::InvalidTransition(format!(
-            "cannot retry fresh while a task-required service is running in {} (PIDs {}). \
-             Stop the service before retrying fresh, or retry without fresh.",
-            root.display(),
-            pids.join(", ")
-        )))
+        require_services_stopped(&self.root, root, team)
     }
 
     /// Where the shadow that checks out new worktrees ([`add_checked_out`]) lives.
@@ -246,6 +225,28 @@ impl WorktreeManager {
         debug_assert!(!worktree.exists(), "git reported success but left the tree");
         Ok(())
     }
+}
+
+fn require_services_stopped(root: &Path, tree: &Path, team: bool) -> Result<(), ArchonError> {
+    assert!(tree.is_absolute(), "only absolute worktree paths are moved");
+    assert!(
+        tree.starts_with(root) && tree != root,
+        "the worktree is below its root"
+    );
+    let services = crate::reaper::kept_services(root, tree, team)?;
+    if services.is_empty() {
+        return Ok(());
+    }
+    let pids = services
+        .iter()
+        .map(|service| service.pid.to_string())
+        .collect::<Vec<_>>();
+    Err(ArchonError::InvalidTransition(format!(
+        "cannot move {} while a task-required service is running there (PIDs {}). \
+         Stop the service before retrying this move.",
+        tree.display(),
+        pids.join(", ")
+    )))
 }
 
 /// Whether the item directory `path` is laid out as a team run: not a

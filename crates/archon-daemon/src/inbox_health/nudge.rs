@@ -7,11 +7,12 @@ use archon_aether::wire::{Agent, AgentQuery, InboxItem, InboxKind};
 use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
-use archon_core::id::QueueItemId;
+use archon_core::id::{QueueItemId, StageRunId};
 use serde::{Deserialize, Serialize};
 
 use super::{Unread, consumed, read, running_stage_of, unread_inboxes, write};
 use crate::context::DaemonContext;
+use crate::executor::{agent_hold, turn_lock};
 
 /// Give Aether's normal wake a few scheduler ticks before intervening.
 const WAKE_GRACE: chrono::Duration = chrono::Duration::seconds(5);
@@ -30,17 +31,21 @@ pub(crate) async fn nudge_waiting_leads(
         let store = ctx.read_store().await?;
         let mut candidates = Vec::new();
         for (agent, unread) in unread_inboxes(&store)? {
-            if unread.latest_seq() > unread.nudged_through
-                && unread.since().is_some_and(|at| at <= cutoff)
-                && running_stage_of(&store, &unread.item, &agent)?.is_some()
+            if unread.latest_seq() <= unread.nudged_through
+                || unread.since().is_none_or(|at| at > cutoff)
             {
-                candidates.push((agent, unread));
+                continue;
+            }
+            if let Some(stage) = running_stage_of(&store, &unread.item, &agent)?
+                && agent_hold::held_by(&store, &stage)?.is_none()
+            {
+                candidates.push((agent, unread, stage.id));
             }
         }
         candidates
     };
-    for (agent, unread) in candidates {
-        let check = check_lead(ctx, &agent, &unread, cutoff);
+    for (agent, unread, stage) in candidates {
+        let check = check_lead(ctx, &agent, &unread, &stage, cutoff);
         match tokio::time::timeout(CHECK_TIMEOUT, check).await {
             Ok(Ok(())) => {}
             Ok(Err(ArchonError::NotFound(error))) => {
@@ -58,6 +63,7 @@ async fn check_lead(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     unread: &Unread,
+    stage: &StageRunId,
     cutoff: Timestamp,
 ) -> Result<(), ArchonError> {
     let client = ctx.aether.client()?;
@@ -70,7 +76,8 @@ async fn check_lead(
     let Some(intent) = intent else {
         return Ok(());
     };
-    if claim(ctx, agent, unread, &intent).await? {
+    let _turn = turn_lock(ctx, stage).await;
+    if claim(ctx, agent, unread, stage, &intent).await? {
         client
             .trigger(agent, intent.payload.clone(), &intent.key)
             .await?;
@@ -320,6 +327,7 @@ async fn claim(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
     snapshot: &Unread,
+    stage: &StageRunId,
     intent: &PendingNudge,
 ) -> Result<bool, ArchonError> {
     assert!(
@@ -338,8 +346,13 @@ async fn claim(
         || unread.nudged_through != snapshot.nudged_through
         || unread.pending_nudge != snapshot.pending_nudge
         || (unread.pending_nudge.is_none() && !unread.contains(intent.through))
-        || running_stage_of(&store, &unread.item, agent)?.is_none()
     {
+        return Ok(false);
+    }
+    let Some(current) = running_stage_of(&store, &unread.item, agent)? else {
+        return Ok(false);
+    };
+    if &current.id != stage || agent_hold::held_by(&store, &current)?.is_some() {
         return Ok(false);
     }
     if unread.pending_nudge.is_none() {

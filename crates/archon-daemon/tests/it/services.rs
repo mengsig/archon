@@ -12,7 +12,7 @@ use archon_core::queue::QueueState;
 use archon_core::run::{KeptService, PipelineRun};
 
 use crate::common::delivery::{FakeGh, add_origin, shipped_by};
-use crate::common::team::{start_team, worker};
+use crate::common::team::{branch, start_team, worker};
 use crate::common::{self, Harness, REPO_NAME};
 
 /// `sleep 300` orphaned in `cwd`, leading its own group as `setsid cmd &` leaves it.
@@ -242,6 +242,49 @@ async fn fresh_retry_cannot_expose_a_team_roles_service() {
         run.workspace.is_dir() && ui.is_dir(),
         "neither workspace moved"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_team_role_cannot_set_aside_its_live_service() {
+    let h = Harness::new().await;
+    let (item, run) = start_team(&h, "leave the UI team service running").await;
+    let ui = worker(&run, "ui");
+    let vendor = ui.join("vendor/lib");
+    std::fs::create_dir_all(&vendor).unwrap();
+    common::git(&vendor, &["init", "--quiet"]);
+    std::fs::write(vendor.join("lib.rs"), "lib\n").unwrap();
+    common::git(&vendor, &["add", "."]);
+    common::git(&vendor, &["commit", "--quiet", "-m", "library"]);
+    common::git(&ui, &["add", "vendor/lib"]);
+    common::git(&ui, &["commit", "--quiet", "-m", "vendor lib"]);
+
+    let kept = start_kept(&ui);
+    let _started = Started(vec![kept]);
+    wait_for_sleep(kept);
+    declare(&ui, "deliverable", kept);
+    let retry = archon_daemon::worktree::team::ensure_worker(
+        &h.repo,
+        &run.workspace,
+        &ui,
+        &branch(&run, "ui", 2),
+        &run.branch,
+    );
+    assert!(
+        vendor.join("lib.rs").is_file() && runs(kept),
+        "the role's tree still serves"
+    );
+    assert!(
+        matches!(&retry, Err(ArchonError::InvalidTransition(why)) if why.contains(&kept.to_string())),
+        "{retry:?}"
+    );
+    h.cli(Request::CancelItem {
+        item: item.id,
+        reason: None,
+    })
+    .await
+    .expect("cancel the run");
+    assert_handoff_recorded(&h, &run, kept).await;
 }
 
 #[cfg(target_os = "linux")]

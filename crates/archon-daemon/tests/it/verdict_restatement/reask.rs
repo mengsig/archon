@@ -3,6 +3,8 @@
 
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::config::{Config, ReviewStrategy};
+use archon_core::error::ArchonError;
+use archon_core::protocol::{PauseTarget, Request};
 use serde_json::json;
 
 use super::only_running;
@@ -75,6 +77,44 @@ async fn a_role_reviewer_returning_prose_twice_is_asked_once_then_replaced_once(
             .any(|(_, text)| text.contains("\"role\": \"code_reviewer\"")),
         "the replacement gets the role's shape: {notes:?}"
     );
+}
+
+#[tokio::test]
+async fn a_missing_review_record_is_requested_after_the_pause_is_lifted() {
+    let (mut h, lead, reviewer) = role_review().await;
+    let stage = only_running(&h, "build").await;
+    let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
+    let target = PauseTarget::Item { item };
+    h.backend
+        .fail_next_pause(ArchonError::Invalid("fixture refuses pause".into()));
+    let refused = h.cli(Request::Pause(target.clone())).await;
+    assert!(matches!(refused, Err(ArchonError::Unavailable(_))));
+
+    ends_with(&h, &lead, &reviewer, PROSE).await;
+    assert!(h.backend.reopens().is_empty(), "the reviewer is held");
+    h.restart();
+    archon_daemon::executor::recover(&h.ctx)
+        .await
+        .expect("recover the stage");
+    h.dispatch().await;
+    assert!(
+        h.backend.reopens().is_empty(),
+        "the pause survives a restart"
+    );
+
+    h.cli(Request::Resume(target))
+        .await
+        .expect("lift the pause");
+    h.dispatch().await;
+    let asks = h.backend.reopens();
+    assert_eq!(
+        asks.len(),
+        1,
+        "the stored re-ask continues without another completion event"
+    );
+    assert_eq!(asks[0].0, reviewer);
+    h.dispatch().await;
+    assert_eq!(h.backend.reopens(), asks);
 }
 
 #[tokio::test]

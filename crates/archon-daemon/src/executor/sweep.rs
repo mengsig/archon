@@ -98,11 +98,12 @@ pub(crate) async fn sweep_live_stages(ctx: &DaemonContext) -> Result<(), ArchonE
         Instant::now(),
     );
     let reviews = sweep_reviews(ctx, &due).await;
+    let restatements = Box::pin(review::retry_deferred(ctx)).await;
     let readiness = ship::reconcile_finished_ready(ctx).await;
     if readiness.as_ref().is_err_and(ArchonError::is_store) {
         return readiness;
     }
-    stalled.and(reviews).and(readiness)
+    stalled.and(reviews).and(restatements).and(readiness)
 }
 
 /// The running stages whose review this pass counts: each `waiting` on its

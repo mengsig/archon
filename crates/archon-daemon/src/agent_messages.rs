@@ -80,6 +80,10 @@ pub(crate) async fn send(
             "message_orchestrator requires Aether caller metadata (send_caller_meta = true)".into(),
         )
     })?;
+    let unanswerable = match kind {
+        MessageKind::Question => crate::supervisor::orchestrator_absence(ctx).await?,
+        _ => None,
+    };
     let mut clarification = None;
     let receipt = {
         let mut store = ctx.store.lock().await;
@@ -100,6 +104,7 @@ pub(crate) async fn send(
                 &text,
                 options,
                 ctx.config.limits.clarification_timeout_minutes,
+                unanswerable.as_deref(),
             )?;
             clarification = Some(Box::new(record));
             receipt
@@ -135,12 +140,20 @@ fn record_question(
     text: &str,
     options: Option<archon_core::agent_message::ClarificationOptions>,
     minutes: u32,
+    unanswerable: Option<&str>,
 ) -> Result<(FeedItem, archon_core::agent_message::Clarification), ArchonError> {
     assert_eq!(stage.aether_agent.as_ref(), Some(agent));
     assert!(!stage.state.is_terminal());
-    let record = crate::clarifications::prepare(store, stage, text, options, minutes)?;
+    let record =
+        crate::clarifications::prepare(store, stage, text, options, minutes, unanswerable)?;
     let key = crate::clarifications::key(&record.id);
     let raw = serde_json::to_string(&record)?;
+    // A question resolved at once is told in this reply, so no note repeats it.
+    let delivered = crate::clarifications::delivered_key(&record.id);
+    let mut updates = vec![(key.as_str(), raw.as_str())];
+    if record.resolution.is_some() {
+        updates.push((delivered.as_str(), "true"));
+    }
     let message = stage_message(
         store,
         agent,
@@ -149,7 +162,7 @@ fn record_question(
         record.describe(),
     )?;
     // A question always wakes the orchestrator, so the switch is moot.
-    let receipt = triggers::record_message(store, message, &[(&key, &raw)], false)?;
+    let receipt = triggers::record_message(store, message, &updates, false)?;
     Ok((receipt, record))
 }
 
@@ -487,7 +500,7 @@ async fn refuse_inbox(
         }
         match ctx
             .backend
-            .send_message(id, &text, &format!("message_refusal:{target}:{seq}"))
+            .send_note(id, &text, &format!("message_refusal:{target}:{seq}"))
             .await
         {
             Ok(()) => {}

@@ -6,6 +6,7 @@ use archon_core::intent::{ApprovedIntent, IntentBinding};
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::QueueItem;
 use archon_core::run::{StageOutcome, StageState};
+use archon_daemon::executor::coordination;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -287,6 +288,25 @@ async fn deviation_waits_for_pictured_operator_approval_then_resumes() {
         .await
         .expect("approval resumes promptly");
     assert!(h.running().await.iter().all(|s| s.stage_id == "review"));
+}
+
+#[tokio::test]
+async fn a_deviation_question_stays_while_its_stage_waits_and_closes_once_cancelled() {
+    let (h, _fake, item) = fixture(false).await;
+    settle(&h, evidence(&h, &item, "deviation").await).await;
+    coordination::reconcile(&h.ctx).await.unwrap();
+    let open = h.ctx.store.lock().await.questions(true).unwrap();
+    assert_eq!(open.len(), 1, "the stage still waits on it");
+
+    h.cli(Request::CancelItem {
+        item: item.id.clone(),
+        reason: None,
+    })
+    .await
+    .unwrap();
+    coordination::reconcile(&h.ctx).await.unwrap();
+
+    assert!(h.ctx.store.lock().await.questions(true).unwrap().is_empty());
 }
 
 #[tokio::test]

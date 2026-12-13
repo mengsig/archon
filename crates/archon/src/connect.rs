@@ -81,6 +81,11 @@ pub fn not_running_text() -> String {
 /// listens (Archon's own aetherd first in dedicated mode), unless the locations mix.
 pub async fn connect_or_start() -> anyhow::Result<ArchonClient> {
     let socket = archon_client::default_socket();
+    if archon_core::update_progress::holds_autostart(&archon_core::paths::data_dir())? {
+        return connect_existing().await?.context(
+            "archond is being handed over by `archon update`; follow it with `archon status`",
+        );
+    }
     if let Some(mix) = archon_core::paths::partial_override(&socket) {
         return match connect_existing().await? {
             Some(client) => Ok(client),

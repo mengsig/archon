@@ -297,6 +297,11 @@ async fn violation(
         {
             return Ok(Some(refusal));
         }
+        if let Some(refusal) =
+            contract_reviewers::round_violation(ctx, parent, agent, &held).await?
+        {
+            return Ok(Some(refusal));
+        }
         return contract_reviewers::alone_violation(ctx, parent, &held).await;
     };
     let held = held_by_aether(ctx, agent).await?;
@@ -313,6 +318,9 @@ async fn violation(
     // The rule the lead was issued, never the one in force now (A10).
     let issued = lead.as_ref().and_then(StoredSpawn::issued_effort_contract);
     if let Some(refusal) = reviewer_refusal(&named, model, &held, issued) {
+        return Ok(Some(refusal));
+    }
+    if let Some(refusal) = contract_reviewers::round_violation(ctx, parent, agent, &held).await? {
         return Ok(Some(refusal));
     }
     contract_reviewers::alone_violation(ctx, parent, &held).await

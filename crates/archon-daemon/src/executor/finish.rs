@@ -440,7 +440,8 @@ pub(super) async fn announce(
         item.state.is_terminal(),
         "only finished items are announced"
     );
-    let acceptance = super::acceptance::readiness(ctx, item).await?;
+    let acceptance =
+        super::acceptance::readiness(ctx, item, crate::readers::ReadOn::Writer).await?;
     let summary = if item.intent.is_some() {
         format!(
             "{}\n{}",
@@ -830,16 +831,29 @@ pub(crate) async fn notify(
     item: Option<&QueueItemId>,
     run: Option<&PipelineRunId>,
 ) -> Result<(), ArchonError> {
+    let entry = notification(kind, text, item, run);
+    crate::feed::append(ctx, entry).await.map(|_| ())
+}
+
+/// The feed entry of a notification [`notify`] posts, for a caller that
+/// writes it in one transaction with other state.
+pub(crate) fn notification(
+    kind: NotificationKind,
+    text: &str,
+    item: Option<&QueueItemId>,
+    run: Option<&PipelineRunId>,
+) -> FeedEntry {
     assert!(!text.trim().is_empty(), "notifications say something");
-    let entry = FeedEntry::Notification(Notification {
+    let text = clip(text, MAX_NOTICE_CHARS);
+    assert!(!text.is_empty(), "clipping keeps the notice");
+    FeedEntry::Notification(Notification {
         id: NotificationId::new(),
         kind,
-        text: clip(text, MAX_NOTICE_CHARS),
+        text,
         item: item.cloned(),
         run: run.cloned(),
         at: archon_core::now(),
-    });
-    crate::feed::append(ctx, entry).await.map(|_| ())
+    })
 }
 
 /// Cancel an item: a live run is finished `cancelled` (its agents are then

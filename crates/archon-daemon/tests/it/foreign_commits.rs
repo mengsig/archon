@@ -32,6 +32,7 @@ async fn started(h: &Harness, parents: &[&QueueItem]) -> (QueueItem, PipelineRun
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some("direct".into()),
         title: "a change through direct".into(),

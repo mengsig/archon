@@ -2,7 +2,7 @@
 // captioned with the commit it came from.
 import { h } from '../../ui/dom.js';
 import { openSheet } from '../../ui/sheet.js';
-import { captionFor, afterAssetOf, noVisibleChange } from './state.js';
+import { captionFor, afterAssetOf, noVisibleChange, noPicture } from './state.js';
 import { designErrorText } from '../../core/design.js';
 
 // A note with no target points at nothing on the page: its Before picture is
@@ -68,12 +68,17 @@ export function createCompare(ctx, note) {
     }
     show('compare');
     const id = afterAssetOf(latest);
-    if (!id) { if (!shown) after.replaceChildren(h('div', { class: 'list-status', text: 'The after picture is on its way…' })); return; }
+    if (!id) {
+      shown = null;
+      after.replaceChildren(h('div', { class: 'list-status', role: 'status', text: noPicture(latest) ?? 'The after picture is on its way…' }));
+      return;
+    }
     if (id === shown) return;
     shown = id;
     fill(after, id, latest.captured_commit ?? latest.commit, 'After', () => shown !== id);
   };
-  fill(before, note.before_asset, note.base_commit, layout.beforeWord);
+  if (note.before_asset) fill(before, note.before_asset, note.base_commit, layout.beforeWord);
+  else before.replaceChildren(h('div', { class: 'list-status', text: note.follows ? `No before picture: ${note.follows} has no checked after picture.` : 'No before picture.' }));
   update(note);
   return { content, update };
 }

@@ -138,6 +138,7 @@ fn request(repo: &Repo, state: &BranchState, red: &Red) -> EnqueueRequest {
         model_reasons: None,
         budget_usd: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         idempotency_key: Some(format!("{FIX_TAG}-{}-{}", repo.id, red.head)),
         autonomy: Default::default(),
         origin: None,

@@ -12,6 +12,7 @@ mod files;
 mod finish;
 mod iterations;
 mod notes;
+mod pending;
 mod recipe;
 mod recovery;
 mod relay;
@@ -43,7 +44,7 @@ pub(crate) use self::assets::dimensions;
 pub use self::browser::{
     AdmittedInput, BrowserFactory, BrowserRegistration, FrameFeed, PreviewBrowser, RealFactory,
 };
-pub(crate) use self::delivery::sweep;
+pub use self::delivery::sweep;
 pub(crate) use self::recipe::{clear_for as clear_recipe, load as load_recipe};
 pub use self::recovery::recover;
 pub use self::relay::stream;
@@ -293,6 +294,7 @@ pub struct DesignService {
     pub(crate) rt: std::sync::Mutex<HashMap<DesignSessionId, Arc<browser::Runtime>>>,
     wts: std::sync::Mutex<HashMap<DesignSessionId, WorktreeRef>>,
     item_locks: std::sync::Mutex<HashMap<QueueItemId, Arc<tokio::sync::Mutex<()>>>>,
+    pending: pending::Pending,
     stopping: std::sync::atomic::AtomicBool,
 }
 
@@ -314,6 +316,7 @@ impl DesignService {
             rt: Default::default(),
             wts: Default::default(),
             item_locks: Default::default(),
+            pending: Default::default(),
             stopping: Default::default(),
         }
     }
@@ -552,6 +555,7 @@ impl DesignService {
             });
         }
         self.close_session_browser(&session.id, &reason).await;
+        self.pending.forget(&session.id);
         // A slot is free: start a queued session's browser, off this path,
         // which may hold the run table.
         self.spawn_start_queued();
@@ -980,7 +984,7 @@ impl DesignService {
             let incident = archon_core::now().timestamp_millis();
             let key = format!("design:{session}:preview:{incident}");
             let text = "The registered preview server is unreachable. Check the server in this item’s worktree.".to_owned();
-            self.owe(ctx, &row, key, text, None).await?;
+            self.owe(ctx, &row, key, text, None, true).await?;
         }
         Ok(())
     }

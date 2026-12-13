@@ -356,8 +356,10 @@ async fn run_node_agent_refusals_are_delivered_and_retried_when_unavailable() {
     let node = h.backend.node_ids().remove(0);
     let sender = json!({"actor": "agent", "id": agent});
     inbox(&h, &node, 1, sender.clone(), &"x".repeat(4097)).await;
-    assert!(h.backend.messages()[0].1.contains("at most 4096"));
-    assert_eq!(h.backend.messages()[0].0, *agent);
+    // A refusal echo is Archon's note: it quotes nothing as the operator's.
+    assert!(h.backend.relayed().is_empty(), "{:?}", h.backend.relayed());
+    assert!(h.backend.notes()[0].1.contains("at most 4096"));
+    assert_eq!(h.backend.notes()[0].0, *agent);
     assert!(messages(&h).await.is_empty());
     for _ in 0..DEFAULT_AGENT_MESSAGES {
         send(&h, &stage, MessageKind::Info, "tool message")
@@ -379,8 +381,8 @@ async fn run_node_agent_refusals_are_delivered_and_retried_when_unavailable() {
     ));
     pump::handle_fleet_event(&h.ctx, &event).await.unwrap();
     pump::handle_fleet_event(&h.ctx, &event).await.unwrap();
-    assert_eq!(h.backend.messages().len(), 2);
-    assert!(h.backend.messages()[1].1.contains("limit reached"));
+    assert_eq!(h.backend.notes().len(), 2);
+    assert!(h.backend.notes()[1].1.contains("limit reached"));
     assert_eq!(messages(&h).await.len(), DEFAULT_AGENT_MESSAGES as usize);
 }
 
@@ -402,10 +404,10 @@ async fn a_corrupt_counter_is_a_corrupt_record_and_does_not_consume_the_message(
     assert!(messages(&h).await.is_empty(), "the message is not recorded");
     assert!(
         h.backend
-            .messages()
+            .notes()
             .iter()
             .any(|(_, text)| text.contains("corrupt")),
-        "the sender is told why: {:?}",
+        "the sender is told why, as Archon: {:?}",
         h.backend.messages()
     );
 }

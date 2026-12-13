@@ -3,12 +3,15 @@
 
 use crate::common;
 use crate::feedback_common;
+use crate::operator_authority::harness;
+use crate::stale_questions::{asked_no_op, closed_with, reconcile, stored};
 
 use std::sync::{Arc, Mutex};
 
 use archon_aether::AetherClient;
 use archon_aether::fake::{self, FakeAether, Scripted};
 use archon_core::aether_ids::AetherMemoryId;
+use archon_core::config::AetherMode;
 use archon_core::error::ArchonError;
 use archon_core::feedback::{
     CorrectionRequest, CurationState, FeedbackReceipt, MemoryBefore, MemoryCuration,
@@ -328,4 +331,31 @@ async fn restore_refuses_what_this_correction_did_not_forget_or_cannot_bring_bac
 /// The refusal of `request`, as text.
 async fn refusal(h: &Harness, request: Request) -> String {
     receipt(h, request).await.unwrap_err().to_string()
+}
+
+/// A restore that can restore nothing must not stay a question.
+#[tokio::test]
+async fn a_restore_confirmation_closes_once_nothing_can_be_restored() {
+    let h = harness(AetherMode::Dedicated).await;
+    let fake = fake_aether(&h).await;
+    let memories = serve(&fake, vec![fake::memory(STALE, "demo", "an old habit")]);
+    connect(&h, &fake).await;
+    let run = sample(&h, &model("cheap"), 0.2).await;
+    let id = correct(&h, forgetting(&run, STALE))
+        .await
+        .unwrap()
+        .view
+        .feedback
+        .id;
+    let restore = Request::LearningRestoreMemory { feedback: id };
+    let question = asked_no_op(&h, restore).await;
+    reconcile(&h).await;
+    assert!(stored(&h, &question.id).await.is_open(), "still restorable");
+
+    memories.lock().unwrap()[0]["forgotten_at"] = Value::Null;
+    reconcile(&h).await;
+
+    let reason = closed_with(&h, &question.id).await;
+    assert!(reason.contains("no longer forgotten"), "{reason}");
+    assert!(fake.received_named("restore_memory").is_empty());
 }

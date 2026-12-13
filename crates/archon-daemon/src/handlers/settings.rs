@@ -3,6 +3,7 @@
 
 use archon_core::autonomy::ProposalMode;
 use archon_core::error::ArchonError;
+use archon_core::id::RepoId;
 use archon_core::protocol::{Reply, RepoRef};
 use archon_core::settings::{OperatorSettings, SettingsView};
 
@@ -41,12 +42,22 @@ pub(super) async fn view(
 pub(super) async fn set(
     ctx: &DaemonContext,
     repo: Option<&RepoRef>,
-    mut settings: OperatorSettings,
+    settings: OperatorSettings,
     legacy_proposals: bool,
 ) -> Result<Reply, ArchonError> {
-    let id = env(ctx, repo).await?.repo.map(|r| r.id);
+    let (id, _, settings) = settings_change(ctx, repo, settings, legacy_proposals).await?;
+    crate::settings::write(ctx, id.as_ref(), settings).await?;
+    view(ctx, repo).await
+}
+
+pub(crate) async fn settings_change(
+    ctx: &DaemonContext,
+    repo: Option<&RepoRef>,
+    mut settings: OperatorSettings,
+    legacy_proposals: bool,
+) -> Result<(Option<RepoId>, OperatorSettings, OperatorSettings), ArchonError> {
+    let (id, current) = overlay(ctx, repo).await?;
     if legacy_proposals {
-        let current = crate::settings::read(ctx, id.as_ref()).await?;
         for (new, old) in [
             (&mut settings.autonomy_default, current.autonomy_default),
             (&mut settings.autonomy_max, current.autonomy_max),
@@ -58,15 +69,24 @@ pub(super) async fn set(
             }
         }
     }
-    crate::settings::write(ctx, id.as_ref(), settings).await?;
-    view(ctx, repo).await
+    settings.validate(crate::settings::scope(id.as_ref()))?;
+    Ok((id, current, settings))
+}
+
+pub(crate) async fn overlay(
+    ctx: &DaemonContext,
+    repo: Option<&RepoRef>,
+) -> Result<(Option<RepoId>, OperatorSettings), ArchonError> {
+    let id = env(ctx, repo).await?.repo.map(|r| r.id);
+    let settings = crate::settings::read(ctx, id.as_ref()).await?;
+    Ok((id, settings))
 }
 
 pub(super) async fn reset(
     ctx: &DaemonContext,
     repo: Option<&RepoRef>,
 ) -> Result<Reply, ArchonError> {
-    let id = env(ctx, repo).await?.repo.map(|r| r.id);
+    let (id, _) = overlay(ctx, repo).await?;
     crate::settings::reset(ctx, id.as_ref()).await?;
     view(ctx, repo).await
 }

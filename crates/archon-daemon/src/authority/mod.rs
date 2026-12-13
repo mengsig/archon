@@ -229,6 +229,7 @@ pub(crate) async fn decide(
     confirmations::decide(ctx, question, text).await
 }
 
+pub(crate) use confirmations::close_settled as close_settled_confirmations;
 pub(crate) use scope::{check_item, check_question};
 
 /// Whether question `id` asks the operator to confirm an authority change.

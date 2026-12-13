@@ -62,13 +62,15 @@ impl PipelineSpec {
     /// What `stage`'s lead may delegate workers to under `plan`: the plan's
     /// `<stage>.workers` choices, else the pipeline default; `None` when
     /// neither names any, and Aether's own rule for unbounded leads stands.
+    /// An empty `<stage>.workers` list forbids workers: the lead works alone.
     pub fn worker_policy(&self, stage: &StageSpec, plan: &ModelPlan) -> Option<WorkerPolicy> {
         assert!(self.stage(&stage.id).is_some(), "a stage of this pipeline");
         let default = self.file.pipeline.workers.as_ref();
         let parallel = default.and_then(|d| d.max_parallel);
-        let named = plan
-            .choices_for(&archon_core::model::workers_key(&stage.id))
-            .filter(|choices| !choices.is_empty());
+        let named = plan.choices_for(&archon_core::model::workers_key(&stage.id));
+        if named.is_some_and(<[_]>::is_empty) {
+            return Some(WorkerPolicy::alone());
+        }
         let (workers, tier) = match (named, default) {
             (Some(choices), _) => {
                 let tier = choices
@@ -151,6 +153,27 @@ mod tests {
         assert_eq!(policy.max_effort, Some(Effort::Low));
         assert_eq!(policy.max_parallel, Some(2));
         assert_eq!(spec.default_effort("build.workers"), Some(Effort::Medium));
+    }
+
+    #[test]
+    fn an_empty_workers_key_forbids_workers() {
+        let spec = builtin("adaptive");
+        let build = spec.stage("build").unwrap();
+        let mut plan = ModelPlan::default();
+        plan.0.insert(workers_key("build"), Vec::new());
+        assert!(spec.check_plan_keys(&plan).is_ok());
+        let policy = spec.worker_policy(build, &plan).unwrap();
+        assert!(policy.workers.is_empty());
+        assert_eq!(policy.default_tier, Some(Tier::Fast));
+        assert_eq!(policy.max_effort, Some(Effort::Low));
+        assert_eq!(policy.max_parallel, Some(1));
+        let json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(serde_json::from_str::<ModelPlan>(&json).unwrap(), plan);
+        let absent = spec.worker_policy(build, &ModelPlan::default()).unwrap();
+        assert!(
+            !absent.workers.is_empty(),
+            "an absent key keeps the default"
+        );
     }
 
     #[test]

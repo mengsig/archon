@@ -2,8 +2,8 @@
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::design::{
-    AssetSource, DesignNote, DesignSession, FailReason, NO_VISIBLE_CHANGE, NoteKind, NoteStatus,
-    RETAKE_ASKED, ReplyAuthor, SessionState, Target, ThreadEntry, UiStep, is_in_flight,
+    AssetSource, DesignNote, DesignSession, FailReason, NO_PICTURE, NO_VISIBLE_CHANGE, NoteKind,
+    NoteStatus, RETAKE_ASKED, ReplyAuthor, SessionState, Target, ThreadEntry, UiStep, is_in_flight,
     validate_preview_url,
 };
 use archon_core::error::{ArchonError, DesignRefusal};
@@ -12,6 +12,7 @@ use archon_design_browser as adb;
 use archon_queue::store::{NoteChange, Store};
 
 use super::assets::NewAsset;
+use super::pending::{ShotKind, check_request};
 use super::state::{AfterOutcome, AfterShot};
 use super::{DesignService, WorktreeRef, refuse};
 use crate::context::DaemonContext;
@@ -302,7 +303,18 @@ impl DesignService {
             .as_deref()
             .map(|r| archon_core::design::clean_text(r, archon_core::design::MAX_REPLY_CHARS))
             .filter(|r| !r.is_empty());
-        match standing(&note, session, &all, &report)? {
+        if matches!(
+            report.status,
+            AgentNoteStatus::PictureOk | AgentNoteStatus::PictureWrong
+        ) {
+            return self
+                .picture_check(ctx, session, &note, &report, reply_text)
+                .await;
+        }
+        let standing = standing(&note, session, &all, &report)?;
+        // A newer report outdates whatever picture still waited for its check.
+        self.pending.take(&session.id, id);
+        match standing {
             Standing::Retake => self.retake(ctx, session, &note, &report, reply_text).await,
             Standing::InFlight if report.status == AgentNoteStatus::Working => {
                 self.report_working(ctx, session, &note, &report, reply_text)
@@ -353,15 +365,17 @@ impl DesignService {
             }
         }
         let before = match report.steps.is_empty() {
-            true => Ok(()),
+            true => Ok(None),
             false => {
-                self.before_in_state(ctx, session, note, &report.steps)
+                let wt = self.worktree_of(ctx, session).await?;
+                self.before_in_state(ctx, session, note, &wt, &report.steps)
                     .await
             }
         };
         self.emit_note(ctx, item, id).await;
         match before {
-            Ok(()) => self.note_reply(ctx, item, id).await,
+            Ok(None) => self.note_reply(ctx, item, id).await,
+            Ok(Some(file)) => Ok(check_request(note, ShotKind::Before, &file)),
             Err(why) => Ok(Reply::DesignAgent {
                 message: format!(
                     "{id} is working, but its before picture was not taken in that state: {why}. \
@@ -446,7 +460,9 @@ impl DesignService {
             AgentNoteStatus::NeedsReply => (NoteStatus::NeedsReply, None),
             AgentNoteStatus::Failed => (NoteStatus::Failed, Some(FailReason::Agent)),
             AgentNoteStatus::Cancelled => (NoteStatus::Cancelled, None),
-            AgentNoteStatus::Working => unreachable!("handled by the caller"),
+            AgentNoteStatus::Working
+            | AgentNoteStatus::PictureOk
+            | AgentNoteStatus::PictureWrong => unreachable!("handled by the caller"),
         };
         let mut store = ctx.store.lock().await;
         let change = NoteChange::Status {
@@ -542,10 +558,10 @@ impl DesignService {
             .await
     }
 
-    /// What a finished capture means for the note and for the agent: nothing
-    /// to say when a picture was kept; a request to retake when it matched
-    /// the before picture; a notice for the operator when the retake matched
-    /// too.
+    /// What a finished capture means for the note and for the agent: a held
+    /// picture to check; a request to retake when it matched the before
+    /// picture; a notice for the operator when the retake matched too; and
+    /// whenever there is no picture, why.
     async fn settle_outcome(
         &self,
         ctx: &DaemonContext,
@@ -555,15 +571,28 @@ impl DesignService {
     ) -> Result<Reply, ArchonError> {
         let id = note.id.as_str();
         match outcome {
-            AfterOutcome::Kept | AfterOutcome::Skipped => {
+            AfterOutcome::Held(file) => {
+                let why = format!("{NO_PICTURE} yet: the agent has not checked the one taken");
+                self.say_unpictured(ctx, note, why).await?;
+                Ok(check_request(note, ShotKind::After, &file))
+            }
+            AfterOutcome::Skipped => {
+                let why = format!(
+                    "{NO_PICTURE}: no preview browser was running to take an after picture"
+                );
+                self.say_unpictured(ctx, note, why).await?;
                 self.note_reply(ctx, &note.item, id).await
             }
-            AfterOutcome::StepFailed(why) => Ok(Reply::DesignAgent {
-                message: format!(
-                    "{id}: the after picture was not taken: {why}. Fix the steps and report done \
-                     again for {id} with the same commit."
-                ),
-            }),
+            AfterOutcome::StepFailed(why) => {
+                self.say_unpictured(ctx, note, format!("{NO_PICTURE}: {why}"))
+                    .await?;
+                Ok(Reply::DesignAgent {
+                    message: format!(
+                        "{id}: the after picture was not taken: {why}. Fix the steps and report \
+                         done again for {id} with the same commit."
+                    ),
+                })
+            }
             AfterOutcome::Matched if note.after_asset.is_some() => Ok(Reply::DesignAgent {
                 message: format!(
                     "{id}: the new picture matches the before picture, so the earlier after \
@@ -576,6 +605,25 @@ impl DesignService {
                 Ok(Reply::DesignAgent { message })
             }
         }
+    }
+
+    /// Put on a note with no after picture why it has none.
+    async fn say_unpictured(
+        &self,
+        ctx: &DaemonContext,
+        note: &DesignNote,
+        why: String,
+    ) -> Result<(), ArchonError> {
+        assert!(
+            why.starts_with(NO_PICTURE),
+            "the screens look for the prefix"
+        );
+        if note.after_asset.is_some() {
+            return Ok(());
+        }
+        self.say(ctx, note, ReplyAuthor::Archon, why).await?;
+        self.emit_note(ctx, &note.item, &note.id).await;
+        Ok(())
     }
 
     /// The after picture matched the before one: ask for a retake the first
@@ -628,7 +676,7 @@ impl DesignService {
         target: Option<Target>,
         picture: &adb::Picture,
         head: &str,
-    ) -> Result<(), ArchonError> {
+    ) -> Result<bool, ArchonError> {
         let asset = self
             .put_asset(
                 ctx,
@@ -647,17 +695,18 @@ impl DesignService {
                 },
             )
             .await?;
-        if let Some(asset) = asset {
-            ctx.store.lock().await.design_note_change(
-                &note.item,
-                &note.id,
-                NoteChange::After {
-                    asset: asset.id,
-                    captured_commit: head.to_owned(),
-                },
-            )?;
-        }
-        Ok(())
+        let Some(asset) = asset else {
+            return Ok(false);
+        };
+        ctx.store.lock().await.design_note_change(
+            &note.item,
+            &note.id,
+            NoteChange::After {
+                asset: asset.id,
+                captured_commit: head.to_owned(),
+            },
+        )?;
+        Ok(true)
     }
 }
 
@@ -703,8 +752,19 @@ fn check_report(report: &NoteReport) -> Result<(), ArchonError> {
             "id must be a note ID such as D3".into(),
         ));
     }
+    if matches!(
+        report.status,
+        AgentNoteStatus::PictureOk | AgentNoteStatus::PictureWrong
+    ) && (report.commit.is_some() || report.no_change)
+    {
+        return Err(ArchonError::Invalid(
+            "picture_ok and picture_wrong take no commit or no_change".into(),
+        ));
+    }
     let done_with_change = report.status == AgentNoteStatus::Done && !report.no_change;
-    if let Some(path) = &report.path {
+    // `picture_ok` names the held file it read, which is no app path.
+    let read = report.status == AgentNoteStatus::PictureOk;
+    if let Some(path) = report.path.as_ref().filter(|_| !read) {
         archon_core::design::check_app_path(path)
             .map_err(|why| ArchonError::Invalid(format!("path {why}")))?;
         if !done_with_change {
@@ -817,7 +877,7 @@ fn last_agent_words(note: &DesignNote) -> Option<String> {
         .map(|e| e.text.clone())
 }
 
-fn thread(from: ReplyAuthor, text: String) -> ThreadEntry {
+pub(super) fn thread(from: ReplyAuthor, text: String) -> ThreadEntry {
     ThreadEntry {
         at: archon_core::now(),
         from,

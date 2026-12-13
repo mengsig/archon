@@ -621,6 +621,27 @@ impl AetherClient {
         query: EventQuery,
         limit: usize,
     ) -> Result<Vec<AetherEvent>, ArchonError> {
+        let raw = self.events_after_raw(after, query, limit).await?;
+        let events = raw
+            .into_iter()
+            .map(crate::events::parse_event)
+            .collect::<Result<Vec<AetherEvent>, _>>()
+            .map_err(|e| ArchonError::Protocol(format!("`events` reply did not decode: {e}")))?;
+        if events.iter().any(|e| e.seq <= after) {
+            return Err(ArchonError::Protocol(format!(
+                "`events` reply is not a page of events after {after}"
+            )));
+        }
+        Ok(events)
+    }
+
+    /// [`Self::events_after`] undecoded, for what the decoded kinds leave out.
+    pub async fn events_after_raw(
+        &self,
+        after: u64,
+        query: EventQuery,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, ArchonError> {
         assert!(limit > 0, "a page holds at least one event");
         let command = Command::GetEvents {
             after,
@@ -628,17 +649,13 @@ impl AetherClient {
             query,
         };
         let raw: Vec<serde_json::Value> = self.typed(command, "events").await?;
-        let events = raw
-            .into_iter()
-            .map(crate::events::parse_event)
-            .collect::<Result<Vec<AetherEvent>, _>>()
-            .map_err(|e| ArchonError::Protocol(format!("`events` reply did not decode: {e}")))?;
-        if events.len() > limit || events.iter().any(|e| e.seq <= after) {
+        if raw.len() > limit {
             return Err(ArchonError::Protocol(format!(
-                "`events` reply is not a page of at most {limit} events after {after}"
+                "`events` reply holds {} events, more than the {limit} asked for",
+                raw.len()
             )));
         }
-        Ok(events)
+        Ok(raw)
     }
 
     /// The newest `limit` events matching `query`, newest first and

@@ -56,6 +56,11 @@ pub enum EventKind {
     AgentCancelled {
         reason: Option<String>,
     },
+    /// Aether blocked the agent; `reason` is its one-line description, as
+    /// `exhausted: claude-code credentials; next probe 10:05`.
+    AgentBlocked {
+        reason: String,
+    },
     /// Aether recreated failed or cancelled agent `from` as `to` from its
     /// checkpoint. Recorded on both agents.
     AgentRestarted {
@@ -205,6 +210,9 @@ fn parse_kind(kind: Value) -> Result<EventKind, serde_json::Error> {
         "agent.cancelled" => EventKind::AgentCancelled {
             reason: serde_json::from_value(field("reason"))?,
         },
+        "agent.blocked" => EventKind::AgentBlocked {
+            reason: serde_json::from_value::<Option<String>>(field("reason"))?.unwrap_or_default(),
+        },
         "agent.restarted" => EventKind::AgentRestarted {
             from: serde_json::from_value(field("from"))?,
             to: serde_json::from_value(field("to"))?,
@@ -301,6 +309,20 @@ fn inbox_delivered(item: Value) -> Result<EventKind, serde_json::Error> {
     })
 }
 
+/// The note of the raw `inbox.delivered` event `raw` when Archon sent it as
+/// its own trigger (`send_note`); `None` for any other delivery or source.
+pub fn archon_note(raw: &Value) -> Option<&str> {
+    let kind = raw.get("kind")?;
+    if kind.get("type").and_then(Value::as_str) != Some("inbox.delivered") {
+        return None;
+    }
+    let item = kind.pointer("/item/kind")?;
+    if item["kind"] != "external_trigger" || item["source"] != crate::wire::CLIENT_NAME {
+        return None;
+    }
+    item["payload"]["note"].as_str()
+}
+
 /// Whether Aether's `actor` has the operator's standing: a person on one of
 /// the host's own Aether connections, or on a device Aether paired as an
 /// operator, by the role Aether's own session stamps on the origin. A device
@@ -393,10 +415,10 @@ impl EventKind {
                 summary: result.summary.clone(),
                 structured: result.structured.clone(),
             }),
-            Self::TaskFailed { error, .. } => Some(StageOutcome::Failed {
-                error: error.clone(),
-                infra: false,
-            }),
+            Self::TaskFailed { error, structured } => Some(archon_core::engine_login::task_failed(
+                error,
+                structured.as_ref(),
+            )),
             Self::TaskCancelled { reason } => Some(StageOutcome::Cancelled {
                 reason: reason.clone(),
             }),
@@ -525,6 +547,36 @@ mod tests {
                 next: Some("failed".into())
             }
         );
+    }
+
+    #[test]
+    fn only_archons_own_trigger_carries_archons_note() {
+        let trigger = |source: &str| {
+            event(serde_json::json!({"type": "inbox.delivered", "item": {
+                "id": "inb_2", "agent_id": "agt_1", "seq": 8, "delivered_at": "2026-09-26T10:00:00Z",
+                "kind": {"kind": "external_trigger", "source": source, "operator": false,
+                         "payload": {"note": "Fix it."}}}}))
+        };
+        assert_eq!(archon_note(&trigger("archon")), Some("Fix it."));
+        assert_eq!(archon_note(&trigger("webhook")), None, "another source");
+        let parsed = parse_event(trigger("archon")).unwrap();
+        assert!(
+            matches!(
+                parsed.kind,
+                EventKind::InboxDelivered {
+                    from_operator: false,
+                    message: None,
+                    ..
+                }
+            ),
+            "Archon's note is never the operator's: {:?}",
+            parsed.kind
+        );
+        let message = event(serde_json::json!({"type": "inbox.delivered", "item": {
+            "id": "inb_1", "agent_id": "agt_1", "seq": 7, "delivered_at": "2026-09-26T10:00:00Z",
+            "kind": {"kind": "message", "message_id": "msg_1", "from": {"actor": "user"},
+                     "content": [{"type": "text", "text": "Fix it."}]}}}));
+        assert_eq!(archon_note(&message), None, "a message is not a note");
     }
 
     /// The verified channel and device of an inbox message from `from`.

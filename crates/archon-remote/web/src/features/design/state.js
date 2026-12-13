@@ -379,7 +379,7 @@ export function noteActions(note, { finishing = false, live = false, now = Date.
 const canUndo = (note) => note.status === 'done' && Boolean(note.commit) && !note.undone_by && !note.no_change;
 
 export function hasPictures(note) {
-  return Boolean(note.before_asset && (afterAssetOf(note) || noVisibleChange(note) !== null));
+  return Boolean(note.before_asset && (afterAssetOf(note) || noVisibleChange(note) !== null || noPicture(note) !== null));
 }
 
 // The picture taken after the change: the note's newest after capture (a
@@ -392,16 +392,28 @@ export function afterAssetOf(note) {
   return note.after_asset || (note.final_included !== false && note.final_asset) || null;
 }
 
+// Archon's newest word on a note's after picture: that it matched the before
+// one, or why there is none.
+const PICTURE_NOTICE = /^(No visible change was captured|No reliable picture|No final picture)/;
+const NO_CHANGE_NOTICE = /^No visible change was captured:?\s*/;
+const pictureNotice = (note) => [...(note.thread ?? [])].reverse().find((t) => t.from === 'archon' && PICTURE_NOTICE.test(t.text ?? ''))?.text ?? null;
+
+// Why a note with neither an after nor a final picture has none, or null.
+export function noPicture(note) {
+  if (note.after_asset || note.final_asset) return null;
+  const text = pictureNotice(note);
+  return text === null || NO_CHANGE_NOTICE.test(text) ? null : text;
+}
+
 // Why a done note shows no change (the agent's own words, or a stock line),
 // or null when its pictures do differ. Archon writes the notice into the
 // note's thread when the after picture matched the before one, even after the
 // agent's retake; a note that has an after picture never has one.
-const NO_CHANGE_NOTICE = /^No visible change was captured:?\s*/;
 export function noVisibleChange(note) {
   if (note.after_asset) return null;
-  const entry = [...(note.thread ?? [])].reverse().find((t) => t.from === 'archon' && NO_CHANGE_NOTICE.test(t.text ?? ''));
-  if (!entry) return null;
-  return entry.text.replace(NO_CHANGE_NOTICE, '').trim() || 'The agent gave no explanation.';
+  const text = pictureNotice(note);
+  if (text === null || !NO_CHANGE_NOTICE.test(text)) return null;
+  return text.replace(NO_CHANGE_NOTICE, '').trim() || 'The agent gave no explanation.';
 }
 
 export function shortSha(sha) {

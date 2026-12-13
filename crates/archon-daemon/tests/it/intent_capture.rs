@@ -8,10 +8,11 @@ use crate::common::{self, Harness};
 use crate::design_gate::{self, Pictures};
 use crate::intent_acceptance::{fixture_of, judgment, readiness, settle};
 use archon_core::acceptance::AcceptanceStatus;
+use archon_core::design::DesignSession;
 use archon_core::intent::{ApprovedIntent, ImageCapture};
-use archon_core::protocol::{ClientKind, Reply, Request};
+use archon_core::protocol::{AgentNoteStatus, ClientKind, Reply, Request};
 use archon_core::queue::QueueItem;
-use archon_core::run::{StageRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -272,7 +273,9 @@ async fn s4_a_live_approval_records_the_capture_and_holds_the_build_to_it() {
     .await
     .expect("preview reported");
     let words = "Change the heading to Garden journal";
-    design_gate::note_with(&h, &session, &run, words, Pictures::default()).await;
+    let (note, commit) =
+        design_gate::note_with(&h, &session, &run, words, Pictures::default()).await;
+    check_after_picture(&h, &session, &run, &note, commit).await;
     finish_and_approve(&h, &session).await;
     let intent = design_gate::intent_of(&h, &item.id).await;
     let expected: ImageCapture = serde_json::from_value(s4_capture()).unwrap();
@@ -308,9 +311,60 @@ async fn s4_a_live_approval_records_the_capture_and_holds_the_build_to_it() {
     assert!(error.contains("2880x1800 pixels"), "{error}");
 }
 
+/// Retake the done note's after picture and check the file the agent is given.
+async fn check_after_picture(
+    h: &Harness,
+    session: &DesignSession,
+    run: &PipelineRun,
+    note: &str,
+    commit: String,
+) {
+    h.cli(Request::DesignReload {
+        session: session.id.clone(),
+    })
+    .await
+    .expect("open the preview before taking the after picture");
+    let report = |status, commit, path| Request::DesignNoteReport {
+        id: note.into(),
+        status,
+        commit,
+        path,
+        reply: None,
+        no_change: false,
+        steps: Vec::new(),
+        caller: session.agent.clone(),
+    };
+    let as_agent = |request| {
+        Box::pin(archon_daemon::handlers::handle(
+            &h.ctx,
+            ClientKind::ArchonMcp,
+            request,
+        ))
+    };
+    let reply = as_agent(report(AgentNoteStatus::Done, Some(commit), None))
+        .await
+        .expect("retake the after picture");
+    let Reply::DesignAgent { message } = reply else {
+        panic!("expected a held after picture, got {reply:?}");
+    };
+    let path = message
+        .split_once("with `path` \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(path, _)| path)
+        .unwrap_or_else(|| panic!("expected the path to the held picture: {message}"));
+    assert_eq!(
+        std::fs::read(run.workspace.join(path)).unwrap(),
+        common::design::jpeg(2880, 1800)
+    );
+    let reply = as_agent(report(AgentNoteStatus::PictureOk, None, Some(path.into())))
+        .await
+        .expect("check the held after picture");
+    assert!(matches!(reply, Reply::DesignNote(view) if view.note.after_asset.is_some()));
+}
+
 /// Finish the live session through the browser, confirm every card and
 /// approve the gate, as the operator does.
-async fn finish_and_approve(h: &Harness, session: &archon_core::design::DesignSession) {
+async fn finish_and_approve(h: &Harness, session: &DesignSession) {
     let capture = Request::DesignFinishCapture {
         session: session.id.clone(),
         cancel_queued: false,

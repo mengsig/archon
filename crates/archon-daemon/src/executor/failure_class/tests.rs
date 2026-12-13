@@ -66,6 +66,8 @@ fn the_world_around_the_work_failing_is_environmental() {
     ] {
         assert_eq!(of_error(error), FailureClass::Environmental, "{error}");
     }
+    let unreviewable = failed("REVIEWER INFRASTRUCTURE: bwrap: cannot mount proc");
+    assert_eq!(of_stage(&unreviewable), Some(FailureClass::Environmental));
 }
 
 #[test]

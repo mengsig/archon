@@ -20,21 +20,56 @@ const SHA256_HEX_LEN: usize = 64;
 /// Runs `program args`, killed once `timeout` passes; a non-zero exit is an
 /// error that carries what the program wrote to stderr.
 pub async fn run(program: &Path, args: &[&OsStr], timeout: Duration) -> anyhow::Result<Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    run_command(command, timeout).await
+}
+
+pub async fn run_command(
+    command: tokio::process::Command,
+    timeout: Duration,
+) -> anyhow::Result<Output> {
+    let shown = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let output = finish(command, timeout).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        anyhow::bail!("`{shown}` failed ({}): {detail}", output.status);
+    }
+    Ok(output)
+}
+
+/// Runs `program args` within `timeout` and returns its output whatever its exit status.
+pub async fn output(program: &Path, args: &[&OsStr], timeout: Duration) -> anyhow::Result<Output> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    finish(command, timeout).await
+}
+
+async fn finish(mut command: tokio::process::Command, timeout: Duration) -> anyhow::Result<Output> {
     assert!(
         !timeout.is_zero(),
         "a zero timeout never lets a command run"
     );
-    let shown = program.display();
-    let mut command = tokio::process::Command::new(program);
-    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    let shown = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    command.stdin(Stdio::null()).kill_on_drop(true);
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| anyhow::anyhow!("`{shown}` did not finish within {timeout:?}"))?
         .with_context(|| format!("running `{shown}`"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("`{shown}` failed ({}): {}", output.status, stderr.trim());
-    }
     Ok(output)
 }
 

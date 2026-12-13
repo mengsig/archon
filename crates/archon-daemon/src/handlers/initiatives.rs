@@ -119,6 +119,7 @@ async fn prepare_member(
         autonomy: resolved.autonomy,
         origin: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         supersedes: None,
         fresh_retries: 0,
         routed_provider,

@@ -98,7 +98,9 @@ async fn launcher_stderr(child: &mut Child) -> String {
 /// The detaching launcher. Its stdout is closed, as `archon mcp` owns stdout
 /// for JSON-RPC; its stderr is kept to explain a failed start.
 fn spawn_daemon(socket: &Path, archon_bin: &Path) -> Result<Child, ArchonError> {
-    Command::new(archon_bin)
+    let mut command = Command::new(archon_bin);
+    archon_core::daemon_env::clear_agent_env(command.as_std_mut());
+    command
         .args(["daemon", "run", "--detach"])
         .env("ARCHON_SOCKET", socket)
         .stdin(Stdio::null())

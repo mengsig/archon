@@ -127,6 +127,7 @@ pub(crate) fn request(title: &str, tags: &[&str], plan: ModelPlanDraft) -> Enque
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(SIZED.into()),
         title: title.into(),

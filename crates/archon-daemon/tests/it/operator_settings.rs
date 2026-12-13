@@ -48,6 +48,7 @@ fn enqueue(pipeline: Option<&str>, budget_usd: Option<f64>) -> Request {
         model_plan: plan().into(),
         model_reasons: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         budget_usd,
         idempotency_key: None,
         autonomy: Default::default(),

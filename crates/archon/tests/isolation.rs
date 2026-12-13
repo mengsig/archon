@@ -167,11 +167,28 @@ fn assert_nothing_started(socket: &Path, data: &Path) {
 fn sandboxed(env: &Env, args: &[&str]) -> Command {
     let mut command = env.command(args);
     command
+        .env("PATH", path_with_scope_shim(env))
         .env("HOME", env.path("home"))
         .env("XDG_CONFIG_HOME", env.path("home/.config"))
         .env("XDG_DATA_HOME", env.path("home/.local/share"))
         .env("XDG_RUNTIME_DIR", env.path("run"));
     command
+}
+
+/// `PATH` led by a `systemd-run` that runs its command in place. Inside an
+/// Aether agent's scope archond starts through it, and the sandboxed runtime dir has no user bus.
+fn path_with_scope_shim(env: &Env) -> std::ffi::OsString {
+    let tools = env.path("tools");
+    let shim = tools.join("systemd-run");
+    if !shim.exists() {
+        std::fs::create_dir_all(&tools).unwrap();
+        archon_core::testing::write_script(
+            &shim,
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift || exit 64; done\nshift\nexec \"$@\"\n",
+        );
+    }
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&inherited))).unwrap()
 }
 
 /// Only `ARCHON_CONFIG_DIR` and `ARCHON_SOCKET` set: the data dir is the default.

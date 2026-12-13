@@ -104,6 +104,10 @@ pub struct TrialResult {
     /// branch of each timed-out item added. It never changes `success`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graded_on_timeout: Option<TimeoutGrade>,
+    /// Archon only: what the trial told the daemon about its time limit;
+    /// absent for other arms and for results made before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archon_limit: Option<crate::arms::archon::limit::ArchonLimit>,
 }
 
 /// The grader's verdict on a timed-out trial's committed work, kept apart
@@ -264,6 +268,7 @@ pub(crate) mod tests {
             note: None,
             archon_work: None,
             graded_on_timeout: None,
+            archon_limit: None,
         }
     }
 

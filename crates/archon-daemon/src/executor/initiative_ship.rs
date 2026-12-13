@@ -213,7 +213,7 @@ pub(crate) async fn deliver_contract(
                 "Initiative {} shared contract:\n{}",
                 detail.initiative.title, detail.initiative.contract
             );
-            ctx.backend.send_message(agent, &content, &key).await?;
+            ctx.backend.send_note(agent, &content, &key).await?;
             ctx.store.lock().await.kv_set(&key, "delivered")?;
         }
     }

@@ -156,6 +156,8 @@ pub trait PreviewBrowser: Send + Sync {
     ) -> Result<bool, adb::BrowserError> {
         Ok(a.1 == b.1)
     }
+    /// Whether a picture `(mime, bytes)` shows nothing but one colour.
+    async fn is_blank(&self, picture: (&str, &[u8])) -> Result<bool, adb::BrowserError>;
     fn containment_reason(&self) -> Option<String> {
         None
     }
@@ -417,6 +419,9 @@ impl PreviewBrowser for Real {
         b: (&str, &[u8]),
     ) -> Result<bool, adb::BrowserError> {
         self.get()?.pictures_match(a, b).await
+    }
+    async fn is_blank(&self, picture: (&str, &[u8])) -> Result<bool, adb::BrowserError> {
+        self.get()?.is_blank(picture).await
     }
     fn containment_reason(&self) -> Option<String> {
         self.get()

@@ -29,8 +29,32 @@ pub enum Verdict {
     Unknown,
 }
 
+/// How a pass's prose mentions of blockers (`The blocker was fixed`) are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockerMentions {
+    /// An undenied blocker word takes the pass back.
+    Dispute,
+    /// The result's structured verdict settled every earlier blocker by its ID, so
+    /// `blocker`, `blockers` or `blocking` takes nothing back; every other check holds.
+    Settled,
+}
+
 /// Finding severities that a passing verdict cannot carry.
 const BLOCKING_SEVERITIES: [&str; 4] = ["blocking", "blocker", "critical", "high"];
+
+/// Severities that name an advisory point: unmarked, such a finding is a follow-up.
+const ADVISORY_SEVERITIES: [&str; 10] = [
+    "nit",
+    "minor",
+    "low",
+    "info",
+    "informational",
+    "suggestion",
+    "advisory",
+    "follow-up",
+    "followup",
+    "optional",
+];
 
 /// `structured` keys a result may give its verdict under, in the order read.
 const VERDICT_KEYS: [&str; 3] = ["verdict", "result", "status"];
@@ -77,29 +101,48 @@ impl Verdict {
     /// `VERDICT:` line or [`summary_json`] verdict reading other than pass,
     /// or a blocking finding in `structured` or that JSON.
     pub fn pass_disputed(summary: &str, structured: Option<&serde_json::Value>) -> bool {
-        Self::findings_dispute(summary, structured) || Self::words_dispute(summary)
+        Self::pass_disputed_beside(summary, structured, &|_| false, BlockerMentions::Dispute)
+    }
+
+    /// [`Self::pass_disputed`], reading each finding `follow_up` picks as a follow-up
+    /// whatever its mark (a review gate reclassifies some), and blocker `mentions` as given.
+    pub fn pass_disputed_beside(
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+        follow_up: &dyn Fn(&serde_json::Value) -> bool,
+        mentions: BlockerMentions,
+    ) -> bool {
+        Self::findings_dispute(summary, structured, follow_up)
+            || Self::words_dispute(summary, mentions)
     }
 
     /// Whether `structured`, the summary's JSON or a wrapped summary's JSON
-    /// lists a finding that [blocks](Self::blocks) a pass.
-    fn findings_dispute(summary: &str, structured: Option<&serde_json::Value>) -> bool {
+    /// lists a finding that [blocks](Self::blocks) a pass and is no `follow_up`.
+    pub fn findings_dispute(
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+        follow_up: &dyn Fn(&serde_json::Value) -> bool,
+    ) -> bool {
         let json = summary_json(summary);
         // A summary written as `{summary, structured}` holds a summary of its own, read one level deep.
         let inner_json = wrapped_summary(summary).as_deref().and_then(summary_json);
+        let blocks = |finding: &serde_json::Value| Self::blocks(finding) && !follow_up(finding);
         [structured, json.as_ref(), inner_json.as_ref()]
             .into_iter()
             .flatten()
-            .any(Self::lists_blocking)
+            .filter_map(|data| data.get("findings")?.as_array())
+            .any(|findings| findings.iter().any(blocks))
     }
 
     /// Whether the summary's words, or a wrapped summary's, read as anything but pass.
-    fn words_dispute(summary: &str) -> bool {
+    fn words_dispute(summary: &str, mentions: BlockerMentions) -> bool {
         let inner = wrapped_summary(summary);
         let inner_disagrees = inner.as_deref().is_some_and(|inner| {
             let inner_json = summary_json(inner);
-            Self::summary_disagrees(inner, inner_json.as_ref())
+            Self::summary_disagrees(inner, inner_json.as_ref(), mentions)
         });
-        inner_disagrees || Self::summary_disagrees(summary, summary_json(summary).as_ref())
+        let json = summary_json(summary);
+        inner_disagrees || Self::summary_disagrees(summary, json.as_ref(), mentions)
     }
 
     /// Whether the text after a JSON verdict opening the summary takes its
@@ -107,6 +150,11 @@ impl Verdict {
     /// `VERDICT:` line is left out, as [`Self::from_summary`] judges it.
     /// A review gate reading that JSON as the verdict checks this too.
     pub fn json_taken_back(summary: &str) -> bool {
+        Self::json_taken_back_reading(summary, BlockerMentions::Dispute)
+    }
+
+    /// [`Self::json_taken_back`], with blocker `mentions` read as the caller found them settled.
+    pub fn json_taken_back_reading(summary: &str, mentions: BlockerMentions) -> bool {
         let Some((data, rest)) = leading_json(summary) else {
             return false;
         };
@@ -124,14 +172,19 @@ impl Verdict {
             .filter(|line| Some(line.as_ptr()) != last)
             .collect();
         debug_assert!(said.len() + usize::from(last.is_some()) == rest.lines().count());
-        trails_back(&said.join("\n"))
+        trails_back(&said.join("\n"), mentions)
     }
 
     /// Whether the summary's last `VERDICT:` line or its JSON's verdict,
     /// `result` or `status` reads as anything but pass, in words: the JSON's
     /// findings are [`Self::findings_dispute`]'s to judge.
-    fn summary_disagrees(summary: &str, json: Option<&serde_json::Value>) -> bool {
-        let said = [Self::from_summary(summary), json.and_then(Self::as_worded)];
+    fn summary_disagrees(
+        summary: &str,
+        json: Option<&serde_json::Value>,
+        mentions: BlockerMentions,
+    ) -> bool {
+        let lines = Self::from_summary_reading(summary, mentions);
+        let said = [lines, json.and_then(Self::as_worded)];
         said.into_iter().flatten().any(|said| said != Self::Pass)
     }
 
@@ -179,6 +232,24 @@ impl Verdict {
             .any(|b| b.eq_ignore_ascii_case(severity))
     }
 
+    /// Whether `finding` names only an advisory point: marked `"blocking": false`, or
+    /// unmarked with an advisory `severity` such as `"minor"`. A mark always wins.
+    pub fn is_advisory(finding: &serde_json::Value) -> bool {
+        if let Some(marked) = finding.get("blocking").and_then(serde_json::Value::as_bool) {
+            return !marked;
+        }
+        let severity = finding.get("severity").and_then(|s| s.as_str());
+        let severity = severity.unwrap_or_default().trim();
+        let advisory = ADVISORY_SEVERITIES
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(severity));
+        assert!(
+            !(advisory && Self::blocks(finding)),
+            "an advisory point never blocks"
+        );
+        advisory
+    }
+
     /// Whether `finding` is a follow-up that never fails a review: marked
     /// `"blocking": false`, whatever its `severity`.
     pub fn is_follow_up(finding: &serde_json::Value) -> bool {
@@ -211,8 +282,8 @@ impl Verdict {
             return Some(Self::Pass);
         }
         match strip_label(text, "verdict") {
-            Some(value) => Some(Self::from_word(value)),
-            None => Self::leading(text),
+            Some(value) => Some(Self::from_word(value, BlockerMentions::Dispute)),
+            None => Self::leading(text, BlockerMentions::Dispute),
         }
     }
 
@@ -222,14 +293,19 @@ impl Verdict {
     /// or a pass is taken back on its line or the lines after it (a fail word,
     /// a negation or condition, an undenied blocker).
     pub fn from_summary(text: &str) -> Option<Self> {
+        Self::from_summary_reading(text, BlockerMentions::Dispute)
+    }
+
+    /// [`Self::from_summary`], with blocker `mentions` read as given.
+    fn from_summary_reading(text: &str, mentions: BlockerMentions) -> Option<Self> {
         let (line, value) = last_verdict_line(text)?;
-        let verdict = Self::from_word(value);
+        let verdict = Self::from_word(value, mentions);
         let end = line.as_ptr() as usize - text.as_ptr() as usize + line.len();
         assert!(
             text.get(..end).is_some_and(|head| head.ends_with(line)),
             "a summary line"
         );
-        let held = verdict == Self::Pass && trails_back(&text[end..]);
+        let held = verdict == Self::Pass && trails_back(&text[end..], mentions);
         Some(if held { Self::Unknown } else { verdict })
     }
 
@@ -245,7 +321,8 @@ impl Verdict {
         let given = structured.and_then(Self::from_structured);
         // The summary that takes a structured pass back is what refused it.
         let json = summary_json(summary);
-        if given == Some(Self::Pass) && Self::summary_disagrees(summary, json.as_ref()) {
+        let disagrees = Self::summary_disagrees(summary, json.as_ref(), BlockerMentions::Dispute);
+        if given == Some(Self::Pass) && disagrees {
             let from_json = || VERDICT_KEYS.iter().find_map(|key| json.as_ref()?.get(key));
             return line().map(str::to_owned).or_else(|| from_json().map(quote));
         }
@@ -263,8 +340,8 @@ impl Verdict {
     }
 
     /// What the first word of `text` says, markdown and letter case aside.
-    fn from_word(text: &str) -> Self {
-        Self::leading(text).unwrap_or(Self::Unknown)
+    fn from_word(text: &str, mentions: BlockerMentions) -> Self {
+        Self::leading(text, mentions).unwrap_or(Self::Unknown)
     }
 
     /// `None` when `text` does not open with a verdict word. A verdict word
@@ -272,7 +349,7 @@ impl Verdict {
     /// separator (`—`, `:`, `;`, `.`, `!`, ` - `, a line break): any is a choice
     /// (`PASS or FAIL`) or a condition (`PASS, pending fixes`, `PASS (if CI agrees)`).
     /// A pass whose explanation [takes it back](holds_back) is `Unknown` too.
-    fn leading(text: &str) -> Option<Self> {
+    fn leading(text: &str, mentions: BlockerMentions) -> Option<Self> {
         let (verdict, after) = Self::opening(text)?;
         let head = after
             .split(['—', '–', ':', ';', '.', '!', '\n'])
@@ -280,7 +357,7 @@ impl Verdict {
             .and_then(|head| head.split(" - ").next())
             .unwrap_or_default();
         let qualified = head.chars().any(char::is_alphanumeric);
-        let held = verdict == Self::Pass && holds_back(after);
+        let held = verdict == Self::Pass && holds_back(after, mentions);
         Some(if qualified || held {
             Self::Unknown
         } else {
@@ -431,6 +508,10 @@ const BLOCKERS: [&str; 7] = [
     "critical",
 ];
 
+/// The [`BLOCKERS`] words that name a blocking finding, which a structured
+/// verdict may settle by ID ([`BlockerMentions::Settled`]).
+const MENTIONED_BLOCKERS: [&str; 3] = ["blocker", "blockers", "blocking"];
+
 /// Words that deny the blocker after them.
 pub(crate) const DENIES: [&str; 6] = ["no", "non", "zero", "0", "without", "none"];
 
@@ -457,13 +538,14 @@ const DENIABLE: [&str; 15] = [
 /// Whether a pass's explanation takes it back: a [`HOLDS_PASS`] word, a
 /// [`BLOCKERS`] word nothing [denies](DENIES), a `no` before anything but a
 /// [`DENIABLE`] word, or [a reported problem](reports_problem). Any other
-/// text after a plain pass word is explanation.
-fn holds_back(explanation: &str) -> bool {
-    holds_back_before(explanation, "")
+/// text after a plain pass word is explanation. Settled `mentions` drop only
+/// the [`MENTIONED_BLOCKERS`] words from that list.
+fn holds_back(explanation: &str, mentions: BlockerMentions) -> bool {
+    holds_back_before(explanation, "", mentions)
 }
 
 /// [`holds_back`] for a summary line, whose `next_line` may zero a problem it reports.
-fn holds_back_before(explanation: &str, next_line: &str) -> bool {
+fn holds_back_before(explanation: &str, next_line: &str, mentions: BlockerMentions) -> bool {
     let words: Vec<String> = explanation
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -473,7 +555,8 @@ fn holds_back_before(explanation: &str, next_line: &str) -> bool {
     words.iter().enumerate().any(|(at, word)| {
         let before = at.checked_sub(1).map_or("", |prev| words[prev].as_str());
         let after = words.get(at + 1).map_or("", String::as_str);
-        let blocker = among(&BLOCKERS, word) && !among(&DENIES, before);
+        let settled = mentions == BlockerMentions::Settled && among(&MENTIONED_BLOCKERS, word);
+        let blocker = among(&BLOCKERS, word) && !among(&DENIES, before) && !settled;
         let lacks = word == "no" && !among(&DENIABLE, after);
         among(&HOLDS_PASS, word) || blocker || lacks
     }) || reports_problem(explanation, next_line)
@@ -481,8 +564,8 @@ fn holds_back_before(explanation: &str, next_line: &str) -> bool {
 
 /// Whether the summary after a pass's verdict line takes it back: anything
 /// there but blank lines and the `head: <hex>`/`base: <hex>` lines a review
-/// names its commits in that [holds it back](holds_back).
-fn trails_back(rest: &str) -> bool {
+/// names its commits in that [holds it back](holds_back), `mentions` read as there.
+fn trails_back(rest: &str, mentions: BlockerMentions) -> bool {
     let is_commit = |value: &str| {
         let value = value.trim().trim_matches(['`', '*']);
         !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit())
@@ -491,7 +574,8 @@ fn trails_back(rest: &str) -> bool {
     lines.iter().enumerate().any(|(at, line)| {
         let commit = strip_label(line, "head").or_else(|| strip_label(line, "base"));
         let next = lines[at + 1..].iter().find(|l| !l.trim().is_empty());
-        !commit.is_some_and(is_commit) && holds_back_before(line, next.copied().unwrap_or(""))
+        let next = next.copied().unwrap_or("");
+        !commit.is_some_and(is_commit) && holds_back_before(line, next, mentions)
     })
 }
 
@@ -507,7 +591,7 @@ pub fn summary_json(summary: &str) -> Option<serde_json::Value> {
 }
 
 /// The inner `summary` of a summary written as `{summary, structured}`.
-fn wrapped_summary(summary: &str) -> Option<String> {
+pub fn wrapped_summary(summary: &str) -> Option<String> {
     let data = raw_summary_json(summary).filter(is_wrapper)?;
     Some(
         data["summary"]
@@ -848,6 +932,10 @@ impl StageOutcome {
     /// orchestrator: the work needs another shape than this run has.
     pub const ESCALATE_PREFIX: &'static str = "ESCALATE:";
 
+    /// The prefix a stage uses in `fail_task` when its reviewers could not run:
+    /// an infrastructure stop, not a review verdict, that no fix loop clears.
+    pub const REVIEWER_INFRASTRUCTURE_PREFIX: &'static str = "REVIEWER INFRASTRUCTURE:";
+
     /// What Aether's error says of an agent it stopped at its cost budget.
     pub const COST_BUDGET_STOP: &'static str = "cost budget of $";
 
@@ -898,11 +986,17 @@ impl StageOutcome {
         matches!(self, Self::Failed { error, .. } if error.trim_start().starts_with(Self::BLOCKED_PREFIX))
     }
 
-    /// Whether `error` ends its run at once: an operator blocker or an
-    /// escalation, neither of which a fix loop or a retry can resolve.
+    /// Whether `error` ends its run at once: an operator blocker, an escalation
+    /// or reviewers that could not run, none of which a fix loop can resolve.
     pub fn ends_run(error: &str) -> bool {
         let error = error.trim_start();
-        error.starts_with(Self::BLOCKED_PREFIX) || error.starts_with(Self::ESCALATE_PREFIX)
+        [
+            Self::BLOCKED_PREFIX,
+            Self::ESCALATE_PREFIX,
+            Self::REVIEWER_INFRASTRUCTURE_PREFIX,
+        ]
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
     }
 
     /// Whether a completed result states its own failure: a fail verdict
@@ -1183,6 +1277,9 @@ pub struct ModelSegment {
 /// why it refused the review pass the result claims.
 pub const REVIEW_REFUSED_KEY: &str = "unverified";
 
+/// The daemon's verified review handoff, present only on a stopped stage.
+pub const REVIEW_HANDOFF_KEY: &str = "archon_review_handoff";
+
 /// How a team slot refused before any agent, its role's worktree unprepared, starts.
 pub const ROLE_WORKTREE_FAILED: &str = "preparing the role's worktree failed:";
 
@@ -1195,6 +1292,19 @@ pub const REVIEW_NOT_ON_RECORD: &str = "the review this pipeline declares is not
 pub const STATED_FAILURE: &str = "its agent stated a failure";
 
 impl StageRun {
+    pub fn stopped_review_handoff(&self) -> Option<&serde_json::Value> {
+        let StageState::Failed { error } = &self.state else {
+            return None;
+        };
+        if self.record_repair != Some(RecordRepair::Open) || !StageOutcome::ends_run(error) {
+            return None;
+        }
+        self.structured
+            .as_ref()?
+            .get(REVIEW_HANDOFF_KEY)
+            .filter(|value| value.is_object())
+    }
+
     pub fn zero_cost_create_refusal(&self) -> bool {
         self.cost_usd == 0.0
             && self.aether_agent.is_none()
@@ -1358,6 +1468,18 @@ struct StoredTally {
     confirm: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     stopped: Option<String>,
+    #[serde(default)]
+    lead_wait: Option<crate::Timestamp>,
+    #[serde(default)]
+    lead_wait_head: Option<ReadCommit>,
+    #[serde(default)]
+    confirm_sent: Option<crate::Timestamp>,
+    #[serde(default)]
+    confirmed: bool,
+    #[serde(default)]
+    failing_since: Option<crate::Timestamp>,
+    #[serde(default)]
+    untold: Vec<TalliedAgent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1366,6 +1488,8 @@ struct StoredTally {
 struct StoredFixWait {
     reviewers: Vec<TalliedAgent>,
     delivered: Option<String>,
+    #[serde(default)]
+    sent: u32,
 }
 
 /// One failing verdict as archond keeps it, in either shape it has written:
@@ -2055,6 +2179,134 @@ mod tests {
         assert_eq!(Verdict::extract(summary, Some(&blocked)), Verdict::Unknown);
         assert!(Verdict::pass_disputed(summary, Some(&blocked)));
         assert!(!Verdict::pass_disputed(summary, Some(&pass)));
+        let reclassified = |f: &serde_json::Value| f["blocking"] == true;
+        assert!(!Verdict::pass_disputed_beside(
+            summary,
+            Some(&blocked),
+            &reclassified,
+            BlockerMentions::Dispute
+        ));
+    }
+
+    /// What the merge-gate reviews of #512 found the reader passing: each stays
+    /// disputed while no structured verdict settled its blockers.
+    const REVIEWED_MIXED_PASSES: [&str; 14] = [
+        "Verdict: PASS. The blocker was fixed. Authentication bypass in login.rs.",
+        "Verdict: PASS (risk high). All five blocking findings are verified fixed.",
+        "Verdict: PASS (risk high). Four blocking findings are fixed; one blocker remains.",
+        "Verdict: PASS. No open issues were investigated.",
+        "Verdict: PASS. The blocker was fixed. No open issues were investigated.",
+        "Verdict: PASS.\nThe blocker was fixed.\nIt remains open.",
+        "Verdict: PASS. The blocker was fixed.\nIt remains\nopen.",
+        "It remains open.\nVerdict: PASS. The blocker was fixed.",
+        "Verdict: PASS. The blocker was fixed. It remains open.",
+        "Verdict: PASS. The blocker was fixed. It reopened.",
+        "Verdict: PASS. The blocker was fixed. It regressed.",
+        "Verdict: PASS. Two blockers were fixed; one remains open.",
+        "Verdict: PASS. The blocker was never fixed.",
+        "Verdict: FAIL. All five blocking findings are verified fixed.",
+    ];
+
+    #[test]
+    fn a_pass_whose_prose_mentions_blockers_is_disputed_unless_they_are_settled() {
+        let pass = json!({"verdict": "pass", "head": "abcdef1", "findings": []});
+        for summary in REVIEWED_MIXED_PASSES {
+            assert!(Verdict::pass_disputed(summary, Some(&pass)), "{summary}");
+            assert_ne!(Verdict::extract(summary, Some(&pass)), Verdict::Pass);
+        }
+        let fixed = "Verdict: PASS. The blocker was fixed.";
+        assert!(Verdict::pass_disputed(fixed, Some(&pass)));
+        let settled = BlockerMentions::Settled;
+        assert!(!Verdict::pass_disputed_beside(
+            fixed,
+            Some(&pass),
+            &|_| false,
+            settled
+        ));
+        // Settled blockers leave every other check: a condition, a lack, a fail word.
+        for summary in [
+            "Verdict: PASS (risk high). All five blocking findings are verified fixed.",
+            "Verdict: PASS. The blocker was fixed. No open issues were investigated.",
+            "Verdict: PASS. The blocker was not fixed.",
+            "Verdict: PASS. Blocked on CI.",
+            "Verdict: PASS. The blocking finding was fixed. Tests still fail.",
+            "Verdict: PASS. The blocker was fixed. A critical regression in run.rs.",
+            "Verdict: FAIL. All five blocking findings are verified fixed.",
+        ] {
+            assert!(
+                Verdict::pass_disputed_beside(summary, Some(&pass), &|_| false, settled),
+                "{summary}"
+            );
+        }
+        let blocked = json!({"verdict": "pass", "head": "abcdef1",
+            "findings": [{"title": "auth bypass", "blocking": true}]});
+        assert!(Verdict::pass_disputed_beside(
+            fixed,
+            Some(&blocked),
+            &|_| false,
+            settled
+        ));
+    }
+
+    /// Settled mentions can only take a dispute away, and only from a text
+    /// naming a blocker: any other reads exactly as it always did. No input panics.
+    #[test]
+    fn settled_mentions_change_only_texts_that_name_a_blocker() {
+        assert!(
+            MENTIONED_BLOCKERS
+                .iter()
+                .all(|word| BLOCKERS.contains(word)),
+            "a settled mention is a blocker word"
+        );
+        let pass = json!({"verdict": "pass", "head": "abcdef1", "findings": []});
+        let tails = [
+            "",
+            ".",
+            "\n",
+            "\n\n",
+            ". The blocker was fixed.",
+            "\nThe blocker was fixed.\n",
+            ". Nothing remains\nopen.",
+            "\nNothing remains\nopen.",
+            ". No blockers.",
+            " — blocking findings resolved",
+            ". Blocker?",
+            "\nhead: abcdef1\nbase: 1234567",
+            ". Issues found: none. Blocking: none.",
+            "\n```\nblocker\n```",
+            ". Blocked.",
+        ];
+        let heads = [
+            "Verdict: PASS",
+            "VERDICT: pass",
+            "Verdict: FAIL",
+            "{\"verdict\": \"pass\"}\n",
+            "",
+        ];
+        let summaries = heads.iter().flat_map(|head| {
+            let mixed = REVIEWED_MIXED_PASSES.iter().map(|s| (*s).to_owned());
+            tails
+                .iter()
+                .map(move |tail| format!("{head}{tail}"))
+                .chain(mixed)
+        });
+        for summary in summaries {
+            let names_blocker = summary
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| MENTIONED_BLOCKERS.contains(&word.to_lowercase().as_str()));
+            for mentions in [BlockerMentions::Dispute, BlockerMentions::Settled] {
+                let disputed =
+                    Verdict::pass_disputed_beside(&summary, Some(&pass), &|_| false, mentions);
+                let base = Verdict::pass_disputed(&summary, Some(&pass));
+                assert!(
+                    !disputed || base,
+                    "{summary:?}: settling never disputes more"
+                );
+                assert!(names_blocker || disputed == base, "{summary:?}");
+                let taken = Verdict::json_taken_back_reading(&summary, mentions);
+                assert!(!taken || Verdict::json_taken_back(&summary), "{summary:?}");
+            }
+        }
     }
 
     #[test]
@@ -2464,6 +2716,12 @@ mod tests {
         ));
         assert!(!StageOutcome::ends_run(
             "tests failed: ESCALATE: is not a prefix here"
+        ));
+        assert!(StageOutcome::ends_run(
+            "REVIEWER INFRASTRUCTURE: bwrap could not mount /proc twice"
+        ));
+        assert!(!StageOutcome::ends_run(
+            "review failed: REVIEWER INFRASTRUCTURE: is not a prefix here"
         ));
         let escalated = StageOutcome::Failed {
             error: "ESCALATE: too large".into(),

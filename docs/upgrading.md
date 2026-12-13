@@ -5,6 +5,16 @@ that needs more than `archon update --yes` changes. The update command
 itself is in [install.md](install.md#updating), and every release's changes
 are in the [changelog](../CHANGELOG.md).
 
+## From 1.6.x to 1.7.0
+
+Archon 1.7.0 requires Aether 1.5.1 or later (1.6.7 required 1.4.4).
+Upgrade an older Aether with `aether update --version v1.5.1` and restart
+aetherd, then run `archon update --yes --version v1.7.0`. A confirmed update
+run by 1.6.5 or later selects the required Aether only for an older
+installation. There is no store migration. The protocol is now 27: a
+shared-mode Aether registration needs `withdraw_question = "mutation"` in
+its `classes` before the orchestrator can use `withdraw_question`.
+
 ## Live design sessions in 1.6.6
 
 Live design sessions are enabled by default from 1.6.6. Only items with

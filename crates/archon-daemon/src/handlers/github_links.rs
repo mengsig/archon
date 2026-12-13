@@ -155,6 +155,7 @@ pub(super) async fn import_issue(
         model_reasons: None,
         budget_usd: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         idempotency_key: Some(key.clone()),
         autonomy: Default::default(),
         origin: None,

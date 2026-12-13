@@ -9,10 +9,12 @@
 //! proxy dials the default socket. An operator daemon already there is
 //! refused rather than hijacked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub mod limit;
 mod replies;
 mod tracker;
 
@@ -24,12 +26,13 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::autonomy::ReviewLevel;
 use archon_core::error::ArchonError;
-use archon_core::id::RepoId;
+use archon_core::id::{QueueItemId, RepoId};
 use archon_core::notify::{FeedEntry, FeedItem};
 use archon_core::protocol::{ClientKind, ItemDetail, ItemQuery, Reply, RepoAdd, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::ShipMode;
 use archon_core::run::PipelineRun;
+use limit::{ArchonLimit, deadline_at, limit_request};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -287,6 +290,10 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
     let aether_socket = &input.settings.private_sockets()?.aether;
     let mut replies = ReplyLog::start(client, aether_socket).await?;
     let started = Instant::now();
+    let mut limit = ArchonLimit::for_daemon(client.welcome().protocol_version, input.timeout);
+    let deadline = limit
+        .passed
+        .then(|| deadline_at(archon_core::now(), input.timeout));
     client
         .request(Request::Say {
             command_id: None,
@@ -295,8 +302,18 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         })
         .await
         .context("sending the prompt with Say")?;
-    let (timed_out, finished) =
-        wait_until_settled(client, baseline, &mut replies, aether_socket, input.timeout).await?;
+    let mut unbounded = BTreeSet::new();
+    let (timed_out, finished) = wait_until_settled(
+        client,
+        baseline,
+        &mut replies,
+        aether_socket,
+        input.timeout,
+        deadline,
+        &mut unbounded,
+    )
+    .await?;
+    limit.unbounded_items = unbounded.len() as u32;
     let wall_secs = finished.duration_since(started).as_secs_f64();
     let feed = feed_after(client, baseline).await?;
     let current = orchestrator_agent(client).await?;
@@ -315,6 +332,7 @@ async fn session(input: &TrialInput<'_>, client: &ArchonClient) -> anyhow::Resul
         setup_secs: Some(setup_secs),
         timed_out,
         error: None,
+        archon_limit: Some(limit),
         source: ResultSource::Branches(result_branches(&details, &repos)),
         timeout_source: timed_out
             .then(|| {
@@ -411,11 +429,17 @@ async fn wait_until_settled(
     replies: &mut ReplyLog,
     aether_socket: &Path,
     timeout: Duration,
+    item_deadline: Option<Timestamp>,
+    unbounded: &mut BTreeSet<QueueItemId>,
 ) -> anyhow::Result<(bool, Instant)> {
     let deadline = Instant::now() + timeout;
     let mut settle = Settle::default();
     loop {
         let observed = observe(client, baseline, replies, aether_socket).await?;
+        if let Some(limit) = item_deadline {
+            let send = |request| async move { client.request(request).await.map(drop) };
+            bound_items(&observed.items, limit, archon_core::now, send, unbounded).await?;
+        }
         if settle.update(&observed, Instant::now()) {
             let quiet_since = settle.quiet_since().expect("settled means quiet");
             return Ok((false, quiet_since));
@@ -434,6 +458,68 @@ async fn wait_until_settled(
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// What one deadline update came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Bounded,
+    /// The item settled between the look and the update.
+    Settled,
+    /// The deadline passed while the call was in flight.
+    Late,
+}
+
+/// Only the two races of a live poll are tolerated; any other refusal is a failure.
+pub fn update_outcome(
+    reply: Result<(), ArchonError>,
+    expired: bool,
+) -> anyhow::Result<UpdateOutcome> {
+    match reply {
+        Ok(()) => Ok(UpdateOutcome::Bounded),
+        Err(ArchonError::InvalidTransition(_)) => Ok(UpdateOutcome::Settled),
+        Err(ArchonError::Invalid(_)) if expired => Ok(UpdateOutcome::Late),
+        Err(e) => Err(e).context("passing the trial limit as an item deadline"),
+    }
+}
+
+/// Whether an item goes into the results as never bounded: the deadline had
+/// passed before any update was sent (`outcome` is `None`), or passed during it.
+pub fn is_unbounded(expired_before_send: bool, outcome: Option<&UpdateOutcome>) -> bool {
+    assert!(
+        !expired_before_send || outcome.is_none(),
+        "no update is sent once the deadline has passed"
+    );
+    expired_before_send || outcome == Some(&UpdateOutcome::Late)
+}
+
+/// Tell the daemon the trial's limit for every item it does not bound yet;
+/// stages spawned from then on are stopped by it and told it. Items the
+/// deadline came too late for (it has passed, or passed during the call)
+/// go into `unbounded` and are recorded, never silently skipped.
+pub async fn bound_items<Fut: Future<Output = Result<(), ArchonError>>>(
+    items: &[QueueItem],
+    deadline: Timestamp,
+    now: impl Fn() -> Timestamp,
+    send: impl Fn(Request) -> Fut,
+    unbounded: &mut BTreeSet<QueueItemId>,
+) -> anyhow::Result<()> {
+    for item in items {
+        let Some(request) = limit_request(item, deadline) else {
+            continue;
+        };
+        let expired = deadline <= now();
+        let outcome = if expired {
+            None
+        } else {
+            let reply = send(request).await;
+            Some(update_outcome(reply, deadline <= now())?)
+        };
+        if is_unbounded(expired, outcome.as_ref()) {
+            unbounded.insert(item.id.clone());
+        }
+    }
+    Ok(())
 }
 
 /// One look at the fleet.

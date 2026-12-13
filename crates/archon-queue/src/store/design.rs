@@ -107,6 +107,8 @@ pub enum NoteChange {
         asset: DesignAssetId,
         captured_commit: String,
     },
+    /// The agent found the after picture wrong: it and any final one go.
+    DropAfter,
     Final {
         asset: Option<DesignAssetId>,
         included: Option<bool>,
@@ -1113,6 +1115,12 @@ impl Store {
             } => {
                 note.after_asset = Some(asset);
                 note.captured_commit = Some(captured_commit);
+            }
+            NoteChange::DropAfter => {
+                note.after_asset = None;
+                note.final_asset = None;
+                note.final_included = None;
+                note.captured_commit = None;
             }
             NoteChange::Final {
                 asset,

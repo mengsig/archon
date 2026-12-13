@@ -215,7 +215,7 @@ fn busy_page(attempt: u32, wait: u64) -> String {
     )
 }
 
-/// The answer to a request on a connection beyond `max_connections`: `503`
+/// The answer to a request on a connection beyond the HTTP cap: `503`
 /// with `Retry-After`, JSON for the API and the socket, a page otherwise.
 /// A module the page cannot load sends the app to its own retry screen.
 pub fn busy(uri: &Uri) -> Response<Body> {

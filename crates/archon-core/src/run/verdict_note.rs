@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{StageRun, VERDICT_KEYS, Verdict};
+use super::{BlockerMentions, StageRun, VERDICT_KEYS, Verdict};
 
 /// Why a stage's verdict is `Unknown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -64,8 +64,8 @@ impl Verdict {
         let worded = structured
             .and_then(Self::as_worded)
             .or_else(|| Self::from_summary(summary));
-        let only_findings =
-            !Self::words_dispute(summary) && Self::findings_dispute(summary, structured);
+        let only_findings = !Self::words_dispute(summary, BlockerMentions::Dispute)
+            && Self::findings_dispute(summary, structured, &|_| false);
         match worded == Some(Self::Pass) && only_findings {
             true => VerdictNote::DisputedPass,
             false => VerdictNote::HedgedVerdict,

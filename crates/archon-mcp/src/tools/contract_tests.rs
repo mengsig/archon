@@ -334,6 +334,7 @@ fn acting_tool_violations() -> Vec<(&'static str, Value)> {
         ("pause", json!({"scope": "everything"})),
         ("clear_directive", json!({"all": "yes"})),
         ("ask_operator", json!({"text": "q", "options": "yes"})),
+        ("withdraw_question", json!({"question": "q_1"})),
         ("record_chat_answer", json!({"answer": "yes"})),
         (
             "record_chat_answer",

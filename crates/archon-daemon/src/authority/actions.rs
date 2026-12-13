@@ -9,10 +9,18 @@ use serde_json::{Value, json};
 
 use crate::{context::DaemonContext, handlers, resolve::RepoEnv};
 
-pub(super) async fn check_channel(
+/// Who may say "no": the checks on the sender alone, none on the action.
+pub(super) async fn check_answerer(
     ctx: &DaemonContext,
     message: &OperatorMessage,
-    action: &Request,
+) -> Result<(), ArchonError> {
+    refuse_shared_aether_chat(ctx, message)?;
+    super::scope::check_login(ctx, message).await
+}
+
+fn refuse_shared_aether_chat(
+    ctx: &DaemonContext,
+    message: &OperatorMessage,
 ) -> Result<(), ArchonError> {
     if matches!(
         message.channel,
@@ -23,6 +31,15 @@ pub(super) async fn check_channel(
             "operator authority from Aether chat is disabled in shared mode".into(),
         ));
     }
+    Ok(())
+}
+
+pub(super) async fn check_channel(
+    ctx: &DaemonContext,
+    message: &OperatorMessage,
+    action: &Request,
+) -> Result<(), ArchonError> {
+    refuse_shared_aether_chat(ctx, message)?;
     if message.channel.is_github()
         && (matches!(
             action,
@@ -35,6 +52,9 @@ pub(super) async fn check_channel(
         ));
     }
     super::scope::check_action(ctx, message, action).await?;
+    if matches!(action, Request::UpdateLesson { patch, .. } if patch.is_empty()) {
+        return Err(ArchonError::Invalid("lesson patch is empty".into()));
+    }
     let allowed = match action {
         // Only an item's autonomy, which `apply` raises above its ceiling.
         Request::UpdateItem { patch, .. } => {

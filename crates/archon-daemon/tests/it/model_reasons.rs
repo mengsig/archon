@@ -15,6 +15,7 @@ fn enqueue(model_reasons: Option<ModelReasons>) -> Request {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: "Record choices".into(),

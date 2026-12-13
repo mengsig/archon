@@ -120,11 +120,7 @@ pub async fn write(
     repo: Option<&RepoId>,
     settings: OperatorSettings,
 ) -> Result<(), ArchonError> {
-    let scope = match repo {
-        Some(_) => SettingsScope::Repo,
-        None => SettingsScope::Global,
-    };
-    settings.validate(scope)?;
+    settings.validate(scope(repo))?;
     let json = serde_json::to_string(&settings).expect("settings serialize");
     {
         let mut store = ctx.store.lock().await;
@@ -137,6 +133,13 @@ pub async fn write(
     tracing::info!(repo = ?repo, settings = %json, "operator settings changed");
     ctx.dispatch.notify_one();
     Ok(())
+}
+
+pub(crate) fn scope(repo: Option<&RepoId>) -> SettingsScope {
+    match repo {
+        Some(_) => SettingsScope::Repo,
+        None => SettingsScope::Global,
+    }
 }
 
 /// Forget the overlay at one scope; what lies beneath applies again.
@@ -161,11 +164,7 @@ pub async fn preview(
     repo: Option<&RepoId>,
     settings: &OperatorSettings,
 ) -> Result<EffectiveSettings, ArchonError> {
-    let scope = match repo {
-        Some(_) => SettingsScope::Repo,
-        None => SettingsScope::Global,
-    };
-    settings.validate(scope)?;
+    settings.validate(scope(repo))?;
     let env = crate::resolve::RepoEnv::load(ctx, repo).await?;
     Ok(env.effective_with(ctx, settings))
 }

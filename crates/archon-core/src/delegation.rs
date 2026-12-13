@@ -124,6 +124,19 @@ impl WorkerPolicy {
         })
     }
 
+    /// The policy of a lead that may delegate no worker: it works alone, and
+    /// Archon's delegation watchdog cancels any child but an exempt one.
+    pub fn alone() -> Self {
+        Self {
+            workers: Vec::new(),
+            default_tier: Some(Tier::Fast),
+            max_effort: Some(Effort::Low),
+            max_parallel: Some(1),
+            exempt_roles: Vec::new(),
+            exempt_models: Vec::new(),
+        }
+    }
+
     /// This policy with reviewers exempt from `workers` and bound to `models`;
     /// the review contract and Archon's watchdog bound their effort.
     pub fn with_reviewers(mut self, models: Vec<ModelRef>) -> Self {
@@ -141,14 +154,21 @@ impl WorkerPolicy {
     /// efforts capped, denied models dropped, and each tier kept only when
     /// the catalog holds a model of it under an open policy, else resolved
     /// to a permitted catalog model, so Aether never picks a denied one.
-    /// With no worker left, it fails closed: see [`Self::fallback`].
+    /// With no worker left, it fails closed: see [`Self::fallback`]. A policy
+    /// of no workers by plan stays as it is, with no note.
     pub fn within(
         &self,
         policy: &ModelPolicy,
         catalog: &ModelCatalog,
         lead: Option<&ModelRef>,
     ) -> Narrowed {
-        assert!(!self.workers.is_empty(), "validated in new");
+        if self.workers.is_empty() {
+            assert_eq!(self.max_parallel, Some(1), "only `alone` has no workers");
+            return Narrowed {
+                policy: self.clone(),
+                note: None,
+            };
+        }
         let cap = |effort: Effort| policy.max_effort.map_or(effort, |c| effort.min(c));
         let workers = self.permitted_workers(policy, catalog, cap);
         if workers.is_empty() {
@@ -284,7 +304,8 @@ impl WorkerPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Narrowed {
     pub policy: WorkerPolicy,
-    /// `no permitted worker model resolved (<cause>); ...`, else `None`.
+    /// `no permitted worker model resolved (<cause>); ...`, else `None`
+    /// (also for a plan that forbade workers).
     pub note: Option<String>,
 }
 
@@ -334,6 +355,16 @@ mod tests {
 
     fn pinned(effort: Effort) -> ModelChoice {
         ModelChoice::pinned("codex/terra".parse().unwrap(), effort)
+    }
+
+    #[test]
+    fn a_policy_of_no_workers_stays_empty_within_any_model_policy() {
+        let alone = WorkerPolicy::alone().with_reviewers(vec!["codex/terra".parse().unwrap()]);
+        let open = ModelPolicy::from_lists(&[], &[], None);
+        let narrowed = alone.within(&open, &ModelCatalog::default(), None);
+        assert_eq!(narrowed.policy, alone);
+        assert_eq!(narrowed.note, None, "nothing was narrowed");
+        assert!(narrowed.policy.workers.is_empty());
     }
 
     #[test]

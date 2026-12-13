@@ -2,7 +2,10 @@ use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::protocol::Reply;
 use archon_core::run::StageOutcome;
+use archon_pipeline::Refusal;
+use archon_pipeline::review::Claim;
 
+use super::corrections::{self, Corrections};
 use super::{RecordCheck, Submitted, check, contract, held_stage};
 use crate::context::DaemonContext;
 use crate::executor::{refresh, review, ship};
@@ -14,7 +17,8 @@ impl RecordCheck {
         agent: &AetherAgentId,
         sent: &Submitted<'_>,
     ) -> Result<Reply, ArchonError> {
-        self.verify(ctx, sent).await?;
+        let head = corrections::head_of(&self.run.workspace).await?;
+        let refusal = self.verify(ctx, sent).await?;
         let table = ctx.runs.lock().await;
         let mut store = ctx.store.lock().await;
         let Some(stage) = held_stage(&store, agent)?.filter(|stage| stage.id == self.stage.id)
@@ -28,35 +32,65 @@ impl RecordCheck {
                 "the stage contract changed during precheck; submit again".into(),
             ));
         }
+        let kept = corrections::load(&store, &stage)?;
+        let claims = corrections::claimed(sent.structured);
+        if let Some(why) = kept.as_ref().and_then(|kept| kept.bars(&head, claims)) {
+            return Err(ArchonError::Invalid(why));
+        }
+        if let Some(refusal) = refusal {
+            let claim = Claim::of(sent.structured);
+            let (next, told) = Corrections::refuse(kept.as_ref(), &head, claim, refusal);
+            corrections::save(&mut store, &stage, &next)?;
+            tracing::info!(stage = %stage.id, %told, "record refused before completion");
+            return Err(ArchonError::Invalid(told));
+        }
         if self.contract.verdict {
             return check(&mut store, &stage, sent).map(Reply::VerdictCheck);
         }
         Ok(Reply::Ok)
     }
 
-    async fn verify(&self, ctx: &DaemonContext, sent: &Submitted<'_>) -> Result<(), ArchonError> {
+    /// Why settlement would refuse the records of `sent`; `None` when they hold.
+    async fn verify(
+        &self,
+        ctx: &DaemonContext,
+        sent: &Submitted<'_>,
+    ) -> Result<Option<Refusal>, ArchonError> {
         let owed = self.contract.owed;
         assert!(owed.requires_records(), "only owed records are verified");
         assert_eq!(self.stage.run, self.run.id, "verify in the stage's own run");
         if sent.structured.is_none() {
-            return archon_pipeline::check_records(owed, None).map_err(ArchonError::Invalid);
+            return Ok(archon_pipeline::check_records(owed, None).err());
         }
         let mut outcome = StageOutcome::Completed {
             summary: sent.summary.to_owned(),
             structured: sent.structured.cloned(),
         };
         if owed.ship_record {
-            outcome = ship::verify_record(ctx, &self.run, outcome).await?;
-        }
-        let outcome = refresh::verify_unreviewed(ctx, &self.run, owed, outcome).await?;
-        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
-        match outcome {
-            StageOutcome::Completed { structured, .. } => {
-                archon_pipeline::check_records(owed, structured.as_ref())
-                    .map_err(ArchonError::Invalid)
+            let (resolved, refusal) = ship::check_record(ctx, &self.run, outcome).await?;
+            if refusal.is_some() {
+                return Ok(refusal);
             }
-            StageOutcome::Failed { error, .. } => Err(ArchonError::Invalid(error)),
-            other => unreachable!("record verification cannot produce {other:?}"),
+            outcome = resolved;
         }
+        let refusal = refresh::refused_unreviewed(ctx, &self.run, owed, &outcome).await?;
+        if refusal.is_some() {
+            return Ok(refusal);
+        }
+        if let Some(duty) = owed
+            .review
+            .filter(|duty| duty.reviewers > 0 && !duty.may_skip)
+            && Claim::of(sent.structured).is_none()
+            && archon_pipeline::ship::no_change_reason(sent.structured).is_none()
+            && let Some(refusal) =
+                review::missing_review_precheck(ctx, &self.run, &self.stage, duty.reviewers).await?
+        {
+            return Ok(Some(refusal));
+        }
+        let (outcome, _) = review::verify(ctx, &self.run, &self.stage, owed, outcome).await?;
+        let StageOutcome::Completed { structured, .. } = outcome else {
+            unreachable!("review verification keeps a completion completed, not {outcome:?}")
+        };
+        Ok(archon_pipeline::check_records(owed, structured.as_ref()).err())
     }
 }

@@ -389,6 +389,29 @@ fn stage_runs_only_move_forward() {
 }
 
 #[test]
+fn a_stage_run_and_its_kv_commit_or_roll_back_together() {
+    let (mut store, _repo, items) = seeded(1);
+    let run = start(&mut store, &items[0].id);
+    let spawning = stage(&run, 0);
+    store.upsert_stage_run(&spawning).unwrap();
+    let running = archon_core::run::StageRun {
+        id: spawning.id.clone(),
+        ..running_stage(&run, 0, 1)
+    };
+    let anchor = format!("spawn_request:{}", spawning.id);
+    let refused = store.upsert_stage_run_with_kv(&running, &[(&anchor, "moved"), ("", "bad")]);
+    assert!(matches!(refused, Err(ArchonError::Invalid(_))));
+    assert_eq!(store.stage_run(&spawning.id).unwrap(), spawning);
+    assert_eq!(store.kv_get(&anchor).unwrap(), None);
+    store
+        .upsert_stage_run_with_kv(&running, &[(&anchor, "moved")])
+        .unwrap();
+    let stored = store.stage_run(&spawning.id).unwrap();
+    assert_eq!(stored.state, StageState::Running);
+    assert_eq!(store.kv_get(&anchor).unwrap().as_deref(), Some("moved"));
+}
+
+#[test]
 fn an_agent_belongs_to_one_stage_run_and_finished_runs_take_no_new_stages() {
     let (mut store, _repo, items) = seeded(1);
     let mut run = start(&mut store, &items[0].id);

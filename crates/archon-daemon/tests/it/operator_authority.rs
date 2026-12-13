@@ -436,7 +436,7 @@ fn watch_o_r(fake: &archon_aether::fake::FakeAether, allowed: Option<Value>) {
     );
 }
 
-fn github(text: &str, number: u64) -> Value {
+pub(crate) fn github(text: &str, number: u64) -> Value {
     json!({"kind":"external_trigger", "source":"github", "operator":true,
         "payload":{"repository":"o/r", "number":number,"requester":"octocat","operator":true,"text":text}})
 }
@@ -755,6 +755,7 @@ async fn item_override_needs_verified_consent_and_preserves_the_repository_ceili
             model_plan: Default::default(),
             model_reasons: None,
             stage_timeouts: Default::default(),
+            deadline: None,
             budget_usd: None,
             idempotency_key: None,
             autonomy: Default::default(),

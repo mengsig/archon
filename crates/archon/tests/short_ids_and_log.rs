@@ -55,6 +55,7 @@ fn item(id: &str, title: &str) -> QueueItem {
         autonomy: archon_core::autonomy::Autonomy::default(),
         origin: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         supersedes: None,
         fresh_retries: 0,
         routed_provider: None,

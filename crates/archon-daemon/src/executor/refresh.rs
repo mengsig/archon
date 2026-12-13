@@ -20,10 +20,11 @@ use archon_core::plan_origin::{Authority, PlanSource, PlanWriter};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{PipelineRun, StageOutcome};
+use archon_pipeline::{Refusal, Remedy};
 use archon_queue::store::stacks::Refresh;
 
 use super::dependencies::is_plain_branch;
-use super::{gh, recover};
+use super::{gh, recover, ship};
 use crate::context::DaemonContext;
 use crate::knobs;
 use crate::resolve::RepoEnv;
@@ -399,7 +400,7 @@ async fn reviewed_tip(
 /// names, when archond shipped it and its review gate `verified` that very
 /// commit and tree. `None` when an agent ran a ship stage, archond verified no
 /// review of the run (a stage's own claim counts for nothing), or records disagree.
-fn handed_in(
+pub(super) fn handed_in(
     stages: &[archon_core::run::StageRun],
     verified: Option<&archon_queue::RunReview>,
 ) -> Option<(String, String)> {
@@ -587,66 +588,111 @@ pub(super) async fn nothing_to_merge(
     }))
 }
 
-/// `outcome`, failed when the record stage of a refresh whose review was
-/// dropped, its merge previewed clean or conflicting only in prose, hands in a
-/// branch that changes code beyond what git merged by itself: none reviewed it.
+/// `outcome`, failed when [`refused_unreviewed`] refuses its record.
 pub(super) async fn verify_unreviewed(
     ctx: &DaemonContext,
     run: &PipelineRun,
     owed: archon_pipeline::spec::Owed,
     outcome: StageOutcome,
 ) -> Result<StageOutcome, ArchonError> {
-    let completed = matches!(outcome, StageOutcome::Completed { .. });
-    if !completed || !owed.ship_record || owed.review.is_some_and(|duty| duty.reviewers > 0) {
-        return Ok(outcome);
+    let refusal = refused_unreviewed(ctx, run, owed, &outcome).await?;
+    Ok(ship::failed_if(refusal, outcome))
+}
+
+/// Why the record of a refresh whose review was dropped, its merge previewed clean
+/// or conflicting only in prose, is refused: it names another head than the one
+/// checked, or the branch changes code beyond what git merged: none reviewed it.
+pub(super) async fn refused_unreviewed(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    owed: archon_pipeline::spec::Owed,
+    outcome: &StageOutcome,
+) -> Result<Option<Refusal>, ArchonError> {
+    let StageOutcome::Completed { structured, .. } = outcome else {
+        return Ok(None);
+    };
+    if !owed.ship_record || owed.review.is_some_and(|duty| duty.reviewers > 0) {
+        return Ok(None);
     }
     let Some((from, sha)) = dropped_review(ctx, run).await? else {
-        return Ok(outcome);
-    };
-    let StageOutcome::Completed { structured, .. } = &outcome else {
-        unreachable!("checked completed above")
+        return Ok(None);
     };
     // A missing record binds nothing: the stage's gate refuses it.
     let Ok(record) = archon_pipeline::ShipRecord::read(structured.as_ref()) else {
-        return Ok(outcome);
+        return Ok(None);
     };
     let workspace = run.workspace.clone();
     let (start, merged) = (from.clone(), sha.clone());
-    let code = tokio::task::spawn_blocking(move || {
-        let mut found = unrecorded_head(&workspace, &record.commit, &record.tree)?;
-        found.extend(unreviewed(&workspace, &start, &merged)?);
-        Ok::<_, ArchonError>(found)
+    let (misrecorded, mut code) = tokio::task::spawn_blocking(move || {
+        let misrecorded = unrecorded_head(&workspace, &record.commit, &record.tree)?;
+        let code = unreviewed(&workspace, &start, &merged)?;
+        Ok::<_, ArchonError>((misrecorded, code))
     })
     .await
     .map_err(|e| ArchonError::io("refresh scope task", std::io::Error::other(e)))??;
     if code.is_empty() {
-        return Ok(outcome);
+        return Ok(misrecorded.map(Misrecorded::refusal));
     }
+    code.splice(0..0, misrecorded.map(|wrong| wrong.to_string()));
     let shown: Vec<&str> = code
         .iter()
         .take(MAX_SHOWN_PATHS)
         .map(String::as_str)
         .collect();
-    Ok(StageOutcome::Failed {
-        error: format!(
-            "this refresh owes no reviewer, as its merge of {} needed no code resolved, but the \
-             branch since {} changes code beyond that merge: {}. A refresh changes nothing \
-             beyond its merge: undo those changes, or fail and name what the merge breaks so \
-             it is queued as follow-up work",
-            &sha[..12],
-            &from[..12],
-            shown.join(", ")
-        ),
-        infra: false,
-    })
+    Ok(Some(Refusal::work(format!(
+        "this refresh owes no reviewer, as its merge of {} needed no code resolved, but the \
+         branch since {} changes code beyond that merge: {}. A refresh changes nothing \
+         beyond its merge: undo those changes, or fail and name what the merge breaks so \
+         it is queued as follow-up work",
+        &sha[..12],
+        &from[..12],
+        shown.join(", ")
+    ))))
 }
 
 /// Paths a refusal names at most.
 const MAX_SHOWN_PATHS: usize = 8;
 
+/// A ship record that names another commit or tree than the checked `HEAD`.
+struct Misrecorded {
+    commit: String,
+    tree: String,
+    head: String,
+    head_tree: String,
+}
+
+impl Misrecorded {
+    /// The refusal when the record is all that is wrong, which rewriting it answers.
+    fn refusal(self) -> Refusal {
+        let why = format!(
+            "`commit` and `tree` are wrong: {self}. Expected: `\"commit\": \"{}\", \"tree\": \"{}\"`",
+            self.head, self.head_tree
+        );
+        Refusal::new(why, Remedy::Rewrite)
+    }
+}
+
+impl std::fmt::Display for Misrecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short = |id: &'_ str| id[..id.len().min(12)].to_owned();
+        write!(
+            f,
+            "the ship record (commit {}, tree {}) is not the checked HEAD {} (tree {})",
+            short(&self.commit),
+            short(&self.tree),
+            short(&self.head),
+            short(&self.head_tree)
+        )
+    }
+}
+
 /// The scope check reads the workspace `HEAD`; delivery ships the record's
-/// tree. A finding unless `HEAD` is the recorded `commit` holding `tree`.
-fn unrecorded_head(dir: &Path, commit: &str, tree: &str) -> Result<Vec<String>, ArchonError> {
+/// tree. `None` when `HEAD` is the recorded `commit` holding `tree`.
+fn unrecorded_head(
+    dir: &Path,
+    commit: &str,
+    tree: &str,
+) -> Result<Option<Misrecorded>, ArchonError> {
     let git = |spec: &str| {
         crate::worktree::daemon_git::DaemonGit::sealed_in(dir)
             .args(["rev-parse", "--verify", spec])
@@ -658,16 +704,13 @@ fn unrecorded_head(dir: &Path, commit: &str, tree: &str) -> Result<Vec<String>, 
         stack::is_commit_id(&head_tree),
         "rev-parse prints a full id"
     );
-    if head == commit && head_tree == tree {
-        return Ok(Vec::new());
-    }
-    Ok(vec![format!(
-        "the ship record (commit {}, tree {}) is not the checked HEAD {} (tree {})",
-        &commit[..commit.len().min(12)],
-        &tree[..tree.len().min(12)],
-        &head[..12],
-        &head_tree[..12]
-    )])
+    let differs = head != commit || head_tree != tree;
+    Ok(differs.then(|| Misrecorded {
+        commit: commit.to_owned(),
+        tree: tree.to_owned(),
+        head,
+        head_tree,
+    }))
 }
 
 /// The branch head a refresh of `run`'s item merged into and the base commit

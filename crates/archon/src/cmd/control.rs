@@ -1,8 +1,10 @@
 //! `status`, `pause`, `resume` and `orchestrator status|restart`.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use archon_core::protocol::{ErrorCode, PauseTarget, Reply, RepoRef, Request};
+use archon_core::update_progress::{self, Phase, Snapshot};
 
 use super::{emit, to_json};
 use crate::cli::{OrchestratorCommand, PauseArgs};
@@ -18,13 +20,29 @@ use crate::views;
 /// `check_updates` first has archond ask the network for the latest releases;
 /// `verbose` lists every storage directory.
 pub async fn status(check_updates: bool, verbose: bool, json: bool) -> anyhow::Result<ExitCode> {
+    let update = LocalUpdate::read()?;
+    let live = running_status(check_updates, verbose, json, update.as_ref());
+    let result = if !check_updates && update.as_ref().is_some_and(|update| update.running) {
+        tokio::time::timeout(Duration::from_secs(2), live)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("archond did not answer")))
+    } else {
+        live.await
+    };
+    match result {
+        Ok(Some(code)) => Ok(code),
+        other => disconnected_status(other.map(|_| ()), update.as_ref(), json),
+    }
+}
+
+async fn running_status(
+    check_updates: bool,
+    verbose: bool,
+    json: bool,
+    update: Option<&LocalUpdate>,
+) -> anyhow::Result<Option<ExitCode>> {
     let Some(client) = connect_existing().await? else {
-        return Err(archon_core::error::ArchonError::Unavailable(format!(
-            "{}; aether: disconnected (cannot observe its link without archond){}",
-            not_running_text(),
-            crash_note() + &quarantine_note()
-        ))
-        .into());
+        return Ok(None);
     };
     if check_updates {
         match client.call(Request::CheckUpdates).await? {
@@ -35,20 +53,93 @@ pub async fn status(check_updates: bool, verbose: bool, json: bool) -> anyhow::R
     }
     if json {
         let status = views::fetch_status(&client).await?;
-        emit(true, || status_json(&status), "")?;
-        return Ok(ExitCode::SUCCESS);
+        emit(true, || status_json(&status, update), "")?;
+        return Ok(Some(ExitCode::SUCCESS));
     }
     println!(
-        "{}{}{}",
+        "{}{}{}{}",
         views::status_text(&client, verbose).await?,
         crash_note(),
-        quarantine_note()
+        quarantine_note(),
+        update.map_or_else(String::new, |update| format!(
+            "\nupdate: {}",
+            update.describe()
+        ))
     );
+    Ok(Some(ExitCode::SUCCESS))
+}
+
+#[derive(serde::Serialize)]
+struct LocalUpdate {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    running: bool,
+}
+
+impl LocalUpdate {
+    fn read() -> anyhow::Result<Option<Self>> {
+        let data = archon_core::paths::data_dir();
+        match update_progress::read(&data) {
+            Ok(snapshot) => snapshot
+                .map(|snapshot| {
+                    Ok(Self {
+                        snapshot,
+                        running: update_progress::active(&data)?,
+                    })
+                })
+                .transpose(),
+            Err(error) => {
+                eprintln!("archon: could not read the update record: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        if !self.running && self.snapshot.phase != Phase::Done && self.snapshot.error.is_none() {
+            return format!(
+                "Update interrupted during ‘{}’. Resume with `archon update --yes`.",
+                self.snapshot.phase.describe()
+            );
+        }
+        self.snapshot.describe()
+    }
+}
+
+fn disconnected_status(
+    connect: anyhow::Result<()>,
+    update: Option<&LocalUpdate>,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    let reason = match connect {
+        Ok(()) => format!(
+            "{}; aether: disconnected (cannot observe its link without archond){}",
+            not_running_text(),
+            crash_note() + &quarantine_note()
+        ),
+        Err(error) if update.is_none_or(|update| update.snapshot.phase == Phase::Done) => {
+            return Err(error);
+        }
+        Err(error) => format!("archond is unavailable: {error:#}"),
+    };
+    let Some(update) =
+        update.filter(|update| update.running || update.snapshot.phase != Phase::Done)
+    else {
+        return Err(archon_core::error::ArchonError::Unavailable(reason).into());
+    };
+    emit(
+        json,
+        || Ok(serde_json::json!({"archond_error": reason, "update": update})),
+        &format!("update: {}\n{reason}", update.describe()),
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// The status with the last archond crash under `crash`, `null` when none.
-fn status_json(status: &impl serde::Serialize) -> anyhow::Result<serde_json::Value> {
+fn status_json(
+    status: &impl serde::Serialize,
+    update: Option<&LocalUpdate>,
+) -> anyhow::Result<serde_json::Value> {
     let mut value = to_json(status)?;
     let crash = archon_core::crash::read_latest(&archon_core::paths::data_dir())
         .map_err(|e| anyhow::anyhow!("reading the crash record: {e}"))?;
@@ -56,6 +147,9 @@ fn status_json(status: &impl serde::Serialize) -> anyhow::Result<serde_json::Val
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("the daemon status is not a JSON object"))?;
     object.insert("crash".into(), to_json(&crash)?);
+    if let Some(update) = update {
+        object.insert("update".into(), to_json(update)?);
+    }
     let set_aside = archon_core::quarantine::list(&archon_core::paths::data_dir())
         .map_err(|e| anyhow::anyhow!("reading the quarantine records: {e}"))?;
     object.insert("quarantined".into(), to_json(&set_aside)?);

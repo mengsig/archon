@@ -3,7 +3,7 @@
 import { h } from '../../ui/dom.js';
 import { openSheet, confirmSheet } from '../../ui/sheet.js';
 import { toast } from '../../ui/toast.js';
-import { queuedNotes, imageCapWarning, ledgerLede, afterAssetOf, noVisibleChange } from './state.js';
+import { queuedNotes, imageCapWarning, ledgerLede, afterAssetOf, noVisibleChange, noPicture } from './state.js';
 import { reconcile } from '../../ui/list.js';
 import { statusChip } from './notes.js';
 import { historyLine, reviewChanges } from './chains.js';
@@ -205,7 +205,7 @@ export function openReview(ctx, state, initial, { onDone, onOpen, onClose }) {
       renderFinalPicture(card, (id) => loadPicture(state.item, id)),
       card.caption ? h('p', { class: 'cmp-caption', text: card.caption }) : null,
       card.not_found && !card.earlier ? h('div', { class: 'callout callout-amber', role: 'note' },
-        h('p', { class: 'callout-text', text: 'Not found on a fresh load: open it in the preview and press Capture.' }),
+        h('p', { class: 'callout-text', text: 'To add one yourself, open that state in the preview and press Capture.' }),
         h('button', { class: 'button button-plain button-small', type: 'button', onclick: () => run(() => capture(card)) }, 'Capture')) : null,
       card.left_history ? h('p', { class: 'note-hint', text: 'This note’s change is no longer in the code history, so there is no picture to include.' }) : null,
       h('label', { class: 'switch-row' }, h('span', { class: 'switch-text' }, h('span', { class: 'row-label', text: 'Include picture' })), h('span', { class: 'switch' }, inc, h('span', { class: 'switch-track', 'aria-hidden': 'true' }))),
@@ -315,7 +315,8 @@ export function ledgerPanel(ctx, item, getState = () => null, onAnswered = () =>
     note.before_asset || afterAssetOf(note) ? h('div', { class: 'ledger-pics' },
       note.before_asset ? picture(note.before_asset, 'Before') : null,
       afterAssetOf(note) ? picture(afterAssetOf(note), 'After') : null) : null,
-    noVisibleChange(note) !== null ? h('p', { class: 'note-hint ledger-unchanged', role: 'status', text: `No visible change captured. ${noVisibleChange(note)}` }) : null);
+    noVisibleChange(note) !== null ? h('p', { class: 'note-hint ledger-unchanged', role: 'status', text: `No visible change captured. ${noVisibleChange(note)}` }) : null,
+    noPicture(note) !== null ? h('p', { class: 'note-hint ledger-unpictured', role: 'status', text: noPicture(note) }) : null);
 
   const answer = async (choice, q) => {
     if (busy) return;

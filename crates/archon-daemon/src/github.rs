@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use archon_aether::AetherClient;
 use archon_aether::github::{RepositoryConfig, WatcherConfig, WatcherStatus};
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::config::AetherMode;
@@ -404,27 +405,52 @@ pub(crate) async fn configure_existing(
     change: WatcherChange,
 ) -> Result<GithubWatcherView, ArchonError> {
     require_dedicated(ctx)?;
-    let enabling = matches!(
-        change,
-        WatcherChange::Add { .. } | WatcherChange::Enable { .. }
-    );
-    let setting_operators = sets_operators(&change);
-    if enabling {
+    if enables(&change) {
         // Before any refusal, so the restart it asks for brings the policy.
         supervisor::want_github_policy(ctx).await?;
     }
     let orchestrator = supervisor::current_orchestrator(ctx).await?;
+    let _serial = ctx.github.serial.lock().await;
+    let client = ctx.aether.client()?;
+    let (current, config) = prepare_change(ctx, &client, change, orchestrator.as_ref()).await?;
+    let operators = config.operator_users.clone();
+    let updated = client
+        .configure_github_watcher(config, current.revision)
+        .await?;
+    check_operators_stored(operators.as_deref(), &updated.config)?;
+    tracing::info!(revision = updated.revision, "configured the GitHub watcher");
+    Ok(view(&updated, orchestrator.as_ref()))
+}
+
+pub(crate) async fn change_in_force(
+    ctx: &DaemonContext,
+    change: WatcherChange,
+) -> Result<bool, ArchonError> {
+    require_dedicated(ctx)?;
+    let orchestrator = supervisor::current_orchestrator(ctx).await?;
+    let _serial = ctx.github.serial.lock().await;
+    let client = ctx.aether.client()?;
+    let (current, config) = prepare_change(ctx, &client, change, orchestrator.as_ref()).await?;
+    Ok(current.config == config)
+}
+
+async fn prepare_change(
+    ctx: &DaemonContext,
+    client: &AetherClient,
+    change: WatcherChange,
+    orchestrator: Option<&AetherAgentId>,
+) -> Result<(WatcherStatus, WatcherConfig), ArchonError> {
+    let enabling = enables(&change);
     if enabling && orchestrator.is_none() {
         return Err(ArchonError::Unavailable(
             "start the orchestrator before enabling its GitHub watcher".into(),
         ));
     }
-    let _serial = ctx.github.serial.lock().await;
-    let client = ctx.aether.client()?;
     let current = client.github_watcher().await?;
     let mut config = current.config.clone();
-    apply_change(&mut config, change, orchestrator.as_ref())?;
-    if let Some(orchestrator) = &orchestrator {
+    let setting_operators = sets_operators(&change);
+    apply_change(&mut config, change, orchestrator)?;
+    if let Some(orchestrator) = orchestrator {
         let mut repointed = config.clone();
         if repoint(&mut repointed, orchestrator) {
             match check_targets(ctx, &current.config, &repointed).await {
@@ -442,13 +468,7 @@ pub(crate) async fn configure_existing(
     if setting_operators {
         check_operator_targets(ctx, &config).await?;
     }
-    let operators = config.operator_users.clone();
-    let updated = client
-        .configure_github_watcher(config, current.revision)
-        .await?;
-    check_operators_stored(operators.as_deref(), &updated.config)?;
-    tracing::info!(revision = updated.revision, "configured the GitHub watcher");
-    Ok(view(&updated, orchestrator.as_ref()))
+    Ok((current, config))
 }
 
 /// Whether `change` sets operator logins; clearing them is not setting.

@@ -138,7 +138,7 @@ mod tests {
         resolve(dir.path(), &mut data).expect("git");
         assert_ne!(data["commit"], json!(unknown), "marked, not taken as SHA-1");
         let refused = archon_pipeline::ship::ShipRecord::read(Some(&data)).unwrap_err();
-        assert!(refused.contains("SHA-256"), "{refused}");
+        assert!(refused.problem.contains("SHA-256"), "{refused}");
         data["commit"] = json!(commit);
         assert!(archon_pipeline::ship::ShipRecord::read(Some(&data)).is_ok());
     }

@@ -570,7 +570,11 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, ArchonE
     // A role controls its worktree: no hook or fsmonitor command it
     // configured runs as the daemon.
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(daemon_git::no_programs());
+    command
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(dir)
+        .args(daemon_git::no_programs());
     let hooks = daemon_git::config_hook_options_of(&command, dir)?;
     command.args(hooks);
     command
@@ -590,7 +594,34 @@ fn git_failure(dir: &Path, args: &[&str], output: &std::process::Output) -> Arch
 /// The canonical top level of the work tree containing `path`.
 pub(crate) fn toplevel(path: &Path) -> Result<PathBuf, ArchonError> {
     let top = git(path, &["rev-parse", "--show-toplevel"])?;
-    std::fs::canonicalize(&top).map_err(|e| ArchonError::io(format!("resolving {top}"), e))
+    canonical_toplevel(&top)
+}
+
+/// Check a proposed repository path and distinguish invalid input from a Git failure.
+pub(crate) fn registration_toplevel(path: &Path) -> Result<PathBuf, ArchonError> {
+    let args = ["rev-parse", "--show-toplevel"];
+    let output = git_output(path, &args)?;
+    if output.status.success() {
+        let top = String::from_utf8(output.stdout)
+            .map_err(|_| ArchonError::Invalid("git rev-parse printed non-UTF-8".into()))?;
+        return canonical_toplevel(top.trim());
+    }
+    let error = git_failure(path, &args, &output);
+    if output.stderr.starts_with(b"fatal: not a git repository")
+        || output
+            .stderr
+            .starts_with(b"fatal: this operation must be run in a work tree")
+    {
+        return Err(ArchonError::Invalid(format!(
+            "{} is not a git repository: {error}",
+            path.display()
+        )));
+    }
+    Err(error)
+}
+
+fn canonical_toplevel(top: &str) -> Result<PathBuf, ArchonError> {
+    std::fs::canonicalize(top).map_err(|e| ArchonError::io(format!("resolving {top}"), e))
 }
 
 pub(crate) fn item_short(item: &QueueItemId) -> String {

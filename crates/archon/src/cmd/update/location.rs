@@ -2,7 +2,7 @@
 //! replacement itself: staged beside the binary, then renamed over it.
 
 use std::ffi::OsStr;
-use std::fs::DirEntry;
+use std::fs::{DirEntry, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -18,6 +18,14 @@ const STAGING_PREFIX: &str = ".archon-update.";
 /// Longer than any update runs: a staging directory untouched for this long
 /// belongs to an update that was killed, not to one that is still running.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+pub fn lock_install(dir: &Path) -> anyhow::Result<File> {
+    assert!(dir.is_absolute(), "the installation directory is resolved");
+    let lock = File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    lock.try_lock()
+        .with_context(|| format!("another update may be using {}", dir.display()))?;
+    Ok(lock)
+}
 
 /// Why the archon at `exe` is not the installer's to replace, with the
 /// command that updates it instead; `None` when an update may replace it.

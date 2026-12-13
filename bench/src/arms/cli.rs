@@ -93,6 +93,7 @@ fn base_outcome(wall_secs: f64, timed_out: bool) -> ArmOutcome {
         error: None,
         source: ResultSource::Workspace,
         timeout_source: None,
+        archon_limit: None,
     }
 }
 

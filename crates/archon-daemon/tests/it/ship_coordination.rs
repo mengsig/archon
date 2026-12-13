@@ -45,6 +45,7 @@ async fn enqueue_in(h: &Harness, repo: &str, title: &str, parents: &[&QueueItem]
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(repo.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),

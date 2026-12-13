@@ -419,6 +419,7 @@ async fn a_repo_less_ask_works_in_scratch() {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: None,
         pipeline: Some("ask".into()),
         title: "what is a monad?".into(),

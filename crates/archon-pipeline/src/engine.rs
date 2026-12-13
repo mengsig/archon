@@ -1031,7 +1031,9 @@ impl RunDriver {
             GroupResult::Unrecorded { headline, report } => match members[0].record_repair {
                 Some(RecordRepair::Open) => {
                     at.repaired.insert(at.stage);
-                    let feedback = sections::record_repair(stage, at.attempt, owed, &report);
+                    let handoff = members[0].stopped_review_handoff();
+                    let feedback =
+                        sections::record_repair(stage, at.attempt, owed, &report, handoff);
                     at.enter(at.stage, &mut counts.entries, feedback);
                     return None;
                 }
@@ -1871,11 +1873,13 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     }
 }
 
-/// A `BLOCKED:` or `ESCALATE:` failure anywhere in the group ends the run at
-/// once: no loop, and live siblings are cancelled.
+/// A `BLOCKED:` or `ESCALATE:` failure ends the run at once unless the
+/// daemon verified the stopped lead's review and marked it for record repair.
 fn blocked_stop(stage: &StageSpec, group: &[Option<&StageRun>]) -> Option<Replay> {
     let error = group.iter().flatten().find_map(|m| match &m.state {
-        StageState::Failed { error } if StageOutcome::ends_run(error) => {
+        StageState::Failed { error }
+            if StageOutcome::ends_run(error) && m.stopped_review_handoff().is_none() =>
+        {
             Some(StageOutcome::run_stop_error(error))
         }
         _ => None,

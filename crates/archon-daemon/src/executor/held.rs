@@ -63,8 +63,8 @@ pub(super) async fn hold_deadline(
     }
 }
 
-/// Move held `stage`'s deadline, Aether's first, to 30 min past `now`;
-/// `true` when it now lies ahead.
+/// Move held `stage`'s deadline, Aether's first, to 30 min past `now` but
+/// never past the item's deadline; `true` when it now lies ahead.
 async fn move_deadline(
     ctx: &DaemonContext,
     stage: &StageRun,
@@ -76,14 +76,19 @@ async fn move_deadline(
         Some(lead),
         "the stage's own lead"
     );
-    let until = now + chrono::Duration::minutes(EXTENSION_MINUTES);
     // A steer's owed deadline is sent under the same lock, so neither lowers the other.
     let _steering = ctx.coordination.steering.hold(&stage.id).await;
-    let Some(stored) = running_deadline(ctx, &stage.id).await? else {
+    let Some((stored, item)) = running_deadline(ctx, &stage.id).await? else {
         return Ok(false);
     };
+    let held = now + chrono::Duration::minutes(EXTENSION_MINUTES);
+    let until = archon_core::deadline::bounded(held, item);
     if stored >= until {
-        return Ok(true);
+        return Ok(stored > now);
+    }
+    // Bounded by the item's deadline, which lies ahead: `stored` < `until`.
+    if until <= now {
+        return Ok(false);
     }
     if !raise(ctx, lead, until).await? {
         return Ok(false);
@@ -97,17 +102,18 @@ async fn move_deadline(
     Ok(true)
 }
 
-/// The deadline in stage `id`'s stored request as it is now; `None` once the
-/// stage stopped running or has none.
+/// The deadline in stage `id`'s stored request as it is now, with the item's
+/// deadline that bounds it; `None` once the stage stopped running or has none.
 async fn running_deadline(
     ctx: &DaemonContext,
     id: &StageRunId,
-) -> Result<Option<Timestamp>, ArchonError> {
+) -> Result<Option<(Timestamp, Option<Timestamp>)>, ArchonError> {
     let store = ctx.store.lock().await;
     if store.stage_run(id)?.state != StageState::Running {
         return Ok(None);
     }
-    Ok(spawn::load_spawn(&store, id)?.request.deadline)
+    let stored = spawn::load_spawn(&store, id)?;
+    Ok(stored.request.deadline.map(|at| (at, stored.item_deadline)))
 }
 
 /// Raise the deadline of `lead` and the agents beneath it to `until`;

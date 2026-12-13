@@ -428,21 +428,44 @@ can use the ordinary item views. Design sessions require protocol 25 or newer.
 
 ## Pictures of a change
 
-When the agent reports a note done, archond waits for the preview to settle
-before it takes the after picture: it reloads the page, waits for the load
-event and for the network and the pixels to stop moving, then crops the same
-element at its new box.
+A picture is kept or shown only when it shows the state its note is about.
+Otherwise the note has none and says why ("No reliable picture: ...").
 
-A change that shows only in a state of the page (a dialog a button opens, a
-hovered menu) is reached with `steps` on `design_note`: `open` a path, `click`
-or `hover` a CSS selector, or `wait`. With `status: "working"`, sent before the
-agent edits, the steps take the note's before picture in that state on the old
-code; with `done` they are replayed from a fresh load for the after picture
-(the whole view), and Finish replays them for the final picture. A second
-`done` for the same commit, with other `steps`, retakes the after picture of a
-done note; a revert note, an undone or superseded note, a note reported with no
-change, a different commit, or a session that is finishing is refused with the
-reason.
+When the agent reports a note done, archond sets the preview to the viewport
+the note was written at (whatever the preview is set to now), reloads the
+note's page, and waits for the load event and for the network and the pixels to
+stop moving. An element note is cropped to the same element at its new box; a
+region or page note takes the whole view.
+
+A fresh load has none of the state the page holds only in memory (an open
+popup, search results, a selected item). It is reached with `steps` on
+`design_note`: `open` a path, `click` or `hover` a CSS selector, `type` text
+into the focused element, `press` a key (`Enter`, `Escape`, `ArrowRight`,
+`Control+k`), or `wait`. With `status: "working"`, sent before the agent edits,
+the steps take the note's before picture in that state on the old code; with
+`done` they are replayed from a fresh load for the after picture (the whole
+view), and Finish replays them for the final picture. A sketch or an upload of
+yours is never replaced. A second `done` for the same commit, with other
+`steps`, retakes the after picture of a done note; a revert note, an undone or
+superseded note, a note reported with no change, a different commit, or a
+session that is finishing is refused with the reason.
+
+Archon refuses a picture that is one blank colour, was taken at another
+viewport, follows a step that failed, or is an element note's page without that
+element. It cannot tell an error screen or the wrong item from the right one,
+so every picture it takes is held until the agent has looked: it is written
+into its own new directory under `.archon/design/` in the worktree (which git
+ignores), the agent reads it and reports `picture_ok` with that file as `path`,
+or `picture_wrong` with the reason. A held picture is discarded by the agent's
+next report on the note. Only `picture_ok`
+makes it the note's before or after picture. `picture_wrong` with no picture
+waiting drops the stored after picture of a done note. Until then the note says
+"No reliable picture yet". Archon applies an Undo itself, so an undo note has
+no after picture.
+
+A follow-up starts from the version it builds on: the earlier note's checked
+after picture (its before picture if it changed nothing). With neither, it has
+no before picture.
 
 Archon compares the after picture with the before picture (decoded and scaled
 to one size, so a different scale or encoder is not a change). When they match,
@@ -459,13 +482,13 @@ gate page.
    says why ("Finish after D3 is done"). With notes still queued it asks
    "Cancel 2 queued notes and finish?".
 2. Finishing freezes the session: no new notes, edits, replies or undos until
-   **Back to editing**. Interact still works. Archon takes a final picture of
-   each note's element at the final commit, on a fresh load. A note on the
-   whole page (a New screen sketch, say) is pictured on the page the agent
-   named when it reported the note done (`path`), and otherwise on the page
-   the preview shows. Where the element
-   only appears after some clicks, the card says "Not found on a fresh load:
-   open it in the preview and press Capture".
+   **Back to editing**. Interact still works. For each note with a checked
+   after picture, Archon replays the same page and steps at the final commit,
+   and keeps a final picture only when it still matches the after picture. A
+   note with no checked after picture gets no final one, nor does one whose page
+   no longer loads or whose steps fail. The card then says why
+   ("No final picture: ..."); to add one yourself, open that state in the
+   preview and press **Capture**.
 3. Review the cards. Each shows your words and the final picture with an
    **Include picture** switch. Notes on the same target are grouped, and the
    earlier ones are marked "Superseded by D5", which you can change. A note
@@ -479,8 +502,10 @@ gate page.
 
 The ledger is built by Archon from its own records, never from what the agent
 reports. It has one requirement `D<n>` per active note, bound to one picture:
-the final picture, or the after picture captured when the note was done if
-there is no final one. A picture you switched off in the review makes a text
+the final picture, or the checked after picture if Finish took none and did not
+reject it with "No final picture". A note that changed the code and has no picture makes a
+requirement saying so, with your words and its commit as the reference. A
+picture you switched off in the review makes a text
 requirement marked "(visual; picture withheld by the operator)"; only a switch
 you moved counts, never a card that merely had no picture yet. Before and
 in-between pictures are never part of it and never sent to a later model.
@@ -564,6 +589,7 @@ once only.
 | What you see | Meaning and what to do |
 | --- | --- |
 | "Archon needs Chrome or Chromium on this machine to show the preview" | No browser found. Install one as the `archon doctor` hint says, or set `[design] browser`. **Continue without preview** still sends notes (pictures come from uploads). |
+| "No reliable picture: ..." / "No final picture: ..." | Archon would not keep a picture that might be wrong; the reason follows. Your words and the note's commit are the reference. Ask the agent in a follow-up to picture it with steps, or take the final one with **Capture**. |
 | "Chromium's sandbox is unavailable on this host" | Fix as `archon doctor` says, or set `browser_sandbox = "off"` knowingly. |
 | "Preview down" / "The app stopped responding. The agent has been told and is restarting it." | The dev server died or hangs: it did not answer an HTTP request within about two seconds (checked every few seconds). Wait, or use **Reload** and **Tell agent again**. The label clears when the app answers again. |
 | "Reconnecting…" | The connection dropped; notes are kept and sent on reconnect. |

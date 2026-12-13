@@ -70,6 +70,7 @@ async fn open_gate(h: &Harness, title: &str) -> QueueItem {
     let request = EnqueueRequest {
         intent: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),

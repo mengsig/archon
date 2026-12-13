@@ -426,11 +426,7 @@ async fn report(
     let report = wait.report.as_mut().expect("the report was saved");
     assert!(!report.sent, "a wait is reported once");
     let message_key = format!("{key}:report:{}", wait.since.to_rfc3339());
-    bounded(
-        1,
-        ctx.backend.send_message(lead, &report.text, &message_key),
-    )
-    .await?;
+    bounded(1, ctx.backend.send_note(lead, &report.text, &message_key)).await?;
     report.sent = true;
     save_wait(ctx, key, &wait).await
 }

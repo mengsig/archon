@@ -17,7 +17,7 @@ pub(crate) async fn done_note(f: &Fixture, key: &str, file: &str, body: &str) ->
     report(f, &added.id, AgentNoteStatus::Working, None, None)
         .await
         .unwrap();
-    report(
+    let told = report(
         f,
         &added.id,
         AgentNoteStatus::Done,
@@ -26,6 +26,10 @@ pub(crate) async fn done_note(f: &Fixture, key: &str, file: &str, body: &str) ->
     )
     .await
     .unwrap();
+    // A picture to check comes back only when one could be taken.
+    if matches!(told, archon_core::protocol::Reply::DesignAgent { .. }) {
+        crate::design_pictures::looked(f, &added.id).await;
+    }
     (added.id, commit)
 }
 
@@ -75,10 +79,15 @@ async fn undo_reverts_the_commit_and_marks_the_note_undone() {
     assert_eq!(original.undone_by.as_deref(), Some(revert.note.id.as_str()));
     assert!(
         f.h.backend
-            .messages()
+            .notes()
             .iter()
             .any(|(_, t)| t.contains("undid") && t.contains("no action needed")),
-        "the agent is told, keyed, that nothing is asked of it"
+        "the agent is told, keyed and as Archon's note, that nothing is asked of it"
+    );
+    let relayed = f.h.backend.relayed();
+    assert!(
+        relayed.iter().all(|(_, t)| !t.contains("undid")),
+        "{relayed:?}"
     );
 }
 

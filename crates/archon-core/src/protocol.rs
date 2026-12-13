@@ -78,7 +78,10 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// may carry `follows` and `refs`, `design_note_continue_from` and
 /// `design_history`; note views and finish cards gain defaulted fields, so
 /// a client at 25 reads follow-ups as plain notes.
-pub const PROTOCOL_VERSION: u32 = 26;
+/// 27: `enqueue` and `update_item` may carry an item `deadline`, which an
+/// older archond would drop, silently lifting the caller's wall limit; and
+/// `withdraw_question`, which an older archond does not know.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -102,6 +105,8 @@ mod v24_tests;
 mod v25_tests;
 #[cfg(test)]
 mod v26_tests;
+#[cfg(test)]
+mod v27_tests;
 
 use crate::design::{DesignAssetId, DesignSessionId, Rect, SessionState, ViewportPreset};
 pub use design::{
@@ -140,8 +145,11 @@ pub mod feature {
     pub const DESIGN_SESSIONS: &str = "design_sessions";
     pub const DESIGN_UNSUBSCRIBE: &str = "design_unsubscribe";
     pub const DESIGN_ITERATIONS: &str = "design_iterations";
-    /// Every feature protocol 26 defines.
-    pub const ALL: [&str; 13] = [
+    pub const UPDATE_HANDOVER: &str = "update_handover";
+    /// `steer_restart`: cancel or advance a pending restart.
+    pub const RESTART_CONTROL: &str = "restart_control";
+    /// Every feature this release serves.
+    pub const ALL: [&str; 15] = [
         CHANGES,
         TASK_GRAPH,
         RUN_PLAN,
@@ -155,6 +163,8 @@ pub mod feature {
         DESIGN_SESSIONS,
         DESIGN_ITERATIONS,
         DESIGN_UNSUBSCRIBE,
+        UPDATE_HANDOVER,
+        RESTART_CONTROL,
     ];
 }
 
@@ -208,6 +218,7 @@ pub fn negotiate(
             let introduced = match **f {
                 feature::DESIGN_SESSIONS | feature::DESIGN_UNSUBSCRIBE => DESIGN_PROTOCOL_VERSION,
                 feature::DESIGN_ITERATIONS => DESIGN_ITERATIONS_PROTOCOL_VERSION,
+                feature::UPDATE_HANDOVER | feature::RESTART_CONTROL => PROTOCOL_VERSION,
                 _ => FIRST_FEATURE_PROTOCOL_VERSION,
             };
             protocol_version >= introduced
@@ -530,6 +541,14 @@ pub enum Request {
         /// Aether's out-of-band MCP caller identity, never a tool argument.
         caller: Option<AetherAgentId>,
     },
+    /// The orchestrator closes a question it asked that nobody needs to
+    /// answer any more. Never a confirmation or a gate's question.
+    WithdrawQuestion {
+        question: QuestionId,
+        reason: String,
+        /// Aether's out-of-band MCP caller identity, never a tool argument.
+        caller: Option<AetherAgentId>,
+    },
     ListQuestions {
         open_only: bool,
     },
@@ -580,6 +599,16 @@ pub enum Request {
     /// Operator only: install, drain, then restart archond and Archon's own
     /// aetherd. Accepted at once; each step is reported in the feed.
     Upgrade(UpgradeRequest),
+    /// Operator only: drain and stop for the local updater, which starts the replacement.
+    PrepareUpdate {
+        id: String,
+        drain_secs: u64,
+        requeue: bool,
+    },
+    /// Operator only: cancel or advance a pending restart.
+    SteerRestart {
+        control: crate::ops::RestartControl,
+    },
     /// Operator only, as it asks the network: the latest releases of archon
     /// and aether, kept for `status` and `queue_status`.
     CheckUpdates,
@@ -1070,7 +1099,7 @@ pub enum Request {
         /// For a done page note (no element picked, such as a New screen
         /// sketch): the app path that shows the change, e.g. `/settings`.
         /// The preview goes there and the after and final pictures are taken
-        /// there.
+        /// there. For `picture_ok`: the held picture file that was read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
         /// The steps that put the preview in the state that shows the change
@@ -1244,6 +1273,8 @@ impl Request {
             | Self::OrchestratorRestart
             | Self::OrchestratorAttach
             | Self::Upgrade(_)
+            | Self::PrepareUpdate { .. }
+            | Self::SteerRestart { .. }
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }
             | Self::UpdateLesson { .. }
@@ -1311,6 +1342,7 @@ impl Request {
             | Self::ClearNotifications { .. }
             | Self::AskOperator { .. }
             | Self::RecordChatAnswer { .. }
+            | Self::WithdrawQuestion { .. }
             | Self::PublishReport { .. }
             | Self::ReopenReport { .. }
             | Self::SetDirective { .. }
@@ -1516,6 +1548,10 @@ pub struct EnqueueRequest {
     /// Stage id to minutes, within `[limits] max_stage_timeout_minutes`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// The caller's wall limit for the whole item; it must lie ahead. Stage
+    /// agents are stopped by it and told it when it is earlier than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
     /// Retrying an enqueue with the same key returns the first item.
     pub idempotency_key: Option<String>,
     /// Knobs chosen for this item; the rest come from the defaults. The
@@ -1574,6 +1610,10 @@ pub struct ItemPatch {
     /// Stage id to minutes, merged into the item's; within the configured maximum.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// A new wall limit for the whole item, which must lie ahead; stage
+    /// agents spawned from then on are bounded by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
     /// Appended to the brief under a dated "Amendment" heading; a running
     /// item's live agents are sent it (ARCHITECTURE §6.6).
     #[serde(default)]
@@ -2106,6 +2146,36 @@ pub struct DaemonStatus {
     pub github_outbox: Vec<GithubOutboxPending>,
     #[serde(default)]
     pub github_outbox_pending: u64,
+    /// Engines paused because their login failed: no new stage starts on
+    /// one, and its stages wait until a probe finds it logged in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_holds: Vec<EngineHoldStatus>,
+}
+
+/// `DaemonStatus::engine_holds`: one engine paused on its refused login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EngineHoldStatus {
+    pub engine: String,
+    /// When the outage started.
+    pub since: Timestamp,
+    /// The login failure that started it.
+    pub error: String,
+    /// Seconds until the next login probe.
+    pub next_probe_secs: u64,
+}
+
+impl EngineHoldStatus {
+    /// One line, as `status` and `queue_status` show it.
+    pub fn describe(&self) -> String {
+        format!(
+            "engine `{}` paused for auth since {} ({}); its stages wait and no new stage \
+             starts on it; next login probe in {}s",
+            self.engine,
+            self.since.format("%Y-%m-%d %H:%M UTC"),
+            self.error,
+            self.next_probe_secs
+        )
+    }
 }
 
 /// Retained supersession components, active while any member is active.
@@ -3162,6 +3232,7 @@ mod tests {
             model_reasons: None,
             budget_usd: None,
             stage_timeouts: BTreeMap::new(),
+            deadline: None,
             autonomy: Default::default(),
             origin: None,
             supersedes: None,
@@ -3320,6 +3391,26 @@ mod tests {
             let change = WatcherChange::Operators { operator_users };
             let request = Request::ConfigureGithubWatcher { change };
             assert!(request.is_operator_only(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn restart_control_round_trips_as_an_operator_request() {
+        use crate::ops::RestartControl;
+
+        for (control, wire_control) in [
+            (RestartControl::Cancel, serde_json::json!("cancel")),
+            (
+                RestartControl::Now { keep_aether: true },
+                serde_json::json!({"now": {"keep_aether": true}}),
+            ),
+        ] {
+            let request = Request::SteerRestart { control };
+            let wire = serde_json::json!({"cmd": "steer_restart", "control": wire_control});
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let decoded: Request = serde_json::from_value(wire).unwrap();
+            assert!(decoded.is_operator_only());
+            assert!(matches!(decoded, Request::SteerRestart { control: got } if got == control));
         }
     }
 

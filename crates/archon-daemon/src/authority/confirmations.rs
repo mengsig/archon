@@ -11,6 +11,9 @@ use serde_json::Value;
 use super::{actions, apply_audited};
 use crate::{context::DaemonContext, feed, handlers};
 
+mod settled;
+pub(crate) use settled::close as close_settled;
+
 const PREFIX: &str = "authority_confirmation:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +24,22 @@ struct Confirmation {
     asked_at: archon_core::Timestamp,
     first_reply: Option<u64>,
     state: State,
+}
+
+impl Confirmation {
+    async fn check_channel(&self, ctx: &DaemonContext) -> Result<(), ArchonError> {
+        actions::check_channel(ctx, &self.evidence, &self.action).await?;
+        if self.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
+            return Err(ArchonError::Forbidden(
+                "GitHub loosening is disabled by authority.github_may_loosen".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn snapshot_matches(&self, ctx: &DaemonContext) -> Result<bool, ArchonError> {
+        Ok(actions::snapshot(ctx, &self.action).await? == self.before)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +136,10 @@ pub(super) async fn check_answer(
     let Some(pending) = load(ctx, id).await? else {
         return Ok(());
     };
-    actions::check_channel(ctx, evidence, &pending.action).await?;
+    match yes_no(answer) {
+        Some(false) => actions::check_answerer(ctx, evidence).await?,
+        _ => actions::check_channel(ctx, evidence, &pending.action).await?,
+    }
     use archon_core::authority::OperatorChannel;
     if !matches!(
         evidence.channel,
@@ -159,36 +181,15 @@ pub(super) async fn decide(
             "answer this authority confirmation with yes or no".into(),
         ));
     };
-    if pending.state != State::Waiting && (yes || pending.state != State::Executing) {
-        return Err(ArchonError::InvalidTransition("this authority confirmation already ended or began execution; inspect settings before requesting another".into()));
-    }
     if !yes {
-        let outcome = if pending.state == State::Executing {
-            "closed after an interrupted operation; inspect settings, no effects were undone"
-        } else {
-            "declined"
-        };
-        pending.state = State::Declined;
-        save(ctx, &question.id, &pending).await?;
-        super::audit(
-            ctx,
-            &pending.evidence,
-            "confirmation",
-            outcome,
-            pending.before,
-            Value::Null,
-        )
-        .await?;
+        decline(ctx, &question.id, pending).await?;
         return Ok(true);
     }
-    actions::check_channel(ctx, &pending.evidence, &pending.action).await?;
-    if pending.evidence.channel.is_github() && !ctx.config.authority.github_may_loosen {
-        return Err(ArchonError::Forbidden(
-            "GitHub loosening is disabled by authority.github_may_loosen".into(),
-        ));
+    if pending.state != State::Waiting {
+        return Err(ArchonError::InvalidTransition("this authority confirmation already ended or began execution; inspect settings before requesting another".into()));
     }
-    let current = actions::snapshot(ctx, &pending.action).await?;
-    if current != pending.before {
+    pending.check_channel(ctx).await?;
+    if !pending.snapshot_matches(ctx).await? {
         return Err(ArchonError::InvalidTransition(
             "settings changed since this question; reject it and request a fresh confirmation"
                 .into(),
@@ -210,6 +211,35 @@ pub(super) async fn decide(
     Ok(true)
 }
 
+/// A "no" closes a confirmation however stale it is; it applies nothing.
+async fn decline(
+    ctx: &DaemonContext,
+    id: &QuestionId,
+    mut pending: Confirmation,
+) -> Result<(), ArchonError> {
+    let outcome = match pending.state {
+        State::Waiting => "declined",
+        State::Executing => {
+            "closed after an interrupted operation; inspect settings, no effects were undone"
+        }
+        State::Applied => "closed after it was applied; no effects were undone",
+        State::Declined => "closed; it was already declined",
+    };
+    if pending.state != State::Applied {
+        pending.state = State::Declined;
+    }
+    save(ctx, id, &pending).await?;
+    super::audit(
+        ctx,
+        &pending.evidence,
+        "confirmation",
+        outcome,
+        pending.before,
+        Value::Null,
+    )
+    .await
+}
+
 fn yes_no(text: &str) -> Option<bool> {
     match text
         .trim()
@@ -218,19 +248,19 @@ fn yes_no(text: &str) -> Option<bool> {
         .as_str()
     {
         "yes" | "y" | "approve" | "approved" | "go ahead" | "please go ahead" => Some(true),
-        "no" | "n" | "reject" | "cancel" => Some(false),
+        "no" | "n" | "reject" | "cancel" | "decline" => Some(false),
         _ => None,
     }
 }
 
-pub(super) async fn bare_reply(
-    ctx: &DaemonContext,
-    evidence: &OperatorMessage,
-) -> Result<bool, ArchonError> {
-    let changes = ctx.authority_changes.lock().await;
+type Open = Vec<(Question, Confirmation)>;
+
+/// The open authority confirmations still waiting, those no longer waiting,
+/// and how many merge confirmations are open beside them.
+async fn open_confirmations(ctx: &DaemonContext) -> Result<(Open, Open, usize), ArchonError> {
     let open = ctx.store.lock().await.questions(true)?;
-    let mut confirmations = Vec::new();
-    let mut other_confirmations = 0;
+    debug_assert!(open.iter().all(Question::is_open), "asked for open ones");
+    let (mut waiting, mut stale, mut merges) = (Vec::new(), Vec::new(), 0);
     for question in open {
         if ctx
             .store
@@ -239,35 +269,71 @@ pub(super) async fn bare_reply(
             .merge_by_question(&question.id)?
             .is_some()
         {
-            other_confirmations += 1;
+            merges += 1;
         }
-        if let Some(pending) = load(ctx, &question.id).await?
-            && pending.state == State::Waiting
-        {
-            confirmations.push((question, pending));
+        match load(ctx, &question.id).await? {
+            Some(pending) if pending.state == State::Waiting => waiting.push((question, pending)),
+            Some(pending) => stale.push((question, pending)),
+            None => {}
         }
     }
+    Ok((waiting, stale, merges))
+}
+
+fn may_reply(pending: &Confirmation, evidence: &OperatorMessage) -> bool {
+    pending.evidence.agent == evidence.agent && evidence.at >= pending.asked_at
+}
+
+fn lone_stale(stale: Open, evidence: &OperatorMessage) -> Option<Question> {
+    assert!(
+        stale.iter().all(|(_, p)| p.state != State::Waiting),
+        "a waiting confirmation takes only its first reply"
+    );
+    let mut theirs = stale.into_iter().filter(|(_, pending)| {
+        may_reply(pending, evidence) && pending.evidence.channel == evidence.channel
+    });
+    let first = theirs.next();
+    first.filter(|_| theirs.next().is_none()).map(|(q, _)| q)
+}
+
+pub(super) async fn bare_reply(
+    ctx: &DaemonContext,
+    evidence: &OperatorMessage,
+) -> Result<bool, ArchonError> {
+    let changes = ctx.authority_changes.lock().await;
+    let (confirmations, stale, other_confirmations) = open_confirmations(ctx).await?;
+    let nothing_waits = confirmations.is_empty() && other_confirmations == 0;
     let only_one = confirmations.len() + other_confirmations == 1;
+    let reply = yes_no(crate::operator_commands::command_text(
+        &evidence.text,
+        evidence.channel.is_github(),
+    ));
     let mut target = None;
     for (question, mut pending) in confirmations {
-        if pending.evidence.agent != evidence.agent || evidence.at < pending.asked_at {
+        if !may_reply(&pending, evidence) {
             continue;
         }
-        if pending.first_reply.is_none() {
+        let first = pending.first_reply.is_none();
+        if first {
             pending.first_reply = Some(evidence.seq);
             save(ctx, &question.id, &pending).await?;
-            if only_one && pending.evidence.channel == evidence.channel {
-                target = Some(question);
-            }
         }
+        if !only_one || pending.evidence.channel != evidence.channel {
+            continue;
+        }
+        if first || (reply == Some(false) && Box::pin(settled::proved_stale(ctx, &pending)).await?)
+        {
+            target = Some(question);
+        }
+    }
+    // A "no" grants nothing, so it also closes one that no longer waits.
+    if nothing_waits && reply == Some(false) {
+        target = lone_stale(stale, evidence);
     }
     let Some(question) = target else {
         return Ok(false);
     };
-    let Some(yes) = yes_no(crate::operator_commands::command_text(
-        &evidence.text,
-        evidence.channel.is_github(),
-    )) else {
+    let Some(yes) = reply else {
         return Ok(false);
     };
     drop(changes);

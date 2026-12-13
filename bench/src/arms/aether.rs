@@ -73,6 +73,7 @@ async fn drive(input: &TrialInput<'_>) -> anyhow::Result<ArmOutcome> {
         error,
         source: ResultSource::Workspace,
         timeout_source: None,
+        archon_limit: None,
     })
 }
 

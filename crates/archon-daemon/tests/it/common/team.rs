@@ -75,6 +75,7 @@ pub fn team_request(title: &str) -> Request {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(TEAM_PIPELINE.into()),
         title: title.into(),

@@ -357,6 +357,9 @@ also retains answers and assumptions after the run. An answer sent to the live
 stage using `send_message` or a steer note includes `[clarification:<id>]`.
 After `[limits] clarification_timeout_minutes` (default 30), Archon records
 the fallback and delivers it to the stage, retrying delivery after disconnects.
+When no orchestrator can answer (none was created, it is not running, or it is
+blocked on a spent quota), Archon records the fallback at once with that
+reason, and the receipt tells the stage to proceed.
 
 Archon writes the message to the feed itself, whole, with its stage, sender
 and kind (`archon log --item <id>`): an escalation shows in the chat as a
@@ -403,7 +406,9 @@ A registration written before `record_chat_answer` existed does not list
 that tool, and Aether then classes it as `external`. Run
 `archon setup --resync` in dedicated mode, or add
 `record_chat_answer = "mutation"` to the shared registration's `classes`
-table. The `/answer` chat command does not depend on it.
+table. The `/answer` chat command does not depend on it. The same applies to
+`withdraw_question = "mutation"`, the orchestrator's tool for closing its own
+stale questions.
 
 ## Pipelines
 
@@ -709,8 +714,28 @@ number picks that option, and a number outside `1..N` is refused with "options a
   same `user` actor as you, so a chat command would widen who can pass a
   gate. `/answer` is then refused with that reason; use `archon answer`.
 
+### Questions that close by themselves
+
+Every open question still needs you. One whose subject is settled closes on
+its own within about five minutes (and right after `archond` starts, so an
+upgrade clears old ones), and history keeps the reason:
+
+- a merge confirmation, once the pull request is merged or closed (also by
+  hand), its head moved, or the item has a different delivery;
+- a settings or authority confirmation, once the change is already in force or
+  can no longer be applied (you are told, and can ask for it again);
+- a question from an agent that ended, or about an item cancelled after it was
+  asked.
+
+Closing never applies, merges or grants anything. `no`, `/answer <n> no` and
+`/reject <n>` close a confirmation however old it is. The orchestrator can
+withdraw its own outdated questions, never a confirmation or a gate. See
+[ARCHITECTURE §5.2](ARCHITECTURE.md#52-questions).
+
 Known limitations:
 
+- A question you answered directly in Aether stays listed until the agent
+  that asked ends.
 - A command is applied at most once. If archond stops in the instant between
   reading the message and applying it, nothing is answered and nothing is
   reported; the question stays in `archon questions`, so send it again.
@@ -816,15 +841,15 @@ version created, names the step that did not finish otherwise, and Ctrl-C ends i
 reported in the feed as `Archon's own aetherd restarted, as planned`, not
 as an aetherd that had stopped.
 
-`/upgrade` is `archon daemon upgrade` (or `archon daemon restart`): archond
-holds dispatch while running stage agents finish (at most 30 minutes),
-installs what you named while dispatch stays held, then hands the restart to a detached
-helper process that outlives it, stops, and is started again with
-Archon's own aetherd. The next archond reports the old and new versions in
-the feed. Without `requeue` a drain that runs out gives the restart up and
-dispatch goes on; with it the restart goes ahead and the stages it stopped
-are retried. `keep-aether` restarts archond alone and waits only for its
-own spawns, merges and deliveries, so stage agents keep running. A binary in cargo's bin directory is rebuilt with
+`/upgrade` runs the same upgrade as `archon daemon upgrade` (or
+`archon daemon restart`). Archond installs what you named with dispatch
+open, then holds dispatch for its own spawns, merges and deliveries.
+The wait defaults to 30 seconds. A detached helper restarts archond and
+Archon's own aetherd, which recovers stage agents on startup. The next
+archond reports the old and new versions in the feed. An expired drain
+posts a blocker and releases dispatch, unless you specified `requeue`.
+Use `archon daemon restart --cancel` or `archon daemon restart --now` to
+steer a pending restart. `keep-aether` restarts archond alone. A binary in cargo's bin directory is rebuilt with
 `cargo install --locked --git … --tag v<version>` (or `--branch main`); an
 installer's binary runs its own `<program> update`. `archon status` shows
 the upgrade's progress, and running against installed versions when they
@@ -865,7 +890,7 @@ with `/`.
 ### Images
 
 The orchestrator sees the images you send it when aetherd speaks protocol 19
-or later. Archon 1.6.7 requires Aether 1.4.4, which supports image paste
+or later. Archon 1.7.0 requires Aether 1.5.1, which supports image paste
 and reference attachments. An older aetherd without image support refuses
 a message with images and says so.
 In `archon chat`:
@@ -1171,7 +1196,12 @@ merged pull request, or one whose head is in a fork or in a repository your
 pipeline pushes nothing, as [`review`](#reviewing-a-contributors-pull-request)
 does), as is `onto` together with `depends_on` or with a pipeline that does
 not work in a worktree. The item's branch starts from the frozen head commit,
-and its agents are told to review against it. A replay with the same
+and the agents of an item that delivers into it are told to review their change
+against it. Each start also fetches the pull request's base branch from
+`origin`, so the pull request's own diff is measured from where its head left
+that base as it is now, however far behind your checkout is; only
+`origin/<base>` moves. A base that cannot be fetched fails the item with the
+reason. A replay with the same
 idempotency key returns the item as first frozen, without asking GitHub again.
 
 At ship, `archond` pushes the reviewed commit onto the pull request's head

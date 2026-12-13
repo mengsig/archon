@@ -358,7 +358,11 @@ async fn an_incompatible_daemon_is_explained() {
     let ours = format!("protocol {PROTOCOL_VERSION}");
     let theirs = format!("protocol {}", PROTOCOL_VERSION + 1);
     assert!(text.contains(&ours) && text.contains(&theirs), "{text}");
-    assert!(text.contains("archon daemon stop"), "{text}");
+    assert!(
+        text.contains("client from the running daemon's build"),
+        "{text}"
+    );
+    assert!(!text.contains("archon daemon stop"), "{text}");
 }
 
 #[tokio::test]

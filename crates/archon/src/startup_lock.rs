@@ -15,7 +15,7 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
-enum LockState {
+pub(crate) enum LockState {
     Free,
     Shared,
     Exclusive,
@@ -188,7 +188,7 @@ fn confirm_stop(
     ))
 }
 
-fn probe(path: &Path) -> anyhow::Result<LockState> {
+pub(crate) fn probe(path: &Path) -> anyhow::Result<LockState> {
     let file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LockState::Free),

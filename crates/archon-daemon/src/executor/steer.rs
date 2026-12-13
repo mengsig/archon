@@ -25,7 +25,7 @@ use crate::context::DaemonContext;
 use crate::resolve::RepoEnv;
 
 pub(crate) use audit::{history_update, notes_since, records};
-pub(super) use owed::Locks;
+pub(super) use owed::{Locks, tell};
 pub(crate) use owed::{deliver, owed};
 pub(crate) use plan::started_stages;
 pub(crate) use shape::{Current, Sources, kept_shape};
@@ -51,11 +51,16 @@ pub(crate) struct Asked<'a> {
     pub plan: Option<(PlannedPlan, Option<ModelReasons>)>,
 }
 
-/// What an agent is told when a steer amended its task's brief.
-pub(crate) fn note_message(note: &str) -> String {
+/// What an agent is told when a steer amended its task's brief, naming who
+/// wrote the note: Archon relays it, and only the operator's is theirs.
+pub(crate) fn note_message(note: &str, by: SteeredBy) -> String {
     assert!(!note.trim().is_empty(), "a note says something");
+    let source = match by {
+        SteeredBy::Operator => "Archon relays the operator's steer",
+        SteeredBy::Orchestrator => "Archon steer from the orchestrator",
+    };
     format!(
-        "Archon steer: the brief of your task was amended. Take the amendment into account and \
+        "{source}: the brief of your task was amended. Take the amendment into account and \
          go on with your work; it does not restart your task.\n\n{}",
         note.trim()
     )
@@ -347,30 +352,18 @@ fn owe_live(
             cost_budget_usd: regranted(&mut stored, tune),
             deadline: extended(&mut stored, tune, now),
             interrupt: tune.choice.is_some(),
-            lead: lead_message(change, tune, by),
-            note: owed::RefusedNote::Note(
-                tune.choice
-                    .as_ref()
-                    .and(change.note.as_deref())
-                    .map(note_message),
-            ),
+            lead: retuned_message(tune, by),
+            // The note is a step of its own, so a refused model tells the lead nothing here.
+            note: owed::RefusedNote::Note(None),
             helpers: None,
+            relay: false,
         };
         spawn::save_spawn(store, id, &stored)?;
         if !lead.is_empty() {
             owed::owe(store, id, lead)?;
         }
         if let Some(note) = &change.note {
-            if let Some(agent) = store.stage_run(id)?.aether_agent {
-                crate::agent_messages::grant_reply(store, &agent, None)?;
-                crate::clarifications::answer(store, &agent, note)?;
-            }
-            let helpers = Delivery {
-                key: NotificationId::new().as_str().to_owned(),
-                helpers: Some(note_message(note)),
-                ..Delivery::default()
-            };
-            owed::owe(store, id, helpers)?;
+            owe_note(store, id, note, by)?;
         }
         owing.push(id.clone());
     }
@@ -378,13 +371,52 @@ fn owe_live(
     Ok(owing)
 }
 
+/// Owe stage run `id` the steer's `note`, apart from Archon's own text: a step
+/// for its lead, then one for the agents beneath it, each under its own key.
+fn owe_note(
+    store: &mut Store,
+    id: &StageRunId,
+    note: &str,
+    by: SteeredBy,
+) -> Result<(), ArchonError> {
+    assert!(!note.trim().is_empty(), "a steer's note says something");
+    if let Some(agent) = store.stage_run(id)?.aether_agent {
+        crate::agent_messages::grant_reply(store, &agent, None)?;
+        crate::clarifications::answer(store, &agent, note)?;
+    }
+    let text = note_message(note, by);
+    let to_lead = Delivery {
+        key: NotificationId::new().as_str().to_owned(),
+        lead: Some(text.clone()),
+        relay: relays(by),
+        ..Delivery::default()
+    };
+    let to_helpers = Delivery {
+        key: NotificationId::new().as_str().to_owned(),
+        helpers: Some(text),
+        relay: relays(by),
+        ..Delivery::default()
+    };
+    assert_ne!(to_lead.key, to_helpers.key, "each step is keyed apart");
+    owed::owe(store, id, to_lead)?;
+    owed::owe(store, id, to_helpers)
+}
+
 /// The stage run's new deadline, on its stored request for the sweep's timer.
 fn extended(stored: &mut StoredSpawn, tune: &Tune, now: Timestamp) -> Option<Timestamp> {
     let minutes = tune.extend_minutes?;
     let deadline = stored.request.deadline?;
     // A deadline that just passed is extended from now, not into the past.
-    let later = deadline.max(now) + chrono::Duration::minutes(i64::from(minutes));
-    assert!(later > deadline, "an extension moves the deadline out");
+    let asked = deadline.max(now) + chrono::Duration::minutes(i64::from(minutes));
+    // Never past the item's deadline: a steer does not lift the caller's limit.
+    let later = archon_core::deadline::bounded(asked, stored.item_deadline);
+    if later <= deadline {
+        return None;
+    }
+    assert!(
+        later <= asked,
+        "an extension moves the deadline out, at most as asked"
+    );
     stored.request.deadline = Some(later);
     Some(later)
 }
@@ -403,18 +435,18 @@ fn regranted(stored: &mut StoredSpawn, tune: &Tune) -> Option<f64> {
     (stored.request.aether_cost_budget == Some(true)).then_some(now)
 }
 
-/// What the stage's own agent is told: its new model, the note, or both.
-fn lead_message(change: &Change, tune: &Tune, by: SteeredBy) -> Option<String> {
-    let retuned = tune.choice.as_ref().map(|choice| {
-        format!(
-            "Archon steer ({by}): you now run on {} at effort {}. Go on with your task where \
-             you left off; nothing you did is lost.",
-            choice.model, choice.effort
-        )
-    });
-    let note = change.note.as_deref().map(note_message);
-    match (retuned, note) {
-        (Some(retuned), Some(note)) => Some(format!("{retuned}\n\n{note}")),
-        (retuned, note) => retuned.or(note),
-    }
+/// Whether a steer's note is the operator's own words, relayed as theirs;
+/// anything else reaches an agent as Archon's note.
+pub(super) fn relays(by: SteeredBy) -> bool {
+    by == SteeredBy::Operator
+}
+
+/// Archon's word to the stage's own agent that it now runs on its new model.
+fn retuned_message(tune: &Tune, by: SteeredBy) -> Option<String> {
+    let choice = tune.choice.as_ref()?;
+    Some(format!(
+        "Archon steer ({by}): you now run on {} at effort {}. Go on with your task where you \
+         left off; nothing you did is lost.",
+        choice.model, choice.effort
+    ))
 }

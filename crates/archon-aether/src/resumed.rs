@@ -1,15 +1,15 @@
-//! What a kept stage agent answered after it was resumed by message
+//! What a kept stage agent answered after it was resumed by note
 //! (ARCHITECTURE §6.7). Its task settled with its first attempt, so the
 //! answer is read from its own events: the delivery of the message, the turn
 //! that took it, and the last thing the agent said since.
 
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
-use archon_core::ports::resumed_reply_outcome;
+use archon_core::ports::{is_told, resumed_reply_outcome};
 use archon_core::run::StageOutcome;
 
 use crate::client::AetherClient;
-use crate::events::EventKind;
+use crate::events::{EventKind, archon_note, parse_event};
 use crate::wire::{Agent, EventQuery};
 
 /// Aether returns at most this many events for one `get_events`.
@@ -125,21 +125,38 @@ async fn delivery(
     let mut found = None;
     let mut after = 0;
     for _ in 0..MAX_PAGES {
-        let page = client.events_after(after, query.clone(), PAGE).await?;
-        for event in page.iter().filter(|e| e.agent.as_ref() == Some(agent)) {
-            if let EventKind::InboxDelivered {
+        let raw = client.events_after_raw(after, query.clone(), PAGE).await?;
+        let full = raw.len() == PAGE;
+        for raw in raw {
+            let note = archon_note(&raw).map(str::to_owned);
+            let event = parse_event(raw).map_err(|e| {
+                ArchonError::Protocol(format!("`events` reply did not decode: {e}"))
+            })?;
+            if event.seq <= after {
+                return Err(ArchonError::Protocol(format!(
+                    "`events` reply is not a page of events after {after}"
+                )));
+            }
+            after = event.seq;
+            if event.agent.as_ref() != Some(agent) {
+                continue;
+            }
+            let EventKind::InboxDelivered {
                 seq,
-                message: Some(delivered),
+                message: delivered,
                 ..
             } = &event.kind
-                && delivered.text.trim() == message.trim()
-            {
+            else {
+                continue;
+            };
+            // Archon resumes by note; a message is an attempt resumed before it did.
+            let text = note.or_else(|| delivered.as_ref().map(|m| m.text.clone()));
+            if text.is_some_and(|text| is_told(&text, message)) {
                 found = Some((event.seq, *seq));
             }
         }
-        match page.last() {
-            Some(last) if page.len() == PAGE => after = last.seq,
-            _ => break,
+        if !full {
+            break;
         }
     }
     Ok(found)

@@ -386,6 +386,7 @@ fn name_caller(
         | Request::DesignRecipe { caller }
         | Request::SubmitVerdict { caller, .. }
         | Request::RecordChatAnswer { caller, .. }
+        | Request::WithdrawQuestion { caller, .. }
         | Request::RequestAuthority { caller, .. } => (caller, true),
         // Without it the question is still asked, with no recorded asker.
         Request::AskOperator { caller, .. } => (caller, false),
@@ -547,6 +548,7 @@ fn how_to_check(request: &Request) -> String {
         Request::SubmitVerdict { .. } => "the submission may already be read; repeat it as you sent it, which answers it again and never counts an unmarked unreadable verdict as your restatement".into(),
         Request::GithubReply { thread, .. } => thread.check_before_retry(),
         Request::RecordChatAnswer { .. } => "the answer may already be recorded; a repeat is then refused as already answered, which is the confirmation".into(),
+        Request::WithdrawQuestion { .. } => "the question may already be closed; a repeat is then refused as already answered, which is the confirmation".into(),
         Request::Promote { repo } => format!("the promotion may have merged; queue_status shows `{}`'s integration branch, and promote again is safe: it merges nothing twice", repo.0),
         Request::RequestMerge { item, .. } => format!("the request may already be recorded or the pull request merged; check get_item {item} (its merge line) before repeating it, which is refused while one is open"),
         _ => "the change may already have been applied, so check with list_queue or get_item \

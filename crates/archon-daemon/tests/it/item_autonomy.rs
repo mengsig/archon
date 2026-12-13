@@ -60,6 +60,7 @@ async fn enqueue(h: &Harness, autonomy: AutonomyPatch) -> QueueItem {
         model_plan: Default::default(),
         model_reasons: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         budget_usd: None,
         idempotency_key: None,
         autonomy,

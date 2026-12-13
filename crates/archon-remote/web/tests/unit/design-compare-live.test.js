@@ -6,7 +6,7 @@ installDom();
 Object.defineProperty(Element.prototype, 'style', { get() { return { setProperty() {} }; } });
 const { createCompare } = await import('../../src/features/design/compare.js');
 const { createViewer } = await import('../../src/features/design/viewer.js');
-const { afterAssetOf, hasPictures, noVisibleChange } = await import('../../src/features/design/state.js');
+const { afterAssetOf, hasPictures, noVisibleChange, noPicture } = await import('../../src/features/design/state.js');
 
 const note = (fields = {}) => ({ id: 'D6', item: 'qi_1', target: { box: {} }, before_asset: 'da_before', base_commit: 'aaa', commit: 'bbb', status: 'done', ...fields });
 const ctx = () => { const asked = []; return { asked, design: { asset: async (_item, id) => { asked.push(id); return { data_url: `data:${id}`, width: 1, height: 1, caption: id }; } } }; };
@@ -128,4 +128,23 @@ test('a late comparison response cannot replace the latest selected pair', async
   const count = requested.length;
   viewer.show(chain, versions[0]);
   assert.equal(requested.length, count, 'an unchanged render reuses the current pair');
+});
+
+test('a note with no reliable picture says why instead of showing or awaiting one', async () => {
+  const why = 'No reliable picture: the agent found the picture wrong: no popup';
+  const c = ctx();
+  const view = createCompare(c, note({ after_asset: 'da_wrong' }));
+  await settle();
+  const dropped = note(told(why));
+  view.update(dropped);
+  await settle();
+  assert.equal(srcOf(view, 1), undefined, 'the dropped picture is gone');
+  assert.match(view.content.children[0].children[1].textContent, /the agent found the picture wrong: no popup/);
+  assert.equal(noPicture(dropped), why);
+  assert.equal(noVisibleChange(dropped), null);
+  assert.equal(hasPictures(dropped), true, 'the reason is reachable');
+  assert.equal(noPicture(note({ after_asset: 'da_after', ...told(why) })), null);
+  const both = note({ thread: [...told().thread, ...told(why).thread] });
+  assert.equal(noVisibleChange(both), null, 'the newest notice counts');
+  assert.equal(noPicture(both), why);
 });

@@ -239,6 +239,10 @@ pub struct QueueItem {
     /// Stage id to the minutes that stage may run, instead of the pipeline's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stage_timeouts: BTreeMap<String, u32>,
+    /// The caller's wall limit for the whole item: no stage agent's deadline
+    /// lies past it, and no stage starts once it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
     /// Resolved at enqueue, within the ceiling (ARCHITECTURE §18).
     #[serde(default)]
     pub autonomy: Autonomy,
@@ -476,6 +480,7 @@ mod tests {
             model_reasons: None,
             budget_usd: None,
             stage_timeouts: BTreeMap::new(),
+            deadline: None,
             autonomy: Autonomy::default(),
             origin: None,
             supersedes: None,

@@ -61,9 +61,10 @@ async fn view(f: &Fixture, id: &str) -> DesignNoteView {
         .unwrap_or_else(|| panic!("no note {id}"))
 }
 
+/// The note's context, which Archon sends as its note.
 fn message_for(f: &Fixture, id: &str) -> String {
     f.h.backend
-        .messages()
+        .notes()
         .into_iter()
         .map(|(_, text)| text)
         .rfind(|t| t.starts_with(&format!("Design note {id} ")))

@@ -20,7 +20,7 @@ use super::{emit, to_json};
 use crate::cli::{RemoteCommand, RemoteOriginCommand};
 use crate::connect::{connect_or_start, connect_running, unexpected};
 
-pub(crate) use setup::setup;
+pub(crate) use setup::{reapply, setup};
 
 pub async fn run(command: Option<RemoteCommand>, json: bool) -> anyhow::Result<ExitCode> {
     let command = command.unwrap_or(RemoteCommand::Status);

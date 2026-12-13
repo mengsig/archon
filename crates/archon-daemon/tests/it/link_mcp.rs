@@ -466,6 +466,43 @@ async fn failed_restarts_back_off_to_the_cap_and_post_one_blocker() {
     assert_eq!(status.failed_refreshes, 0);
 }
 
+/// A restart for the tools that Aether refuses on the engine's login holds
+/// the stopped agent's engine: the outage's one alert, no streak blocker
+/// however often it fails, and no new generation in its place.
+#[tokio::test]
+async fn restarts_refused_on_the_login_hold_the_engine_and_post_only_its_alert() {
+    const AUTH: &str = "claude-code failed: Failed to authenticate. token=sk-ant-oat01-secret";
+    let harness = Harness::new().await;
+    harness.connect().await;
+    running_orchestrator(&harness).await;
+    harness
+        .fake
+        .set_default("restart", Scripted::refuse("internal", AUTH));
+    install_server(&harness, failed("Broken pipe"), ready());
+    let start = archon_core::now();
+    let mut at = 0;
+    supervisor::check_mcp(&harness.ctx, start).await.unwrap();
+    for pause in [10, 30, 120, 300] {
+        at += pause;
+        supervisor::check_mcp(&harness.ctx, after(start, at))
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        failed_relinks(&harness).await >= 3,
+        "past the streak blocker"
+    );
+    assert!(harness.ctx.engines.is_held("claude-code"));
+    assert!(harness.fake.received_named("create_agent").is_empty());
+    let blockers = harness.notifications(NotificationKind::Blocker).await;
+    assert_eq!(blockers.len(), 1, "only the outage's: {blockers:?}");
+    assert!(blockers[0].contains("claude /login"), "{blockers:?}");
+    assert!(!blockers[0].contains("sk-ant"), "{blockers:?}");
+    let notes = harness.system_notes().await;
+    assert!(notes.iter().all(|n| !n.contains("sk-ant")), "{notes:?}");
+}
+
 #[tokio::test]
 async fn a_restart_that_works_resets_the_backoff_and_the_blocker() {
     let harness = Harness::new().await;

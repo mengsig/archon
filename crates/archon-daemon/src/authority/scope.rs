@@ -51,6 +51,19 @@ pub(super) async fn check_action(
     Ok(())
 }
 
+/// Refuse a GitHub login the watcher of its thread does not allow.
+pub(super) async fn check_login(
+    ctx: &DaemonContext,
+    message: &OperatorMessage,
+) -> Result<(), ArchonError> {
+    match &message.channel {
+        OperatorChannel::Github {
+            repository, login, ..
+        } => check_allowed(ctx, repository, login).await,
+        _ => Ok(()),
+    }
+}
+
 /// Refuse a GitHub operator naming an item of another repository.
 pub(crate) async fn check_item(
     ctx: &DaemonContext,

@@ -32,13 +32,7 @@ pub struct CorrectionFacts {
 }
 
 impl Store {
-    /// Records a correction, or returns the unrevoked one recorded for the
-    /// same request with `true`. Refuses ids that do not belong together.
-    pub fn record_operator_correction(
-        &self,
-        request: &CorrectionRequest,
-        facts: &CorrectionFacts,
-    ) -> Result<(OperatorFeedback, bool), ArchonError> {
+    pub fn check_correction_request(&self, request: &CorrectionRequest) -> Result<(), ArchonError> {
         request.check()?;
         if !self.learning_config()?.enabled {
             return Err(ArchonError::Invalid(
@@ -46,16 +40,43 @@ impl Store {
                     .into(),
             ));
         }
-        let feedback = attribution::feedback(self, request, facts)?;
+        Ok(())
+    }
+
+    /// Records a correction, or returns the unrevoked one recorded for the
+    /// same request with `true`. Refuses ids that do not belong together.
+    pub fn record_operator_correction(
+        &self,
+        request: &CorrectionRequest,
+        facts: &CorrectionFacts,
+    ) -> Result<(OperatorFeedback, bool), ArchonError> {
         let tx = self
             .conn
             .unchecked_transaction()
             .ctx("begin operator correction")?;
-        if let Some(existing) = by_request(&tx, &feedback.request_key)? {
+        let (feedback, replayed) = self.prepare_operator_correction(request, facts)?;
+        if !replayed {
+            insert(&tx, &feedback)?;
+        }
+        tx.commit().ctx("commit operator correction")?;
+        Ok((feedback, replayed))
+    }
+
+    /// Validate and assemble the correction without recording it.
+    pub fn prepare_operator_correction(
+        &self,
+        request: &CorrectionRequest,
+        facts: &CorrectionFacts,
+    ) -> Result<(OperatorFeedback, bool), ArchonError> {
+        self.check_correction_request(request)?;
+        let feedback = attribution::feedback(self, request, facts)?;
+        if let Some(existing) = by_request(&self.conn, &feedback.request_key)? {
             assert_eq!(existing.run, feedback.run, "a request key names its run");
+            assert_eq!(existing.item, feedback.item, "a run belongs to one item");
             return Ok((existing, true));
         }
-        let recorded: i64 = tx
+        let recorded: i64 = self
+            .conn
             .query_row(
                 "SELECT COUNT(*) FROM operator_feedback WHERE run = ?1",
                 [feedback.run.as_str()],
@@ -68,8 +89,6 @@ impl Store {
                 feedback.run
             )));
         }
-        insert(&tx, &feedback)?;
-        tx.commit().ctx("commit operator correction")?;
         Ok((feedback, false))
     }
 

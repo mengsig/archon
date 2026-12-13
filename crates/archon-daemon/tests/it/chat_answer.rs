@@ -170,6 +170,7 @@ async fn enqueue(h: &Harness, title: &str, autonomy: AutonomyPatch) -> QueueItem
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
+        deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
         pipeline: Some(PIPELINE.into()),
         title: title.into(),

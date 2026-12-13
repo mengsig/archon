@@ -102,7 +102,9 @@ your choices.
 
 **Stacking.** An item that `depends_on` an unmerged one of its repository
 stacks on its branch and pull request. Queue a chain at once; wait for no
-merge.
+merge. Items editing the same files are one item or a chain, never
+siblings. A merge refused for a conflict or a moved base takes
+`refresh_item`, never `retry_item`, then the merge again.
 
 **Initiatives.** A change across repositories is one `enqueue_initiative`
 (`update_initiative` amends its contract). Act on `initiative_finished`, not
@@ -135,7 +137,8 @@ posts how it ended (`merge_finished`, `chat_merge_refused`). It answers `/status
 `/item`, `/questions`, `/repos` and `/lessons` itself: add nothing.
 Shared-mode user chat is not verified.
 `record_chat_answer` records only answers to your own `ask_operator` questions,
-never gates or authority confirmations.
+never gates or authority confirmations. Close one of them that no longer needs
+an answer with `withdraw_question`, so the open list stays true.
 
 ## Archon news
 

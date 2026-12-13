@@ -200,7 +200,7 @@ async fn send(ctx: &DaemonContext, delivery: Delivery) -> Result<(), ArchonError
     let key = format!("roster:{}:v{}", delivery.stage_run, delivery.version);
     let result = ctx
         .backend
-        .send_message(&delivery.to, &delivery.content, &key)
+        .send_note(&delivery.to, &delivery.content, &key)
         .await;
     match result {
         Ok(()) => {}

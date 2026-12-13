@@ -45,6 +45,29 @@ pub(super) async fn deliver(
     save(ctx, &feedback, &ledger).await
 }
 
+/// Whether `deliver` would still discover, send or retract for `feedback`.
+pub(super) fn pending(feedback: &OperatorFeedback) -> bool {
+    let Some(ledger) = &feedback.memory_feedback else {
+        return false;
+    };
+    assert!(ledger.check().is_ok(), "stored ledgers are consistent");
+    let revoked = feedback.revoked_at.is_some();
+    let open = |entry| !entry_done(entry, revoked);
+    ledger.skipped.is_none()
+        && ledger
+            .tasks
+            .iter()
+            .filter(|task| task.skipped.is_none())
+            .any(|task| !task.discovered || task.records.iter().any(open))
+}
+
+fn entry_done(entry: &MemoryFeedbackEntry, revoked: bool) -> bool {
+    entry.failed.is_some()
+        || entry.dropped
+        || entry.retracted
+        || (!revoked && entry.feedback.is_some())
+}
+
 async fn deliver_entry(
     ctx: &DaemonContext,
     feedback: &OperatorFeedback,
@@ -56,11 +79,7 @@ async fn deliver_entry(
     assert!(entry_index < ledger.tasks[task_index].records.len());
     let revoked = feedback.revoked_at.is_some();
     let entry = &mut ledger.tasks[task_index].records[entry_index];
-    if entry.failed.is_some()
-        || entry.dropped
-        || entry.retracted
-        || (!revoked && entry.feedback.is_some())
-    {
+    if entry_done(entry, revoked) {
         return Ok(());
     }
     if revoked && !entry.attempted {

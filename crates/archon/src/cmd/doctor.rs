@@ -74,7 +74,7 @@ pub async fn run(json: bool) -> anyhow::Result<ExitCode> {
     checks.extend(check_legacy_config(&archon_core::paths::config_dir()));
     checks.push(check_mode(&config, &instance));
     let aether = connect_aether(&effective_aether(&config.aether, &instance)).await;
-    checks.push(aether_verdict(&aether, dedicated, &instance));
+    checks.push(aether_verdict(&aether, dedicated, &instance).await);
     let model = &config.orchestrator.model;
     checks.push(engine::check_engine(aether.as_ref().ok(), model).await);
     checks.push(check_host_context(
@@ -429,13 +429,17 @@ pub(super) async fn connect_aether(
 
 /// The `aether` check: the connection's outcome, where Archon's own aetherd
 /// not running yet is only a warning.
-fn aether_verdict(
+async fn aether_verdict(
     aether: &Result<AetherClient, String>,
     dedicated: bool,
     instance: &Instance,
 ) -> Check {
     match aether {
-        Ok(client) => aether_ok(client.welcome()),
+        Ok(client) => {
+            let welcome = client.welcome();
+            let installed = installed_for_dedicated_aether(welcome, dedicated).await;
+            aether_ok(welcome, installed.as_ref(), dedicated)
+        }
         Err(_) if dedicated && !crate::instance::lifecycle::is_listening(&instance.socket) => {
             let detail = format!(
                 "Archon's aetherd is not running ({}); `archon daemon start` starts it",
@@ -447,12 +451,35 @@ fn aether_verdict(
     }
 }
 
+async fn installed_for_dedicated_aether(
+    welcome: &Welcome,
+    dedicated: bool,
+) -> Option<super::update::version::Version> {
+    if !dedicated
+        || welcome
+            .daemon_version
+            .parse::<super::update::version::Version>()
+            .is_err()
+    {
+        return None;
+    }
+    match super::update::aether::installed_version().await {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(%error, "reading the installed Aether version for doctor");
+            None
+        }
+    }
+}
+
 /// Whether Archon can use this aetherd: its release and protocol are supported.
-fn aether_ok(welcome: &Welcome) -> Check {
-    let minimum: super::update::version::Version = super::REQUIRED_AETHER_VERSION
-        .parse()
-        .expect("the required Aether version is valid");
-    match welcome
+fn aether_ok(
+    welcome: &Welcome,
+    installed: Option<&super::update::version::Version>,
+    dedicated: bool,
+) -> Check {
+    let minimum = super::update::aether::minimum_version();
+    let running = match welcome
         .daemon_version
         .parse::<super::update::version::Version>()
     {
@@ -461,8 +488,10 @@ fn aether_ok(welcome: &Welcome) -> Check {
                 "aether",
                 Level::Fail,
                 format!(
-                    "aetherd {} is below the required Aether {}; run `aether update --version v{}` and restart aetherd",
-                    welcome.daemon_version, minimum, minimum
+                    "aetherd {} is below the required Aether {}; {}",
+                    welcome.daemon_version,
+                    minimum,
+                    super::update::aether::old_daemon_hint(installed, Some(dedicated))
                 ),
             );
         }
@@ -471,13 +500,13 @@ fn aether_ok(welcome: &Welcome) -> Check {
                 "aether",
                 Level::Fail,
                 format!(
-                    "cannot compare aetherd version {} with required Aether {}; run `aether update`",
+                    "cannot compare aetherd version {} with required Aether {}; check the configured daemon version",
                     welcome.daemon_version, minimum
                 ),
             );
         }
-        _ => {}
-    }
+        Ok(version) => version,
+    };
     let served = MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION;
     if !served.contains(&welcome.protocol_version) {
         let detail = format!(
@@ -493,6 +522,14 @@ fn aether_ok(welcome: &Welcome) -> Check {
         "aetherd {} (protocol {}, instance {})",
         welcome.daemon_version, welcome.protocol_version, welcome.instance_id
     );
+    if dedicated && let Some(installed) = installed.filter(|version| **version > running) {
+        let restart = super::update::aether::RESTART_DEDICATED;
+        return check(
+            "aether",
+            Level::Warn,
+            format!("{detail}. Aether {installed} is installed. To use it, {restart}."),
+        );
+    }
     check("aether", Level::Ok, detail)
 }
 
@@ -1015,7 +1052,7 @@ mod tests {
 
     fn welcome(protocol_version: u32) -> Welcome {
         serde_json::from_value(serde_json::json!({
-            "protocol_version": protocol_version, "daemon_version": "1.4.4",
+            "protocol_version": protocol_version, "daemon_version": "1.5.1",
             "instance_id": "i-1", "schema_version": 1, "pid": 7,
         }))
         .unwrap()
@@ -1056,7 +1093,7 @@ mod tests {
         assert!(
             lacking
                 .detail
-                .contains("Aether version 1.4.4 lacks host_context")
+                .contains("Aether version 1.5.1 lacks host_context")
         );
         assert!(lacking.detail.contains("effective full"));
         welcome.features.push("host_context".into());
@@ -1072,32 +1109,68 @@ mod tests {
     #[test]
     fn doctor_enforces_the_minimum_aether_release() {
         let mut daemon = welcome(PROTOCOL_VERSION);
-        daemon.daemon_version = "1.4.3".into();
-        let old = aether_ok(&daemon);
+        daemon.daemon_version = "1.5.0".into();
+        let old = aether_ok(&daemon, None, true);
         assert_eq!(old.level, Level::Fail, "{}", old.detail);
-        assert!(old.detail.contains("1.4.3") && old.detail.contains("1.4.4"));
+        assert!(old.detail.contains("1.5.0") && old.detail.contains("1.5.1"));
         assert!(old.detail.contains("aether update"));
-        daemon.daemon_version = "1.4.4".into();
-        assert_eq!(aether_ok(&daemon).level, Level::Ok);
+        let installed = "1.5.1".parse().unwrap();
+        let dedicated = aether_ok(&daemon, Some(&installed), true);
+        assert!(
+            dedicated.detail.contains("archon daemon restart"),
+            "{}",
+            dedicated.detail
+        );
+        assert!(
+            !dedicated.detail.contains("aether update"),
+            "{}",
+            dedicated.detail
+        );
+        let shared = aether_ok(&daemon, None, false);
+        assert!(
+            shared.detail.contains("shared aetherd's operator"),
+            "{}",
+            shared.detail
+        );
+        assert!(
+            !shared.detail.contains("archon daemon restart"),
+            "{}",
+            shared.detail
+        );
+        daemon.daemon_version = "1.5.1".into();
+        assert_eq!(aether_ok(&daemon, None, true).level, Level::Ok);
+    }
+
+    #[test]
+    fn doctor_warns_when_archons_aetherd_has_a_newer_binary_available() {
+        let daemon = welcome(PROTOCOL_VERSION);
+        let installed = "1.5.2".parse().unwrap();
+        let aether = aether_ok(&daemon, Some(&installed), true);
+        assert_eq!(aether.level, Level::Warn, "{}", aether.detail);
+        assert!(
+            aether
+                .detail
+                .contains("restart Archon's aetherd with `archon daemon restart`")
+        );
     }
 
     #[test]
     fn an_aetherd_is_usable_from_protocol_17_to_the_newest() {
-        let current = aether_ok(&welcome(PROTOCOL_VERSION));
+        let current = aether_ok(&welcome(PROTOCOL_VERSION), None, true);
         assert_eq!(current.level, Level::Ok);
         assert!(
             current
                 .detail
                 .ends_with(&format!("(protocol {PROTOCOL_VERSION}, instance i-1)"))
         );
-        let floor = aether_ok(&welcome(17));
+        let floor = aether_ok(&welcome(17), None, true);
         assert_eq!(floor.level, Level::Ok, "{}", floor.detail);
         assert!(floor.detail.contains("protocol 17"), "{}", floor.detail);
-        let older = aether_ok(&welcome(16));
+        let older = aether_ok(&welcome(16), None, true);
         assert_eq!(older.level, Level::Fail);
         let needs = format!("Archon needs 17..{PROTOCOL_VERSION}");
         assert!(older.detail.contains(&needs), "{}", older.detail);
-        let newer = aether_ok(&welcome(PROTOCOL_VERSION + 1));
+        let newer = aether_ok(&welcome(PROTOCOL_VERSION + 1), None, true);
         assert_eq!(newer.level, Level::Fail);
     }
 

@@ -1,6 +1,6 @@
-//! The TCP accept loop: plain HTTP/1.1 on loopback, at most
-//! `max_connections` connections served at once, heads read within
-//! [`HEAD_TIMEOUT`]. A connection beyond the cap is answered `503` with
+//! The TCP accept loop: plain HTTP/1.1 on loopback, a configurable cap on
+//! active HTTP connections, and a [`HEAD_TIMEOUT`] for request heads.
+//! A connection beyond the cap is answered `503` with
 //! `Retry-After`, so the app can say it is retrying, and then closed. TLS is
 //! the job of `tailscale serve` or a proxy.
 
@@ -21,8 +21,6 @@ use crate::Shared;
 
 /// How long a head may take, and so how long an idle keep-alive connection
 /// holds its slot: hyper restarts this timer for each next request's head.
-/// A browser opens up to six connections per host to load the app's files;
-/// they close this long after the burst, leaving each tab its WebSocket.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(3);
 /// Connections answered `503` at once while every slot is taken; beyond
 /// that a newcomer is dropped unanswered.
@@ -83,7 +81,9 @@ async fn accept_loop(
     bound: SocketAddr,
     mut stopped: watch::Receiver<bool>,
 ) {
-    let slots = Arc::new(Semaphore::new(shared.config.max_connections as usize));
+    let slots = Arc::new(Semaphore::new(
+        shared.config.http_connection_limit() as usize
+    ));
     let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let mut connections = tokio::task::JoinSet::new();
     loop {

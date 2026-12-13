@@ -7,7 +7,7 @@
 # Scenario A: a bare `archon` offers NEW at launch; "y" must reach the TUI in
 #   under 10s, with archond restarted on NEW and the stage agent kept running.
 # Scenario B: `archon update --yes` gets Ctrl+C while it restarts archond; it
-#   must exit within 3s, leaving a working archon and archond, agent kept.
+#   must exit within 3s, while the updater continues and the stage is kept.
 # Scenario F (with --base): the first update from a release before the fix,
 #   its documented path: the base's `update --no-restart`, then NEW's
 #   `update --yes`, which must restart the base archond in under 30s.

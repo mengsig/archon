@@ -24,6 +24,10 @@ pub enum AgentNoteStatus {
     Failed,
     /// Stopped at the operator's request.
     Cancelled,
+    /// Looked at the picture just taken: it shows the note's state.
+    PictureOk,
+    /// The picture just taken, or the stored after picture, is wrong.
+    PictureWrong,
 }
 
 /// What a mouse event does.

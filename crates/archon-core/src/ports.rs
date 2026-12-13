@@ -115,6 +115,22 @@ pub struct SpawnRequest {
     pub delegation_policy: Option<crate::delegation::WorkerPolicy>,
 }
 
+/// Heads the text of a delivery an archond before 1.6.8 left owed: it recorded no
+/// author, so it goes as Archon's note, never as the operator's words.
+pub const UNKNOWN_PROVENANCE: &str = "(queued before upgrade; provenance unknown)";
+
+/// Whether `delivered` is the text a resumed attempt was `told`: the same, or, for a
+/// marked legacy delivery, the unmarked text an earlier archond sent under its key.
+pub fn is_told(delivered: &str, told: &str) -> bool {
+    let (delivered, told) = (delivered.trim(), told.trim());
+    assert!(!told.is_empty(), "an agent is told something");
+    if delivered == told {
+        return true;
+    }
+    let unmarked = told.strip_prefix(UNKNOWN_PROVENANCE).map(str::trim);
+    unmarked.is_some_and(|unmarked| !unmarked.is_empty() && unmarked == delivered)
+}
+
 /// A resumed attempt's outcome from its final message (§6.7): failed after
 /// `FAILED:`, `BLOCKED:` or `ESCALATE:`, else its summary and `structured`.
 pub fn resumed_reply_outcome(reply: &str) -> StageOutcome {
@@ -507,8 +523,20 @@ pub trait AgentBackend: Send + Sync {
         Ok(None)
     }
 
-    /// Put `content` in `to`'s inbox. Safe to retry with the same
-    /// `idempotency_key` and content: Aether delivers it once.
+    /// How many of `children`, one lead's own children in creation order and never
+    /// its grandchildren, Aether created before `agent`'s `task` settled; `None` when its events cannot say.
+    async fn created_before_settled(
+        &self,
+        _agent: &AetherAgentId,
+        _task: &AetherTaskId,
+        _children: &[AetherAgentId],
+    ) -> Result<Option<usize>, ArchonError> {
+        Ok(None)
+    }
+
+    /// Put `content` in `to`'s inbox, labelled an authenticated operator
+    /// instruction: only for the operator's own words; Archon's go by
+    /// [`Self::send_note`]. Retry-safe per `idempotency_key` and content.
     async fn send_message(
         &self,
         to: &AetherAgentId,
@@ -524,6 +552,26 @@ pub trait AgentBackend: Send + Sync {
         note: &str,
         idempotency_key: &str,
     ) -> Result<(), ArchonError>;
+
+    /// [`Self::send_note`], saying what `to`'s inbox holds under the key: `true`
+    /// for this note, `false` for a message an earlier archond sent under it.
+    async fn send_note_unless_message(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<bool, ArchonError>;
+
+    /// Tell `to` Archon's `note`, then lift the quota block Aether holds it
+    /// under, which only a person's message or a resume lifts. Retry-safe per key.
+    async fn release_quota_hold(
+        &self,
+        to: &AetherAgentId,
+        note: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ArchonError> {
+        self.send_note(to, note, idempotency_key).await
+    }
 
     /// [`Self::send_message`] with pictures. A backend that cannot carry
     /// them sends the text with a note that a picture exists, never the
@@ -554,6 +602,31 @@ pub trait AgentBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::NetworkPolicy::{Allowed, Denied};
+
+    /// A marked legacy delivery is told whether Aether holds it marked, as sent
+    /// after the upgrade, or unmarked, as an earlier archond sent it; no other text.
+    #[test]
+    fn a_marked_legacy_delivery_is_told_by_either_text() {
+        use super::{UNKNOWN_PROVENANCE, is_told};
+        let marked = format!("{UNKNOWN_PROVENANCE} Use the v2 client.");
+        assert!(is_told(&marked, &marked));
+        assert!(
+            is_told(" Use the v2 client.\n", &marked),
+            "sent before the upgrade"
+        );
+        assert!(is_told("Use the v2 client.", "Use the v2 client."));
+        assert!(!is_told("Use the v1 client.", &marked));
+        assert!(!is_told(UNKNOWN_PROVENANCE, &marked));
+        assert!(
+            !is_told("", UNKNOWN_PROVENANCE),
+            "a bare mark tells nothing else"
+        );
+        let unmarked = "Use the v2 client.";
+        assert!(
+            !is_told(&marked, unmarked),
+            "only the told text is unmarked"
+        );
+    }
 
     #[test]
     fn a_resumed_reply_is_a_summary_unless_it_starts_with_a_failure_prefix() {

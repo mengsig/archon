@@ -17,12 +17,20 @@ pub(crate) fn key(id: &NotificationId) -> String {
     format!("{PREFIX}{id}")
 }
 
+/// The marker that the lead was told its assumption, by note or in its reply.
+pub(crate) fn delivered_key(id: &NotificationId) -> String {
+    format!("clarification_delivered:{id}")
+}
+
+/// `unanswerable` says why no orchestrator can answer now: the fallback then
+/// applies at once, recorded with that reason, instead of after the timeout.
 pub(crate) fn prepare(
     store: &Store,
     stage: &StageRun,
     question: &str,
     options: Option<ClarificationOptions>,
     minutes: u32,
+    unanswerable: Option<&str>,
 ) -> Result<Clarification, ArchonError> {
     archon_core::agent_message::check_question(question)?;
     assert!((1..=43_200).contains(&minutes), "validated timeout");
@@ -34,12 +42,15 @@ pub(crate) fn prepare(
     });
     archon_core::agent_message::check_question(&options.fallback)?;
     let now = archon_core::now();
-    let resolution =
-        proceed_reason(store, &options, now)?.map(|reason| ClarificationResolution::Assumed {
-            choice: options.fallback.clone(),
-            reason,
-            at: now,
-        });
+    let reason = proceed_reason(store, &options, now)?.or_else(|| {
+        unanswerable
+            .map(|why| format!("No orchestrator can answer ({why}); fallback applied at once"))
+    });
+    let resolution = reason.map(|reason| ClarificationResolution::Assumed {
+        choice: options.fallback.clone(),
+        reason,
+        at: now,
+    });
     let agent = stage
         .aether_agent
         .clone()
@@ -171,10 +182,19 @@ pub async fn expire(ctx: &DaemonContext, now: Timestamp) -> Result<(), ArchonErr
         }
         found
     };
+    // One record that cannot be delivered must not hold back every later one.
+    let mut first_error = None;
     for record in records {
-        deliver_assumption(ctx, &record).await?;
+        match deliver_assumption(ctx, &record).await {
+            Ok(()) => {}
+            Err(error) if error.is_store() => return Err(error),
+            Err(error) => {
+                tracing::warn!(clarification = %record.id, %error, "fallback not delivered; retrying next pass");
+                first_error.get_or_insert(error);
+            }
+        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn deliver_assumption(
@@ -184,18 +204,21 @@ async fn deliver_assumption(
     let Some(ClarificationResolution::Assumed { .. }) = &record.resolution else {
         return Ok(());
     };
-    let delivered = format!("clarification_delivered:{}", record.id);
+    let delivered = delivered_key(&record.id);
     {
         let store = ctx.store.lock().await;
-        if store.kv_get(&delivered)?.is_some()
-            || store.stage_run(&record.stage_run)?.state.is_terminal()
-        {
+        if store.kv_get(&delivered)?.is_some() {
             return Ok(());
         }
-        assert_eq!(
-            store.stage_run(&record.stage_run)?.aether_agent.as_ref(),
-            Some(&record.agent)
-        );
+        // A kept agent moves on to a later attempt of its slot (§6.7), so the
+        // asking stage run may have settled while its agent still waits.
+        let Some(lead) = store.stage_run_by_agent(&record.agent)? else {
+            return Ok(());
+        };
+        assert_eq!(lead.aether_agent.as_ref(), Some(&record.agent));
+        if lead.state.is_terminal() {
+            return Ok(());
+        }
     }
     let text = format!(
         "{} Proceed now with this recorded assumption; include the choice in your final review.",
@@ -203,7 +226,7 @@ async fn deliver_assumption(
     );
     assert!(record.resolution.is_some());
     ctx.backend
-        .send_message(&record.agent, &text, &delivered)
+        .send_note(&record.agent, &text, &delivered)
         .await?;
     ctx.store.lock().await.kv_set(&delivered, "true")
 }

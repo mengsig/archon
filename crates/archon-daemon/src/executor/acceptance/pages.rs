@@ -172,7 +172,7 @@ pub(super) fn append_decisions(
     Ok(())
 }
 
-pub(super) fn directory_in_workspace(
+pub(crate) fn directory_in_workspace(
     workspace: &Path,
     directory: &Path,
 ) -> Result<(), ArchonError> {
@@ -198,7 +198,7 @@ pub(super) fn directory_in_workspace(
     Ok(())
 }
 
-pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<(), ArchonError> {
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<(), ArchonError> {
     match path.symlink_metadata() {
         Ok(metadata) if !metadata.is_file() => {
             return Err(ArchonError::Invalid(format!(

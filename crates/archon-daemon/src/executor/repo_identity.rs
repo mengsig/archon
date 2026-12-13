@@ -107,6 +107,40 @@ fn ident(repo: &Path, which: &str) -> Result<Option<(String, String)>, ArchonErr
 /// Record `repo`'s identity now, as at `repo add` or `repo update`. The feed
 /// hears of it only when it changed one recorded before.
 pub(crate) async fn record(ctx: &DaemonContext, repo: &Repo) -> Result<(), ArchonError> {
+    let Some(IdentityChange {
+        had_identity,
+        captured,
+    }) = identity_change(ctx, repo).await?
+    else {
+        return Ok(());
+    };
+    match &captured {
+        Some(identity) => {
+            let raw = serde_json::to_string(identity).expect("an identity serializes");
+            ctx.store.lock().await.kv_set(&key(&repo.id), &raw)?;
+        }
+        None => ctx.store.lock().await.kv_delete(&key(&repo.id))?,
+    }
+    tracing::info!(repo = %repo.name, ?captured, "repository git identity recorded");
+    if had_identity {
+        feed::system(ctx, changed_text(&repo.name, captured.as_ref())).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn needs_recording(ctx: &DaemonContext, repo: &Repo) -> Result<bool, ArchonError> {
+    Ok(identity_change(ctx, repo).await?.is_some())
+}
+
+struct IdentityChange {
+    had_identity: bool,
+    captured: Option<RepoIdentity>,
+}
+
+async fn identity_change(
+    ctx: &DaemonContext,
+    repo: &Repo,
+) -> Result<Option<IdentityChange>, ArchonError> {
     assert!(repo.path.is_absolute(), "registered paths are canonical");
     let path = repo.path.clone();
     let captured = tokio::task::spawn_blocking(move || capture(&path))
@@ -118,23 +152,10 @@ pub(crate) async fn record(ctx: &DaemonContext, repo: &Repo) -> Result<(), Archo
             )
         })??;
     let before = load(ctx, &repo.id).await?;
-    if captured == before {
-        return Ok(());
-    }
-    match &captured {
-        Some(identity) => {
-            let raw = serde_json::to_string(identity).expect("an identity serializes");
-            ctx.store.lock().await.kv_set(&key(&repo.id), &raw)?;
-        }
-        None => ctx.store.lock().await.kv_delete(&key(&repo.id))?,
-    }
-    tracing::info!(repo = %repo.name, ?captured, "repository git identity recorded");
-    if before.is_none() {
-        return Ok(());
-    }
-    feed::system(ctx, changed_text(&repo.name, captured.as_ref()))
-        .await
-        .map(drop)
+    Ok((captured != before).then_some(IdentityChange {
+        had_identity: before.is_some(),
+        captured,
+    }))
 }
 
 /// What the feed says when `name`'s recorded identity became `now`.

@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.7.2
+
+Released 2026-12-13.
+
+Archon 1.7.2 pairs with **Aether 1.5.6**. Upgrade Aether first with
+`aether update --version v1.5.6` and restart aetherd. Then run
+`archon update --yes --version v1.7.2`. The minimum is Aether 1.5.4, and
+compatible installations of 1.5.4 and 1.5.5 still work. The installer uses
+Aether 1.5.6 when installing Aether for the first time. Archon protocol is 30.
+This release requires no Archon store migration.
+
+### Changes
+
+- If a stage agent ends its turn without delivering a required result, Archon
+  holds the stage for a decision. The orchestrator or operator can resume the
+  same agent with a message or fail the stage with a reason. The stage fails
+  after 30 minutes without a decision. Archon can read a review record from
+  the reviewer's final message and ask once for a missing record.
+- Pausing an item or pipeline now holds its running stage agents and their
+  helpers with their work in place. A hard pause can also cover one repository.
+  Status shows which agents are held and whether a pause or resume is pending.
+  Archon records pause and wake requests across restarts, limits retry attempts
+  for unanswered wakes, and preserves other Aether pauses it detects.
+- The CLI, daemon command, and chat now use the same resumable release upgrade.
+  It updates Aether first, hands over the daemons, and replaces and briefs the
+  orchestrator. Confirmed Aether upgrades can proceed through installer prompts
+  and show progress while Aether starts and migrates its store if needed.
+- Retracted lessons free space for active lessons. Operators can use
+  `archon lessons prune` to preview or remove retracted lessons and, optionally,
+  old unused proposals, while keeping lessons referenced by past work.
+- Slow reads from Aether during verdict checks are retried within a time limit.
+  Idle leads get a wake-up when unread results satisfy what they were waiting for.
+- Services the task needs to keep running can stay up after the item finishes.
+- Agents now get clearer directions to use their own worktree, commit the
+  requested deliverables, run the required reviews, and check the actual
+  success or failure of the commands they run.
+
+The release gate also fixes a startup lock test that could exit before its
+lock-holding process had stopped.
+
 ## 1.7.1
 
 Released 2026-12-10.

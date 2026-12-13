@@ -853,7 +853,7 @@ to the orchestrator.
 `/upgrade` and `/upgrade latest` start the whole release update from your
 own message in dedicated mode. `/update` is an alias for `/upgrade both latest`.
 That alias uses the release updater when both binaries came from their
-installers and uses the targeted install path for cargo builds. Use `/upgrade v1.7.1`
+installers and uses the targeted install path for cargo builds. Use `/upgrade v1.7.2`
 to select an Archon release and let the updater handle its Aether requirement.
 These release upgrades use the same resumable updater as
 `archon update --yes`. It hands over both daemons and replaces and briefs the

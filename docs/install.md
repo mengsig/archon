@@ -40,12 +40,12 @@ profile, and it never touches Archon's configuration or data.
 Set these in the environment of `sh`, after the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.1 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.2 sh
 ```
 
 | Variable | Effect |
 | --- | --- |
-| `ARCHON_VERSION` | Install this release, such as `v1.7.1`, instead of the latest. |
+| `ARCHON_VERSION` | Install this release, such as `v1.7.2`, instead of the latest. |
 | `ARCHON_INSTALL_DIR` | Install here instead of `~/.local/bin`. The directory must be yours to write. |
 | `ARCHON_SKIP_AETHER=1` | Do not install Aether; print the command that does. |
 | `ARCHON_NONINTERACTIVE=1` | Ask nothing: a missing Aether is installed without a question. |
@@ -81,17 +81,20 @@ aether schema | grep -E '^  "(min_)?protocol_version"'
 
 Update an Aether that is too old with `aether update`.
 
-Archon 1.7.2 requires **Aether 1.5.4**, including its wake with a message
+Archon 1.7.2 pairs with **Aether 1.5.6**. The minimum is **Aether 1.5.4**,
+including its wake with a message
 (`resume_agent`), its record of a turn that ended without `complete_task`, its
 worker policy, reference attachment support and the Antigravity engine. The
-installer selects Aether `v1.5.4` when no `aether` is installed and preserves
-an existing installation. The whole `archon update` reads the chosen release's Aether
+installer selects Aether `v1.5.6` when no `aether` is installed and preserves
+an existing compatible installation. To upgrade both manually, install Aether
+first with `aether update --version v1.5.6` and restart aetherd. Then upgrade Archon.
+The whole `archon update` reads the chosen release's Aether
 requirement. It updates Aether to the latest release in the same run. If the
 installed Aether is below the requirement and the latest release is older
 or cannot be checked, it installs the required release by tag. Check the
 installed release with `aether --version`.
 The protocol compatibility probe is separate from the release requirement:
-Archon asks for protocol 24 and accepts down to 17.
+Archon asks for protocol 26 and accepts down to 17.
 Since Aether 1.2.7,
 Archon uses two features when they are offered: `subtree_update`, which
 raises a steer's deadline or budget for a stage agent and its helpers in one
@@ -128,7 +131,7 @@ Every release carries, for each archive, a `.sha256` file, and one
 `SHA256SUMS` file that lists all of them.
 
 ```sh
-tag=v1.7.1
+tag=v1.7.2
 target=x86_64-unknown-linux-musl
 base=https://github.com/mengsig/archon/releases/download/$tag
 curl -fsSLO "$base/archon-$target.tar.gz"
@@ -150,7 +153,7 @@ archive holds `LICENSE` and `THIRD-PARTY-NOTICES`; the installer and
 archon update                     # run the whole upgrade, asking at a terminal
 archon update --yes               # run or resume the update without asking
 archon daemon upgrade             # run the same release upgrade without asking
-archon update --version v1.7.1    # select a specific release
+archon update --version v1.7.2    # select a specific release
 archon update --check            # exit 10 if a newer release exists, 0 otherwise
 archon update --no-restart        # install the Archon binary only
 ```

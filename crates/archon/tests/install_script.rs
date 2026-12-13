@@ -118,7 +118,7 @@ impl Machine {
             path: vec![tools],
             env: Vec::new(),
         };
-        machine.aether_installer("[ \"$AETHER_VERSION\" = v1.5.4 ]");
+        machine.aether_installer("[ \"$AETHER_VERSION\" = v1.5.6 ]");
         machine
     }
 
@@ -138,7 +138,7 @@ impl Machine {
             "#!/bin/sh\nset -eu\n{first}\ncat > \"$AETHER_INSTALL_DIR/aether\" <<'AETHER'\n{}AETHER\n\
              chmod 755 \"$AETHER_INSTALL_DIR/aether\"\n\
              echo \"fake aether installer: $AETHER_INSTALL_DIR\"\n",
-            aether_script(16, 17)
+            aether_script(16, 17).replace("1.5.4", "1.5.6")
         );
         std::fs::write(self.path("releases/aether/install.sh"), script).unwrap();
     }
@@ -494,7 +494,12 @@ fn an_aether_that_is_present_is_reported_with_what_archon_needs() {
 
 #[test]
 fn aether_below_the_required_release_fails_installation() {
-    for (version, expected) in [("1.5.3", EXIT_AETHER_FAILED), ("1.5.4", 0)] {
+    for (version, expected) in [
+        ("1.5.3", EXIT_AETHER_FAILED),
+        ("1.5.4", 0),
+        ("1.5.5", 0),
+        ("1.5.6", 0),
+    ] {
         let mut machine = Machine::new();
         let script = aether_script(16, 17).replace("1.5.4", version);
         machine.programs(&[("aether", &script)]);
@@ -507,7 +512,7 @@ fn aether_below_the_required_release_fails_installation() {
                 "{warning}"
             );
             assert!(
-                warning.contains("aether update --version v1.5.4"),
+                warning.contains("aether update --version v1.5.6"),
                 "{warning}"
             );
         }
@@ -539,7 +544,7 @@ fn a_missing_aether_is_installed_beside_archon_without_asking() {
     );
     assert!(
         text.contains(&format!(
-            "Aether: aether 1.5.4 at {}/aether.",
+            "Aether: aether 1.5.6 at {}/aether.",
             bin.display()
         )),
         "{text}"
@@ -574,7 +579,7 @@ fn a_skipped_aether_is_not_installed_and_the_command_is_printed() {
         "{text}"
     );
     let command = format!(
-        "curl -fsSL {} | AETHER_VERSION=\"v1.5.4\" AETHER_INSTALL_DIR=\"{}\" sh",
+        "curl -fsSL {} | AETHER_VERSION=\"v1.5.6\" AETHER_INSTALL_DIR=\"{}\" sh",
         machine.aether_installer_url(),
         machine.bin().display()
     );
@@ -639,7 +644,7 @@ fn a_failed_aether_step_keeps_archon_and_prints_the_retry_command() {
             "{errors}"
         );
         let command = format!(
-            "curl -fsSL {} | AETHER_VERSION=\"v1.5.4\" AETHER_INSTALL_DIR=\"{}\" sh",
+            "curl -fsSL {} | AETHER_VERSION=\"v1.5.6\" AETHER_INSTALL_DIR=\"{}\" sh",
             machine.aether_installer_url(),
             machine.bin().display()
         );

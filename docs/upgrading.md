@@ -5,7 +5,14 @@ handover. The first Aether start after a schema bump backs up and migrates
 the store. It can take minutes, and Archon reports progress while it waits.
 See [Updating](install.md#updating) for the command and
 the [changelog](../CHANGELOG.md) for release changes. The notes below cover
-historical releases.
+this upgrade and earlier releases.
+
+## From 1.7.1 to 1.7.2
+
+Upgrade Aether first with `aether update --version v1.5.6` and restart aetherd.
+Then run `archon update --yes --version v1.7.2`. Aether 1.5.6 is the tested
+pairing. Compatible installations of Aether 1.5.4 and 1.5.5 also work.
+Archon protocol is 30. Archon has no store migration for this upgrade.
 
 ## From 1.7.0 to 1.7.1
 

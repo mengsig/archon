@@ -853,7 +853,7 @@ to the orchestrator.
 `/upgrade` and `/upgrade latest` start the whole release update from your
 own message in dedicated mode. `/update` is an alias for `/upgrade both latest`.
 That alias uses the release updater when both binaries came from their
-installers and uses the targeted install path for cargo builds. Use `/upgrade v1.7.1`
+installers and uses the targeted install path for cargo builds. Use `/upgrade v1.7.2`
 to select an Archon release and let the updater handle its Aether requirement.
 These release upgrades use the same resumable updater as
 `archon update --yes`. It hands over both daemons and replaces and briefs the
@@ -912,7 +912,7 @@ with `/`.
 ### Images
 
 The orchestrator sees the images you send it when aetherd speaks protocol 19
-or later. Archon 1.7.2 requires Aether 1.5.4, which supports image paste
+or later. Archon 1.7.2 requires Aether 1.5.4 or later and recommends 1.5.5. Both support image paste
 and reference attachments. An older aetherd without image support refuses
 a message with images and says so.
 In `archon chat`:

@@ -1137,8 +1137,12 @@ mod tests {
             "{}",
             shared.detail
         );
-        daemon.daemon_version = "1.5.4".into();
-        assert_eq!(aether_ok(&daemon, None, true).level, Level::Ok);
+        for version in ["1.5.4", "1.5.5"] {
+            daemon.daemon_version = version.into();
+            let compatible = aether_ok(&daemon, None, true);
+            assert_eq!(compatible.level, Level::Ok, "{}", compatible.detail);
+            assert!(compatible.detail.contains(version), "{}", compatible.detail);
+        }
     }
 
     #[test]

@@ -40,12 +40,12 @@ profile, and it never touches Archon's configuration or data.
 Set these in the environment of `sh`, after the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.1 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.2 sh
 ```
 
 | Variable | Effect |
 | --- | --- |
-| `ARCHON_VERSION` | Install this release, such as `v1.7.1`, instead of the latest. |
+| `ARCHON_VERSION` | Install this release, such as `v1.7.2`, instead of the latest. |
 | `ARCHON_INSTALL_DIR` | Install here instead of `~/.local/bin`. The directory must be yours to write. |
 | `ARCHON_SKIP_AETHER=1` | Do not install Aether; print the command that does. |
 | `ARCHON_NONINTERACTIVE=1` | Ask nothing: a missing Aether is installed without a question. |
@@ -68,30 +68,28 @@ separate program, and does not work without it. When the installer finds no
 `aether` on your `PATH` or in the install directory, it runs Aether's own
 installer with the same install directory.
 
-What Archon needs is a protocol, not a version number: an `archon` speaks a
-range of Aether protocol versions, and an `aether` serves a range. They work
-together when the ranges overlap. The installer and `archon update` print
-both ranges and warn when they do not overlap; `archon doctor` checks the
-running daemon. To see them yourself:
+Archon checks the Aether release and the protocol versions it can serve.
+The installer and `archon update` print both protocol ranges and warn when
+they do not overlap. `archon doctor` checks the running daemon. To see the
+ranges yourself:
 
 ```sh
 archon update --requirements    # the protocols this archon speaks
 aether schema | grep -E '^  "(min_)?protocol_version"'
 ```
 
-Update an Aether that is too old with `aether update`.
+Archon 1.7.2 requires **Aether 1.5.4 or later**. We recommend **Aether 1.5.5**.
+The installer selects Aether `v1.5.5` on a fresh install and preserves
+an existing installation. When upgrading, [update Aether first](upgrading.md#from-171-to-172)
+and restart aetherd before updating Archon.
 
-Archon 1.7.2 requires **Aether 1.5.4**, including its wake with a message
-(`resume_agent`), its record of a turn that ended without `complete_task`, its
-worker policy, reference attachment support and the Antigravity engine. The
-installer selects Aether `v1.5.4` when no `aether` is installed and preserves
-an existing installation. The whole `archon update` reads the chosen release's Aether
+The whole `archon update` reads the chosen Archon release's Aether
 requirement. It updates Aether to the latest release in the same run. If the
 installed Aether is below the requirement and the latest release is older
-or cannot be checked, it installs the required release by tag. Check the
-installed release with `aether --version`.
-The protocol compatibility probe is separate from the release requirement:
-Archon asks for protocol 24 and accepts down to 17.
+or cannot be checked, it installs the minimum supported release by tag.
+Check the installed release with `aether --version`.
+
+Archon asks for Aether protocol 26 and accepts down to 17.
 Since Aether 1.2.7,
 Archon uses two features when they are offered: `subtree_update`, which
 raises a steer's deadline or budget for a stage agent and its helpers in one
@@ -112,7 +110,7 @@ If you are already signed in to Claude Code or Codex, neither Archon nor Aether 
 
 | Program | Used for | Required? | Install |
 | --- | --- | --- | --- |
-| [Aether](https://github.com/mengsig/aether) (`aether`) | Runs the orchestrator and stage agents | Yes | The Archon installer offers it; see [Aether](#aether). |
+| [Aether](https://github.com/mengsig/aether) (`aether`) | Runs the orchestrator and stage agents | Yes | The Archon installer offers 1.5.5. See [Aether](#aether). |
 | [git](https://git-scm.com/install/) 2.38 or later | A worktree and a branch for every item | Yes | `brew install git`, or your distribution's package |
 | [Claude Code](https://code.claude.com/docs/en/quickstart) (`claude`) | Claude engine and its login | One engine required | `curl -fsSL https://claude.ai/install.sh \| bash`, then run `claude` once to log in |
 | [Codex](https://github.com/openai/codex) (`codex`) | Codex engine and its login | Alternative engine | `npm install -g @openai/codex`, then `codex login` |
@@ -128,7 +126,7 @@ Every release carries, for each archive, a `.sha256` file, and one
 `SHA256SUMS` file that lists all of them.
 
 ```sh
-tag=v1.7.1
+tag=v1.7.2
 target=x86_64-unknown-linux-musl
 base=https://github.com/mengsig/archon/releases/download/$tag
 curl -fsSLO "$base/archon-$target.tar.gz"
@@ -150,7 +148,7 @@ archive holds `LICENSE` and `THIRD-PARTY-NOTICES`; the installer and
 archon update                     # run the whole upgrade, asking at a terminal
 archon update --yes               # run or resume the update without asking
 archon daemon upgrade             # run the same release upgrade without asking
-archon update --version v1.7.1    # select a specific release
+archon update --version v1.7.2    # select a specific release
 archon update --check            # exit 10 if a newer release exists, 0 otherwise
 archon update --no-restart        # install the Archon binary only
 ```

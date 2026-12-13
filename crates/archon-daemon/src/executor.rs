@@ -747,7 +747,9 @@ pub async fn decide_gate(
         let mut table = ctx.runs.lock().await;
         gates::decide(ctx, &mut table, &gates::key_of(gate), decision).await?
     };
-    run_follow_up(ctx, follow).await
+    // Gate answers already carry the question and handler state on the call stack.
+    let work: futures_util::future::BoxFuture<'_, _> = Box::pin(run_follow_up(ctx, follow));
+    work.await
 }
 
 /// On daemon start: rebuild drivers for active runs with `RunDriver::resume`

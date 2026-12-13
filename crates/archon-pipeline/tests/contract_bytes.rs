@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use archon_core::catalog::StageKind;
+use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_pipeline::Catalog;
 use archon_pipeline::contract::{self, TeamPart};
 use archon_pipeline::spec::{PipelineSpec, Scenarios, StageSpec};
@@ -50,6 +50,11 @@ const BUILD_ONLY_BUDGET: usize = 650;
 /// What a strict scenario stage adds: the list it records, where its own
 /// `fail` leads, and the private stack.
 const STRICT_SCENARIO_BUDGET: usize = 850;
+// Fixed byte additions from the path mapping, service handoff and exit-status rules.
+const WORKTREE_RULE_BYTES: usize = 247;
+const READONLY_RULE_BYTES: usize = 115;
+const OUTCOME_RULE_BYTES: usize = 70;
+const DELEGATION_RULE_BYTES: usize = 184;
 /// 131,000 before `e2e-strict` and `release-journey` added six stages of about 20.6 kB,
 /// 152,000 before the building stages' user-outcome rule (#397), 153,300 before
 /// the `blocking` mark and the review-only lead's verdict section, 156,000
@@ -62,7 +67,11 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
 /// 164,500 before the request's own constraints outranked a stage's default process,
 /// 167,500 before `direct` became the build-only lead that may delegate workers.
-const TOTAL_BUDGET: usize = 172_000;
+const TOTAL_BUDGET: usize = 172_000
+    + 29 * WORKTREE_RULE_BYTES
+    + READONLY_RULE_BYTES
+    + 5 * OUTCOME_RULE_BYTES
+    + 4 * DELEGATION_RULE_BYTES;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -165,6 +174,15 @@ fn built_in_contracts_stay_within_their_byte_budgets() {
         let owed = spec.owed(spec.stage(&cost.stage).expect("a listed stage"));
         let holds_review = owed.review.is_some_and(|duty| duty.reviewers > 0);
         let mut budget = budget(cost, owed.ship_record || owed.review.is_some());
+        // Bytes added by the repository path and service handoff instructions.
+        budget += match spec.file.pipeline.workspace {
+            WorkspaceMode::Worktree => WORKTREE_RULE_BYTES,
+            WorkspaceMode::RepoReadonly => READONLY_RULE_BYTES,
+            WorkspaceMode::Scratch => 0,
+        };
+        if cost.kind == StageKind::Work && owed.ship_record {
+            budget += OUTCOME_RULE_BYTES;
+        }
         if owed.requires_records() {
             budget += RECORD_PRECHECK_BUDGET;
         }

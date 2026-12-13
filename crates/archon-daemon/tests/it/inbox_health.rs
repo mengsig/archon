@@ -240,15 +240,20 @@ async fn stage_health_waits_out_an_archon_pause_before_sending_a_nudge() {
 
 #[tokio::test]
 async fn stage_health_nudges_for_a_partially_consumed_inbox_overflow() {
-    nudge_from_overflow(false).await;
+    nudge_from_overflow(None).await;
 }
 
 #[tokio::test]
 async fn stage_health_nudges_for_a_legacy_inbox_overflow() {
-    nudge_from_overflow(true).await;
+    nudge_from_overflow(Some(67)).await;
 }
 
-async fn nudge_from_overflow(legacy: bool) {
+#[tokio::test]
+async fn stage_health_nudges_for_a_legacy_inbox_overflow_that_grew() {
+    nudge_from_overflow(Some(132)).await;
+}
+
+async fn nudge_from_overflow(legacy_last: Option<u64>) {
     let status = waiting_for_both_reviews();
     let (h, fake, lead) = lead_with_unread_reviews(status.clone(), 2).await;
     for seq in 3..=65 {
@@ -275,15 +280,8 @@ async fn nudge_from_overflow(legacy: bool) {
         archon_core::now(),
     )
     .await;
-    if legacy {
-        let mut stored = unread_wake_record(&h, &lead).await;
-        assert_eq!(stored["overflow"]["count"], json!(2));
-        stored["overflow"]["first"] = stored["overflow"]["last"].clone();
-        assert_eq!(stored["overflow"]["first"][0], json!(67));
-        let mut store = h.ctx.store.lock().await;
-        store
-            .kv_set(&format!("inbox_unread_{lead}"), &stored.to_string())
-            .unwrap();
+    if let Some(last) = legacy_last {
+        record_legacy_overflow(&h, &lead, last).await;
     }
     let mut view = agent(lead.as_str(), Some("tsk_lead"));
     view["status"] = status;
@@ -303,6 +301,21 @@ async fn nudge_from_overflow(legacy: bool) {
         unread_wake_record(&h, &lead).await["nudged_through"],
         json!(66)
     );
+}
+
+async fn record_legacy_overflow(h: &Harness, lead: &AetherAgentId, last: u64) {
+    assert!([67, 132].contains(&last));
+    for seq in 68..=last {
+        deliver(h, lead, seq, 1).await;
+    }
+    let mut stored = unread_wake_record(h, lead).await;
+    assert_eq!(stored["overflow"]["last"][0], json!(last));
+    stored["overflow"]["first"][0] = json!(67);
+    stored.as_object_mut().unwrap().remove("consumed_through");
+    let mut store = h.ctx.store.lock().await;
+    store
+        .kv_set(&format!("inbox_unread_{lead}"), &stored.to_string())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -560,9 +573,26 @@ async fn items_past_the_kept_ones_still_warn_once_the_kept_ones_are_taken() {
     assert_eq!(item_warnings(&h, &item.id).await[0].unread, 1);
     send(&h, &stage_agent, consumed(66), archon_core::now()).await;
     assert!(item_warnings(&h, &item.id).await.is_empty());
+    deliver(&h, &stage_agent, 65, 20).await;
+    assert!(
+        item_warnings(&h, &item.id).await.is_empty(),
+        "a consumed delivery stays read"
+    );
+    assert_eq!(
+        unread_keys(&h).await,
+        1,
+        "the cursor survives an empty inbox"
+    );
+    send(
+        &h,
+        &stage_agent,
+        json!({"type": "agent.completed"}),
+        archon_core::now(),
+    )
+    .await;
     assert_eq!(
         unread_keys(&h).await,
         0,
-        "the record goes with the last item"
+        "the record goes when the agent ends"
     );
 }

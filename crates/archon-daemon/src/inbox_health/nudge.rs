@@ -99,7 +99,9 @@ async fn new_intent(
         return Ok(None);
     };
     let latest = unread.latest_seq();
-    let after = cursor.max(unread.nudged_through);
+    let after = cursor
+        .max(unread.nudged_through)
+        .max(unread.consumed_through);
     if latest <= after {
         return Ok(None);
     }
@@ -342,10 +344,12 @@ async fn claim(
     let Some(mut unread) = read(&store, agent)? else {
         return Ok(false);
     };
+    // The live inbox proves the result exists. The bounded store may omit its sequence.
     if unread.item != snapshot.item
         || unread.nudged_through != snapshot.nudged_through
         || unread.pending_nudge != snapshot.pending_nudge
-        || (unread.pending_nudge.is_none() && !unread.contains(intent.through))
+        || intent.through <= unread.consumed_through
+        || intent.through > unread.latest_seq()
     {
         return Ok(false);
     }
@@ -376,7 +380,7 @@ async fn acknowledge(
         return Ok(());
     }
     assert!(
-        intent.through > unread.nudged_through,
+        intent.through > unread.nudged_through && intent.through > unread.consumed_through,
         "acknowledgements advance the watermark"
     );
     assert!(

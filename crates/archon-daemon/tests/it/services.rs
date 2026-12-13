@@ -247,6 +247,29 @@ async fn fresh_retry_cannot_expose_a_team_roles_service() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_team_role_cannot_set_aside_its_live_service() {
+    a_role_keeps_its_service(true, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_team_role_cannot_set_aside_a_service_registered_here_but_running_elsewhere() {
+    a_role_keeps_its_service(false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_team_role_cannot_set_aside_a_service_running_here_but_registered_elsewhere() {
+    a_role_keeps_its_service(true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_team_role_can_be_set_aside_while_an_unrelated_service_runs() {
+    a_role_keeps_its_service(false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn a_role_keeps_its_service(runs_in_role: bool, declares_in_role: bool) {
     let h = Harness::new().await;
     let (item, run) = start_team(&h, "leave the UI team service running").await;
     let ui = worker(&run, "ui");
@@ -259,10 +282,16 @@ async fn a_team_role_cannot_set_aside_its_live_service() {
     common::git(&ui, &["add", "vendor/lib"]);
     common::git(&ui, &["commit", "--quiet", "-m", "vendor lib"]);
 
-    let kept = start_kept(&ui);
+    let service_tree = if runs_in_role { &ui } else { &run.workspace };
+    let registration_tree = if declares_in_role {
+        &ui
+    } else {
+        &run.workspace
+    };
+    let kept = start_kept(service_tree);
     let _started = Started(vec![kept]);
     wait_for_sleep(kept);
-    declare(&ui, "deliverable", kept);
+    declare(registration_tree, "deliverable", kept);
     let retry = archon_daemon::worktree::team::ensure_worker(
         &h.repo,
         &run.workspace,
@@ -270,14 +299,24 @@ async fn a_team_role_cannot_set_aside_its_live_service() {
         &branch(&run, "ui", 2),
         &run.branch,
     );
-    assert!(
-        vendor.join("lib.rs").is_file() && runs(kept),
-        "the role's tree still serves"
-    );
-    assert!(
-        matches!(&retry, Err(ArchonError::InvalidTransition(why)) if why.contains(&kept.to_string())),
-        "{retry:?}"
-    );
+    assert!(runs(kept), "the service is still running");
+    if runs_in_role || declares_in_role {
+        assert!(
+            vendor.join("lib.rs").is_file(),
+            "the role's worktree was kept"
+        );
+        assert!(
+            matches!(&retry, Err(ArchonError::InvalidTransition(why)) if why.contains(&kept.to_string())),
+            "{retry:?}"
+        );
+    } else {
+        assert!(
+            retry
+                .expect("the unrelated service permits a retry")
+                .is_some()
+        );
+        assert!(!vendor.exists(), "the role has a fresh worktree");
+    }
     h.cli(Request::CancelItem {
         item: item.id,
         reason: None,

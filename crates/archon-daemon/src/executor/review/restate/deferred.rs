@@ -7,7 +7,7 @@ use super::{RecordAction, owing_stage, read_reviewer};
 use crate::context::DaemonContext;
 use crate::executor::{agent_hold, turn_lock};
 
-const DEFERRED_PREFIX: &str = "review_restate:";
+const DEFERRED_PREFIX: &str = "deferred_reviewer_record:";
 
 pub(super) async fn restate_reviewer(
     ctx: &DaemonContext,

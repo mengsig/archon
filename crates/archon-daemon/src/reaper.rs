@@ -210,6 +210,38 @@ pub fn kept_services(
     Ok(Vec::new())
 }
 
+/// Team services whose process or PID registration uses the role's worktree.
+#[cfg(target_os = "linux")]
+pub(crate) fn kept_services_for_role_move(role: &Path) -> Result<Vec<KeptService>, ArchonError> {
+    let team = role.parent().expect("a role belongs to a team");
+    let root = team.parent().expect("a team is below the worktree root");
+    let role = resolve_within(team, role)?;
+    let services = kept_services(root, team, true)?;
+    if services.is_empty() {
+        return Ok(services);
+    }
+    let declared_in_role = services::declared(&role)?;
+    let scan = Scan {
+        proc_root: Path::new("/proc"),
+        worktree: role,
+        kept: &declared_in_role,
+        uid: rustix::process::getuid().as_raw(),
+        me: std::process::id() as i32,
+    };
+    Ok(services
+        .into_iter()
+        .filter(|service| {
+            declared_in_role.contains(&service.pid)
+                || scan.matches(service.pid, Some(KEEP_ENTRY)).is_some()
+        })
+        .collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn kept_services_for_role_move(_role: &Path) -> Result<Vec<KeptService>, ArchonError> {
+    Ok(Vec::new())
+}
+
 /// [`reap`] before `worktree` is removed: what was running is ended and
 /// logged, and a process that survives SIGKILL refuses the removal.
 pub fn clear_for_removal(root: &Path, worktree: &Path) -> Result<(), ArchonError> {

@@ -38,6 +38,8 @@ struct Unread {
     overflow: Option<Overflow>,
     #[serde(default)]
     nudged_through: u64,
+    #[serde(default)]
+    consumed_through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_nudge: Option<nudge::PendingNudge>,
 }
@@ -52,21 +54,12 @@ struct Overflow {
 }
 
 impl Overflow {
-    fn earliest_seq(&self) -> u64 {
-        if self.first.0 == self.last.0 && self.count > 1 {
-            // Older records retained only the newest sequence after partial consumption.
-            return 1;
-        }
-        self.first.0
-    }
-
     fn covers(&self, seq: u64) -> bool {
-        (self.earliest_seq()..=self.last.0).contains(&seq)
+        (self.first.0..=self.last.0).contains(&seq)
     }
 
     fn add(&mut self, seq: u64, at: Timestamp) {
         assert!(!self.covers(seq), "a replay was filtered out");
-        self.first.0 = self.earliest_seq();
         if seq < self.first.0 {
             self.first = (seq, at);
         } else {
@@ -81,7 +74,7 @@ impl Overflow {
         if self.last.0 <= up_to {
             return None;
         }
-        if up_to < self.earliest_seq() {
+        if up_to < self.first.0 {
             return Some(self);
         }
         let most = u32::try_from(self.last.0 - up_to).unwrap_or(u32::MAX);
@@ -134,9 +127,7 @@ fn read(store: &Store, agent: &AetherAgentId) -> Result<Option<Unread>, ArchonEr
 }
 
 fn write(store: &mut Store, agent: &AetherAgentId, unread: &Unread) -> Result<(), ArchonError> {
-    if unread.since().is_none() {
-        return store.kv_delete(&key(agent));
-    }
+    // Even an empty inbox retains its cursor until the agent or item ends.
     let raw = serde_json::to_string(unread).expect("plain data encodes");
     store.kv_set(&key(agent), &raw)
 }
@@ -156,9 +147,10 @@ pub(crate) async fn delivered(
         pending: Vec::new(),
         overflow: None,
         nudged_through: 0,
+        consumed_through: 0,
         pending_nudge: None,
     });
-    if unread.contains(seq) {
+    if seq <= unread.consumed_through || unread.contains(seq) {
         return Ok(());
     }
     if unread.pending.len() >= MAX_KEPT {
@@ -191,6 +183,10 @@ pub(crate) async fn consumed(
     let Some(mut unread) = read(&store, agent)? else {
         return Ok(());
     };
+    if up_to <= unread.consumed_through {
+        return Ok(());
+    }
+    unread.consumed_through = up_to;
     unread.pending.retain(|(seq, _)| *seq > up_to);
     unread.overflow = unread.overflow.and_then(|o| o.after_taking(up_to));
     if unread

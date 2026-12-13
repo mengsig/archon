@@ -186,7 +186,8 @@ impl WorktreeManager {
 
     pub(crate) fn check_fresh_services(&self, root: &Path) -> Result<(), ArchonError> {
         let team = !team::present(&root.join(".git"))?;
-        require_services_stopped(&self.root, root, team)
+        let services = crate::reaper::kept_services(&self.root, root, team)?;
+        refuse_service_move(root, &services)
     }
 
     /// Where the shadow that checks out new worktrees ([`add_checked_out`]) lives.
@@ -227,13 +228,15 @@ impl WorktreeManager {
     }
 }
 
-fn require_services_stopped(root: &Path, tree: &Path, team: bool) -> Result<(), ArchonError> {
+fn refuse_service_move(
+    tree: &Path,
+    services: &[archon_core::run::KeptService],
+) -> Result<(), ArchonError> {
     assert!(tree.is_absolute(), "only absolute worktree paths are moved");
     assert!(
-        tree.starts_with(root) && tree != root,
-        "the worktree is below its root"
+        services.iter().all(|service| service.pid > 1),
+        "each service has a safe PID"
     );
-    let services = crate::reaper::kept_services(root, tree, team)?;
     if services.is_empty() {
         return Ok(());
     }
@@ -242,7 +245,7 @@ fn require_services_stopped(root: &Path, tree: &Path, team: bool) -> Result<(), 
         .map(|service| service.pid.to_string())
         .collect::<Vec<_>>();
     Err(ArchonError::InvalidTransition(format!(
-        "cannot move {} while a task-required service is running there (PIDs {}). \
+        "cannot move {} while it hosts or registers a task-required service (PIDs {}). \
          Stop the service before retrying this move.",
         tree.display(),
         pids.join(", ")

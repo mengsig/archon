@@ -77,6 +77,8 @@ async fn a_role_reviewer_returning_prose_twice_is_asked_once_then_replaced_once(
             .any(|(_, text)| text.contains("\"role\": \"code_reviewer\"")),
         "the replacement gets the role's shape: {notes:?}"
     );
+    h.dispatch().await;
+    assert_eq!(replacements(&h, &lead, &reviewer), 1);
 }
 
 #[tokio::test]

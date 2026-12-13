@@ -2,215 +2,85 @@
 
 ## 1.7.2
 
-Released YYYY-MM-DD.
+Released 2026-12-13.
 
-Archon 1.7.2 stops a stage agent's text-only end from passing or failing a
-stage silently, lets the orchestrator resume a stage agent, and makes item
-and pipeline pauses hold running agents with their context. It requires
-**Aether 1.5.4**. Archon protocol is 30. There is no store migration.
+Archon 1.7.2 requires **Aether 1.5.4 or later**. The recommended pairing is
+**Aether 1.5.5**. Archon protocol is 30. There is no Archon store migration.
 
-### Added
+### Upgrading
 
-- **A stage that ends in text waits for a decision.** When a stage agent ends
-  its turn in plain text (Aether's `ended_without_completion`) while its stage
-  still owes a ship record, review record or verdict, the stage stays live.
-  The orchestrator gets an urgent `stage_ended_in_text` trigger with the
-  item, stage, run, agent, last message and what is owed. It resumes the agent
-  or fails the stage; with no decision within 30 minutes the stage fails with
-  `TEXT-ONLY END: … no resume or fail decision came within 30 minutes`.
-- **`resume_agent` and `fail_stage`.** New MCP tools, and `archon
-  resume-agent <agt_…> "<message>"` and `archon fail-stage <agt_…> "<reason>"`.
-  `resume_agent` wakes a running stage's agent with a message (Aether's keyed
-  wake). It continues the same stage attempt on a new task in its worktree and
-  conversation; a kept agent between turns gets the message on its own task.
-  Past Aether's resume window the reply says the agent `restarted from its
-  checkpoint`. An agent Aether shows `running` is refused. An Aether older
-  than 1.5.4 is refused with `resuming an agent needs Aether 1.5.4 or later`.
-  archond stores each resume before it asks Aether, so one whose answer was
-  lost, or that a restart cut short, is asked again under the same key and
-  applied once; the held stage does not time out meanwhile. A decision is
-  bound to the task its caller saw: a second resume of the same end, or one
-  after the 30-minute window, is refused. While a stage is held or its resume
-  is pending, no late event, deadline, stall or timeout settles it; only the
-  decision does. An agent state Aether reports that Archon does not know is
-  refused, never guessed. A kept agent whose attempt recorded no task gets
-  the message on the task Aether holds it on, or with no task named when
-  Aether holds it on none; a resumed attempt then settles on the answer to
-  that message. A resume whose stage or run ended meanwhile stops any agent
-  it may have woken before it is dropped.
+Upgrade Aether first. Run `aether update --version v1.5.5` and restart
+aetherd if it is running an older release. Then run
+`archon update --yes --version v1.7.2`.
 
-- **Item pause.** `archon pause --item <qi_…>`, `/pause item <qi_…>` and the
-  `pause` tool's `item` scope hold the stage agents of one running item in
-  Aether, and `resume` continues them. An item that has not started, is
-  blocked with no run or has ended is refused. The pause ends with the item.
-- **`--hard` for a repository.** `archon pause --repo R --hard` (`/pause repo
-  R hard`) also pauses R's running agents. Like the global `--hard`, it is
-  the operator's, set and lifted from the `archon` CLI on archond's host or
-  by the operator's own `/archon` command: the orchestrator's tools, the web
-  app, a paired device of any role and an `archon` call made from an agent's
-  shell get `forbidden`.
-- **Status shows held agents.** `archon status`, the chat header and
-  `queue_status` list the pauses that hold agents and each held agent with
-  its stage, item, state (`paused`, `being paused`, `being resumed`, or `not
-  running` when Aether refused the pause) and what holds it.
-- **Follow-up issues.** `[review] follow_up_issues = "on"` (operator-only,
-  default off, per repository or global): shipping a pull request files one
-  deduplicated `archon-follow-up` GitHub issue per non-blocking review
-  follow-up and links them in its body. Issue text is redacted and never
-  carries briefs or operator text. A filing failure is shown on the item by
-  `archon queue show`, notified once, and never fails it. An issue GitHub
-  names in another case than the repository's slug (`Owner/Repo`) counts as
-  that repository's when created or reused.
-- **The operator can accept the risk of one direct item.**
-  `autonomy.escalate = off` (`archon queue add --escalate off`, `/archon item
-  qi_… escalate=off`, or `request_authority` citing the operator) has the
-  direct build go ahead on risky work and list each risk under "Risks
-  accepted by the operator" instead of escalating. Only the operator turns it
-  off, for exactly that item: an item queued for an external GitHub request,
-  an item imported from a GitHub issue (now recorded as `imported_from`; an
-  earlier import is known by its `imported` link or its `github:` import
-  key), an initiative member, and a restack fix or refresh archond queued
-  refuse it (work the operator queued onto a branch stays theirs); fixes
-  and refreshes made from the item never inherit it. Idempotency keys
-  starting `github:` are reserved for `import_issue`, and an import never
-  adopts an item holding an acceptance. The build prompt names only where
-  the operator said it, never the quoted words, which stay in the item's
-  citation and the Authority feed. Each stored set has an `escalate=off`
-  Authority entry naming its item, a cited enqueue's new item included,
-  written once with a marker in the same transaction. A set stored without
-  its entry, as a crash between writes leaves it, gets it at daemon start, at
-  build start (or the build does not start) and before a clear's own entry. A whole-message command is trimmed once before its evidence is
-  kept, so leading whitespace no longer leaves a blank quote that stopped
-  archond; a blank quote is refused, and a GitHub command whose words start
-  past the first 4000 characters is ignored. Failed outcome posts carry the
-  acceptance like the others, however long the title.
+### Running and pausing work
 
-### Changed
+- If a stage agent ends its turn in plain text while a required record is
+  still due, Archon holds the stage open and alerts the orchestrator. The
+  orchestrator can resume the same agent with a message or fail the stage.
+  You can also use `archon resume-agent` and `archon fail-stage`. If no
+  decision arrives within 30 minutes, Archon fails the stage and explains why.
+- Pausing an item or pipeline now holds its running agents, including their
+  workers and reviewers. Operators can also use `pause --repo R --hard`.
+  Status shows which agents are held and why. Once the last covering pause
+  is lifted, Archon continues the agents it paused with their context intact.
+- Archon recovers pending pauses and resumes after restarts and lost replies.
+  If a resume cannot be confirmed, Archon asks for a new decision instead of
+  leaving the stage stuck. A repeated resume also finishes a previously
+  unconfirmed release. Paused agents keep their context and are exempt from
+  stall detection while held. Item deadlines still apply.
+- A queued task that requires a running service can leave it available after
+  finishing. Stage instructions now tell agents how to keep those services
+  running, commit requested generated files, and check the actual exit
+  status of their work.
+- Agents map paths from the brief into their assigned worktree. Archon
+  also nudges idle stage leads when unread child results satisfy their wait.
+- Slow reads during verdict submission are retried. If Archon still cannot
+  check the record, it reports that and lets the agent resubmit.
+- An operator can use `--escalate off` on a direct item they queue to accept
+  its risks and continue with the quick build. Archon records the decision
+  for that item. It does not carry over to fixes or refreshes.
+- Fresh retries keep their item reserved while Compose shuts down, so other
+  items can be managed during cleanup. Archon rechecks the retry before it
+  moves the old worktree.
 
-- **Review scope is frozen across items on one change.** An `onto` item, a
-  plain retry or a fix item queued onto the same pull request no longer
-  re-opens code an earlier review already read: its role reviewers are judged
-  on the delta from the newest head an earlier review of the change read. A new
-  blocking finding outside that delta is recorded as a follow-up only when its
-  `category` is a low-stakes one (style, docs, documentation, naming,
-  readability, maintainability, simplification, test-coverage, test-gap, nit)
-  and its summary names no crash, panic, data loss, corruption or security
-  defect; a missing, unknown or any other category, such as correctness or
-  performance (which may be memory exhaustion), keeps it blocking. Blockers the
-  earlier item left open carry over by ID and hold the gate until a review
-  resolves them. A fresh retry is reviewed in full. Before, such items could
-  restart on findings in old code (PR #621).
-- **A role finding's `path:line` location gives its path.** A location
-  without a `./` prefix kept its line number in the path, so scope and
-  `Review-Fix` path checks never matched it.
+### Reviews
 
-- **A pipeline pause also holds the pipeline's running agents.** Until now it
-  only kept new items from starting. Item and pipeline pauses, and the
-  `--hard` ones, use Aether's keyed subtree pause: the stage's lead and every
-  reviewer and worker under it, on any engine, finish their turn and wait
-  with their conversation, worktree and task. Resume continues them where
-  they were instead of restarting the stage. A plain global or repository
-  pause still only starts no new work.
-- **Pauses are recorded before Aether is asked and retried under one key.**
-  archond keeps what each pause holds and, for every held agent, the pause or
-  resume it still owes with that step's own key. A lost answer, a stage that
-  starts or ends under a pause and a restart are all settled by the next
-  sweep under the stored key, so nothing is paused or resumed twice. An agent
-  covered by several pauses is resumed once, when the last is lifted, and
-  only if archond's own pause of it was acknowledged. Aether's resume of a
-  tree lifts a provider's quota suspension from an agent that is not paused,
-  so archond reads the tree before any resume and resumes it whole only when
-  every agent in it that can still act is paused by archond. Otherwise, for
-  example after someone resumed one agent alone, it resumes its own paused
-  agents one by one. Aether keeps the pause on a lead whose turn ended under
-  it and brings the lead back paused at its next wake: archond's resume of
-  the tree lifts that too. Where it cannot send that resume yet, because
-  another agent of the tree is not paused or is paused by someone else,
-  `archon resume` says so, status shows the agent as `being resumed`, and
-  archond finishes the resume once the tree's other agents have ended and
-  no pause of someone else is left in it.
-  Aether's pause of a tree also takes over an agent someone else paused and
-  names it in its answer like the rest, so archond reads which agents are
-  paused before it pauses a tree, beneath archived helpers too and with
-  those that ended under someone's pause of a tree, and never resumes
-  those: it resumes the other agents one by one, shows `a pause in
-  Aether that is not Archon's` in status, and asks for its own pause again
-  every minute. An agent someone else pauses between that read and archond's
-  pause counts as archond's. One paused later, alone or by a pause of a tree
-  made above the lead, is left paused by archond's resume, also when
-  archond's pause is asked again over it or its resume never reached Aether.
-- **A resume asked again finishes what the first left.** When Aether did not
-  answer a resume, status shows the agent as held by `a lifted pause (item
-  …)`, also beside a pause put in force since, and a second `archon resume`
-  of the same item, pipeline (one removed since included) or repository
-  asks Aether again and says which agents still did not follow, rather than
-  reporting success with the agent paused.
-- **A paused stage waits.** While a pause holds a stage it is not counted as
-  stalled, its text-end decision window does not run out (it starts again in
-  full on resume), `resume_agent` is refused, and an inspection clear or a
-  reviewer's quota release waits for the resume. A lead that had already
-  ended its turn is not paused by Aether; only its wake is held, and its
-  stage's timeout keeps running. A stage Aether holds paused has its timeout
-  moved like any held stage. An item's deadline keeps running under a pause.
+- Retries and follow-up items on the same pull request carry forward the
+  earlier review and focus on what changed since the last reviewed commit.
+  Unresolved blockers still count. Fresh retries get a whole-change review.
+  Operators can enable `review.follow_up_issues` to file and link deduplicated
+  GitHub issues for non-blocking findings.
+- Archon enforces reviewer effort caps, preserves eligible verdicts when a
+  review is restated, and lets an eligible replacement cover a refused
+  approval. A refusal, a re-check, or a model alias change no longer lets
+  an outstanding review disappear.
+- Archon reads a review record written as the reviewer's final message and
+  gives a reviewer one chance to repair a missing or unreadable record.
+  If the result remains unreadable, the stage fails unless a readable
+  verdict replaces it. Genuine reviewer outages still follow the existing
+  outage policy.
+- A review acceptance cannot clear blockers when its own summary contains
+  a contradictory verdict. A finding written as `path:line` is checked
+  against the scope of the review.
 
-### Fixed
+### Upgrades and lessons
 
-- **A hard pause cut short keeps its hard part.** `archon pause --hard` wrote
-  the dispatch pause and its hard marker in two writes and kept no list of
-  the agents it paused. A crash between the two left a plain pause over
-  paused agents, and its resume was sent to every running agent, paused by it
-  or not. The dispatch flag and the record of what the pause holds are now
-  one write, made before Aether is asked, and only agents archond paused are
-  resumed. A hard pause an older archond left is taken over by the first
-  sweep or the first pause or resume, so `archon resume` right after the
-  upgrade resumes its agents, also when their lead has ended since or a
-  quota hold was recorded for it first. That archond kept no list of what it
-  paused: archond takes as its pause the agents held by a whole-tree pause
-  made at the stage's lead, and leaves an agent paused alone or from above
-  the lead as it is. A whole-tree pause someone else made at the same lead
-  cannot be told from the old one and is resumed with it.
-- **A pause refused and then applied is released.** A pause Aether refused
-  was asked again a minute later with the refusal still on record. When that
-  retry paused the tree and its answer was lost, lifting the pause dropped
-  the step and left the agents paused. The refusal is now cleared, in the
-  store, before the pause is asked again.
-- **An inspection block is cleared under its own key.** The clear was keyed
-  by the stage and the clock hour, so a retry in the next hour sent a second
-  note and resume. It is keyed by the block now.
-- **A resume Aether never answers no longer holds a stage for good.** It is
-  given up after 30 minutes and three tries, one answered unreadably fails at
-  once, and the orchestrator is asked to decide again, also when the resume
-  came from `archon resume-agent`. A note's answer that
-  repeats the held end's words with the owed record now settles the stage,
-  and an agent cancelled after a note no longer leaves its stage live.
-- **A reviewer's record written in its final text is read.** A reviewer that
-  ended its turn in text with its JSON review record in the message (bare,
-  fenced, or after `Review result:`) was refused with "include a findings
-  array, empty for zero findings". When the result carries no structured
-  record, the text is read as one only when the record is the whole message:
-  one JSON object, bare or fenced, labelled at most `Review result:` and
-  followed at most by a `VERDICT:` line (fences of backticks or tildes). A record quoted among prose, such as
-  an example, is never read. A structured record always wins. A reviewer
-  with no record is asked once more, with its role, head and base, and its
-  lead is told to replace it only if that answer has none either.
-- **An unreadable review never ships unreviewed.** A reviewer's result that
-  Archon received but could not read as a verdict (a resolution that names no
-  finding, an unreadable verdict line, a head or base that does not resolve, a
-  coverage error) was treated as an infrastructure outage, so risk-high work
-  was delivered with "Review could not be completed: …; delivered
-  unreviewed". Such a reviewer is now asked once more for its record, even
-  when it gave one, and its lead is told if the answer is still unreadable.
-  Unless a later readable verdict of the same role (or the same reviewer)
-  replaces it, the stage fails with `Review record unreadable: reviewer
-  <agt_…>: <why>`, under the role and legacy gates alike; it no longer ships
-  as an outage note, a draft, or a pass another role's accept carried. A
-  restate that then crashes leaves the result unread, even when Aether lost
-  the answer to the ask, and a legacy verdict whose head or base names no
-  commit cannot vouch for an outage delivery. A ledger
-  outage recorded for the same result, including one an earlier archond kept,
-  is upgraded when the result is read again. Genuine outages (a reviewer that crashed, timed out, was cancelled,
-  had no task, said `"verdict": "unable"`, or whose result Aether could not
-  show) keep their delivery with a note.
+- `archon update`, `archon daemon upgrade` and chat release upgrades now
+  run the same resumable upgrade. They update Aether in the same run, show
+  its migration notes, and wait for the daemon handover to finish. Use
+  explicit targets for individual installs or `--no-restart` to install
+  the Archon binary alone.
+- Retracted lessons free space in their scope. Operators can use
+  `archon lessons prune --dry-run` to preview removing retracted lessons
+  and use `--stale-proposed DAYS` to include old, unused proposals. Lessons
+  needed by run history are kept.
+
+### Release checks
+
+- The startup-lock test waits for the process holding the lock to exit.
+  Release checks also cover the stage instructions, unreadable partial
+  re-reviews, and the full range of web client protocols supported by Archon.
 
 ## 1.7.1
 

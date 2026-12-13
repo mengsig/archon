@@ -9,10 +9,15 @@ this upgrade and earlier releases.
 
 ## From 1.7.1 to 1.7.2
 
-Upgrade Aether first with `aether update --version v1.5.6` and restart aetherd.
-Then run `archon update --yes --version v1.7.2`. Aether 1.5.6 is the tested
-pairing. Compatible installations of Aether 1.5.4 and 1.5.5 also work.
+For the automatic upgrade, run `archon update --yes --version v1.7.2`.
+For a manual upgrade, run `aether update --version v1.5.6`, restart aetherd,
+then upgrade Archon. Aether 1.5.6 is the tested pairing. Compatible
+installations of Aether 1.5.4 and 1.5.5 also work.
 Archon protocol is 30. Archon has no store migration for this upgrade.
+
+A pipeline pause saved by 1.7.1 still pauses dispatch only after the upgrade.
+Reissue the pipeline pause with `archon pause --pipeline <name>` to also hold
+its running stage agents.
 
 ## From 1.7.0 to 1.7.1
 

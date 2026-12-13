@@ -166,6 +166,79 @@ async fn a_pipeline_pause_holds_running_agents_and_starts_no_item() {
     );
 }
 
+#[tokio::test]
+async fn pipeline_pause_and_resume_exclude_an_unrelated_refused_pause() {
+    let h = Harness::new().await;
+    let (other, _, lead) = running_item(&h, "an item in another pipeline").await;
+    let (target, pipeline_lead) = running_direct(&h).await;
+    h.backend.fail_next_pause(ArchonError::Invalid(
+        "fixture refuses the item pause".into(),
+    ));
+    let refused = pause(&h, item_of(&other.id))
+        .await
+        .expect_err("the item's pause failed");
+    assert!(matches!(refused, ArchonError::Unavailable(why) if why.contains(lead.as_str())));
+
+    let paused = pause(&h, target.clone()).await;
+    assert_eq!(h.backend.paused(), vec![pipeline_lead.clone()]);
+    let resumed = lift(&h, target).await;
+    assert_eq!(h.backend.resume_keys(&pipeline_lead).len(), 1);
+    assert!(h.backend.paused().is_empty());
+    assert_eq!(held(&h, &lead).await.unwrap().0, AgentHoldState::Refused);
+    assert!(
+        matches!((&paused, &resumed), (Ok(Reply::Ok), Ok(Reply::Ok))),
+        "{paused:?}, {resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_resume_excludes_an_unrelated_pending_release() {
+    let h = Harness::new().await;
+    let (other, _, lead) = running_item(&h, "an item with a pending release").await;
+    let (target, pipeline_lead) = running_direct(&h).await;
+    let item_target = item_of(&other.id);
+    pause(&h, item_target.clone())
+        .await
+        .expect("pause the item");
+    pause(&h, target.clone()).await.expect("pause the pipeline");
+    h.backend.fail_next_tree_resume(ArchonError::Invalid(
+        "fixture refuses the item release".into(),
+    ));
+    for _ in 0..2 {
+        let refused = lift(&h, item_target.clone())
+            .await
+            .expect_err("item release pending");
+        assert!(matches!(refused, ArchonError::Unavailable(why) if why.contains(lead.as_str())));
+    }
+    let stored = entry(&h, &lead)
+        .await
+        .expect("the item release is still recorded");
+    assert_eq!(stored["pending"]["op"], "release");
+
+    lift(&h, target)
+        .await
+        .expect("the unrelated pipeline was resumed");
+    assert_eq!(h.backend.resume_keys(&pipeline_lead).len(), 1);
+    assert_eq!(h.backend.paused(), vec![lead]);
+}
+
+async fn running_direct(h: &Harness) -> (PauseTarget, AetherAgentId) {
+    let item = h
+        .enqueue_in("direct", "an independent pipeline", Default::default())
+        .await
+        .expect("queue a direct item");
+    h.dispatch().await;
+    let stage = h.stages(&item.id).await.pop().expect("the direct stage");
+    assert_eq!(stage.state, StageState::Running, "{stage:?}");
+    assert_eq!(item.pipeline, "direct");
+    (
+        PauseTarget::Pipeline {
+            name: item.pipeline,
+        },
+        agent(&stage),
+    )
+}
+
 /// Global and repository pauses keep their meaning: without `--hard` they
 /// start no new work and touch no agent.
 #[tokio::test]

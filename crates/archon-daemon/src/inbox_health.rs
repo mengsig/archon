@@ -38,6 +38,8 @@ struct Unread {
     overflow: Option<Overflow>,
     #[serde(default)]
     nudged_through: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_nudge: Option<nudge::PendingNudge>,
 }
 
 /// Unread items not kept one by one: their lowest and highest sequence
@@ -145,6 +147,7 @@ pub(crate) async fn delivered(
         pending: Vec::new(),
         overflow: None,
         nudged_through: 0,
+        pending_nudge: None,
     });
     if unread.contains(seq) {
         return Ok(());
@@ -181,6 +184,13 @@ pub(crate) async fn consumed(
     };
     unread.pending.retain(|(seq, _)| *seq > up_to);
     unread.overflow = unread.overflow.and_then(|o| o.after_taking(up_to));
+    if unread
+        .pending_nudge
+        .as_ref()
+        .is_some_and(|nudge| nudge.through <= up_to)
+    {
+        unread.pending_nudge = None;
+    }
     assert!(
         unread.pending.iter().all(|(seq, _)| *seq > up_to),
         "taken items are gone"

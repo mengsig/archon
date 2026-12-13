@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use archon_core::error::ArchonError;
 use archon_core::protocol::{GcReport, Reply, Request};
+use archon_core::queue::QueueItem;
 use archon_core::queue::QueueState;
 use archon_core::run::{KeptService, PipelineRun};
 
@@ -144,6 +146,102 @@ async fn a_task_required_service_survives_run_settlement() {
     assert!(ends(normal), "the ordinary service was stopped");
     assert!(ends(unregistered), "handoff requires PID registration");
     assert!(runs(kept), "the task-required service survived");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fresh_retry_cannot_expose_a_live_service_to_unforced_gc() {
+    let h = Harness::new().await;
+    let item = h.enqueue("leave a service up after cancellation").await;
+    h.dispatch().await;
+    let run = h.run(&item.id).await;
+    let kept = start_kept(&run.workspace);
+    let _started = Started(vec![kept]);
+    wait_for_sleep(kept);
+    declare(&run.workspace, "deliverable", kept);
+
+    let cache = h
+        .ctx
+        .paths
+        .cache()
+        .join(REPO_NAME)
+        .join("items")
+        .join(item.id.as_str());
+    assert!(cache.is_dir(), "the run has a build cache");
+    let cancel = || Request::CancelItem {
+        item: item.id.clone(),
+        reason: None,
+    };
+    h.cli(cancel()).await.expect("cancel the first run");
+    assert!(runs(kept), "the service was handed off");
+    assert_handoff_recorded(&h, &run, kept).await;
+    let fresh = h.cli(retry_service_item(&item, true)).await;
+    if fresh.is_err() {
+        h.cli(retry_service_item(&item, false))
+            .await
+            .expect("reuse the service worktree");
+    }
+    h.cli(cancel()).await.expect("cancel the queued retry");
+    let preview = collect(&h, true).await;
+    let sweep = collect(&h, false).await;
+    assert!(
+        runs(kept) && run.workspace.is_dir() && cache.is_dir(),
+        "unforced GC must keep the live service's workspace and cache: {sweep:?}"
+    );
+    for report in [preview, sweep] {
+        assert!(
+            report.skipped.iter().any(|(tree, why)| {
+                tree == &run.workspace && why.contains("task-required service is running")
+            }),
+            "{report:?}"
+        );
+    }
+    assert!(
+        matches!(fresh, Err(ArchonError::InvalidTransition(why)) if why.contains("task-required service") && why.contains(&kept.to_string())),
+        "fresh retry must explain which service prevents the move"
+    );
+}
+
+fn retry_service_item(item: &QueueItem, fresh: bool) -> Request {
+    Request::RetryItem {
+        item: item.id.clone(),
+        autonomy: None,
+        model_plan: None,
+        model_reasons: None,
+        fresh,
+        brief_append: None,
+        stage_timeouts: Default::default(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fresh_retry_cannot_expose_a_team_roles_service() {
+    let h = Harness::new().await;
+    let (item, run) = start_team(&h, "leave the UI team's app serving").await;
+    let ui = worker(&run, "ui");
+    let kept = start_kept(&ui);
+    let _started = Started(vec![kept]);
+    wait_for_sleep(kept);
+    declare(&ui, "deliverable", kept);
+
+    h.cli(Request::CancelItem {
+        item: item.id.clone(),
+        reason: None,
+    })
+    .await
+    .expect("cancel the team run");
+    assert!(runs(kept), "the role handed off its service");
+    assert_handoff_recorded(&h, &run, kept).await;
+    let refused = h.cli(retry_service_item(&item, true)).await;
+    assert!(
+        matches!(&refused, Err(ArchonError::InvalidTransition(why)) if why.contains(&kept.to_string())),
+        "{refused:?}"
+    );
+    assert!(
+        run.workspace.is_dir() && ui.is_dir(),
+        "neither workspace moved"
+    );
 }
 
 #[cfg(target_os = "linux")]

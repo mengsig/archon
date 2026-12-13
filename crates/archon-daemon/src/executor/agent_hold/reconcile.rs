@@ -1,6 +1,6 @@
 //! The pass that brings Aether in line with the ledger (rules 1 to 3 and 5).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
@@ -28,7 +28,7 @@ const LEAD_WAITS: &str = "its lead ended under the pause, which Aether lifts fro
 /// How far one pass got in Aether.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
-    /// Agents the pass looked at: held, or with a hold to lift.
+    /// Agents counted for the request or maintenance pass.
     pub agents: usize,
     /// One line per agent Aether did not answer or refused, naming it.
     pub failures: Vec<String>,
@@ -100,22 +100,43 @@ async fn pass_lock(ctx: &DaemonContext) -> tokio::sync::OwnedMutexGuard<()> {
 /// Pause every tree a scope covers and release every tree none covers any
 /// more. The tally names each agent left for the next pass and its stored key.
 pub(crate) async fn reconcile(ctx: &DaemonContext) -> Result<Tally, ArchonError> {
+    reconcile_pass(ctx, None).await
+}
+
+pub(crate) async fn reconcile_scope(
+    ctx: &DaemonContext,
+    scope: &Scope,
+    paused: bool,
+) -> Result<Tally, ArchonError> {
+    reconcile_pass(ctx, Some((scope, paused))).await
+}
+
+async fn reconcile_pass(
+    ctx: &DaemonContext,
+    request: Option<(&Scope, bool)>,
+) -> Result<Tally, ArchonError> {
     let _pass = pass_lock(ctx).await;
     let agents = {
         let mut store = ctx.store.lock().await;
         super::adopt_legacy(&mut store)?;
         prune(&mut store)?;
-        due(&store)?
+        due(&store, request)?
     };
     let mut tally = Tally::default();
-    for agent in agents {
-        tally.agents += 1;
+    for (agent, report) in agents {
         // Boxed: the pass is awaited deep inside the sweep's and a request's future.
         let settled = match Box::pin(settle(ctx, &agent)).await {
             Ok(settled) => settled,
             Err(error) if error.is_store() => return Err(error),
             Err(error) => Settled::Failed(error.to_string()),
         };
+        if !report {
+            if let Settled::Failed(why) = settled {
+                tracing::warn!(%agent, %why, "another pause scope is still settling");
+            }
+            continue;
+        }
+        tally.agents += 1;
         match settled {
             Settled::Done => {}
             Settled::Waiting(why) => tally.failures.push(format!("{agent}: {why}")),
@@ -162,20 +183,35 @@ fn prune(store: &mut Store) -> Result<(), ArchonError> {
     Ok(())
 }
 
-/// The agents with an entry, and the leads of running stages a scope covers.
-fn due(store: &Store) -> Result<BTreeSet<AetherAgentId>, ArchonError> {
-    let mut agents: BTreeSet<AetherAgentId> =
-        entries(store)?.into_iter().map(|e| e.agent).collect();
+/// Plan the reconciliation pass and mark the agents counted in its tally.
+fn due(
+    store: &Store,
+    request: Option<(&Scope, bool)>,
+) -> Result<BTreeMap<AetherAgentId, bool>, ArchonError> {
+    let request = request.map(|(scope, paused)| (scope.label(), paused));
+    let resumed_scope = request.as_ref().filter(|(_, paused)| !paused);
+    let mut agents: BTreeMap<_, _> = entries(store)?
+        .into_iter()
+        .map(|entry| {
+            let report =
+                request.is_none() || resumed_scope.is_some_and(|(label, _)| entry.owes_lift(label));
+            (entry.agent, report)
+        })
+        .collect();
     let in_force = scopes(store)?;
     if in_force.is_empty() {
         return Ok(agents);
     }
     for stage in store.live_stage_runs()? {
-        if covering(store, &in_force, &stage)?.is_empty() {
+        let scopes = covering(store, &in_force, &stage)?;
+        if scopes.is_empty() {
             continue;
         }
         let lead = stage.aether_agent.expect("a covered stage has a lead");
-        agents.insert(lead);
+        let report = request
+            .as_ref()
+            .is_none_or(|(label, paused)| *paused && scopes.contains(label));
+        *agents.entry(lead).or_default() |= report;
     }
     Ok(agents)
 }

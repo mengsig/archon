@@ -187,6 +187,96 @@ async fn stage_health_nudges_an_idle_lead_once_for_unread_reviews() {
 }
 
 #[tokio::test]
+async fn stage_health_retries_a_refused_nudge() {
+    let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+    fake.script("trigger", Scripted::refuse("busy", "try again"));
+    retry_nudge(&h, &fake, &lead, false).await;
+}
+
+#[tokio::test]
+async fn stage_health_retries_the_same_nudge_after_a_lost_reply() {
+    let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+    fake.script("trigger", Scripted::Hangup { notice: None });
+    retry_nudge(&h, &fake, &lead, true).await;
+}
+
+#[tokio::test]
+async fn stage_health_drops_a_refused_nudge_once_the_results_are_read() {
+    let status = waiting_for_both_reviews();
+    let (h, fake, lead) = lead_with_unread_reviews(status.clone(), 2).await;
+    fake.script("trigger", Scripted::refuse("busy", "try again"));
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger").len(), 1);
+
+    deliver(&h, &lead, 3, 1).await;
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = status;
+    view["inbox_cursor"] = json!(2);
+    fake.script("get_agent", Scripted::reply("agent", view));
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([])));
+
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger").len(), 1);
+    let unread = unread_wake_record(&h, &lead).await;
+    assert_eq!(unread["pending"][0][0], json!(3));
+    assert_eq!(unread["nudged_through"], json!(0));
+    assert!(unread.get("pending_nudge").is_none());
+}
+
+async fn retry_nudge(h: &Harness, fake: &FakeAether, lead: &AetherAgentId, reconnect: bool) {
+    h.dispatch().await;
+    let first = fake.received_named("trigger");
+    assert_eq!(first.len(), 1, "first trigger attempt");
+    assert_eq!(first[0]["agent"], json!(lead));
+    let unacknowledged = unread_wake_record(h, lead).await;
+
+    if reconnect {
+        let client = archon_aether::AetherClient::connect(&fake.endpoint())
+            .await
+            .unwrap();
+        h.ctx
+            .aether
+            .replace(Some(std::sync::Arc::new(client)))
+            .unwrap();
+    }
+    // A retry carries the saved intent, even when the original lookup changes.
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([])));
+    h.dispatch().await;
+    let attempts = fake.received_named("trigger");
+    assert_eq!(attempts.len(), 2, "the unacknowledged trigger is retried");
+    for field in ["agent", "source", "idempotency_key", "payload"] {
+        assert_eq!(attempts[0][field], attempts[1][field], "same {field}");
+    }
+    assert_eq!(unacknowledged["nudged_through"], json!(0));
+    assert_eq!(
+        unacknowledged["pending_nudge"]["key"],
+        attempts[0]["idempotency_key"]
+    );
+    assert_eq!(
+        unacknowledged["pending_nudge"]["payload"],
+        attempts[0]["payload"]
+    );
+    let acknowledged = unread_wake_record(h, lead).await;
+    assert_eq!(acknowledged["nudged_through"], json!(2));
+    assert!(acknowledged.get("pending_nudge").is_none());
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger"), attempts);
+}
+
+async fn unread_wake_record(h: &Harness, lead: &AetherAgentId) -> Value {
+    let key = format!("inbox_unread_{lead}");
+    let store = h.ctx.store.lock().await;
+    let raw = store
+        .kv_get(&key)
+        .unwrap()
+        .expect("unread results recorded");
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    assert!(record["item"].is_string(), "{record}");
+    assert!(record["pending"].is_array(), "{record}");
+    record
+}
+
+#[tokio::test]
 async fn stage_health_leaves_an_active_leads_unread_reviews_alone() {
     let (h, fake, _) = lead_with_unread_reviews(json!({"state": "running", "turn": 2}), 2).await;
     h.dispatch().await;

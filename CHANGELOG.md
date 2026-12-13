@@ -4,12 +4,12 @@
 
 Released 2026-12-13.
 
-Archon 1.7.2 pairs with **Aether 1.5.6**. Upgrade Aether first with
-`aether update --version v1.5.6` and restart aetherd. Then run
-`archon update --yes --version v1.7.2`. The minimum is Aether 1.5.4, and
-compatible installations of 1.5.4 and 1.5.5 still work. The installer uses
-Aether 1.5.6 when installing Aether for the first time. Archon protocol is 30.
-This release requires no Archon store migration.
+Archon 1.7.2 pairs with **Aether 1.5.6**. For a manual upgrade, run
+`aether update --version v1.5.6`, restart aetherd, then upgrade Archon.
+For the automatic upgrade, run `archon update --yes --version v1.7.2`.
+The minimum is Aether 1.5.4, and compatible installations of 1.5.4 and 1.5.5
+still work. The installer uses Aether 1.5.6 when installing Aether for the first
+time. Archon protocol is 30. This release requires no Archon store migration.
 
 ### Changes
 
@@ -24,8 +24,9 @@ This release requires no Archon store migration.
   Archon records pause and wake requests across restarts, limits retry attempts
   for unanswered wakes, and preserves other Aether pauses it detects.
 - The CLI, daemon command, and chat now use the same resumable release upgrade.
-  It updates Aether first, hands over the daemons, and replaces and briefs the
-  orchestrator. Confirmed Aether upgrades can proceed through installer prompts
+  It replaces the Archon binary first, runs the Aether updater, hands over the
+  daemons, and replaces and briefs the orchestrator.
+  Confirmed Aether upgrades can proceed through installer prompts
   and show progress while Aether starts and migrates its store if needed.
 - Retracted lessons free space for active lessons. Operators can use
   `archon lessons prune` to preview or remove retracted lessons and, optionally,

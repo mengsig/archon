@@ -165,6 +165,7 @@ impl WorktreeManager {
             )));
         }
         let root = self.path_for(repo_name, item);
+        self.check_fresh_services(&root)?;
         let tree = if team::present(&root.join(".git"))? {
             root
         } else {
@@ -181,6 +182,32 @@ impl WorktreeManager {
         );
         assert_eq!(aside.worktree, tree, "the run worktree was set aside");
         Ok(Some(aside))
+    }
+
+    pub(crate) fn check_fresh_services(&self, root: &Path) -> Result<(), ArchonError> {
+        assert!(
+            root.starts_with(&self.root),
+            "fresh retries use managed worktrees"
+        );
+        assert!(
+            root != self.root,
+            "the item's root is below the worktree root"
+        );
+        let team = !team::present(&root.join(".git"))?;
+        let services = crate::reaper::kept_services(&self.root, root, team)?;
+        if services.is_empty() {
+            return Ok(());
+        }
+        let pids = services
+            .iter()
+            .map(|service| service.pid.to_string())
+            .collect::<Vec<_>>();
+        Err(ArchonError::InvalidTransition(format!(
+            "cannot retry fresh while a task-required service is running in {} (PIDs {}). \
+             Stop the service before retrying fresh, or retry without fresh.",
+            root.display(),
+            pids.join(", ")
+        )))
     }
 
     /// Where the shadow that checks out new worktrees ([`add_checked_out`]) lives.

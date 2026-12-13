@@ -101,7 +101,7 @@ use archon_core::run::{StageRun, StageState};
 use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use reconcile::{Tally, reconcile};
+pub(crate) use reconcile::{Tally, reconcile, reconcile_scope};
 
 const SCOPE_PREFIX: &str = "pause_scope:";
 const ENTRY_PREFIX: &str = "agent_hold:";
@@ -274,6 +274,15 @@ impl Entry {
         !self.scopes.is_empty() || self.paused || self.pending.is_some()
     }
 
+    fn owes_lift(&self, label: &str) -> bool {
+        self.pause_held()
+            && self
+                .lifted
+                .iter()
+                .chain(&self.scopes)
+                .any(|held| held == label)
+    }
+
     /// Whether nothing is left to record: the entry goes.
     fn idle(&self) -> bool {
         !self.pause_held() && self.inspection.is_none() && !self.quota
@@ -439,10 +448,7 @@ pub(crate) fn in_force(store: &Store, scope: &Scope) -> Result<bool, ArchonError
 /// resume of it that Aether has not answered yet, so a retry asks again.
 pub(crate) fn lifting(store: &Store, scope: &Scope) -> Result<bool, ArchonError> {
     let label = scope.label();
-    let owes = |entry: &Entry| {
-        entry.pause_held() && (entry.lifted.contains(&label) || entry.scopes.contains(&label))
-    };
-    Ok(entries(store)?.iter().any(owes))
+    Ok(entries(store)?.iter().any(|entry| entry.owes_lift(&label)))
 }
 
 /// Write the dispatch pause `state` and put `scope` in force (`held`) or

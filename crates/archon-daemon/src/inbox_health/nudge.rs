@@ -8,9 +8,9 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::{Unread, read, running_stage_of, unread_inboxes, write};
+use super::{Unread, consumed, read, running_stage_of, unread_inboxes, write};
 use crate::context::DaemonContext;
 
 /// Give Aether's normal wake a few scheduler ticks before intervening.
@@ -62,13 +62,39 @@ async fn check_lead(
 ) -> Result<(), ArchonError> {
     let client = ctx.aether.client()?;
     let lead = client.get_agent(agent).await?;
-    let Some(cursor) = waiting_cursor(&lead) else {
+    assert_eq!(&lead.id, agent, "the wake targets the tracked lead");
+    let intent = match &unread.pending_nudge {
+        Some(pending) => retry_intent(ctx, &client, &lead, pending).await?,
+        None => new_intent(&client, &lead, unread, cutoff).await?,
+    };
+    let Some(intent) = intent else {
         return Ok(());
+    };
+    if claim(ctx, agent, unread, &intent).await? {
+        client
+            .trigger(agent, intent.payload.clone(), &intent.key)
+            .await?;
+        acknowledge(ctx, agent, &unread.item, &intent).await?;
+        tracing::info!(%agent, through = intent.through, "nudged lead with unread child results");
+    }
+    Ok(())
+}
+
+async fn new_intent(
+    client: &AetherClient,
+    lead: &Agent,
+    unread: &Unread,
+    cutoff: Timestamp,
+) -> Result<Option<PendingNudge>, ArchonError> {
+    assert!(unread.pending_nudge.is_none(), "creating a new wake intent");
+    let agent = &lead.id;
+    let Some(cursor) = waiting_cursor(lead) else {
+        return Ok(None);
     };
     let latest = unread.latest_seq();
     let after = cursor.max(unread.nudged_through);
     if latest <= after {
-        return Ok(());
+        return Ok(None);
     }
     let inbox = client.inbox_after(agent, after).await?;
     let in_scope = inbox.partition_point(|entry| entry.seq <= latest);
@@ -77,28 +103,59 @@ async fn check_lead(
         .iter()
         .all(|entry| matches!(entry.kind, InboxKind::Other))
     {
-        return Ok(());
+        return Ok(None);
     }
-    let children = direct_children(&client, agent).await?;
+    let children = direct_children(client, agent).await?;
     let lead = client.get_agent(agent).await?;
     let Some(cursor) = waiting_cursor(&lead) else {
-        return Ok(());
+        return Ok(None);
     };
     let after = after.max(cursor);
     let Some(nudge) = nudge_for(inbox, &children, after, cutoff) else {
-        return Ok(());
+        return Ok(None);
     };
     if !wait_satisfied(&lead, &children)? {
-        return Ok(());
+        return Ok(None);
     }
-    if claim(ctx, agent, &unread.item, after, nudge.through).await? {
-        let key = format!("inbox-health:{agent}:{}", nudge.through);
-        client
-            .trigger(agent, serde_json::json!({"note": nudge.note}), &key)
-            .await?;
-        tracing::info!(%agent, through = nudge.through, "nudged lead with unread child results");
+    assert!(
+        nudge.through <= latest,
+        "only tracked results justify a wake"
+    );
+    Ok(Some(PendingNudge {
+        through: nudge.through,
+        key: format!("inbox-health:{agent}:{}", nudge.through),
+        payload: serde_json::json!({"note": nudge.note}),
+    }))
+}
+
+async fn retry_intent(
+    ctx: &DaemonContext,
+    client: &AetherClient,
+    lead: &Agent,
+    intent: &PendingNudge,
+) -> Result<Option<PendingNudge>, ArchonError> {
+    assert!(intent.through > 0, "a wake covers at least one result");
+    assert!(!intent.key.is_empty(), "every wake is keyed");
+    if let Some(cursor) = lead.inbox_cursor.filter(|cursor| *cursor >= intent.through) {
+        consumed(ctx, &lead.id, cursor).await?;
+        return Ok(None);
     }
-    Ok(())
+    if waiting_cursor(lead).is_none() {
+        return Ok(None);
+    }
+    let children = direct_children(client, &lead.id).await?;
+    let current = client.get_agent(&lead.id).await?;
+    if let Some(cursor) = current
+        .inbox_cursor
+        .filter(|cursor| *cursor >= intent.through)
+    {
+        consumed(ctx, &lead.id, cursor).await?;
+        return Ok(None);
+    }
+    if waiting_cursor(&current).is_some() && wait_satisfied(&current, &children)? {
+        return Ok(Some(intent.clone()));
+    }
+    Ok(None)
 }
 
 fn waiting_cursor(agent: &Agent) -> Option<u64> {
@@ -251,31 +308,69 @@ fn nudge_for(
     })
 }
 
-/// Record the attempt before sending: even a lost reply cannot cause a second nudge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct PendingNudge {
+    pub(super) through: u64,
+    key: String,
+    payload: serde_json::Value,
+}
+
+/// Persist the exact command before sending it so a lost reply can be retried.
 async fn claim(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
-    item: &QueueItemId,
-    after: u64,
-    through: u64,
+    snapshot: &Unread,
+    intent: &PendingNudge,
 ) -> Result<bool, ArchonError> {
-    assert!(through > after, "claiming fresh results");
+    assert!(
+        intent.through > snapshot.nudged_through,
+        "claiming fresh results"
+    );
+    assert!(
+        intent.through <= snapshot.latest_seq(),
+        "the wake covers tracked results"
+    );
     let mut store = ctx.store.lock().await;
     let Some(mut unread) = read(&store, agent)? else {
         return Ok(false);
     };
-    if &unread.item != item
-        || unread.nudged_through > after
-        || !unread.contains(through)
-        || running_stage_of(&store, item, agent)?.is_none()
+    if unread.item != snapshot.item
+        || unread.nudged_through != snapshot.nudged_through
+        || unread.pending_nudge != snapshot.pending_nudge
+        || (unread.pending_nudge.is_none() && !unread.contains(intent.through))
+        || running_stage_of(&store, &unread.item, agent)?.is_none()
     {
         return Ok(false);
     }
-    assert!(
-        through > unread.nudged_through,
-        "claims advance the inbox watermark"
-    );
-    unread.nudged_through = through;
-    write(&mut store, agent, &unread)?;
+    if unread.pending_nudge.is_none() {
+        unread.pending_nudge = Some(intent.clone());
+        write(&mut store, agent, &unread)?;
+    }
     Ok(true)
+}
+
+async fn acknowledge(
+    ctx: &DaemonContext,
+    agent: &AetherAgentId,
+    item: &QueueItemId,
+    intent: &PendingNudge,
+) -> Result<(), ArchonError> {
+    let mut store = ctx.store.lock().await;
+    let Some(mut unread) = read(&store, agent)? else {
+        return Ok(());
+    };
+    if &unread.item != item || unread.pending_nudge.as_ref() != Some(intent) {
+        return Ok(());
+    }
+    assert!(
+        intent.through > unread.nudged_through,
+        "acknowledgements advance the watermark"
+    );
+    assert!(
+        intent.through <= unread.latest_seq(),
+        "consumption clears the pending wake"
+    );
+    unread.nudged_through = intent.through;
+    unread.pending_nudge = None;
+    write(&mut store, agent, &unread)
 }

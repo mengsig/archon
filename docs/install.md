@@ -179,9 +179,11 @@ short while another run has more than one agent. An archond on another protocol 
 on its signal. Running stage agents recover in Aether. The updater retries
 an orchestrator replacement that archond refuses while its Aether link is
 down for up to two minutes before it stops at that step. In shared mode the
-operator controls when the shared aetherd restarts. A configured handover
-checks the installed versions it can manage and leaves an unstarted
-installation ready for its first launch.
+operator controls the shared aetherd restart during Archon's handover. The
+Aether updater runs with `--yes` and can restart older unmanaged Aether
+instances under the same user, which may interrupt other clients. A
+configured handover checks the installed versions it can manage and leaves
+an unstarted installation ready for its first launch.
 
 Watch progress in the invoking terminal or with `archon status`, including
 when archond is down. The feed replays the steps that ran during downtime
@@ -198,8 +200,7 @@ With noninteractive input, `archon update` runs the whole upgrade without
 a prompt. Terminal input asks on stderr, including with `--json` or when
 stdout is redirected. Use `--yes` to skip the prompt or `--no-restart` to
 install only the Archon binary. The whole upgrade passes `--yes` to Aether, which
-accepts the release's one-way migration if it has one. Aether can also
-restart older unmanaged daemons under the same user. For the first upgrade
+accepts the release's one-way migration if it has one. For the first upgrade
 from a CLI that predates the detached updater, install the new release
 binary first. Older protocol handover uses the guarded socket peer and
 data lock check on Linux with pidfds. Some historical releases require

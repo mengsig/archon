@@ -537,7 +537,7 @@ pub(super) async fn pause(
     let Some(scope) = &change.scope else {
         return Ok(Reply::Ok);
     };
-    let tally = agent_hold::reconcile(ctx).await?;
+    let tally = agent_hold::reconcile_scope(ctx, scope, paused).await?;
     agents_settled(scope, &target, paused, &tally)
 }
 

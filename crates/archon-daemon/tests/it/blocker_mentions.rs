@@ -80,6 +80,33 @@ async fn refusal(
     review["unverified"].as_str().map(str::to_owned)
 }
 
+async fn check_resolution(
+    h: &Harness,
+    lead: &StageRun,
+    workspace: &Path,
+    reviewer: AetherAgentId,
+    all_resolved: bool,
+) {
+    let reviewers = [reviewer];
+    if all_resolved {
+        assert_eq!(refusal(h, lead, workspace, &reviewers).await, None);
+        return;
+    }
+    finish(h, &record(workspace), &reviewers).await;
+    let state = stage_of(h, lead).await.state;
+    let StageState::Failed { error } = state else {
+        panic!("an unreadable review fails the stage: {state:?}");
+    };
+    assert!(
+        error.starts_with(&format!(
+            "Review record unreadable: reviewer {}:",
+            reviewers[0]
+        )),
+        "{error}"
+    );
+    assert!(error.contains("it passes but"), "{error}");
+}
+
 /// Run one fails the change and has a re-review resolve the first `resolved` of the two
 /// blockers. A retry's delta pass resolves the rest, read from that re-review's head if it
 /// resolved both, and from the failed head (the only one it can anchor on) if it did not.
@@ -137,11 +164,7 @@ async fn a_pass_naming_blockers_is_judged_by_the_ids_open_before_it() {
         let second = change(&workspace);
         let heads = (&second["commit"], &first["commit"]);
         let pass = says_fixed(&h, &lead, heads, &ids[..resolved]).await;
-        let refused = refusal(&h, &lead, &workspace, &[pass]).await;
-        match resolved {
-            2 => assert_eq!(refused, None),
-            _ => assert!(refused.is_some_and(|why| why.contains("it passes but"))),
-        }
+        check_resolution(&h, &lead, &workspace, pass, resolved == ids.len()).await;
     }
 }
 
@@ -167,11 +190,7 @@ async fn a_same_run_retry_must_resolve_every_handed_on_blocker() {
         // A resumed attempt reads whole: it does not anchor on the earlier one unnamed.
         let heads = (&second["commit"], &Value::Null);
         let pass = says_fixed(&h, &resumed, heads, &ids[..resolved]).await;
-        let refused = refusal(&h, &resumed, &workspace, &[pass]).await;
-        match resolved {
-            2 => assert_eq!(refused, None),
-            _ => assert!(refused.is_some_and(|why| why.contains("it passes but"))),
-        }
+        check_resolution(&h, &resumed, &workspace, pass, resolved == ids.len()).await;
     }
 }
 

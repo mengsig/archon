@@ -1357,19 +1357,33 @@ pub(super) struct Retry {
 /// and an amended brief; items it blocked and nothing else blocks are
 /// queued again. A fresh retry first sets the item's run worktree aside,
 /// so the new run forks a new branch from the base branch.
+/// A cited retry borrows the serialization held by its authority caller.
 pub(super) async fn retry(
     ctx: &DaemonContext,
     id: &QueueItemId,
     retry: Retry,
     by: Authority,
+    mut changes: Option<tokio::sync::MutexGuard<'_, ()>>,
 ) -> Result<Reply, ArchonError> {
     let current = ctx.store.lock().await.item(id)?;
     let (env, base, spec) = item_pipeline(ctx, &current).await?;
     let prepared = prepare_retry(ctx, &current, (&env, &base, &spec), retry, by).await?;
     let brief_append = prepared.retry.brief_append.clone();
-    let reserved = match prepared.retry.fresh {
-        true => Some(reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?),
-        false => None,
+    let reserved = if prepared.retry.fresh {
+        let reserved = reserve_fresh(ctx, fresh_repo(&env, &spec)?, id).await?;
+        let settings =
+            (changes.is_some() && prepared.retry.autonomy.is_none()).then(|| env.effective(ctx));
+        if settings.is_some() {
+            drop(changes.take());
+        }
+        reserved.tear_down(ctx, id).await?;
+        if let Some(settings) = settings {
+            changes = Some(ctx.authority_changes.lock().await);
+            check_fresh_snapshot(ctx, &current, (&env, &base, &spec), &settings).await?;
+        }
+        Some(reserved)
+    } else {
+        None
     };
     let risk_note = prepared.risk_note.clone();
     let (item, fresh_note, dropped) =
@@ -1387,6 +1401,7 @@ pub(super) async fn retry(
     if let Some(level) = dropped {
         note_dropped_review(ctx, &item, level).await;
     }
+    drop(changes);
     ctx.dispatch.notify_one();
     Ok(Reply::Item(item))
 }
@@ -1694,9 +1709,24 @@ struct Reserved {
     _mark: crate::gc::Mark,
 }
 
-/// Mark the item, still finished, then tear down the Compose stacks in its
-/// worktree outside the run table, as Docker may take minutes; before the
-/// move, as a stack's labels name the directory it ran in.
+impl Reserved {
+    /// Tear down before the move, while the stack's labels still locate it.
+    async fn tear_down(&self, ctx: &DaemonContext, id: &QueueItemId) -> Result<(), ArchonError> {
+        assert!(
+            ctx.collecting.contains(id),
+            "the fresh retry holds its item"
+        );
+        let tree = WorktreeManager::new(
+            ctx.paths.worktrees.clone(),
+            ctx.config.worktrees.branch_prefix.clone(),
+        )
+        .path_for(&self.repo.name, id);
+        assert!(tree.starts_with(&ctx.paths.worktrees), "an item worktree");
+        crate::compose::tear_down(ctx, id, &tree, "before its fresh retry").await
+    }
+}
+
+/// Mark the item while it is still finished. Docker runs outside the run table.
 async fn reserve_fresh(
     ctx: &DaemonContext,
     repo: Repo,
@@ -1713,18 +1743,37 @@ async fn reserve_fresh(
             ))
         })?
     };
-    assert!(
-        ctx.collecting.contains(id),
-        "the fresh retry holds its item"
-    );
-    let tree = WorktreeManager::new(
-        ctx.paths.worktrees.clone(),
-        ctx.config.worktrees.branch_prefix.clone(),
-    )
-    .path_for(&repo.name, id);
-    assert!(tree.starts_with(&ctx.paths.worktrees), "an item worktree");
-    crate::compose::tear_down(ctx, id, &tree, "before its fresh retry").await?;
     Ok(Reserved { repo, _mark: mark })
+}
+
+/// The authority mutex may have admitted other changes during teardown.
+/// Recheck what the retry was validated against before moving the worktree.
+async fn check_fresh_snapshot(
+    ctx: &DaemonContext,
+    item: &QueueItem,
+    (env, base, spec): (&RepoEnv, &PipelineSpec, &PipelineSpec),
+    settings: &archon_core::settings::EffectiveSettings,
+) -> Result<(), ArchonError> {
+    assert!(
+        ctx.collecting.contains(&item.id),
+        "the retry still holds its mark"
+    );
+    assert_eq!(spec.file.pipeline.workspace, WorkspaceMode::Worktree);
+    let loaded = ctx.store.lock().await.item(&item.id)?;
+    let (now_env, now_base, now_spec) = item_pipeline(ctx, &loaded).await?;
+    if loaded != *item
+        || now_env.repo != env.repo
+        || now_env.config != env.config
+        || now_base != *base
+        || now_spec != *spec
+        || now_env.effective(ctx) != *settings
+    {
+        return Err(ArchonError::Unavailable(format!(
+            "item {} or its settings changed during stack teardown; send the fresh retry again",
+            item.id
+        )));
+    }
+    Ok(())
 }
 
 /// What a fresh retry did before its item is queued again.

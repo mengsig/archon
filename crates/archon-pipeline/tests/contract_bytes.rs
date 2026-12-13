@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use archon_core::catalog::StageKind;
+use archon_core::catalog::{StageKind, WorkspaceMode};
 use archon_pipeline::Catalog;
 use archon_pipeline::contract::{self, TeamPart};
 use archon_pipeline::spec::{PipelineSpec, Scenarios, StageSpec};
@@ -22,6 +22,13 @@ const POLICY: &str = "any model the policy allows";
 /// grew 100 B when the contract said the Aether parent never replies, and a
 /// work stage's 200 B when the request's own constraints outranked its process.
 const PLAIN_BUDGET: usize = 3_950;
+/// Worktree service handoff (+161 B, #657) and path mapping (+157 B, #660),
+/// after the service wording was shortened (-71 B, #661).
+const WORKTREE_ADDITION: usize = 247;
+/// Mapping brief paths for stages in read-only snapshots (#660).
+const READONLY_ADDITION: usize = 115;
+/// Checking the user's outcomes with the command's own exit status (#661).
+const OUTCOME_ADDITION: usize = 70;
 /// 3,550 before the verdict section asked for each finding's `blocking` mark,
 /// 3,800 before it asked for `submit_verdict` ahead of `complete_task`.
 const REVIEW_BUDGET: usize = 4_150;
@@ -62,7 +69,9 @@ const STRICT_SCENARIO_BUDGET: usize = 850;
 /// 163,300 before `unable` reviewers, later blockers' scenarios and records kept on refusal,
 /// 164,500 before the request's own constraints outranked a stage's default process,
 /// 167,500 before `direct` became the build-only lead that may delegate workers.
-const TOTAL_BUDGET: usize = 172_000;
+/// Add 4,991 B for service handoff (#657) and 5,718 B for contract and delegation
+/// path mapping (#660). Subtract the 1,851 B saved by clearer wording (#661).
+const TOTAL_BUDGET: usize = 172_000 + 4_991 + 5_718 - 1_851;
 
 /// One built-in stage's fixed input, in bytes.
 struct Cost {
@@ -133,13 +142,52 @@ fn cost_of<'a>(costs: &'a [Cost], pipeline: &str, stage: &str) -> &'a Cost {
 
 /// The most a stage's contract may weigh; the record stage's and a review
 /// holder's carry more rules than a plain stage's.
-fn budget(cost: &Cost, owes_more: bool) -> usize {
-    match (cost.kind, owes_more) {
-        (StageKind::Review | StageKind::Test, false) => REVIEW_BUDGET,
-        (StageKind::Review | StageKind::Test, true) => REVIEW_BUDGET + RECORD_BUDGET,
-        (_, false) => PLAIN_BUDGET,
-        (_, true) => PLAIN_BUDGET + RECORD_BUDGET,
+fn budget(spec: &PipelineSpec, stage: &StageSpec) -> usize {
+    let owed = spec.owed(stage);
+    assert_ne!(stage.kind, StageKind::Team, "team roles need a slot");
+    assert!(
+        !owed.refuses_review || owed.review.is_none(),
+        "a build-only stage has no review duty"
+    );
+
+    let mut limit = match stage.kind {
+        StageKind::Review | StageKind::Test => REVIEW_BUDGET,
+        _ => PLAIN_BUDGET,
+    };
+    limit += match spec.file.pipeline.workspace {
+        WorkspaceMode::Worktree => WORKTREE_ADDITION,
+        WorkspaceMode::RepoReadonly => READONLY_ADDITION,
+        WorkspaceMode::Scratch => 0,
+    };
+    if owed.ship_record || owed.review.is_some() {
+        limit += RECORD_BUDGET;
     }
+    if owed.requires_records() {
+        limit += RECORD_PRECHECK_BUDGET;
+    }
+    if owed.review.is_some_and(|duty| duty.reviewers > 0) {
+        limit += REVIEW_HOLDER_BUDGET;
+    }
+    if owed.refuses_review {
+        limit += BUILD_ONLY_BUDGET;
+    }
+    let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
+    if team && stage.kind == StageKind::Work {
+        limit += RUN_TREE_BUDGET;
+    }
+    if owed.ship_record || stage.kind == StageKind::Review {
+        limit += RISK_BUDGET;
+    }
+    if owed.ship_record {
+        limit += EVIDENCE_BUDGET;
+        if stage.kind == StageKind::Work {
+            limit += OUTCOME_ADDITION;
+        }
+    }
+    if stage.scenarios == Scenarios::Strict {
+        limit += STRICT_SCENARIO_BUDGET;
+    }
+    limit
 }
 
 #[test]
@@ -162,34 +210,11 @@ fn built_in_contracts_stay_within_their_byte_budgets() {
         let spec = catalog
             .get(&cost.pipeline)
             .expect("a listed built-in loads");
-        let owed = spec.owed(spec.stage(&cost.stage).expect("a listed stage"));
-        let holds_review = owed.review.is_some_and(|duty| duty.reviewers > 0);
-        let mut budget = budget(cost, owed.ship_record || owed.review.is_some());
-        if owed.requires_records() {
-            budget += RECORD_PRECHECK_BUDGET;
-        }
-        if holds_review {
-            budget += REVIEW_HOLDER_BUDGET;
-        }
-        if owed.refuses_review {
-            budget += BUILD_ONLY_BUDGET;
-        }
-        let team = spec.file.stages.iter().any(|s| s.kind == StageKind::Team);
-        if team && cost.kind == StageKind::Work {
-            budget += RUN_TREE_BUDGET;
-        }
-        if owed.ship_record || cost.kind == StageKind::Review {
-            budget += RISK_BUDGET;
-        }
-        if owed.ship_record {
-            budget += EVIDENCE_BUDGET;
-        }
-        if spec.stage(&cost.stage).expect("a listed stage").scenarios == Scenarios::Strict {
-            budget += STRICT_SCENARIO_BUDGET;
-        }
-        if cost.contract > budget {
+        let stage = spec.stage(&cost.stage).expect("a listed stage");
+        let limit = budget(spec, stage);
+        if cost.contract > limit {
             over.push(format!(
-                "{}/{}: {} B",
+                "{}/{}: {} B (limit {limit} B)",
                 cost.pipeline, cost.stage, cost.contract
             ));
         }

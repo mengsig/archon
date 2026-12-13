@@ -128,7 +128,7 @@ pub(crate) async fn route_cited(
                 stage_timeouts,
                 provenance,
             };
-            items::retry(ctx, &item, retry, by).await
+            items::retry(ctx, &item, retry, by, None).await
         }
         other => unreachable!("only enqueue and retry are cited: {}", command_name(&other)),
     }
@@ -240,7 +240,10 @@ async fn handle_unattributed(
         // Serialize the state whose before/after authority confirmations observe.
         // Lifecycle and chat delivery can replace the orchestrator, so they must
         // never hold this mutex while waiting for its authority write lock.
-        let _changes = match request.changes_authority_state() {
+        // Retry takes the mutex in its handler so it can release it around Docker.
+        let _changes = match request.changes_authority_state()
+            && !matches!(request, Request::RetryItem { .. })
+        {
             true => Some(ctx.authority_changes.lock().await),
             false => None,
         };
@@ -800,7 +803,8 @@ async fn handle_queue(
                 stage_timeouts,
                 provenance: risk_accept::Provenance::of(by.into()),
             };
-            items::retry(ctx, &item, retry, by.into()).await
+            let changes = ctx.authority_changes.lock().await;
+            items::retry(ctx, &item, retry, by.into(), Some(changes)).await
         }
         Request::RefreshItem {
             item,

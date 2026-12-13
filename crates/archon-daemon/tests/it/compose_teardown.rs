@@ -11,7 +11,7 @@ use archon_core::config::Config;
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::protocol::Request;
-use archon_core::queue::{QueueItem, QueueState};
+use archon_core::queue::{Caps, QueueItem, QueueState};
 use archon_daemon::compose;
 use archon_daemon::executor;
 use link_common::Harness;
@@ -849,13 +849,14 @@ async fn a_fresh_retry_tears_down_without_holding_the_run_table() {
         let table = tokio::time::timeout(Duration::from_secs(5), h.ctx.runs.lock()).await;
         let free = table.is_ok();
         drop(table);
-        let second = h.cli(retry(&item, true)).await;
+        let second = tokio::time::timeout(Duration::from_secs(5), h.cli(retry(&item, true))).await;
         docker.release();
         (free, second)
     };
     let (first, (free, second)) = tokio::join!(h.cli(retry(&item, true)), meanwhile);
     first.expect("fresh retry");
     assert!(free, "the run table is free while docker answers");
+    let second = second.expect("a competing retry answers while Docker is held");
     assert!(
         matches!(&second, Err(ArchonError::Unavailable(why)) if why.contains("teardown")),
         "{second:?}"
@@ -863,6 +864,41 @@ async fn a_fresh_retry_tears_down_without_holding_the_run_table() {
     assert_eq!(docker.removals(), ["stop a1", "rm a1"]);
     assert_eq!(h.state(&item.id).await, QueueState::Queued);
     assert!(!h.ctx.collecting.contains(&item.id), "the mark went");
+}
+
+#[tokio::test]
+async fn a_fresh_retry_rechecks_settings_after_teardown() {
+    let docker = FakeDocker::new();
+    let h = run_harness(&docker).await;
+    let (item, tree) = cancelled_run(&h).await;
+    docker.lists("ps", &[container("a1", "review-1", &tree)]);
+    docker.blocks("ps");
+    let caps = Caps {
+        max_parallel_agents: 1,
+        ..Caps::default()
+    };
+    let meanwhile = async {
+        docker.held("ps").await;
+        let change = tokio::time::timeout(Duration::from_secs(5), h.cli(Request::SetCaps { caps }));
+        let done = change.await;
+        docker.release();
+        done
+    };
+    let (retried, change) = tokio::join!(h.cli(retry(&item, true)), meanwhile);
+    change
+        .expect("settings can change while Docker is held")
+        .expect("change caps");
+    assert!(
+        matches!(&retried, Err(ArchonError::Unavailable(why)) if why.contains("settings changed")),
+        "{retried:?}"
+    );
+    assert_eq!(docker.removals(), ["stop a1", "rm a1"]);
+    assert!(tree.is_dir(), "the old worktree was kept");
+    assert!(h.state(&item.id).await.is_terminal());
+    assert!(!h.ctx.collecting.contains(&item.id), "the mark went");
+    h.cli(retry(&item, true))
+        .await
+        .expect("fresh retry with the current settings");
 }
 
 /// A start refused after it added its worktree removes it under the run

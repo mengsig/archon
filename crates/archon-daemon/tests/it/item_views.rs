@@ -242,6 +242,7 @@ async fn pause_reasons_refresh_at_read_time_in_all_views() {
         (
             PauseTarget::Repo {
                 name: RepoRef(common::REPO_NAME.into()),
+                hard: false,
             },
             Code::RepoPause,
             "archon resume --repo",

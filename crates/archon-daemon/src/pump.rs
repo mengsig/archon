@@ -15,7 +15,7 @@ use std::time::Duration;
 use archon_aether::backend::task_outcome;
 use archon_aether::client::Endpoint;
 use archon_aether::{AetherClient, AetherEvent};
-use archon_core::aether_ids::AetherAgentId;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
 use archon_core::run::{StageOutcome, StageRun};
@@ -344,33 +344,40 @@ async fn reconcile_stage(
         !stage.state.is_terminal(),
         "only live stages are reconciled"
     );
-    let (Some(agent), Some(task)) = (&stage.aether_agent, &stage.aether_task) else {
+    let (Some(agent), Some(task_id)) = (&stage.aether_agent, &stage.aether_task) else {
         return Ok(());
     };
-    let task = match client.get_task(task).await {
+    let task = match client.get_task(task_id).await {
         Ok(task) => task,
-        Err(ArchonError::NotFound(why)) => return settle_forgotten(ctx, agent, &why).await,
+        Err(ArchonError::NotFound(why)) => {
+            return settle_forgotten(ctx, agent, task_id, &why).await;
+        }
         Err(error) => return Err(error),
     };
+    // Keyed by the task read: a resume that moved the stage on since wins.
     if let Some(outcome) = task_outcome(&task) {
-        return executor::stage_settled(ctx, agent, outcome).await;
+        return executor::stage_task_settled(ctx, agent, task_id, outcome).await;
     }
     let status = match client.get_agent(agent).await {
         Ok(found) => found.status,
-        Err(ArchonError::NotFound(why)) => return settle_forgotten(ctx, agent, &why).await,
+        Err(ArchonError::NotFound(why)) => {
+            return settle_forgotten(ctx, agent, task_id, &why).await;
+        }
         Err(error) => return Err(error),
     };
     match fleet::dead_agent_outcome(&status) {
-        Some(outcome) => executor::stage_settled(ctx, agent, outcome).await,
+        Some(outcome) => executor::stage_task_settled(ctx, agent, task_id, outcome).await,
         None => Ok(()),
     }
 }
 
-/// Aether no longer knows the stage's task or agent (its store was reset),
-/// so nothing will ever settle it: it fails as infrastructure.
+/// Aether no longer knows the stage's `task` or agent (its store was reset),
+/// so nothing will ever settle it: it fails as infrastructure, unless a
+/// resume moved the stage to another task since `task` was read.
 async fn settle_forgotten(
     ctx: &DaemonContext,
     agent: &AetherAgentId,
+    task: &AetherTaskId,
     why: &str,
 ) -> Result<(), ArchonError> {
     tracing::warn!(%agent, %why, "Aether forgot a live stage; failing it");
@@ -378,7 +385,7 @@ async fn settle_forgotten(
         error: format!("Aether no longer knows this stage ({why})"),
         infra: true,
     };
-    executor::stage_settled(ctx, agent, outcome).await
+    executor::stage_task_settled(ctx, agent, task, outcome).await
 }
 
 /// Stage settlement → `executor::stage_settled`; usage → spend ledger;

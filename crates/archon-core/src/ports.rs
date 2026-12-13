@@ -241,6 +241,39 @@ pub enum DescendantState {
     Stopped,
 }
 
+/// What a reopening wake did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reopened {
+    /// The task the woken agent works on now.
+    pub task: AetherTaskId,
+    /// Whether the woken agent still holds its engine session. Aether drops
+    /// it past its resume window: the agent restarts from its checkpoint.
+    pub session: bool,
+}
+
+/// Where an agent's turn stands in Aether, as a resume decides by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTurn {
+    /// `running`: mid-turn, so nothing may wake it.
+    Running,
+    /// `completed` or `failed`: a keyed wake reopens it on a new task.
+    Ended,
+    /// Between turns (`ready`, `waiting`, `blocked`, `created`): a kept
+    /// agent a keyed message reaches on its own task.
+    Idle,
+    /// `cancelled` or imported: it cannot go on.
+    Gone,
+}
+
+/// [`AgentTurn`] with whether the agent holds an engine session now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurnState {
+    pub turn: AgentTurn,
+    pub session: bool,
+    /// The task Aether holds the agent on, if any.
+    pub task: Option<crate::aether_ids::AetherTaskId>,
+}
+
 /// An agent beneath another in Aether's tree, as Aether holds it now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Descendant {
@@ -259,6 +292,28 @@ pub struct Descendant {
     pub deadline: Option<Timestamp>,
     /// Aether's hard cap in dollars; `None` when it has none.
     pub cost_budget_usd: Option<f64>,
+}
+
+/// A paused agent of a tree, as Aether holds it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausedMember {
+    pub agent: AetherAgentId,
+    /// The root of the subtree pause holding it; `None` under a pause of it alone.
+    pub via: Option<AetherAgentId>,
+}
+
+/// How a pause stands in one agent's tree, the root included, from one read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreePause {
+    /// The paused members that can still act.
+    pub paused: Vec<PausedMember>,
+    /// The members that can still act and are not paused: Aether's subtree
+    /// resume lifts a provider suspension from such a one.
+    pub unpaused: Vec<AetherAgentId>,
+    /// The members that completed or failed under a subtree pause: Aether
+    /// keeps its stamp, a wake brings them back paused, and only a subtree
+    /// resume lifts it from one that ended.
+    pub stamped: Vec<PausedMember>,
 }
 
 /// What Aether reports of an agent tree's pulse, for the stage watchdog.
@@ -543,6 +598,71 @@ pub trait AgentBackend: Send + Sync {
 
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
+
+    /// How a pause stands in `root`'s tree now: every member that can still
+    /// act, paused or not, and the ended ones a subtree pause still stamps.
+    async fn tree_pause(&self, _root: &AetherAgentId) -> Result<TreePause, ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot read which agents of a tree are paused".into(),
+        ))
+    }
+
+    /// Pause `agent` and every live agent beneath it, keeping their context.
+    /// `Ok` names those it paused or took over from another pause of them.
+    async fn pause_tree(
+        &self,
+        _agent: &AetherAgentId,
+        _key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot pause an agent tree".into(),
+        ))
+    }
+
+    /// Unpause the tree [`Self::pause_tree`] paused, under the same `key` on a
+    /// repeat, and clear the stamp of its ended members, the root's included.
+    /// Aether lifts a provider suspension from a member not paused.
+    async fn resume_tree(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot resume an agent tree".into(),
+        ))
+    }
+
+    /// Unpause `agent` alone under `key`: one [`Self::pause_tree`] paused in
+    /// a tree where someone else holds another member paused.
+    async fn resume_paused(&self, _agent: &AetherAgentId, _key: &str) -> Result<(), ArchonError> {
+        Err(ArchonError::Unavailable(
+            "this backend cannot resume a paused agent".into(),
+        ))
+    }
+
+    /// Where `agent`'s turn stands now, from Aether's agent state. `Err`
+    /// when it cannot be read: a resume then refuses rather than guess.
+    async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
+        Err(ArchonError::Aether(format!(
+            "this backend cannot read whether agent {agent} is in its turn"
+        )))
+    }
+
+    /// Wake `agent` with `message` under `key`: a finished agent reopens on a
+    /// new task in its own conversation (Aether 1.5.4), and a repeat under
+    /// `key` replays the first answer. A refusal from an older runtime.
+    async fn reopen(
+        &self,
+        _agent: &AetherAgentId,
+        _message: &str,
+        _key: &str,
+    ) -> Result<Reopened, ArchonError> {
+        Err(ArchonError::Aether(
+            "resuming an agent needs Aether 1.5.4 or later".into(),
+        ))
+    }
+
+    /// Whether the settled `task` ended in plain text, its agent never calling
+    /// `complete_task` (Aether 1.5.4); `false` from a runtime that does not say.
+    async fn ended_in_text(&self, _task: &AetherTaskId) -> Result<bool, ArchonError> {
+        Ok(false)
+    }
 
     /// The final text of a settled reviewer, using task-scoped history when available.
     /// `roles` reads role results under the role strategy; `None` keeps the latest text.

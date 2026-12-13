@@ -3,10 +3,12 @@
 
 use crate::common;
 
+use archon_aether::fake::{FakeAether, Scripted, agent};
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
+use archon_core::error::ArchonError;
 use archon_core::id::QueueItemId;
-use archon_core::protocol::{Reply, Request, StageWarning};
+use archon_core::protocol::{PauseTarget, Reply, Request, StageWarning};
 use archon_core::queue::QueueState;
 use archon_core::run::{StageOutcome, StageRun};
 use common::{Harness, completed, verdict};
@@ -83,6 +85,350 @@ fn passing(stage: &StageRun) -> StageOutcome {
 async fn unread_keys(h: &Harness) -> usize {
     let store = h.ctx.store.lock().await;
     store.kv_prefix("inbox_unread_").unwrap().len()
+}
+
+fn answer_for_lead(fake: &FakeAether, lead: &AetherAgentId, status: Value) {
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = status;
+    view["inbox_cursor"] = json!(0);
+    fake.set_responder(
+        "get_agent",
+        std::sync::Arc::new(move |cmd| {
+            if cmd["id"] == view["id"] {
+                Scripted::reply("agent", view.clone())
+            } else {
+                Scripted::refuse("not_found", "unknown agent")
+            }
+        }),
+    );
+}
+
+async fn lead_with_unread_reviews(
+    status: Value,
+    finished: u64,
+) -> (Harness, FakeAether, AetherAgentId) {
+    assert!(
+        (1..=2).contains(&finished),
+        "one or both reviewers finished"
+    );
+    let h = Harness::new().await;
+    let fake = common::connect_aether_for_delegations(&h).await;
+    h.enqueue("a build with two reviewers").await;
+    h.dispatch().await;
+    let lead = h.running().await.remove(0).aether_agent.unwrap();
+    answer_for_lead(&fake, &lead, status);
+    let mut children = Vec::new();
+    let mut inbox = Vec::new();
+    let at = archon_core::now() - chrono::Duration::minutes(1);
+    for (seq, name) in [(1, "code"), (2, "qa")] {
+        let child = delegate(&h, &lead, &format!("agt_reviewer_{name}")).await;
+        let task = format!("tsk_review_{name}");
+        let mut view = agent(child.as_str(), Some(&task));
+        view["name"] = json!(format!("review-{name}"));
+        view["parent"] = json!(lead);
+        let state = if seq <= finished {
+            "completed"
+        } else {
+            "running"
+        };
+        view["status"] = json!({"state": state});
+        children.push(view);
+        if seq > finished {
+            continue;
+        }
+        let item = json!({
+            "id": format!("inb_{seq}"), "agent_id": lead, "seq": seq, "delivered_at": at,
+            "kind": {"kind": "task_completed", "agent": child, "task": task,
+                     "result": {"summary": "reviewed", "artifacts": []}},
+        });
+        send(
+            &h,
+            &lead,
+            json!({"type": "inbox.delivered", "item": item}),
+            at,
+        )
+        .await;
+        inbox.push(item);
+    }
+    fake.set_default("list_agents", Scripted::reply("agents", json!(children)));
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!(inbox)));
+    fake.set_default("trigger", Scripted::ok());
+    assert_eq!(
+        inbox.len() as u64,
+        finished,
+        "only finished reviewers reported"
+    );
+    (h, fake, lead)
+}
+
+fn waiting_for_both_reviews() -> Value {
+    json!({"state": "waiting", "condition": {"on": "all", "of": [
+        {"on": "task", "id": "tsk_review_code"},
+        {"on": "task", "id": "tsk_review_qa"}
+    ]}})
+}
+
+#[tokio::test]
+async fn stage_health_nudges_an_idle_lead_once_for_unread_reviews() {
+    let waiting_on_inbox = json!({"state": "waiting", "condition": {"on": "inbox"}});
+    for status in [waiting_on_inbox, waiting_for_both_reviews()] {
+        let (h, fake, lead) = lead_with_unread_reviews(status, 2).await;
+        h.dispatch().await;
+        let nudges = fake.received_named("trigger");
+        assert_eq!(nudges.len(), 1, "the next sweep wakes the lead");
+        assert_eq!(nudges[0]["agent"], json!(lead));
+        let note = nudges[0]["payload"]["note"].as_str().unwrap();
+        assert!(
+            note.contains("review-code") && note.contains("review-qa"),
+            "{note}"
+        );
+        h.dispatch().await;
+        assert_eq!(fake.received_named("trigger"), nudges, "no duplicate nudge");
+    }
+}
+
+#[tokio::test]
+async fn stage_health_retries_a_refused_nudge() {
+    let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+    fake.script("trigger", Scripted::refuse("busy", "try again"));
+    retry_nudge(&h, &fake, &lead, false).await;
+}
+
+#[tokio::test]
+async fn stage_health_retries_the_same_nudge_after_a_lost_reply() {
+    let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+    fake.script("trigger", Scripted::Hangup { notice: None });
+    retry_nudge(&h, &fake, &lead, true).await;
+}
+
+#[tokio::test]
+async fn stage_health_waits_out_an_archon_pause_before_sending_a_nudge() {
+    for already_pending in [false, true] {
+        let (h, fake, lead) = lead_with_unread_reviews(waiting_for_both_reviews(), 2).await;
+        if already_pending {
+            fake.script("trigger", Scripted::refuse("busy", "try again"));
+            h.dispatch().await;
+        }
+        let attempts = usize::from(already_pending);
+        assert_eq!(fake.received_named("trigger").len(), attempts);
+        let stage = h.running().await.remove(0);
+        assert_eq!(stage.aether_agent.as_ref(), Some(&lead));
+        let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
+        let target = PauseTarget::Item { item };
+        h.backend
+            .fail_next_pause(ArchonError::Invalid("fixture refuses pause".into()));
+        let refused = h.cli(Request::Pause(target.clone())).await;
+        assert!(matches!(refused, Err(ArchonError::Unavailable(_))));
+
+        h.dispatch().await;
+        assert_eq!(
+            fake.received_named("trigger").len(),
+            attempts,
+            "the pause is still in force"
+        );
+        h.cli(Request::Resume(target))
+            .await
+            .expect("lift the pause");
+        h.dispatch().await;
+        assert_eq!(
+            fake.received_named("trigger").len(),
+            attempts + 1,
+            "the wake proceeds after the lift"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage_health_nudges_for_a_partially_consumed_inbox_overflow() {
+    nudge_from_overflow(None).await;
+}
+
+#[tokio::test]
+async fn stage_health_nudges_for_a_legacy_inbox_overflow() {
+    nudge_from_overflow(Some(67)).await;
+}
+
+#[tokio::test]
+async fn stage_health_nudges_for_a_legacy_inbox_overflow_that_grew() {
+    nudge_from_overflow(Some(132)).await;
+}
+
+async fn nudge_from_overflow(legacy_last: Option<u64>) {
+    let status = waiting_for_both_reviews();
+    let (h, fake, lead) = lead_with_unread_reviews(status.clone(), 2).await;
+    for seq in 3..=65 {
+        deliver(&h, &lead, seq, 1).await;
+    }
+    let at = archon_core::now() - chrono::Duration::minutes(1);
+    let result = json!({
+        "id": "inb_66", "agent_id": lead, "seq": 66, "delivered_at": at,
+        "kind": {"kind": "task_completed", "agent": "agt_reviewer_qa", "task": "tsk_review_qa",
+                 "result": {"summary": "reviewed", "artifacts": []}},
+    });
+    send(
+        &h,
+        &lead,
+        json!({"type": "inbox.delivered", "item": result}),
+        at,
+    )
+    .await;
+    deliver(&h, &lead, 67, 1).await;
+    send(
+        &h,
+        &lead,
+        json!({"type": "inbox.consumed", "up_to": 65}),
+        archon_core::now(),
+    )
+    .await;
+    if let Some(last) = legacy_last {
+        record_legacy_overflow(&h, &lead, last).await;
+    }
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = status;
+    view["inbox_cursor"] = json!(65);
+    fake.script("get_agent", Scripted::reply("agent", view.clone()));
+    fake.script("get_agent", Scripted::reply("agent", view));
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([result])));
+
+    h.dispatch().await;
+    let nudges = fake.received_named("trigger");
+    assert_eq!(nudges.len(), 1, "result 66 is still unread");
+    assert_eq!(
+        nudges[0]["idempotency_key"],
+        format!("inbox-health:{lead}:66")
+    );
+    assert_eq!(
+        unread_wake_record(&h, &lead).await["nudged_through"],
+        json!(66)
+    );
+}
+
+async fn record_legacy_overflow(h: &Harness, lead: &AetherAgentId, last: u64) {
+    assert!([67, 132].contains(&last));
+    for seq in 68..=last {
+        deliver(h, lead, seq, 1).await;
+    }
+    let mut stored = unread_wake_record(h, lead).await;
+    assert_eq!(stored["overflow"]["last"][0], json!(last));
+    stored["overflow"]["first"][0] = json!(67);
+    stored.as_object_mut().unwrap().remove("consumed_through");
+    let mut store = h.ctx.store.lock().await;
+    store
+        .kv_set(&format!("inbox_unread_{lead}"), &stored.to_string())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stage_health_drops_a_refused_nudge_once_the_results_are_read() {
+    let status = waiting_for_both_reviews();
+    let (h, fake, lead) = lead_with_unread_reviews(status.clone(), 2).await;
+    fake.script("trigger", Scripted::refuse("busy", "try again"));
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger").len(), 1);
+
+    deliver(&h, &lead, 3, 1).await;
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = status;
+    view["inbox_cursor"] = json!(2);
+    fake.script("get_agent", Scripted::reply("agent", view));
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([])));
+
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger").len(), 1);
+    let unread = unread_wake_record(&h, &lead).await;
+    assert_eq!(unread["pending"][0][0], json!(3));
+    assert_eq!(unread["nudged_through"], json!(0));
+    assert!(unread.get("pending_nudge").is_none());
+}
+
+async fn retry_nudge(h: &Harness, fake: &FakeAether, lead: &AetherAgentId, reconnect: bool) {
+    h.dispatch().await;
+    let first = fake.received_named("trigger");
+    assert_eq!(first.len(), 1, "first trigger attempt");
+    assert_eq!(first[0]["agent"], json!(lead));
+    let unacknowledged = unread_wake_record(h, lead).await;
+
+    if reconnect {
+        let client = archon_aether::AetherClient::connect(&fake.endpoint())
+            .await
+            .unwrap();
+        h.ctx
+            .aether
+            .replace(Some(std::sync::Arc::new(client)))
+            .unwrap();
+    }
+    // A retry carries the saved intent, even when the original lookup changes.
+    fake.set_default("get_inbox", Scripted::reply("inbox", json!([])));
+    h.dispatch().await;
+    let attempts = fake.received_named("trigger");
+    assert_eq!(attempts.len(), 2, "the unacknowledged trigger is retried");
+    for field in ["agent", "source", "idempotency_key", "payload"] {
+        assert_eq!(attempts[0][field], attempts[1][field], "same {field}");
+    }
+    assert_eq!(unacknowledged["nudged_through"], json!(0));
+    assert_eq!(
+        unacknowledged["pending_nudge"]["key"],
+        attempts[0]["idempotency_key"]
+    );
+    assert_eq!(
+        unacknowledged["pending_nudge"]["payload"],
+        attempts[0]["payload"]
+    );
+    let acknowledged = unread_wake_record(h, lead).await;
+    assert_eq!(acknowledged["nudged_through"], json!(2));
+    assert!(acknowledged.get("pending_nudge").is_none());
+    h.dispatch().await;
+    assert_eq!(fake.received_named("trigger"), attempts);
+}
+
+async fn unread_wake_record(h: &Harness, lead: &AetherAgentId) -> Value {
+    let key = format!("inbox_unread_{lead}");
+    let store = h.ctx.store.lock().await;
+    let raw = store
+        .kv_get(&key)
+        .unwrap()
+        .expect("unread results recorded");
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    assert!(record["item"].is_string(), "{record}");
+    assert!(record["pending"].is_array(), "{record}");
+    record
+}
+
+#[tokio::test]
+async fn stage_health_leaves_an_active_leads_unread_reviews_alone() {
+    let (h, fake, _) = lead_with_unread_reviews(json!({"state": "running", "turn": 2}), 2).await;
+    h.dispatch().await;
+    assert!(fake.received_named("trigger").is_empty());
+}
+
+#[tokio::test]
+async fn stage_health_leaves_a_lead_waiting_for_its_second_reviewer() {
+    let (h, fake, _) = lead_with_unread_reviews(waiting_for_both_reviews(), 1).await;
+    h.dispatch().await;
+    assert_eq!(fake.received_named("get_inbox").len(), 1);
+    assert!(
+        fake.received_named("trigger").is_empty(),
+        "the second review is still running"
+    );
+}
+
+#[tokio::test]
+async fn stage_health_rechecks_the_inbox_cursor_before_nudging() {
+    let idle = json!({"state": "waiting", "condition": {"on": "inbox"}});
+    let (h, fake, lead) = lead_with_unread_reviews(idle.clone(), 2).await;
+    let mut view = agent(lead.as_str(), Some("tsk_lead"));
+    view["status"] = idle;
+    view["inbox_cursor"] = json!(0);
+    fake.script("get_agent", Scripted::reply("agent", view.clone()));
+    view["inbox_cursor"] = json!(2);
+    fake.script("get_agent", Scripted::reply("agent", view));
+
+    h.dispatch().await;
+    assert_eq!(fake.received_named("get_inbox").len(), 1);
+    assert!(
+        fake.received_named("trigger").is_empty(),
+        "Aether already read both results"
+    );
 }
 
 /// A lead whose children finished but who never took their results warns,
@@ -227,9 +573,26 @@ async fn items_past_the_kept_ones_still_warn_once_the_kept_ones_are_taken() {
     assert_eq!(item_warnings(&h, &item.id).await[0].unread, 1);
     send(&h, &stage_agent, consumed(66), archon_core::now()).await;
     assert!(item_warnings(&h, &item.id).await.is_empty());
+    deliver(&h, &stage_agent, 65, 20).await;
+    assert!(
+        item_warnings(&h, &item.id).await.is_empty(),
+        "a consumed delivery stays read"
+    );
+    assert_eq!(
+        unread_keys(&h).await,
+        1,
+        "the cursor survives an empty inbox"
+    );
+    send(
+        &h,
+        &stage_agent,
+        json!({"type": "agent.completed"}),
+        archon_core::now(),
+    )
+    .await;
     assert_eq!(
         unread_keys(&h).await,
         0,
-        "the record goes with the last item"
+        "the record goes when the agent ends"
     );
 }

@@ -48,17 +48,15 @@ fn refusal(reply: Result<Reply, ArchonError>) -> String {
     }
 }
 
-async fn assert_settlement_refuses(h: &Harness, item: &QueueItem, proposed: Value, why: &str) {
+async fn settlement_refusal(h: &Harness, item: &QueueItem, proposed: Value) -> String {
     settle(h, SUMMARY, proposed).await;
     let RunState::Failed { stage_id, error } = h.run(&item.id).await.state else {
-        panic!("the run should fail with {why}");
+        panic!("settlement must refuse the malformed record");
     };
     assert_eq!(stage_id, "build");
-    assert_eq!(
-        archon_pipeline::record_refusal(&error),
-        Some(why),
-        "{error}"
-    );
+    archon_pipeline::record_refusal(&error)
+        .unwrap_or_else(|| panic!("expected a record refusal, got {error}"))
+        .to_owned()
 }
 
 #[tokio::test]
@@ -307,11 +305,15 @@ async fn a_fresh_pass_on_the_requested_head_completes_the_original_round() {
     let original = h.backend.delegate(parent, REVIEW_MODEL);
     let parallel = h.backend.delegate(parent, REVIEW_MODEL);
     let built = shipped_by(&h, &lead, SUMMARY, pass_by(std::slice::from_ref(&original))).await;
-    h.backend
-        .complete_delegated_with(&original, crate::common::completed("Done."));
-    archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
-        .await
-        .unwrap();
+    // Its first recordless end is asked again; the second asks for a replacement.
+    for _ask in 0..2 {
+        h.backend
+            .complete_delegated_with(&original, crate::common::completed("Done."));
+        archon_daemon::executor::reviewer_settled(&h.ctx, parent, &original)
+            .await
+            .unwrap();
+    }
+    assert_eq!(h.backend.reopens().len(), 1, "asked once");
     h.backend
         .complete_delegated(&parallel, verdict_on(&built, "pass"));
     let mut proposed = record(built.clone());
@@ -437,7 +439,13 @@ async fn head_moving_after_precheck_is_refused_at_settlement() {
 }
 
 #[tokio::test]
-async fn an_empty_pr_body_gets_the_repair_turn_then_has_the_settlement_refusal() {
+async fn an_empty_pr_body_gets_a_repair_turn_with_or_without_a_precheck() {
+    for prechecked in [true, false] {
+        empty_body_needs_repair(prechecked).await;
+    }
+}
+
+async fn empty_body_needs_repair(prechecked: bool) {
     let h = Harness::new().await;
     let item = adaptive_item(&h).await;
     let lead = only_running(&h, "build").await;
@@ -446,8 +454,11 @@ async fn an_empty_pr_body_gets_the_repair_turn_then_has_the_settlement_refusal()
         .delegate(lead.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
     let mut proposed = record(reviewed_by(&h, &lead, SUMMARY, &[reviewer]).await);
     proposed["pr"]["body"] = " \n ".into();
-    let told = refusal(precheck(&h, &lead, proposed.clone()).await);
-    assert!(told.contains("`pr.body` is empty"), "{told}");
+    let told = if prechecked {
+        Some(refusal(precheck(&h, &lead, proposed.clone()).await))
+    } else {
+        None
+    };
     assert_eq!(only_running(&h, "build").await.id, lead.id);
 
     // Finished, reviewed work is not lost to the slip: the stage is entered once more.
@@ -455,7 +466,11 @@ async fn an_empty_pr_body_gets_the_repair_turn_then_has_the_settlement_refusal()
     let repair = only_running(&h, "build").await;
     assert_ne!(repair.id, lead.id, "the repair turn is a new attempt");
     assert_eq!(repair.record_repair, Some(RecordRepair::Spent));
-    assert_settlement_refuses(&h, &item, proposed, gate_headline(&told)).await;
+    let settled = settlement_refusal(&h, &item, proposed).await;
+    assert!(settled.contains("`pr.body` is empty"), "{settled}");
+    if let Some(told) = told {
+        assert_eq!(settled, gate_headline(&told));
+    }
 }
 
 /// What a malformed record's refusal says before the correction it offers.

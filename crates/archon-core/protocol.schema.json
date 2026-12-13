@@ -209,6 +209,31 @@
     "AetherTaskId": {
       "type": "string"
     },
+    "AgentHoldState": {
+      "description": "How far Aether is with a pause Archon holds an agent under.",
+      "oneOf": [
+        {
+          "const": "paused",
+          "description": "Aether acknowledged the pause of the agent's tree.",
+          "type": "string"
+        },
+        {
+          "const": "pausing",
+          "description": "Asked, not yet answered; archond asks again under the same key.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "Aether refused the pause, as for an agent that ended its turn: nothing\nof it runs, and Archon holds its wake and its timers.",
+          "type": "string"
+        },
+        {
+          "const": "resuming",
+          "description": "The last pause let go; Aether has not yet answered the resume.",
+          "type": "string"
+        }
+      ]
+    },
     "AgentNoteStatus": {
       "description": "The status an agent reports for a note.",
       "oneOf": [
@@ -248,6 +273,41 @@
           "type": "string"
         }
       ]
+    },
+    "AgentResumed": {
+      "description": "What `resume_agent` did.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AetherAgentId"
+        },
+        "how": {
+          "$ref": "#/$defs/ResumedHow"
+        },
+        "item": {
+          "$ref": "#/$defs/QueueItemId"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AetherTaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The task the agent now works on: a new one after a wake, its own\nafter a message to a kept agent, none for a kept agent Aether holds on none."
+        }
+      },
+      "required": [
+        "agent",
+        "item",
+        "stage",
+        "how"
+      ],
+      "type": "object"
     },
     "AllowedUsers": {
       "description": "The GitHub logins that alone may dispatch for one repository: non-empty,\nat most [`MAX_ALLOWED_USERS`], lowercased and de-duplicated in first-seen\norder, as Aether stores them.",
@@ -2235,6 +2295,48 @@
           "type": "object"
         },
         {
+          "description": "Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with\nits stage attempt in its own worktree and conversation.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "resume_agent",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fail the stage whose agent ended in text while it still owed a record.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "fail_stage",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only; persisted in the global settings overlay.",
           "properties": {
             "caps": {
@@ -3292,6 +3394,20 @@
                   "type": "null"
                 }
               ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
             }
           },
           "required": [
@@ -5405,6 +5521,13 @@
         "aether": {
           "$ref": "#/$defs/AetherLinkStatus"
         },
+        "agent_pauses": {
+          "description": "The pauses in force that hold agents, e.g. `item qi_...`, whether or\nnot a stage of theirs runs now.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "autonomy": {
           "$ref": "#/$defs/AutonomyPolicy",
           "description": "Global autonomy defaults and ceiling."
@@ -5591,6 +5714,13 @@
         },
         "pause": {
           "$ref": "#/$defs/PauseState"
+        },
+        "paused_agents": {
+          "description": "Stage agents an item, pipeline, hard repository or hard global pause\nholds in Aether with their context; resume continues them.",
+          "items": {
+            "$ref": "#/$defs/PausedAgent"
+          },
+          "type": "array"
         },
         "pid": {
           "format": "uint32",
@@ -10062,6 +10192,23 @@
       ],
       "type": "object"
     },
+    "KeptService": {
+      "description": "A registered process deliberately left running at settlement.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "pid": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid",
+        "name"
+      ],
+      "type": "object"
+    },
     "KeyAction": {
       "description": "A key going down or up.",
       "oneOf": [
@@ -10462,6 +10609,36 @@
         "text": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LessonPrune": {
+      "description": "What `archon lessons prune` deletes: retracted lessons and, when\n`stale_proposed_days` is set, unused proposals older than that.",
+      "properties": {
+        "dry_run": {
+          "default": false,
+          "description": "List what would go without deleting it.",
+          "type": "boolean"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepoRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "That repository's lessons only; every scope when unset."
+        },
+        "stale_proposed_days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }
@@ -12875,6 +13052,10 @@
         },
         {
           "properties": {
+            "hard": {
+              "description": "Also pause the agents of the repository's running items in Aether.\nCLI only.",
+              "type": "boolean"
+            },
             "name": {
               "$ref": "#/$defs/RepoRef"
             },
@@ -12890,6 +13071,7 @@
           "type": "object"
         },
         {
+          "description": "Starts no new item on the pipeline and pauses the agents of its\nrunning items in Aether, with their context.",
           "properties": {
             "name": {
               "type": "string"
@@ -12904,8 +13086,62 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Pause a live item's agents in Aether, with their context.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/QueueItemId"
+            },
+            "scope": {
+              "const": "item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "item"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "PausedAgent": {
+      "description": "`DaemonStatus::paused_agents`: a stage agent a pause holds with its tree.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AetherAgentId"
+        },
+        "item": {
+          "$ref": "#/$defs/QueueItemId"
+        },
+        "scopes": {
+          "description": "What holds it, e.g. `item qi_...`, `pipeline adaptive`, `inspection`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "since": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/AgentHoldState"
+        }
+      },
+      "required": [
+        "agent",
+        "item",
+        "stage",
+        "scopes",
+        "since",
+        "state"
+      ],
+      "type": "object"
     },
     "PipelineEvidence": {
       "properties": {
@@ -13050,6 +13286,13 @@
         },
         "item": {
           "$ref": "#/$defs/QueueItemId"
+        },
+        "kept_services": {
+          "description": "Services observed alive at settlement. Their PIDs may since have exited.",
+          "items": {
+            "$ref": "#/$defs/KeptService"
+          },
+          "type": "array"
         },
         "pipeline": {
           "type": "string"
@@ -14588,6 +14831,23 @@
           },
           "required": [
             "reply"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stage agent `resume_agent` woke, on `task`.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentResumed"
+            },
+            "reply": {
+              "const": "agent_resumed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "data"
           ],
           "type": "object"
         },
@@ -17346,6 +17606,48 @@
           "type": "object"
         },
         {
+          "description": "Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with\nits stage attempt in its own worktree and conversation.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "resume_agent",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fail the stage whose agent ended in text while it still owed a record.",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AetherAgentId"
+            },
+            "cmd": {
+              "const": "fail_stage",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Operator only; persisted in the global settings overlay.",
           "properties": {
             "caps": {
@@ -18403,6 +18705,20 @@
                   "type": "null"
                 }
               ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LessonPrune",
+          "description": "CLI only: delete retracted and, if asked, stale proposed lessons.",
+          "properties": {
+            "cmd": {
+              "const": "prune_lessons",
+              "type": "string"
             }
           },
           "required": [
@@ -20324,6 +20640,26 @@
             "Err"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "ResumedHow": {
+      "description": "How `resume_agent` reached the agent.",
+      "oneOf": [
+        {
+          "const": "in_session",
+          "description": "Woken on a new task in its own engine session.",
+          "type": "string"
+        },
+        {
+          "const": "from_checkpoint",
+          "description": "Woken past Aether's resume window: its session is new, rebuilt from\nits checkpoint and history.",
+          "type": "string"
+        },
+        {
+          "const": "messaged",
+          "description": "A kept agent between turns, messaged on its own task.",
+          "type": "string"
         }
       ]
     },
@@ -23772,7 +24108,7 @@
     "item_status"
   ],
   "min_web_protocol_version": 23,
-  "protocol_version": 28,
+  "protocol_version": 30,
   "server_frame": {
     "$ref": "#/$defs/ServerFrame"
   },

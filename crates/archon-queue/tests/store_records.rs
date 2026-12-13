@@ -679,6 +679,38 @@ fn pause_state_and_kv_round_trip() {
     ));
 }
 
+/// The pause state and the record that comes with it are one write: a
+/// refused state leaves the record unwritten, and a lift removes both.
+#[test]
+fn a_pause_state_and_its_record_are_written_or_refused_together() {
+    let (mut store, _repo, _items) = seeded(0);
+    let scope = ("pause_scope:global", "{}");
+    let unknown = PauseState {
+        global: true,
+        repos: vec![archon_core::id::RepoId::new()],
+        ..PauseState::default()
+    };
+    assert!(matches!(
+        store.set_pause_state_with(&unknown, &[scope], &[]),
+        Err(ArchonError::NotFound(_))
+    ));
+    assert_eq!(store.pause_state().unwrap(), PauseState::default());
+    assert_eq!(store.kv_get(scope.0).unwrap(), None, "neither was written");
+
+    let paused = PauseState {
+        global: true,
+        ..PauseState::default()
+    };
+    store.set_pause_state_with(&paused, &[scope], &[]).unwrap();
+    assert_eq!(store.pause_state().unwrap(), paused);
+    assert_eq!(store.kv_get(scope.0).unwrap().as_deref(), Some("{}"));
+    store
+        .set_pause_state_with(&PauseState::default(), &[], &[scope.0])
+        .unwrap();
+    assert_eq!(store.pause_state().unwrap(), PauseState::default());
+    assert_eq!(store.kv_get(scope.0).unwrap(), None);
+}
+
 #[test]
 fn kv_prefix_scans_and_delete_forgets() {
     let mut store = common::store();

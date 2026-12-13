@@ -575,7 +575,17 @@ pub(super) fn resumed_on(
 
 /// Settle a resumed attempt once its agent answered; nothing while it works.
 pub(super) async fn check(ctx: &DaemonContext, id: &StageRunId) -> Result<FollowUp, ArchonError> {
-    let Some((stage, kept)) = resumed_on(&*ctx.store.lock().await, id)? else {
+    // A resume's note moves the anchor read here: the two are ordered.
+    let _turn = super::turn_lock(ctx, id).await;
+    let resumed = {
+        let store = ctx.store.lock().await;
+        // A pending note decides: its answer, not an earlier reply, settles the attempt.
+        match resumed_on(&store, id)? {
+            Some((stage, _)) if super::wake::pending_on(&store, &stage)?.is_some() => None,
+            resumed => resumed,
+        }
+    };
+    let Some((stage, kept)) = resumed else {
         return Ok(FollowUp::default());
     };
     let agent = &kept.agent;

@@ -299,6 +299,7 @@ impl Chat {
         if status.pause.global {
             facts.push("dispatch paused: /resume".to_owned());
         }
+        facts.extend(held_fact(&status));
         facts.push("/help for commands".to_owned());
         self.note(&facts.join(" · "))?;
         if let AetherLinkStatus::Disconnected { error, .. } = &status.aether {
@@ -343,6 +344,21 @@ fn echoed_line(entry: &ConversationEntry) -> Option<&str> {
         ),
         _ => operator_line(entry),
     }
+}
+
+/// The header's fact about agents a pause holds in Aether, if any are.
+fn held_fact(status: &archon_core::protocol::DaemonStatus) -> Option<String> {
+    if status.paused_agents.is_empty() {
+        return None;
+    }
+    let by = match status.agent_pauses.is_empty() {
+        true => "a pause being lifted".to_owned(),
+        false => status.agent_pauses.join(", "),
+    };
+    Some(format!(
+        "{} agent(s) held in Aether by {by}: /status",
+        status.paused_agents.len()
+    ))
 }
 
 #[cfg(test)]
@@ -540,6 +556,34 @@ mod tests {
                 &format!("{WEB_RELAY_MARK}thanks"),
             ),
         ]
+    }
+
+    #[test]
+    fn the_header_counts_the_agents_a_pause_holds_in_aether() {
+        let mut status = crate::format::tests::status_with(AetherLinkStatus::Disconnected {
+            error: "x".into(),
+            retry_at: None,
+        });
+        assert_eq!(held_fact(&status), None);
+        status.agent_pauses = vec!["pipeline direct".into()];
+        status.paused_agents = vec![
+            serde_json::from_value(serde_json::json!({
+                "agent": "agt_01BX5ZZKBKACTAV9WEVGEMMVS1",
+                "item": "qi_01BX5ZZKBKACTAV9WEVGEMMVS1",
+                "stage": "implement",
+                "scopes": ["pipeline direct"],
+                "since": "2026-12-10T16:00:00Z",
+                "state": "paused",
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(
+            held_fact(&status).as_deref(),
+            Some("1 agent(s) held in Aether by pipeline direct: /status")
+        );
+        status.agent_pauses.clear();
+        let lifting = held_fact(&status).expect("still held");
+        assert!(lifting.contains("a pause being lifted"), "{lifting}");
     }
 
     #[test]

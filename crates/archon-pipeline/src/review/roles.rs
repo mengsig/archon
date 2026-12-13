@@ -21,6 +21,10 @@ use serde_json::Value;
 
 use super::{ReviewFinding, Verdict, commit_of};
 
+/// Opens the refusal of a role result that states no outcome at all: the
+/// reviewer gave no record, which it is asked once more for.
+pub const NO_OUTCOME: &str = "missing readable outcome";
+
 /// At most three verification roles run in parallel on a committed head.
 pub const MAX_VERIFICATION_ROLES: usize = 3;
 
@@ -356,10 +360,9 @@ fn parse_outcome(summary: &str, structured: Option<&Value>) -> Result<RoleOutcom
             "verdict line `{a}` disagrees with structured outcome `{b}`"
         )),
         (Some(outcome), _) | (_, Some(outcome)) => Ok(outcome),
-        (None, None) => Err(
-            "missing readable outcome: expected ACCEPTED, ACCEPTED_WITH_RECOMMENDATIONS, or BLOCKED"
-                .to_owned(),
-        ),
+        (None, None) => Err(format!(
+            "{NO_OUTCOME}: expected ACCEPTED, ACCEPTED_WITH_RECOMMENDATIONS, or BLOCKED"
+        )),
     }
 }
 

@@ -774,3 +774,40 @@ async fn reported_in_time(slow: Duration) {
     assert!(took >= Duration::from_secs(60), "not at once: {took:?}");
     watcher.abort();
 }
+
+/// Under a pause the quota release waits: Aether's resume would unpause the
+/// reviewer, not lift its hold. Once the pause is lifted it goes through.
+#[tokio::test]
+async fn a_paused_stage_keeps_its_reviewer_s_quota_hold_until_the_pause_is_lifted() {
+    let h = Harness::new().await;
+    let (stage, reviewer) = due_review_with_an_alternate(&h).await;
+    let item = h.ctx.store.lock().await.run(&stage.run).unwrap().item;
+    let target = archon_core::protocol::PauseTarget::Item { item };
+    h.cli(Request::Pause(target.clone())).await.expect("pause");
+    sweep(&h).await;
+    sweep(&h).await;
+    assert!(
+        h.backend.updates().is_empty(),
+        "no replacement under a pause"
+    );
+    assert!(h.backend.notes().iter().all(|(to, _)| *to != reviewer));
+    let Ok(Reply::Status(status)) = h.cli(Request::Status(Default::default())).await else {
+        panic!("status");
+    };
+    let held = &status.paused_agents[0];
+    assert!(
+        held.scopes.contains(&"quota hold".to_owned()),
+        "status names the waiting release: {:?}",
+        held.scopes
+    );
+
+    h.cli(Request::Resume(target)).await.expect("resume");
+    sweep(&h).await;
+    sweep(&h).await;
+    assert_eq!(
+        h.backend.quota_blocked(&reviewer).await.unwrap(),
+        Some(false),
+        "released once the pause is lifted"
+    );
+    assert_review_passes(&h, &stage, &reviewer, ALTERNATE_MODEL).await;
+}

@@ -245,6 +245,7 @@ mod tests {
             aether_run: None,
             workspace: "/tmp/carry-brief".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/carry".into(),
             state: archon_core::run::RunState::Running {
                 stage_id: "build".into(),

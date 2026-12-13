@@ -161,12 +161,19 @@ fn version_lines(
     for line in versions.lines() {
         let _ = writeln!(out, "versions: {line}");
     }
-    if installed.is_some() {
-        // Release updates depend on the binary. The link line advises restarts.
-        versions.aether.running = None;
-    }
     if let Some(hint) = versions.update_hint() {
         let _ = writeln!(out, "{hint}");
+    }
+}
+
+/// The pauses that hold agents in Aether, then each agent held.
+fn held_lines(out: &mut String, status: &DaemonStatus) {
+    if !status.agent_pauses.is_empty() {
+        let scopes = status.agent_pauses.join(", ");
+        let _ = writeln!(out, "agent pauses: {}", sanitize_line(&scopes));
+    }
+    for agent in &status.paused_agents {
+        let _ = writeln!(out, "held in aether: {}", sanitize_line(&agent.describe()));
     }
 }
 
@@ -257,6 +264,7 @@ fn link_lines(
     for hold in &status.engine_holds {
         let _ = writeln!(out, "paused: {}", sanitize_line(&hold.describe()));
     }
+    held_lines(out, status);
     if let Some(host) = &status.host_load {
         let _ = writeln!(out, "host: {}", host_load_line(host));
     }
@@ -854,8 +862,12 @@ pub fn pause_target(target: &PauseTarget) -> String {
     match target {
         PauseTarget::Global { hard: false } => "dispatch".to_owned(),
         PauseTarget::Global { hard: true } => "dispatch and running stage agents (hard)".to_owned(),
-        PauseTarget::Repo { name } => format!("repo {}", name.0),
-        PauseTarget::Pipeline { name } => format!("pipeline {name}"),
+        PauseTarget::Repo { name, hard: false } => format!("repo {}", name.0),
+        PauseTarget::Repo { name, hard: true } => {
+            format!("repo {} and its running stage agents (hard)", name.0)
+        }
+        PauseTarget::Pipeline { name } => format!("pipeline {name} and its running stage agents"),
+        PauseTarget::Item { item } => format!("the stage agents of item {item}"),
     }
 }
 
@@ -1030,17 +1042,17 @@ pub(crate) mod tests {
             protocol_version: 26,
             instance_id: "test".into(),
         };
-        let old = aether_link(&link("1.5.2"), None, None);
-        assert!(old.contains("1.5.2") && old.contains("1.5.3"), "{old}");
+        let old = aether_link(&link("1.5.0"), None, None);
+        assert!(old.contains("1.5.0") && old.contains("1.5.4"), "{old}");
         assert!(old.contains("archon doctor"), "{old}");
-        let binary = "1.5.3".parse().unwrap();
-        let installed = aether_link(&link("1.5.2"), Some(&binary), Some(true));
+        let binary = "1.5.4".parse().unwrap();
+        let installed = aether_link(&link("1.5.0"), Some(&binary), Some(true));
         assert!(installed.contains("archon daemon restart"), "{installed}");
         assert!(
             !installed.contains("aether update --version"),
             "{installed}"
         );
-        let current = aether_link(&link("1.5.3"), None, None);
+        let current = aether_link(&link("1.5.4"), None, None);
         assert!(current.contains("connected"), "{current}");
         assert!(!current.contains("below required"), "{current}");
     }
@@ -1135,6 +1147,8 @@ pub(crate) mod tests {
             github_outbox: Vec::new(),
             github_outbox_pending: 0,
             engine_holds: Vec::new(),
+            paused_agents: Vec::new(),
+            agent_pauses: Vec::new(),
         }
     }
 
@@ -1280,21 +1294,21 @@ pub(crate) mod tests {
         use archon_core::ops::{ProgramVersions, Versions};
 
         let mut up = status_with(AetherLinkStatus::Connected {
-            daemon_version: "1.5.2".into(),
+            daemon_version: "1.5.0".into(),
             protocol_version: 20,
             instance_id: "old".into(),
         });
         up.versions = Some(Versions {
             aether: ProgramVersions {
-                running: Some("1.5.2".into()),
-                installed: Some("1.5.2".into()),
-                latest: Some("1.5.3".into()),
+                running: Some("1.5.0".into()),
+                installed: Some("1.5.0".into()),
+                latest: Some("1.5.4".into()),
             },
             ..Versions::default()
         });
-        let installed = "1.5.3".parse().unwrap();
+        let installed = "1.5.4".parse().unwrap();
         let text = status_with_aether(&up, &RepoNames::new(), false, Some(&installed), Some(true));
-        assert!(text.contains("running 1.5.2, installed 1.5.3"), "{text}");
+        assert!(text.contains("running 1.5.0, installed 1.5.4"), "{text}");
         assert!(
             text.contains("restart Archon's aetherd with `archon daemon restart`"),
             "{text}"
@@ -1380,6 +1394,36 @@ pub(crate) mod tests {
         let pace = "; pace 7d used 70% at 30% elapsed, empty ~2026-10-14 06:00 UTC, \
                     before its reset 2026-10-16 18:30 UTC\n";
         assert!(text.contains(pace), "{text}");
+    }
+
+    #[test]
+    fn status_lists_the_agent_pauses_and_each_agent_held_in_aether() {
+        let mut up = status_with(AetherLinkStatus::Disconnected {
+            error: "x".into(),
+            retry_at: None,
+        });
+        let text = status(&up, &RepoNames::new(), false);
+        assert!(!text.contains("agent pauses") && !text.contains("held in aether"));
+        up.agent_pauses = vec!["pipeline direct".into()];
+        up.paused_agents = vec![
+            serde_json::from_value(serde_json::json!({
+                "agent": "agt_01BX5ZZKBKACTAV9WEVGEMMVS1",
+                "item": "qi_01BX5ZZKBKACTAV9WEVGEMMVS1",
+                "stage": "implement",
+                "scopes": ["pipeline direct"],
+                "since": "2026-12-10T16:00:00Z",
+                "state": "paused",
+            }))
+            .unwrap(),
+        ];
+        let text = status(&up, &RepoNames::new(), false);
+        assert!(text.contains("\nagent pauses: pipeline direct\n"), "{text}");
+        assert!(
+            text.contains(
+                "\nheld in aether: agent agt_01BX5ZZKBKACTAV9WEVGEMMVS1 of stage implement"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

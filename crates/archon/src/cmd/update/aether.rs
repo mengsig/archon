@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::doctor::find_program;
 use super::tools;
+use super::version::Version;
 use crate::instance::AETHER_PROGRAM;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -130,6 +131,26 @@ pub(super) async fn version_line(aether: &Path, timeout: Duration) -> anyhow::Re
         aether.display()
     );
     Ok(line)
+}
+
+/// The latest version published for this installation's Aether update source.
+pub(super) async fn latest(aether: &Path, timeout: Duration) -> anyhow::Result<Version> {
+    assert!(aether.is_absolute(), "the Aether binary is resolved");
+    assert!(!timeout.is_zero(), "the release check has a time budget");
+    let args = ["update", "--check", "--json"].map(OsStr::new);
+    let output = tools::output(aether, &args, timeout).await?;
+    anyhow::ensure!(
+        matches!(output.status.code(), Some(0 | 10)),
+        "`aether update --check` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("reading `aether update --check --json`")?;
+    value["latest"]
+        .as_str()
+        .context("no `latest` release named")?
+        .parse()
 }
 
 pub(super) fn release_from_version_line(output: &str) -> anyhow::Result<super::version::Version> {
@@ -260,17 +281,17 @@ mod tests {
     fn minimum_release_is_checked_even_when_protocols_overlap() {
         let needed = Requirement::own();
         let mut aether = Served {
-            version: "aether 1.5.2".into(),
+            version: "aether 1.5.0".into(),
             min: 17,
             max: 26,
         };
         let (ok, line) = verdict("archon 1.6.5", needed.clone(), Some(&aether));
         assert!(
-            !ok && line.contains("1.5.2") && line.contains("1.5.3"),
+            !ok && line.contains("1.5.0") && line.contains("1.5.4"),
             "{line}"
         );
         assert!(line.contains("aether update"));
-        aether.version = "aether 1.5.3".into();
+        aether.version = "aether 1.5.4".into();
         assert!(verdict("archon 1.6.5", needed, Some(&aether)).0);
     }
 

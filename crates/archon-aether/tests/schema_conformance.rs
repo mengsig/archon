@@ -14,7 +14,8 @@ use archon_core::aether_ids::{AetherAgentId, AetherMemoryId, AetherRunId, Aether
 use archon_core::model::Effort;
 use serde_json::{Value, json};
 
-/// v17 + host_context feature (operator logins and opt-in host context).
+/// v17 + host_context feature (operator logins and opt-in host context), and
+/// the `idempotency_key` of `pause` and `resume` (Aether 1.5.4).
 /// Vendored schemas omit issue numbers from Aether's descriptions.
 const SCHEMA: &str = include_str!("fixtures/aether-protocol-v17.schema.json");
 
@@ -63,6 +64,7 @@ fn variant_name(command: &Command) -> &'static str {
         Command::Pause { .. } => "pause",
         Command::Resume { .. } => "resume",
         Command::GetTask { .. } => "get_task",
+        Command::GetInbox { .. } => "get_inbox",
         Command::Subscribe { .. } => "subscribe",
         Command::Unsubscribe { .. } => "unsubscribe",
         Command::GetEvents { .. } => "get_events",
@@ -181,6 +183,10 @@ fn samples() -> Vec<Command> {
             ..CreateAgent::default()
         })),
         Command::GetAgent { id: agent() },
+        Command::GetInbox {
+            agent: agent(),
+            after: 7,
+        },
         Command::ListAgents {
             query: AgentQuery {
                 parent: Some(agent()),
@@ -258,7 +264,11 @@ fn message_samples() -> Vec<Command> {
 
 fn control_samples() -> Vec<Command> {
     vec![
-        Command::Wake { agent: agent() },
+        Command::Wake {
+            agent: agent(),
+            message: None,
+            idempotency_key: None,
+        },
         Command::Restart { agent: agent() },
         Command::Compact { agent: agent() },
         Command::Archive {
@@ -268,10 +278,12 @@ fn control_samples() -> Vec<Command> {
         Command::Pause {
             agent: agent(),
             subtree: true,
+            idempotency_key: Some("archon:pause:1".into()),
         },
         Command::Resume {
             agent: agent(),
             subtree: true,
+            idempotency_key: None,
         },
         Command::GetTask { id: task() },
         Command::Subscribe {
@@ -458,7 +470,7 @@ fn every_command_archon_emits_matches_the_schema() {
     );
     assert_eq!(
         seen.len(),
-        31,
+        32,
         "every Command variant has a sample: {seen:?}"
     );
 }
@@ -892,4 +904,29 @@ fn posts_and_conversation_reads_match_aethers_published_schema() {
     assert_eq!(check(&schema, def, &entry, "entry"), Vec::<String>::new());
     let decoded: ConversationEntry = serde_json::from_value(entry).unwrap();
     assert_eq!((decoded.seq, decoded.part), (42, 1));
+}
+
+/// A subset of Aether 1.5.4's published schema: `wake` with the message that
+/// reopens a finished agent and the key that makes it retryable.
+#[test]
+fn a_reopening_wake_matches_aethers_published_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("fixtures/aether-wake-message.schema.json")).unwrap();
+    let bare = Command::Wake {
+        agent: agent(),
+        message: None,
+        idempotency_key: None,
+    };
+    let reopening = Command::Wake {
+        agent: agent(),
+        message: Some("Your record is missing; call complete_task.".into()),
+        idempotency_key: Some("resume:stg_1:1".into()),
+    };
+    for command in [&bare, &reopening] {
+        assert_eq!(violations(&schema, command), Vec::<String>::new());
+    }
+    let bare = serde_json::to_value(&bare).unwrap();
+    assert!(bare.get("message").is_none() && bare.get("idempotency_key").is_none());
+    let reopening = serde_json::to_value(&reopening).unwrap();
+    assert_eq!(reopening["idempotency_key"], "resume:stg_1:1");
 }

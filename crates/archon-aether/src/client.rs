@@ -24,8 +24,8 @@ use crate::github::{WatcherConfig, WatcherStatus};
 use crate::wire::{
     Agent, AgentPatch, AgentQuery, ArchiveTarget, CLIENT_NAME, COMPACTION_TOKENS_FEATURE,
     CONVERSATION_FEATURE, Command, CreateAgent, DaemonDefaults, EventQuery, ExpiredSpan,
-    HISTORY_EXPIRED_FEATURE, Hello, IMAGES_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, ModelInfo,
-    NOTE_LEVEL_PROTOCOL_VERSION, NOTES_FEATURE, NOTES_PROTOCOL_VERSION, NoteLevel,
+    HISTORY_EXPIRED_FEATURE, Hello, IMAGES_PROTOCOL_VERSION, InboxItem, MIN_PROTOCOL_VERSION,
+    ModelInfo, NOTE_LEVEL_PROTOCOL_VERSION, NOTES_FEATURE, NOTES_PROTOCOL_VERSION, NoteLevel,
     PROTOCOL_VERSION, ProviderInfo, RawReply, Subscribed, Task, Welcome,
 };
 
@@ -400,6 +400,33 @@ impl AetherClient {
             .await?;
         ensure_same(id.as_str(), agent.id.as_str(), "get_agent")?;
         Ok(agent)
+    }
+
+    /// The agent's inbox after a per-agent sequence, oldest first.
+    pub async fn inbox_after(
+        &self,
+        agent: &AetherAgentId,
+        after: u64,
+    ) -> Result<Vec<InboxItem>, ArchonError> {
+        let items: Vec<InboxItem> = self
+            .typed(
+                Command::GetInbox {
+                    agent: agent.clone(),
+                    after,
+                },
+                "inbox",
+            )
+            .await?;
+        if items
+            .iter()
+            .any(|item| &item.agent_id != agent || item.seq <= after)
+            || items.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
+        {
+            return Err(ArchonError::Protocol(format!(
+                "get_inbox for {agent} returned items outside the requested inbox sequence"
+            )));
+        }
+        Ok(items)
     }
 
     /// The agents `query` selects, as Aether holds them now.
@@ -800,10 +827,43 @@ impl AetherClient {
             .typed(
                 Command::Wake {
                     agent: agent.clone(),
+                    message: None,
+                    idempotency_key: None,
                 },
                 "agent",
             )
             .await?;
+        ensure_same(agent.as_str(), woken.id.as_str(), "wake")?;
+        Ok(woken)
+    }
+
+    /// Wake `agent` with `message`: a finished agent reopens on a new task in
+    /// its own conversation. A retry under the same `key` opens no second task.
+    pub async fn reopen(
+        &self,
+        agent: &AetherAgentId,
+        message: &str,
+        key: &str,
+    ) -> Result<Agent, ArchonError> {
+        assert!(
+            !message.trim().is_empty(),
+            "a reopening wake carries a message"
+        );
+        assert!(!key.is_empty(), "a reopening wake is keyed");
+        let welcome = self.welcome();
+        if !welcome.supports_wake_message() {
+            // A refusal, not an outage: retrying cannot help until Aether is updated.
+            return Err(ArchonError::Aether(format!(
+                "resuming an agent needs Aether 1.5.4 or later; aetherd {} does not serve a wake with a message",
+                welcome.daemon_version
+            )));
+        }
+        let command = Command::Wake {
+            agent: agent.clone(),
+            message: Some(message.to_owned()),
+            idempotency_key: Some(key.to_owned()),
+        };
+        let woken: Agent = self.typed(command, "agent").await?;
         ensure_same(agent.as_str(), woken.id.as_str(), "wake")?;
         Ok(woken)
     }
@@ -838,34 +898,43 @@ impl AetherClient {
         Ok(successor)
     }
 
-    /// Pause (`true`) or resume (`false`) an agent and its whole subtree.
-    pub async fn pause(&self, agent: &AetherAgentId, paused: bool) -> Result<(), ArchonError> {
-        let agent = agent.clone();
-        let (command, expected) = match paused {
-            true => (
-                Command::Pause {
-                    agent,
-                    subtree: true,
-                },
-                "paused",
-            ),
-            false => (
-                Command::Resume {
-                    agent,
-                    subtree: true,
-                },
-                "agents",
-            ),
+    /// Pause `agent` and every live agent beneath it under `key`; one created
+    /// beneath it later is born paused. `Ok` names the agents this pause moved.
+    pub async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
+        check_key(key)?;
+        let command = Command::Pause {
+            agent: agent.clone(),
+            subtree: true,
+            idempotency_key: Some(key.to_owned()),
         };
-        self.request(command, expected).await.map(drop)
+        let paused: crate::wire::Paused = self.typed(command, "paused").await?;
+        Ok(paused.agents.into_iter().map(|moved| moved.id).collect())
     }
 
-    /// Resume `agent` alone: lift its pause, its wait or the inspection it
-    /// is blocked for. `Err` when Aether refuses, as for a running agent.
-    pub async fn resume(&self, agent: &AetherAgentId) -> Result<(), ArchonError> {
+    /// Unpause `agent`'s subtree under `key`. Only for a tree Archon paused:
+    /// a member that is not paused has a provider suspension lifted instead.
+    pub async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        check_key(key)?;
+        let command = Command::Resume {
+            agent: agent.clone(),
+            subtree: true,
+            idempotency_key: Some(key.to_owned()),
+        };
+        self.request(command, "agents").await.map(drop)
+    }
+
+    /// Resume `agent` alone under `key`: lift its pause, else its wait or the
+    /// inspection it is blocked for. `Err` when Aether refuses, as for a running agent.
+    pub async fn resume(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        check_key(key)?;
         let command = Command::Resume {
             agent: agent.clone(),
             subtree: false,
+            idempotency_key: Some(key.to_owned()),
         };
         self.request(command, "agents").await.map(drop)
     }
@@ -1121,6 +1190,17 @@ async fn keepalive(shared: Arc<Shared>, period: Duration) {
     }
 }
 
+/// Aether takes a printable idempotency key of at most 200 bytes.
+fn check_key(key: &str) -> Result<(), ArchonError> {
+    assert!(!key.is_empty(), "a pause or resume is keyed");
+    if key.len() > 200 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(ArchonError::Invalid(format!(
+            "Aether refuses the idempotency key {key:?}: it takes at most 200 printable bytes"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,6 +1262,20 @@ mod tests {
         assert_eq!(serving(24, 25), Some(25));
         assert_eq!(serving(27, 28), None, "newer: retrying older cannot help");
         assert_eq!(fallback_version("unauthorized"), None);
+    }
+
+    #[test]
+    fn a_key_aether_would_refuse_is_refused_before_it_is_sent() {
+        assert!(check_key("archon:pause:agt_1:7").is_ok());
+        assert!(check_key(&"k".repeat(200)).is_ok());
+        for bad in [
+            "k".repeat(201),
+            "two words".to_owned(),
+            "caf\u{e9}".to_owned(),
+        ] {
+            let refused = check_key(&bad).unwrap_err();
+            assert!(matches!(refused, ArchonError::Invalid(_)), "{refused:?}");
+        }
     }
 
     #[test]

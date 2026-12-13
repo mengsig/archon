@@ -251,6 +251,46 @@ async fn a_confirmation_does_not_apply_to_changed_state() {
     assert!(h.ctx.store.lock().await.question(&q.id).unwrap().is_open());
 }
 
+/// A resume confirmed after its soft pause was made hard would lift the hard
+/// scope and its agents: the confirmation saw another state and is refused.
+#[tokio::test]
+async fn a_resume_confirmation_does_not_lift_a_pause_made_hard_since() {
+    use archon_core::protocol::PauseTarget;
+    let h = harness(AetherMode::Dedicated).await;
+    let repo = |hard| PauseTarget::Repo {
+        name: RepoRef(REPO_NAME.into()),
+        hard,
+    };
+    h.cli(Request::Pause(repo(false)))
+        .await
+        .expect("soft pause");
+    deliver(&h, 1, user("resume the demo repository")).await;
+    let asked = cited(
+        Request::Resume(repo(false)),
+        1,
+        "resume the demo repository",
+    );
+    let Reply::Question(q) = h.orchestrator(asked).await.expect("asked") else {
+        panic!("a resume is confirmed by the operator");
+    };
+    h.cli(Request::Pause(repo(true))).await.expect("made hard");
+
+    let result = h
+        .cli(Request::Answer {
+            chat: false,
+            question: q.id.clone(),
+            text: "yes".into(),
+        })
+        .await;
+    assert!(result.unwrap_err().to_string().contains("changed since"));
+    let Ok(Reply::Status(status)) = h.cli(Request::Status(Default::default())).await else {
+        panic!("status");
+    };
+    assert_eq!(status.pause.repos.len(), 1, "still paused");
+    assert_eq!(status.agent_pauses.len(), 1, "and still hard");
+    assert!(status.agent_pauses[0].starts_with("hard repo "));
+}
+
 #[tokio::test]
 async fn explicit_chat_commands_apply_without_model_confirmation() {
     let h = harness(AetherMode::Dedicated).await;

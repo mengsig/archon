@@ -46,6 +46,14 @@ pub fn record_refusal(error: &str) -> Option<&str> {
     })
 }
 
+/// Whether `text` opens with a ship or review record refusal, as a stage
+/// failure that the one automatic record repair may retry must.
+pub fn opens_with_record_refusal(text: &str) -> bool {
+    [SHIP_REFUSAL, REVIEW_REFUSAL]
+        .iter()
+        .any(|marker| text.starts_with(marker))
+}
+
 /// Whether `refusal`, as [`record_refusal`] gives it, refuses the ship
 /// record rather than the review: the work and its review may well stand.
 pub fn refuses_ship_record(refusal: &str) -> bool {

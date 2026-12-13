@@ -257,3 +257,56 @@ async fn corrupt_item_review_records_propagate_through_outage_recovery() {
     assert_eq!(h.kv(&key).await.as_deref(), Some("{}"));
     assert_eq!(gh.count("pr create"), 0);
 }
+
+/// A lead that ended in text owing its ship record is held, even with a
+/// committed head and only outages in its review; when the hold runs out
+/// unattended the failure is the decision's, so nothing is delivered.
+#[tokio::test]
+async fn a_text_end_hold_is_never_delivered_unreviewed() {
+    let h = roles_harness().await;
+    let gh = FakeGh::install(&h);
+    let item = enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let run = h.run(&item.id).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    commit_file(&run.workspace, "src/lib.rs", "pub fn ok() {}\n", "work");
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    h.backend.stop_delegated(
+        &reviewer,
+        StageOutcome::Failed {
+            error: "provider HTTP 503 upstream timeout".into(),
+            infra: true,
+        },
+    );
+    h.backend
+        .end_in_text(stage.aether_task.as_ref().expect("a task"));
+    h.settle_running(|_| StageOutcome::Completed {
+        summary: "My reviewer died; the work is committed.".into(),
+        structured: None,
+    })
+    .await;
+    h.dispatch().await;
+    assert!(matches!(
+        h.state(&item.id).await,
+        QueueState::Running { .. }
+    ));
+    assert_eq!(gh.count("pr create"), 0, "held, not delivered");
+
+    let key = format!("text_end:{}", stage.id);
+    {
+        let mut store = h.ctx.store.lock().await;
+        let raw = store.kv_get(&key).unwrap().expect("held");
+        let mut hold: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        hold["decide_by"] = json!(archon_core::now() - chrono::Duration::minutes(1));
+        hold["at"] = json!(archon_core::now() - chrono::Duration::minutes(31));
+        store.kv_set(&key, &hold.to_string()).unwrap();
+    }
+    h.dispatch().await;
+    h.dispatch().await;
+    let state = h.state(&item.id).await;
+    assert!(
+        !matches!(state, QueueState::Succeeded { .. }),
+        "a held failure is not delivered: {state:?}"
+    );
+    assert_eq!(gh.count("pr create"), 0);
+}

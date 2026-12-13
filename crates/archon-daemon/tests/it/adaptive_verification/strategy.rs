@@ -110,3 +110,44 @@ async fn a_pre_strategy_manifest_keeps_the_legacy_gate_after_restart() {
     );
     assert_eq!(gh2.count("pr create"), 1);
 }
+
+/// A role reviewer that finished with no record is asked once more for it,
+/// in the role record's exact shape naming its role, and its lead is told to
+/// wait; one that again gives none is not asked a third time.
+#[tokio::test]
+async fn a_role_reviewer_without_a_record_is_asked_once_more_for_it() {
+    let h = roles_harness().await;
+    enqueue_adaptive(&h, ReviewLevel::Standard).await;
+    let stage = h.running().await.remove(0);
+    let lead = lead_agent(&stage);
+    let reviewer = h.backend.delegate(&lead, REVIEW_MODEL);
+    let recordless = StageOutcome::Completed {
+        summary: "I read the change and it looks fine.".into(),
+        structured: None,
+    };
+    h.backend
+        .complete_delegated_with(&reviewer, recordless.clone());
+    executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+        .await
+        .unwrap();
+    let asked = h.backend.reopens();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (woken, text, _) = &asked[0];
+    assert_eq!(woken, &reviewer);
+    assert!(
+        text.contains("\"role\": \"code_reviewer\"") && text.contains("VERDICT: <that outcome>"),
+        "{text}"
+    );
+    let told = h.backend.messages();
+    let waits = format!("asked reviewer {reviewer} once more");
+    assert!(
+        told.iter()
+            .any(|(to, note)| to == &lead && note.contains(&waits)),
+        "{told:?}"
+    );
+    h.backend.complete_delegated_with(&reviewer, recordless);
+    executor::reviewer_settled(&h.ctx, &lead, &reviewer)
+        .await
+        .unwrap();
+    assert_eq!(h.backend.reopens().len(), 1, "asked once only");
+}

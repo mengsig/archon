@@ -3,7 +3,6 @@
 //! `[update] cache_for`, and offer a one-step update when one is newer. It
 //! stays silent offline and for a version the operator skipped.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -174,26 +173,9 @@ impl Releases for Network {
 
     async fn aether(&self) -> anyhow::Result<String> {
         let aether = find_program(Path::new(AETHER_PROGRAM)).context("no aether on PATH")?;
-        let args = ["update", "--check", "--json"];
-        let output = tokio::process::Command::new(&aether)
-            .args(args.map(OsStr::new))
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
+        super::aether::latest(&std::path::absolute(aether)?, CHECK_BUDGET)
             .await
-            .with_context(|| format!("running `{} update --check`", aether.display()))?;
-        // 10: a newer release exists; both exits print the same object.
-        anyhow::ensure!(
-            matches!(output.status.code(), Some(0 | 10)),
-            "`aether update --check` failed ({})",
-            output.status
-        );
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .context("reading `aether update --check --json`")?;
-        let latest = value["latest"]
-            .as_str()
-            .context("no `latest` release named")?;
-        Ok(latest.trim_start_matches('v').to_owned())
+            .map(|version| version.to_string())
     }
 }
 

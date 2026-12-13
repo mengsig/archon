@@ -40,12 +40,12 @@ profile, and it never touches Archon's configuration or data.
 Set these in the environment of `sh`, after the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.1 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/archon/main/install.sh | ARCHON_VERSION=v1.7.2 sh
 ```
 
 | Variable | Effect |
 | --- | --- |
-| `ARCHON_VERSION` | Install this release, such as `v1.7.1`, instead of the latest. |
+| `ARCHON_VERSION` | Install this release, such as `v1.7.2`, instead of the latest. |
 | `ARCHON_INSTALL_DIR` | Install here instead of `~/.local/bin`. The directory must be yours to write. |
 | `ARCHON_SKIP_AETHER=1` | Do not install Aether; print the command that does. |
 | `ARCHON_NONINTERACTIVE=1` | Ask nothing: a missing Aether is installed without a question. |
@@ -81,15 +81,18 @@ aether schema | grep -E '^  "(min_)?protocol_version"'
 
 Update an Aether that is too old with `aether update`.
 
-Archon 1.7.1 requires **Aether 1.5.3**, including its worker policy,
-reference attachment support and the Antigravity engine. The installer selects Aether `v1.5.3`
-when no `aether` is installed; it preserves an existing installation.
-Upgrade an older existing Aether with `aether update --version v1.5.3`
-and restart aetherd before using Archon 1.7.1.
-A confirmed `archon update` reads the target Archon release's Aether
-requirement. It pins `aether update` to that release if the installed Aether
-is older. At or above the requirement it runs `aether update --yes` to look
-for a newer release. Check the installed release with `aether --version`.
+Archon 1.7.2 pairs with **Aether 1.5.6**. The minimum is **Aether 1.5.4**,
+including its wake with a message
+(`resume_agent`), its record of a turn that ended without `complete_task`, its
+worker policy, reference attachment support and the Antigravity engine. The
+installer selects Aether `v1.5.6` when no `aether` is installed and preserves
+an existing compatible installation. To upgrade both manually, install Aether
+first with `aether update --version v1.5.6` and restart aetherd. Then upgrade Archon.
+The whole `archon update` reads the chosen release's Aether
+requirement. It updates Aether to the latest release in the same run. If the
+installed Aether is below the requirement and the latest release is older
+or cannot be checked, it installs the required release by tag. Check the
+installed release with `aether --version`.
 The protocol compatibility probe is separate from the release requirement:
 Archon asks for protocol 26 and accepts down to 17.
 Since Aether 1.2.7,
@@ -128,7 +131,7 @@ Every release carries, for each archive, a `.sha256` file, and one
 `SHA256SUMS` file that lists all of them.
 
 ```sh
-tag=v1.7.1
+tag=v1.7.2
 target=x86_64-unknown-linux-musl
 base=https://github.com/mengsig/archon/releases/download/$tag
 curl -fsSLO "$base/archon-$target.tar.gz"
@@ -147,17 +150,20 @@ archive holds `LICENSE` and `THIRD-PARTY-NOTICES`; the installer and
 ## Updating
 
 ```sh
-archon update                     # ask to run the whole update on a terminal
+archon update                     # run the whole upgrade, asking at a terminal
 archon update --yes               # run or resume the update without asking
-archon update --version v1.7.1    # select a specific release
+archon daemon upgrade             # run the same release upgrade without asking
+archon update --version v1.7.2    # select a specific release
 archon update --check            # exit 10 if a newer release exists, 0 otherwise
 archon update --no-restart        # install the Archon binary only
 ```
 
-Once confirmed, the updater runs in its own session. It verifies and installs
+The updater runs in its own session. It verifies and installs
 the Archon release, runs `aether update`, stops archond, and brings Archon's
-own aetherd up on the installed build. It waits through Aether's migrations
-before starting archond, replacing and briefing the orchestrator, and
+own aetherd up on the installed build. The first start after a schema
+bump can take minutes for Aether to back up and migrate the store. Archon
+shows progress while Aether starts and proceeds once it is listening.
+It then starts archond, replaces and briefs the orchestrator, and
 restoring the configured remote listener and mount. Archon checks the
 archive's SHA-256 before replacing the installed binary.
 
@@ -173,9 +179,11 @@ short while another run has more than one agent. An archond on another protocol 
 on its signal. Running stage agents recover in Aether. The updater retries
 an orchestrator replacement that archond refuses while its Aether link is
 down for up to two minutes before it stops at that step. In shared mode the
-operator controls when the shared aetherd restarts. A configured handover
-checks the installed versions it can manage and leaves an unstarted
-installation ready for its first launch.
+operator controls the shared aetherd restart during Archon's handover. The
+Aether updater runs with `--yes` and can restart older unmanaged Aether
+instances under the same user, which may interrupt other clients. A
+configured handover checks the installed versions it can manage and leaves
+an unstarted installation ready for its first launch.
 
 Watch progress in the invoking terminal or with `archon status`, including
 when archond is down. The feed replays the steps that ran during downtime
@@ -188,9 +196,11 @@ is stopped, `archon update --yes --version <release>` replaces the pending
 update with another release. The updater's own output is appended to
 `update.log` in the data directory.
 
-Off a terminal, use `--yes` or set `[update] auto_update = true` to update
-Aether and hand over the daemons. Without either, `archon update` installs
-the Archon binary and reports the running versions. For the first upgrade
+With noninteractive input, `archon update` runs the whole upgrade without
+a prompt. Terminal input asks on stderr, including with `--json` or when
+stdout is redirected. Use `--yes` to skip the prompt or `--no-restart` to
+install only the Archon binary. The whole upgrade passes `--yes` to Aether, which
+accepts the release's one-way migration if it has one. For the first upgrade
 from a CLI that predates the detached updater, install the new release
 binary first. Older protocol handover uses the guarded socket peer and
 data lock check on Linux with pidfds. Some historical releases require
@@ -217,7 +227,8 @@ on launch without a prompt. Set `[update] check_on_launch = false` or
 when the running orchestrator is behind: for example `generation 7, created
 by 1.2.3; prompt outdated; 3 new lessons`. A restart catches it up.
 
-Or let archond do all of it without interrupting work:
+Use explicit targets to install selected programs, or restart the daemons
+that are already installed:
 
 ```sh
 archon daemon upgrade --archon latest              # --aether too, in dedicated mode

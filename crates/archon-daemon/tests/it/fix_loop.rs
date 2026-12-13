@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::model::{Effort, ModelPlan};
-use archon_core::ports::{AgentBackend, DescendantState, resumed_reply_outcome};
+use archon_core::ports::{AgentBackend, AgentTurn, DescendantState, resumed_reply_outcome};
 use archon_core::protocol::{Reply, Request};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::run::{PipelineRun, RecordRepair, StageOutcome, StageRun, StageState};
@@ -548,6 +548,38 @@ async fn an_unanswered_resume_is_repeated_under_its_key() {
     assert_eq!(h.backend.messages().len(), 1, "delivered once");
     assert_eq!(h.backend.notes().len(), 1, "the findings are Archon's note");
     assert_eq!(h.backend.requests().len(), 2, "no fresh implementer");
+}
+
+/// A resume note Aether gave no answer to decides the kept attempt: the
+/// agent's earlier reply settles nothing while the note is pending.
+#[tokio::test]
+async fn a_pending_note_keeps_a_kept_attempt_off_its_earlier_reply() {
+    let h = harness().await;
+    implemented(&h, "pending note").await;
+    let fix = sent_back(&h).await;
+    let lead = agent(&fix);
+    let earlier = fixed(&h, &fix, "fixed").await;
+    h.backend.answer(&lead, earlier);
+    h.backend.set_turn(&lead, AgentTurn::Idle);
+    for _ in 0..2 {
+        h.backend
+            .fail_next_message(ArchonError::Unavailable("aether away".into()));
+    }
+    let resume = Request::ResumeAgent {
+        agent: lead.clone(),
+        message: "Also test the farewell.".into(),
+    };
+    let lost = h.orchestrator(resume).await.expect_err("no answer");
+    assert!(matches!(lost, ArchonError::Unavailable(_)), "{lost:?}");
+    executor::turn_ended(&h.ctx, &lead).await.expect("turn end");
+    h.dispatch().await;
+    assert_eq!(
+        running(&h, "implement").await.id,
+        fix.id,
+        "the note decides"
+    );
+    let wake = h.ctx.store.lock().await.kv_get(&format!("wake:{}", fix.id));
+    assert!(wake.unwrap().is_some(), "the note is still pending");
 }
 
 /// The kept agent dies in the middle of its fix: an infrastructure failure,

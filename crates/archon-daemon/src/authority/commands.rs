@@ -14,6 +14,14 @@ pub(crate) async fn parse(ctx: &DaemonContext, text: &str) -> Option<Result<Requ
     Some(command(ctx, rest.trim()).await)
 }
 
+fn hard_repo(name: &str) -> PauseTarget {
+    assert!(!name.is_empty(), "a split word is never empty");
+    PauseTarget::Repo {
+        name: RepoRef(name.to_owned()),
+        hard: true,
+    }
+}
+
 async fn command(ctx: &DaemonContext, text: &str) -> Result<Request, ArchonError> {
     let (verb, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let words: Vec<_> = rest.split_whitespace().collect();
@@ -27,6 +35,8 @@ async fn command(ctx: &DaemonContext, text: &str) -> Result<Request, ArchonError
         }),
         ("pause", ["--hard"]) => Ok(Request::Pause(PauseTarget::Global { hard: true })),
         ("resume", ["--hard"]) => Ok(Request::Resume(PauseTarget::Global { hard: true })),
+        ("pause", ["--repo", name, "--hard"]) => Ok(Request::Pause(hard_repo(name))),
+        ("resume", ["--repo", name, "--hard"]) => Ok(Request::Resume(hard_repo(name))),
         ("repo", ["remove", name]) => Ok(Request::RepoRemove {
             repo: RepoRef((*name).into()),
         }),

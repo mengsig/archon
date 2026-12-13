@@ -579,6 +579,29 @@ impl Store {
     ) -> Result<(), ArchonError> {
         runs::upsert_stage(&mut self.conn, stage, updates, None)
     }
+    /// Move running stage `id` from Aether task `from` to `to`, the task its
+    /// agent was reopened on by a resume, writing `set` and removing `delete`
+    /// in the same transaction; the stage as stored now. Refused when the
+    /// stage no longer runs on `from`.
+    pub fn reopen_stage_task(
+        &mut self,
+        id: &StageRunId,
+        (from, to): (
+            &archon_core::aether_ids::AetherTaskId,
+            archon_core::aether_ids::AetherTaskId,
+        ),
+        set: &[(&str, &str)],
+        delete: &[&str],
+    ) -> Result<StageRun, ArchonError> {
+        for key in set
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(delete.iter().copied())
+        {
+            intent::check_public_key(key)?;
+        }
+        runs::reopen_task(&mut self.conn, id, (from, to), (set, delete))
+    }
     /// Settle a review and record what its first round resolved on the preceding stage.
     pub fn upsert_stage_with_previous_review(
         &mut self,
@@ -677,6 +700,23 @@ impl Store {
     /// Paused repositories must exist; lists must not repeat an entry.
     pub fn set_pause_state(&mut self, pause: &PauseState) -> Result<(), ArchonError> {
         settings::set_pause(&mut self.conn, pause)
+    }
+    /// [`Self::set_pause_state`] and [`Self::kv_update`] in one transaction:
+    /// a pause's dispatch flag and the record of what it holds, all or none.
+    pub fn set_pause_state_with(
+        &mut self,
+        pause: &PauseState,
+        set: &[(&str, &str)],
+        delete: &[&str],
+    ) -> Result<(), ArchonError> {
+        for key in set
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(delete.iter().copied())
+        {
+            intent::check_public_key(key)?;
+        }
+        settings::set_pause_with(&mut self.conn, pause, set, delete)
     }
 
     // ----- feed and questions -------------------------------------------------

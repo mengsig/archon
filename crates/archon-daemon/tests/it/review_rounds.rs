@@ -242,6 +242,7 @@ fn report_event(
                 summary: "Reviewed".into(),
                 structured: Some(verdict),
                 artifacts: Vec::new(),
+                ended_without_completion: false,
             },
         },
     }
@@ -757,12 +758,30 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
         summary: "complete_task:\n  verdict: pass\n  findings: []".into(),
         structured: Some(json!({"base":42})),
     };
+    h.backend
+        .complete_delegated_with(&unreadable, outcome.clone());
+    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    // It is asked once for its record before its lead is told to replace it.
+    assert_eq!(h.backend.reopens().len(), 1, "asked once");
+    let replacing = |h: &Harness| {
+        let notes = h.backend.notes();
+        notes
+            .iter()
+            .filter(|(to, text)| {
+                to == &lead_id && text.contains("one fresh reviewer for the same diff")
+            })
+            .count()
+    };
+    assert_eq!(replacing(&h), 0, "no replacement while it is asked");
     h.backend.complete_delegated_with(&unreadable, outcome);
     for _ in 0..2 {
         archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
             .await
             .unwrap();
     }
+    assert_eq!(h.backend.reopens().len(), 1, "never asked twice");
     let notes = h.backend.notes();
     assert!(
         notes.iter().all(|(to, _)| to != &unreadable),
@@ -779,13 +798,17 @@ async fn only_a_read_reviewer_settle_sends_the_findings_note() {
     let failures = read_tally(&h, &lead).await;
     assert_eq!(failures["fails"].as_array().unwrap().len(), 1);
     let fresh = h.backend.delegate(&lead_id, REVIEW_MODEL);
-    h.backend.complete_delegated_with(
-        &fresh,
-        crate::common::completed("base: opaque\nStill no verdict"),
-    );
-    archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &fresh)
-        .await
-        .unwrap();
+    // The replacement too is asked once before its unreadable answer counts.
+    for asked in [2, 2] {
+        h.backend.complete_delegated_with(
+            &fresh,
+            crate::common::completed("base: opaque\nStill no verdict"),
+        );
+        archon_daemon::executor::reviewer_settled(&h.ctx, &lead_id, &fresh)
+            .await
+            .unwrap();
+        assert_eq!(h.backend.reopens().len(), asked);
+    }
     let tally = read_tally(&h, &lead).await;
     assert_eq!(tally["fails"], failures["fails"]);
     assert!(
@@ -1032,6 +1055,7 @@ async fn review_settling_live(h: &Harness, lead: &StageRun, verdict: Value) -> A
             summary: "Reviewed".into(),
             structured: Some(verdict),
             artifacts: Vec::new(),
+            ended_without_completion: false,
         },
     };
     handle(h, &event).await;

@@ -1,7 +1,9 @@
 //! Inbox items an Archon-managed agent has not taken into a turn. One left
 //! unread past `dispatcher.inbox_unread_after` by an agent of a running
-//! stage is a stage health warning in `get_item` and `status`: a lead that
-//! died while the agents it delegated to finished looks like this.
+//! stage is a stage health warning in `get_item` and `status`. The dispatch
+//! sweep also gives an idle lead one nudge for its unread child results.
+
+mod nudge;
 
 use archon_core::Timestamp;
 use archon_core::aether_ids::AetherAgentId;
@@ -13,6 +15,8 @@ use archon_queue::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::context::DaemonContext;
+
+pub(crate) use nudge::nudge_waiting_leads;
 
 const KEY_PREFIX: &str = "inbox_unread_";
 /// The oldest items are what the warning needs; past this many an agent's
@@ -32,10 +36,16 @@ struct Unread {
     /// Items delivered past `MAX_KEPT`, not yet known to be taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overflow: Option<Overflow>,
+    #[serde(default)]
+    nudged_through: u64,
+    #[serde(default)]
+    consumed_through: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_nudge: Option<nudge::PendingNudge>,
 }
 
-/// Unread items not kept one by one: their lowest and highest sequence
-/// numbers with delivery times, and how many there are at most.
+/// Unread items not kept one by one: sequence bounds, delivery times,
+/// and how many there are at most.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Overflow {
     first: (u64, Timestamp),
@@ -69,7 +79,7 @@ impl Overflow {
         }
         let most = u32::try_from(self.last.0 - up_to).unwrap_or(u32::MAX);
         Some(Self {
-            first: self.last,
+            first: (up_to + 1, self.last.1),
             last: self.last,
             count: self.count.min(most),
         })
@@ -88,6 +98,18 @@ impl Unread {
         let overflowed = self.overflow.map_or(0, |o| o.count);
         self.pending.len() as u64 + u64::from(overflowed)
     }
+
+    fn latest_seq(&self) -> u64 {
+        let kept = self.pending.last().map_or(0, |&(seq, _)| seq);
+        self.overflow.map_or(kept, |o| o.last.0.max(kept))
+    }
+
+    fn contains(&self, seq: u64) -> bool {
+        self.pending
+            .binary_search_by_key(&seq, |&(kept, _)| kept)
+            .is_ok()
+            || self.overflow.is_some_and(|o| o.covers(seq))
+    }
 }
 
 fn read(store: &Store, agent: &AetherAgentId) -> Result<Option<Unread>, ArchonError> {
@@ -105,9 +127,7 @@ fn read(store: &Store, agent: &AetherAgentId) -> Result<Option<Unread>, ArchonEr
 }
 
 fn write(store: &mut Store, agent: &AetherAgentId, unread: &Unread) -> Result<(), ArchonError> {
-    if unread.since().is_none() {
-        return store.kv_delete(&key(agent));
-    }
+    // Even an empty inbox retains its cursor until the agent or item ends.
     let raw = serde_json::to_string(unread).expect("plain data encodes");
     store.kv_set(&key(agent), &raw)
 }
@@ -126,10 +146,11 @@ pub(crate) async fn delivered(
         item,
         pending: Vec::new(),
         overflow: None,
+        nudged_through: 0,
+        consumed_through: 0,
+        pending_nudge: None,
     });
-    let replayed = unread.pending.iter().any(|(kept, _)| *kept == seq)
-        || unread.overflow.is_some_and(|o| o.covers(seq));
-    if replayed {
+    if seq <= unread.consumed_through || unread.contains(seq) {
         return Ok(());
     }
     if unread.pending.len() >= MAX_KEPT {
@@ -162,8 +183,19 @@ pub(crate) async fn consumed(
     let Some(mut unread) = read(&store, agent)? else {
         return Ok(());
     };
+    if up_to <= unread.consumed_through {
+        return Ok(());
+    }
+    unread.consumed_through = up_to;
     unread.pending.retain(|(seq, _)| *seq > up_to);
     unread.overflow = unread.overflow.and_then(|o| o.after_taking(up_to));
+    if unread
+        .pending_nudge
+        .as_ref()
+        .is_some_and(|nudge| nudge.through <= up_to)
+    {
+        unread.pending_nudge = None;
+    }
     assert!(
         unread.pending.iter().all(|(seq, _)| *seq > up_to),
         "taken items are gone"
@@ -187,12 +219,7 @@ pub(crate) async fn warnings(
     assert!(cutoff < now, "the threshold is positive");
     let store = ctx.read_store().await?;
     let mut found = Vec::new();
-    for (key, raw) in store.kv_prefix(KEY_PREFIX)? {
-        let id = key.strip_prefix(KEY_PREFIX).expect("ranged by prefix");
-        let agent = AetherAgentId::parse(id)
-            .map_err(|e| ArchonError::Corrupt(format!("kv key {key}: {e}")))?;
-        let unread: Unread = serde_json::from_str(&raw)
-            .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))?;
+    for (agent, unread) in unread_inboxes(&store)? {
         let Some(since) = unread.since() else {
             continue;
         };
@@ -214,6 +241,21 @@ pub(crate) async fn warnings(
     }
     found.sort_by_key(|warning| warning.since);
     Ok(found)
+}
+
+fn unread_inboxes(store: &Store) -> Result<Vec<(AetherAgentId, Unread)>, ArchonError> {
+    store
+        .kv_prefix(KEY_PREFIX)?
+        .into_iter()
+        .map(|(key, raw)| {
+            let id = key.strip_prefix(KEY_PREFIX).expect("ranged by prefix");
+            let agent = AetherAgentId::parse(id)
+                .map_err(|e| ArchonError::Corrupt(format!("kv key {key}: {e}")))?;
+            let unread = serde_json::from_str(&raw)
+                .map_err(|e| ArchonError::Corrupt(format!("kv {key} = {raw:?}: {e}")))?;
+            Ok((agent, unread))
+        })
+        .collect()
 }
 
 /// The running stage of `item` whose agent is `agent` or delegated to it.

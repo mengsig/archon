@@ -165,6 +165,7 @@ impl WorktreeManager {
             )));
         }
         let root = self.path_for(repo_name, item);
+        self.check_fresh_services(&root)?;
         let tree = if team::present(&root.join(".git"))? {
             root
         } else {
@@ -181,6 +182,12 @@ impl WorktreeManager {
         );
         assert_eq!(aside.worktree, tree, "the run worktree was set aside");
         Ok(Some(aside))
+    }
+
+    pub(crate) fn check_fresh_services(&self, root: &Path) -> Result<(), ArchonError> {
+        let team = !team::present(&root.join(".git"))?;
+        let services = crate::reaper::kept_services(&self.root, root, team)?;
+        refuse_service_move(root, &services)
     }
 
     /// Where the shadow that checks out new worktrees ([`add_checked_out`]) lives.
@@ -219,6 +226,30 @@ impl WorktreeManager {
         debug_assert!(!worktree.exists(), "git reported success but left the tree");
         Ok(())
     }
+}
+
+fn refuse_service_move(
+    tree: &Path,
+    services: &[archon_core::run::KeptService],
+) -> Result<(), ArchonError> {
+    assert!(tree.is_absolute(), "only absolute worktree paths are moved");
+    assert!(
+        services.iter().all(|service| service.pid > 1),
+        "each service has a safe PID"
+    );
+    if services.is_empty() {
+        return Ok(());
+    }
+    let pids = services
+        .iter()
+        .map(|service| service.pid.to_string())
+        .collect::<Vec<_>>();
+    Err(ArchonError::InvalidTransition(format!(
+        "cannot move {} while it hosts or registers a task-required service (PIDs {}). \
+         Stop the service before retrying this move.",
+        tree.display(),
+        pids.join(", ")
+    )))
 }
 
 /// Whether the item directory `path` is laid out as a team run: not a

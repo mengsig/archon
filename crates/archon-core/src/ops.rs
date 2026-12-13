@@ -164,16 +164,17 @@ impl ProgramVersions {
 }
 
 impl ProgramVersions {
-    /// The latest release when it is newer than what runs or is installed.
+    /// The latest release when the installed binary needs an update.
     pub fn newer_release(&self) -> Option<&str> {
         let latest = bare_version(self.latest.as_deref()?);
         let latest_core = release_core(latest)?;
-        let behind = [&self.running, &self.installed]
-            .into_iter()
-            .flatten()
-            .filter_map(|v| release_core(bare_version(v)))
-            .any(|have| have < latest_core);
-        behind.then_some(latest)
+        let core = |version: &str| release_core(bare_version(version));
+        let have = self
+            .installed
+            .as_deref()
+            .and_then(core)
+            .or_else(|| self.running.as_deref().and_then(core))?;
+        (have < latest_core).then_some(latest)
     }
 }
 
@@ -216,7 +217,7 @@ impl Versions {
             .collect();
         (!named.is_empty()).then(|| {
             format!(
-                "update available ({}); run `archon update` (running agents keep running)",
+                "update available ({}); run `archon update`",
                 named.join(", ")
             )
         })
@@ -310,6 +311,16 @@ mod tests {
             aether: program("1.0.9", Some("1.0.7")),
         };
         assert_eq!(current.update_hint(), None, "same or older latest");
+        let installed = ProgramVersions {
+            installed: Some("aether 1.5.5".into()),
+            ..program("1.5.4", Some("v1.5.5"))
+        };
+        assert!(installed.differ());
+        assert_eq!(
+            installed.newer_release(),
+            None,
+            "the new binary is already installed"
+        );
         let unchecked = Versions {
             archon: program("1.2.3", None),
             aether: program("1.0.7", Some("1.0.8-rc.1")),

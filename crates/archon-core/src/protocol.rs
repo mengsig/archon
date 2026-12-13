@@ -83,7 +83,10 @@ use crate::timing_report::{TimingQuery, TimingReport};
 /// `withdraw_question`, which an older archond does not know.
 /// 28: `retry_item` may confirm the item's autonomy; an older archond
 /// would drop the field and retry even if the requested settings differed.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// 29: `resume_agent` and `fail_stage`; an older archond knows neither.
+/// 30: an `item` pause scope and a repository pause's `hard`; an older
+/// archond refuses the first and would drop the second, pausing no agent.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The oldest protocol archond accepts from `archon-web`; every other client
 /// ships in archond's own binary and must match exactly.
@@ -473,6 +476,17 @@ pub enum Request {
     },
     Pause(PauseTarget),
     Resume(PauseTarget),
+    /// Wake a live stage's agent with `message` (Aether 1.5.4): it goes on with
+    /// its stage attempt in its own worktree and conversation.
+    ResumeAgent {
+        agent: AetherAgentId,
+        message: String,
+    },
+    /// Fail the stage whose agent ended in text while it still owed a record.
+    FailStage {
+        agent: AetherAgentId,
+        reason: String,
+    },
     /// Operator only; persisted in the global settings overlay.
     SetCaps {
         caps: Caps,
@@ -716,6 +730,8 @@ pub enum Request {
     LessonStats {
         repo: Option<RepoRef>,
     },
+    /// CLI only: delete retracted and, if asked, stale proposed lessons.
+    PruneLessons(crate::lesson::LessonPrune),
 
     /// CLI only: the operator corrects one stage of a finished run.
     LearningCorrect(CorrectionRequest),
@@ -1294,6 +1310,7 @@ impl Request {
             | Self::Gc { .. }
             | Self::ConfigureGithubWatcher { .. }
             | Self::UpdateLesson { .. }
+            | Self::PruneLessons(_)
             | Self::LearningCorrect(_)
             | Self::LearningUndo { .. }
             | Self::LearningRestoreMemory { .. }
@@ -1336,8 +1353,12 @@ impl Request {
                 ..
             } => OperatorChange,
             Self::RepoAdd(add) if add.auto_merge || add.github_watch => OperatorChange,
-            Self::Pause(PauseTarget::Global { hard: true })
-            | Self::Resume(PauseTarget::Global { hard: true }) => OperatorChange,
+            Self::Pause(
+                PauseTarget::Global { hard: true } | PauseTarget::Repo { hard: true, .. },
+            )
+            | Self::Resume(
+                PauseTarget::Global { hard: true } | PauseTarget::Repo { hard: true, .. },
+            ) => OperatorChange,
             Self::RepoAdd(_)
             | Self::Pause(_)
             | Self::Resume(_)
@@ -1369,6 +1390,8 @@ impl Request {
             | Self::RetryInitiative { .. }
             | Self::UpdateInitiative { .. }
             | Self::SteerItem { .. }
+            | Self::ResumeAgent { .. }
+            | Self::FailStage { .. }
             | Self::RecordLesson(_)
             | Self::RequestAuthority { .. }
             | Self::Promote { .. }
@@ -1650,10 +1673,16 @@ pub enum PauseTarget {
     },
     Repo {
         name: RepoRef,
+        /// Also pause the agents of the repository's running items in Aether.
+        /// CLI only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hard: bool,
     },
-    Pipeline {
-        name: String,
-    },
+    /// Starts no new item on the pipeline and pauses the agents of its
+    /// running items in Aether, with their context.
+    Pipeline { name: String },
+    /// Pause a live item's agents in Aether, with their context.
+    Item { item: QueueItemId },
 }
 
 /// Advice that accompanies an enqueue's item.
@@ -1691,6 +1720,8 @@ pub enum Reply {
     },
     Welcome(Welcome),
     Ok,
+    /// A stage agent `resume_agent` woke, on `task`.
+    AgentResumed(AgentResumed),
     Status(Box<DaemonStatus>),
     Repo(Repo),
     Repos(Vec<Repo>),
@@ -2171,6 +2202,133 @@ pub struct DaemonStatus {
     /// one, and its stages wait until a probe finds it logged in again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_holds: Vec<EngineHoldStatus>,
+    /// Stage agents an item, pipeline, hard repository or hard global pause
+    /// holds in Aether with their context; resume continues them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused_agents: Vec<PausedAgent>,
+    /// The pauses in force that hold agents, e.g. `item qi_...`, whether or
+    /// not a stage of theirs runs now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_pauses: Vec<String>,
+}
+
+/// `DaemonStatus::paused_agents`: a stage agent a pause holds with its tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PausedAgent {
+    pub agent: AetherAgentId,
+    pub item: QueueItemId,
+    pub stage: String,
+    /// What holds it, e.g. `item qi_...`, `pipeline adaptive`, `inspection`.
+    pub scopes: Vec<String>,
+    pub since: Timestamp,
+    pub state: AgentHoldState,
+}
+
+/// How far Aether is with a pause Archon holds an agent under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHoldState {
+    /// Aether acknowledged the pause of the agent's tree.
+    Paused,
+    /// Asked, not yet answered; archond asks again under the same key.
+    Pausing,
+    /// Aether refused the pause, as for an agent that ended its turn: nothing
+    /// of it runs, and Archon holds its wake and its timers.
+    Refused,
+    /// The last pause let go; Aether has not yet answered the resume.
+    Resuming,
+}
+
+/// How `PausedAgent::scopes` names a lifted pause whose resume is still
+/// owed, with the scopes it was (`item qi_...`), so a retried resume finds it.
+pub fn lifted_pause(scopes: &[String]) -> String {
+    assert!(
+        scopes.iter().all(|scope| !scope.contains(", ")),
+        "a scope label holds no list separator"
+    );
+    match scopes.is_empty() {
+        true => "a lifted pause".to_owned(),
+        false => format!("a lifted pause ({})", scopes.join(", ")),
+    }
+}
+
+impl PausedAgent {
+    /// Whether a lift of `scope` (as `item qi_...`) still owes this agent its
+    /// resume: the scope holds it, or its lifted pause names the scope.
+    pub fn held_by(&self, scope: &str) -> bool {
+        assert!(!scope.is_empty(), "a scope is named");
+        let lifted = |held: &str| {
+            let list = held.strip_prefix("a lifted pause (")?.strip_suffix(')')?;
+            Some(list.split(", ").any(|named| named == scope))
+        };
+        (self.scopes.iter()).any(|held| held == scope || lifted(held) == Some(true))
+    }
+
+    /// One line, as `status` and `queue_status` show it.
+    pub fn describe(&self) -> String {
+        assert!(!self.scopes.is_empty(), "a held agent names what holds it");
+        let state = match self.state {
+            AgentHoldState::Paused => "paused",
+            AgentHoldState::Pausing => "being paused",
+            AgentHoldState::Refused => "not running (Aether refused the pause), wake held",
+            AgentHoldState::Resuming => "being resumed",
+        };
+        format!(
+            "agent {} of stage {} ({}) {state} since {} by {}",
+            self.agent,
+            self.stage,
+            self.item,
+            self.since.format("%Y-%m-%d %H:%M UTC"),
+            self.scopes.join(", ")
+        )
+    }
+}
+
+/// What `resume_agent` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentResumed {
+    pub agent: AetherAgentId,
+    pub item: QueueItemId,
+    pub stage: String,
+    /// The task the agent now works on: a new one after a wake, its own
+    /// after a message to a kept agent, none for a kept agent Aether holds on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::aether_ids::AetherTaskId>,
+    pub how: ResumedHow,
+}
+
+/// How `resume_agent` reached the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumedHow {
+    /// Woken on a new task in its own engine session.
+    InSession,
+    /// Woken past Aether's resume window: its session is new, rebuilt from
+    /// its checkpoint and history.
+    FromCheckpoint,
+    /// A kept agent between turns, messaged on its own task.
+    Messaged,
+}
+
+impl AgentResumed {
+    /// One line, as the CLI and the MCP tool show it.
+    pub fn describe(&self) -> String {
+        let how = match self.how {
+            ResumedHow::InSession => "resumed in its own session",
+            ResumedHow::FromCheckpoint => {
+                "restarted from its checkpoint: it ended past Aether's resume window, so its session is new"
+            }
+            ResumedHow::Messaged => "messaged between turns",
+        };
+        let on = self
+            .task
+            .as_ref()
+            .map_or_else(String::new, |task| format!(", on task {task}"));
+        format!(
+            "Agent {} of stage {} ({}) is {how}{on}.",
+            self.agent, self.stage, self.item
+        )
+    }
 }
 
 /// `DaemonStatus::engine_holds`: one engine paused on its refused login.
@@ -3075,6 +3233,28 @@ mod tests {
     use super::*;
     use crate::github::OperatorUsers;
 
+    /// A lifted pause still owed names its scopes, and a retried lift finds it.
+    #[test]
+    fn a_lifted_pause_names_the_scopes_a_retried_lift_still_owes() {
+        let item = "item qi_01M9HQAW39M4QT826FH6S5YFNY".to_owned();
+        assert_eq!(lifted_pause(&[]), "a lifted pause");
+        let held = PausedAgent {
+            agent: crate::aether_ids::AetherAgentId::parse("agt_1").unwrap(),
+            item: QueueItemId::parse("qi_01M9HQAW39M4QT826FH6S5YFNY").unwrap(),
+            stage: "build".into(),
+            scopes: vec![lifted_pause(&[item.clone(), "pipeline adaptive".into()])],
+            since: crate::now(),
+            state: AgentHoldState::Resuming,
+        };
+        assert!(held.held_by(&item) && held.held_by("pipeline adaptive"));
+        assert!(!held.held_by("pipeline direct") && !held.held_by("a lifted pause"));
+        let in_force = PausedAgent {
+            scopes: vec!["pipeline direct".into()],
+            ..held
+        };
+        assert!(in_force.held_by("pipeline direct") && !in_force.held_by(&item));
+    }
+
     /// A refresh Archon owes and will make itself is shown as delayed, with
     /// why: "prompt outdated" is only said when the operator must restart.
     #[test]
@@ -3394,6 +3574,29 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_agent_is_described_with_its_state_and_what_holds_it() {
+        let mut held: PausedAgent = serde_json::from_value(serde_json::json!({
+            "agent": "agt_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "item": "qi_01BX5ZZKBKACTAV9WEVGEMMVS1",
+            "stage": "implement",
+            "scopes": ["pipeline direct", "hard global"],
+            "since": "2026-12-10T16:00:00Z",
+            "state": "paused",
+        }))
+        .unwrap();
+        let line = held.describe();
+        assert!(
+            line.contains("of stage implement (qi_01BX5ZZKBKACTAV9WEVGEMMVS1) paused since")
+                && line.ends_with("by pipeline direct, hard global"),
+            "{line}"
+        );
+        held.state = AgentHoldState::Refused;
+        assert!(held.describe().contains("Aether refused the pause"));
+        held.state = AgentHoldState::Resuming;
+        assert!(held.describe().contains("being resumed"));
+    }
+
+    #[test]
     fn operator_only_requests_are_flagged() {
         assert!(
             Request::Say {
@@ -3409,6 +3612,9 @@ mod tests {
             patch: LessonPatch::default(),
         };
         assert!(edit.is_operator_only() && !edit.is_read_only());
+        let prune = Request::PruneLessons(crate::lesson::LessonPrune::default());
+        assert!(prune.is_operator_only() && !prune.is_read_only());
+        assert!(!prune.changes_authority_state());
         let merge = RepoAdd {
             path: "/r".into(),
             name: None,
@@ -3730,7 +3936,18 @@ mod tests {
         assert!(!Request::Resume(soft).is_operator_only());
         let repo = PauseTarget::Repo {
             name: RepoRef("web".into()),
+            hard: false,
         };
         assert!(!Request::Pause(repo).is_operator_only());
+        let hard_repo = PauseTarget::Repo {
+            name: RepoRef("web".into()),
+            hard: true,
+        };
+        assert!(Request::Pause(hard_repo.clone()).is_operator_only());
+        assert!(Request::Resume(hard_repo).is_operator_only());
+        let item = PauseTarget::Item {
+            item: QueueItemId::new(),
+        };
+        assert!(!Request::Pause(item).is_operator_only());
     }
 }

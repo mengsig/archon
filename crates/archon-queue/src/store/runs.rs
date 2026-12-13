@@ -661,6 +661,51 @@ pub(super) fn upsert_stage(
     tx.commit().ctx("commit stage run")
 }
 
+/// Move running stage `id` from Aether task `from` to `to`, the task its agent
+/// was reopened on: the same attempt goes on, in the same agent. `kv` is
+/// written and removed in the same transaction.
+pub(super) fn reopen_task(
+    conn: &mut Connection,
+    id: &StageRunId,
+    (from, to): (
+        &archon_core::aether_ids::AetherTaskId,
+        archon_core::aether_ids::AetherTaskId,
+    ),
+    (set, delete): (&[(&str, &str)], &[&str]),
+) -> Result<StageRun, ArchonError> {
+    assert_ne!(from, &to, "a reopened agent works on a new task");
+    let tx = write_tx(conn)?;
+    let before = stage(&tx, id)?;
+    if before.state != StageState::Running {
+        return Err(ArchonError::InvalidTransition(format!(
+            "stage run {id} is {:?}; only a running stage goes on",
+            before.state
+        )));
+    }
+    if before.aether_task.as_ref() != Some(from) {
+        return Err(ArchonError::InvalidTransition(format!(
+            "stage run {id} is no longer on task {from}, the one it was resumed from"
+        )));
+    }
+    let mut next = before.clone();
+    next.aether_task = Some(to);
+    let holds_agent = claim_agent(&tx, &next)?;
+    write_stage(&tx, &next, holds_agent)?;
+    super::changes::record_stage(&tx, &next, Some(&before))?;
+    for (key, value) in set {
+        super::settings::kv_set(&tx, key, value)?;
+    }
+    for key in delete {
+        super::settings::kv_delete(&tx, key)?;
+    }
+    tx.commit().ctx("commit reopened stage task")?;
+    assert!(
+        next.aether_agent.is_some(),
+        "a reopened stage keeps its agent"
+    );
+    Ok(next)
+}
+
 fn update_review_rounds(
     tx: &rusqlite::Transaction<'_>,
     id: &StageRunId,

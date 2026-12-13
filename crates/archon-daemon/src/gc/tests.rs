@@ -668,6 +668,7 @@ fn run_in(workspace: &Path, finished_secs_ago: Option<i64>) -> PipelineRun {
         aether_run: None,
         workspace: workspace.into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: String::new(),
         state: archon_core::run::RunState::Cancelled { reason: None },
         cost_usd: 0.0,

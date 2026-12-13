@@ -11,6 +11,7 @@ mod records;
 
 use std::time::Duration;
 
+use archon_aether::with_precheck_event_retries;
 use archon_core::aether_ids::AetherAgentId;
 use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
@@ -71,9 +72,14 @@ pub(crate) async fn submit(
         };
         match standing {
             Standing::Checked(check) => return Ok(check.map_or(Reply::Ok, Reply::VerdictCheck)),
-            Standing::Records(records) => return records.check(ctx, agent, &sent).await,
+            Standing::Records(records) => {
+                return with_precheck_event_retries(records.check(ctx, agent, &sent)).await;
+            }
             Standing::Reviewer(stage) => {
-                return super::review::check_submission(ctx, &stage, agent, sent).await;
+                return with_precheck_event_retries(super::review::check_submission(
+                    ctx, &stage, agent, sent,
+                ))
+                .await;
             }
             Standing::Unbound if began < deadline => {}
             Standing::Unbound | Standing::Refused => {
@@ -328,6 +334,16 @@ pub(super) fn bound(store: &Store, mut settled: StageRun) -> Result<StageRun, Ar
     settled.verdict = Some(stands.verdict);
     settled.verdict_note = stands.note;
     Ok(settled)
+}
+
+/// Whether `stage`'s attempt holds a final restated verdict that is no pass:
+/// it stands over whatever the result says. A restated pass does not stand
+/// in for a result that states none, as [`Restatement::bind`] takes the weaker.
+pub(super) fn restated_against(store: &Store, stage: &StageRun) -> Result<bool, ArchonError> {
+    let key = Attempt::of(stage).key(KEY_PREFIX);
+    assert!(key.ends_with(&stage.stage_id), "the key names the stage");
+    let restated = load(store, &key)?.and_then(|restatement| restatement.restated);
+    Ok(restated.is_some_and(|reading| reading.verdict != Verdict::Pass))
 }
 
 /// The store key prefixes of what a live stage attempt keeps.

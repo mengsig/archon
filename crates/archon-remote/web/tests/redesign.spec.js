@@ -18,6 +18,21 @@ const test = base.extend({
   },
 });
 
+test('item details show the name and PID of a service kept at settlement', async ({ page, fixture }) => {
+  const base = (await fixture.archond.request({ cmd: 'get_item', item: fixture.seeded.first.id })).data;
+  const data = pipelineFixture(base);
+  await standInGraphs(page, data);
+  await openApp(page, fixture, `#/item/${base.item.id}`);
+  await expect(page.getByRole('heading', { name: base.item.title, level: 1 })).toBeVisible();
+  const services = page.getByRole('region', { name: 'Services kept at settlement' });
+  await expect(services).toHaveCount(0);
+
+  data.detail.runs[0].kept_services = [{ pid: 4242, name: 'web' }];
+  await notify(fixture.archond, 'progress', 'Run settled.', base.item.id);
+  await expect(services).toContainText('web');
+  await expect(services).toContainText('PID 4242');
+});
+
 for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 800 }]) {
   for (const theme of ['light', 'dark']) {
     test.describe(`${viewport.width}px ${theme}`, () => {

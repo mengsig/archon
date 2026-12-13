@@ -359,6 +359,20 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
         run_state(&run.state, &detail.item.state),
         run.workspace.display()
     );
+    if !run.kept_services.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Services kept at settlement (verify the PID before stopping):"
+        );
+        for service in &run.kept_services {
+            let _ = writeln!(
+                out,
+                "    {} (PID {})",
+                sanitize_line(&service.name),
+                service.pid
+            );
+        }
+    }
     let stages: Vec<&StageRun> = detail.stages.iter().filter(|s| s.run == run.id).collect();
     if let Some(url) = run::pr_url(stages.iter().copied()) {
         let _ = writeln!(out, "  pr: {}", sanitize_line(url));
@@ -366,11 +380,26 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
     for merge in detail.merges.iter().filter(|m| m.run == run.id) {
         let _ = writeln!(out, "  merge: {}", sanitize_line(&merge.line()));
     }
+    stage_lines(out, detail, run, stages, full);
+    for gate in detail.gates.iter().filter(|g| g.run == run.id) {
+        let _ = writeln!(out, "  {}", gate_line(gate));
+    }
+}
+
+fn stage_lines(
+    out: &mut String,
+    detail: &ItemDetail,
+    run: &PipelineRun,
+    stages: Vec<&StageRun>,
+    full: bool,
+) {
+    assert!(stages.iter().all(|stage| stage.run == run.id));
     let retries = run::slot_retries(
         stages
             .iter()
             .map(|s| (s.stage_id.as_str(), s.attempt, s.fan_index)),
     );
+    assert_eq!(stages.len(), retries.len(), "each stage has a retry number");
     for (stage, retry) in stages.into_iter().zip(retries) {
         let _ = writeln!(out, "  {}", stage_line(stage, retry, &run.state));
         if let Some(delegation) = detail.delegations.get(&stage.id) {
@@ -402,9 +431,6 @@ fn run_lines(out: &mut String, detail: &ItemDetail, run: &PipelineRun, full: boo
         for line in summary_lines(summary, full) {
             let _ = writeln!(out, "    {line}");
         }
-    }
-    for gate in detail.gates.iter().filter(|g| g.run == run.id) {
-        let _ = writeln!(out, "  {}", gate_line(gate));
     }
 }
 
@@ -622,6 +648,7 @@ mod tests {
             aether_run: None,
             workspace: "/w".into(),
             team_root: None,
+            kept_services: Vec::new(),
             branch: "archon/x".into(),
             state,
             cost_usd: 0.0,
@@ -922,6 +949,20 @@ mod tests {
             message_caps: Vec::new(),
             clarifications: Vec::new(),
         }
+    }
+
+    #[test]
+    fn item_detail_shows_a_kept_service_without_full_output() {
+        let mut detail = detail_with_stages();
+        let names = RepoNames::default();
+        assert!(!item_detail(&detail, &names, false).contains("Services kept"));
+        detail.runs[0].kept_services.push(run::KeptService {
+            pid: 4242,
+            name: "web".into(),
+        });
+        let shown = item_detail(&detail, &names, false);
+        assert!(shown.contains("Services kept at settlement"));
+        assert!(shown.contains("web (PID 4242)"));
     }
 
     /// A refused swarm plan goes back to its planner in the same slot; the

@@ -331,7 +331,7 @@ pub(super) async fn scan(
                 engine_known,
             } => stalled.push((stage.id.clone(), reason(silent, engine_known))),
             Verdict::Inspection => {
-                if let Some(refused) = inspection::clear(ctx, stage, lead, now).await? {
+                if let Some(refused) = inspection::clear(ctx, stage, lead).await? {
                     stalled.push((stage.id.clone(), refused));
                 }
             }

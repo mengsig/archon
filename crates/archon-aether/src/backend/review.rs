@@ -4,7 +4,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
 use archon_core::error::ArchonError;
 use archon_core::ports::RoleResultReader;
-use archon_core::run::StageOutcome;
+use archon_core::run::{StageOutcome, message_object};
 use serde_json::{Value, json};
 
 use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
@@ -23,9 +23,10 @@ pub(super) async fn outcome(
                 )));
             }
             match task_outcome(&record) {
-                Some(done @ StageOutcome::Completed { .. }) => {
-                    Some(with_assignment(done, &record.objective))
-                }
+                Some(done @ StageOutcome::Completed { .. }) => Some(with_assignment(
+                    with_text_record(done, agent),
+                    &record.objective,
+                )),
                 other => return Ok(other),
             }
         }
@@ -43,12 +44,11 @@ pub(super) async fn outcome(
             ArchonError::NotFound(format!("no result or final message for {agent}"))
         });
     };
-    match completed {
-        Some(completed) => latest_word(&mut messages, completed, message, roles)
-            .await
-            .map(Some),
-        None => select(None, None, &message).map(Some),
-    }
+    let selected = match completed {
+        Some(completed) => latest_word(&mut messages, completed, message, roles).await?,
+        None => select(None, None, &message)?,
+    };
+    Ok(Some(with_text_record(selected, agent)))
 }
 
 fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
@@ -170,10 +170,9 @@ async fn recheck(
         let why = "the recorded verdict's role labels name no verification role";
         return Ok(Recheck::Rejected(why.into()));
     };
-    if reviewed.anchors.is_empty() && summary.trim().lines().count() != 2 {
+    if summary.lines().filter(|l| !l.trim().is_empty()).count() != 2 {
         return Ok(Recheck::Rejected(
-            "to repair an unreadable review, reply with only the Review result and VERDICT lines"
-                .into(),
+            "reply with only the Review result and VERDICT lines, nothing before them".into(),
         ));
     }
     let data = match warm_role_result(&summary, role) {
@@ -274,6 +273,36 @@ fn commit_of(value: &str) -> &str {
     let first = value.split_whitespace().next().unwrap_or(value);
     let is_commit = (7..=40).contains(&first.len()) && first.chars().all(|c| c.is_ascii_hexdigit());
     if is_commit { first } else { value }
+}
+
+/// A result with no `structured` record takes the review record its text
+/// holds: an agent that ends its turn in plain text leaves only a summary.
+fn with_text_record(mut result: StageOutcome, agent: &AetherAgentId) -> StageOutcome {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = &mut result
+    else {
+        return result;
+    };
+    if structured.is_some() {
+        return result;
+    }
+    if let Some(record) = record_in_text(summary) {
+        assert!(
+            record["findings"].is_array(),
+            "a review record lists findings"
+        );
+        tracing::info!(%agent, "reading the review record from the reviewer's final text");
+        *structured = Some(record);
+    }
+    result
+}
+
+/// The review record `text` is: a [whole-message object](message_object) with a
+/// `findings` array. A record quoted among prose is none, so it is asked again.
+pub(super) fn record_in_text(text: &str) -> Option<Value> {
+    message_object(text).filter(|record| record["findings"].is_array())
 }
 
 fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
@@ -456,6 +485,12 @@ fn select(
 // A later message belongs to the same session, but its review range and findings
 // describe the new task. Never inherit either from the completed task.
 fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
+    // The ordinary reader's whole-message rule: an indented (quoted) example is no result.
+    if message_object(summary).is_none() {
+        return Err(ArchonError::Protocol(
+            "a warm review result is the whole message, its lines unindented".into(),
+        ));
+    }
     let mut lines = summary.trim_end().lines().rev();
     let verdict = lines
         .next()

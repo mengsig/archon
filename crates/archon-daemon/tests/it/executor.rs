@@ -4094,6 +4094,7 @@ fn review_round_event(h: &Harness, lead: &StageRun, n: usize) -> AetherEvent {
                 summary: "reviewed".into(),
                 artifacts: Vec::new(),
                 structured: Some(verdict),
+                ended_without_completion: false,
             },
         },
     }
@@ -4228,6 +4229,7 @@ fn settled_event(
                 summary: "reviewed".into(),
                 artifacts: Vec::new(),
                 structured: Some(verdict),
+                ended_without_completion: false,
             },
         },
     }
@@ -4355,6 +4357,26 @@ fn reviewer_said(h: &Harness, lead: &AetherAgentId, summary: &str) -> AetherAgen
     reviewer
 }
 
+/// `reviewer`, which settled with `summary` and no record, was asked once
+/// more for its record and answered `summary` again.
+async fn asked_again(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId, summary: &str) {
+    executor::reviewer_settled(&h.ctx, lead, reviewer)
+        .await
+        .unwrap();
+    let asked = h.backend.reopens();
+    assert!(
+        asked
+            .iter()
+            .any(|(agent, text, _)| agent == reviewer && text.contains("\"findings\"")),
+        "asked with the exact shape: {asked:?}"
+    );
+    let outcome = StageOutcome::Completed {
+        summary: summary.into(),
+        structured: None,
+    };
+    h.backend.complete_delegated_with(reviewer, outcome);
+}
+
 /// The YAML a Luna reviewer ended with at the 1.4.11 re-gate.
 const YAML_VERDICT: &str = "complete_task:\n  verdict: pass\n  head: 51fb6147\n  findings: []";
 
@@ -4369,19 +4391,29 @@ async fn an_unreadable_reviewer_result_goes_back_to_the_lead_once() {
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
+    asked_again(&h, &lead_id, &unreadable, YAML_VERDICT).await;
+    let asked = h.backend.messages();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0]
+            .1
+            .contains(&format!("asked reviewer {unreadable} once more")),
+        "the lead waits for it: {asked:?}"
+    );
     for _replayed in 0..2 {
         executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
             .await
             .unwrap();
     }
+    assert_eq!(h.backend.reopens().len(), 1, "asked once only");
     assert!(
         h.backend.interrupts().is_empty(),
         "the lead's turn is not interrupted"
     );
     let messages = h.backend.messages();
-    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages.len(), 2, "{messages:?}");
     assert_eq!(h.backend.notes(), messages, "sent as Archon's note");
-    let (to, note) = &messages[0];
+    let (to, note) = &messages[1];
     assert_eq!(to, &lead_id);
     assert!(
         note.contains(&format!("cannot count reviewer {unreadable}")),
@@ -4400,12 +4432,55 @@ async fn an_unreadable_reviewer_result_goes_back_to_the_lead_once() {
         .unwrap();
     assert_eq!(
         h.backend.messages().len(),
-        1,
+        2,
         "a readable verdict needs no note"
     );
     h.settle_running(|_| built.clone()).await;
     h.dispatch().await;
     assert!(delivered(&h, &item).await, "{:?}", h.state(&item.id).await);
+}
+
+/// Aether woke the reviewer but its answer was lost: the lead is still told to
+/// wait once the reviewer is seen live, and an unreadable answer replaces it.
+#[tokio::test]
+async fn a_reviewer_asked_again_with_the_answer_lost_still_holds_its_lead() {
+    let h = Harness::new().await;
+    structured_review_item(&h).await;
+    let lead = h.running().await.remove(0);
+    let lead_id = lead_agent(&lead);
+    let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
+    h.backend.lose_next_reopen_reply();
+    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .expect_err("the answer was lost");
+    assert!(h.backend.messages().is_empty(), "nothing told yet");
+    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    let told = h.backend.messages();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0]
+            .1
+            .contains(&format!("asked reviewer {unreadable} once more")),
+        "{told:?}"
+    );
+    let again = StageOutcome::Completed {
+        summary: YAML_VERDICT.into(),
+        structured: None,
+    };
+    h.backend.complete_delegated_with(&unreadable, again);
+    executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
+        .await
+        .unwrap();
+    assert_eq!(h.backend.reopens().len(), 1, "asked once only");
+    let messages = h.backend.messages();
+    assert!(
+        messages[1]
+            .1
+            .contains(&format!("cannot count reviewer {unreadable}")),
+        "{messages:?}"
+    );
 }
 
 /// The replacement request still goes out. Finishing without a replacement
@@ -4417,10 +4492,11 @@ async fn a_lead_that_names_the_unreadable_reviewer_delivers_without_a_pass() {
     let lead = h.running().await.remove(0);
     let lead_id = lead_agent(&lead);
     let unreadable = reviewer_said(&h, &lead_id, YAML_VERDICT);
+    asked_again(&h, &lead_id, &unreadable, YAML_VERDICT).await;
     executor::reviewer_settled(&h.ctx, &lead_id, &unreadable)
         .await
         .unwrap();
-    assert_eq!(h.backend.messages().len(), 1);
+    assert_eq!(h.backend.messages().len(), 2);
     let named = pass_by(std::slice::from_ref(&unreadable));
     let built = shipped_by(&h, &lead, "Reviewed", named).await;
     h.settle_running(|_| built.clone()).await;
@@ -4450,12 +4526,16 @@ async fn unreadable_reviewer_notes_are_bounded_and_only_for_reviewers() {
         .unwrap();
     assert!(h.backend.messages().is_empty(), "a worker owes no verdict");
     for n in 1..=3 {
-        let reviewer = reviewer_said(&h, &lead_id, &format!("{YAML_VERDICT}\n# {n}"));
+        let said = format!("{YAML_VERDICT}\n# {n}");
+        let reviewer = reviewer_said(&h, &lead_id, &said);
+        asked_again(&h, &lead_id, &reviewer, &said).await;
         executor::reviewer_settled(&h.ctx, &lead_id, &reviewer)
             .await
             .unwrap();
     }
-    assert_eq!(h.backend.messages().len(), 2, "at most two notes");
+    let refusals = h.backend.messages();
+    let refusals = refusals.iter().filter(|(_, t)| t.contains("cannot count"));
+    assert_eq!(refusals.count(), 2, "at most two notes");
     assert!(h.backend.interrupts().is_empty(), "no note interrupts");
     assert_eq!(escalated(&h, &lead).await, None, "the stage goes on");
 }
@@ -4487,7 +4567,7 @@ async fn noted_unreadable(h: &Harness, lead: &AetherAgentId) -> bool {
     executor::reviewer_settled(&h.ctx, lead, &unreadable)
         .await
         .unwrap();
-    let named = format!("cannot count reviewer {unreadable}");
+    let named = unreadable.to_string();
     let told = h
         .backend
         .messages()

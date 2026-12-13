@@ -12,8 +12,9 @@ use archon_core::model::ModelRef;
 use archon_core::model::{Effort, ModelChoice};
 use archon_core::policy::ModelPolicy;
 use archon_core::ports::{
-    AgentBackend, AgentUpdate, CheckedOn, CostBilling, CreatedNode, Descendant, DescendantState,
-    OpenToolCall, RoleResultReader, RunNodeRequest, SpawnRequest, SpawnedAgent, TreePulse,
+    AgentBackend, AgentTurn, AgentTurnState, AgentUpdate, CheckedOn, CostBilling, CreatedNode,
+    Descendant, DescendantState, OpenToolCall, PausedMember, RoleResultReader, RunNodeRequest,
+    SpawnRequest, SpawnedAgent, TreePause, TreePulse,
 };
 use archon_core::run::StageOutcome;
 use async_trait::async_trait;
@@ -33,6 +34,9 @@ pub const LIVE_STATES: &[&str] = &["created", "ready", "running", "waiting", "bl
 /// Aether agent states it names final: the agent can no longer act or take
 /// children. A state in neither list may still act.
 pub const STOPPED_STATES: &[&str] = &["completed", "failed", "cancelled", "imported"];
+
+/// How Aether refuses a subtree resume that finds nothing paused.
+const NOTHING_PAUSED: &str = "nothing is paused or suspended";
 
 fn review_event_seq(
     event: &serde_json::Value,
@@ -247,7 +251,7 @@ fn tree_pulse(root: &Agent, beneath: &[Agent]) -> TreePulse {
     let pulse = TreePulse {
         engine_alive,
         last_event_at: tree().filter_map(|a| a.last_event_at).max(),
-        held: tree().any(is_held),
+        held: tree().any(agent_is_held),
         held_for_cause: tree().any(is_held_for_cause),
         inspection: tree().any(is_blocked_for_inspection),
         running: tree().any(|a| agent_state(a) == "running"),
@@ -317,9 +321,13 @@ fn is_blocked_for_inspection(agent: &Agent) -> bool {
     block_reason(agent) == Some("inspection")
 }
 
-/// Whether `agent` waits on a person, a quota or a dependency: `blocked`
-/// for anything but inspection, or `waiting` on an approval.
-fn is_held(agent: &Agent) -> bool {
+/// Whether `agent` waits on a person, a quota or a dependency: paused while
+/// it can still act, `blocked` for anything but inspection, or `waiting` on an
+/// approval. An ended agent's pause stamp holds nothing of the tree's work.
+pub fn agent_is_held(agent: &Agent) -> bool {
+    if agent.paused && !agent_is_stopped(agent) {
+        return true;
+    }
     match agent_state(agent).as_str() {
         "blocked" => !is_blocked_for_inspection(agent),
         "waiting" => agent.status.get("condition").is_some_and(names_approval),
@@ -412,11 +420,50 @@ pub fn subtree(root: &AetherAgentId, agents: &[Agent]) -> Vec<Descendant> {
     found
 }
 
+/// How a pause stands among the agents of `tree`: those that can still act,
+/// paused or not, and those a wake reopens under the subtree pause they
+/// ended in. A pause of one agent alone lapses with its end.
+fn pause_of<'a>(tree: impl Iterator<Item = &'a Agent>) -> TreePause {
+    let mut found = TreePause::default();
+    let mut read = 0;
+    for agent in tree {
+        read += 1;
+        let member = || PausedMember {
+            agent: agent.id.clone(),
+            via: agent.paused_via.clone(),
+        };
+        let reopened_paused = agent.paused && agent.paused_via.is_some();
+        match agent_state(agent).as_str() {
+            "completed" | "failed" if reopened_paused => found.stamped.push(member()),
+            _ if agent_is_stopped(agent) => {}
+            _ if agent.paused => found.paused.push(member()),
+            _ => found.unpaused.push(agent.id.clone()),
+        }
+    }
+    let sorted = found.paused.len() + found.unpaused.len() + found.stamped.len();
+    assert!(sorted <= read, "an agent is one of the three, or none");
+    assert!(
+        found.stamped.iter().all(|member| member.via.is_some()),
+        "a stamp names the root of its subtree pause"
+    );
+    found
+}
+
 /// `agent` and the live view of the agents beneath it; `None` when Aether
 /// has no such agent.
 async fn live_tree(
     client: &AetherClient,
     agent: &AetherAgentId,
+) -> Result<Option<(Agent, Vec<Agent>)>, ArchonError> {
+    tree_of(client, agent, false).await
+}
+
+/// `agent` and the agents beneath it, through archived ones when
+/// `include_archived`; `None` when Aether has no such agent.
+async fn tree_of(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    include_archived: bool,
 ) -> Result<Option<(Agent, Vec<Agent>)>, ArchonError> {
     let root = match client.get_agent(agent).await {
         Ok(root) => root,
@@ -428,6 +475,7 @@ async fn live_tree(
     };
     let query = AgentQuery {
         run: Some(run),
+        include_archived,
         ..AgentQuery::default()
     };
     let agents = client.list_agents(query).await?;
@@ -1022,14 +1070,15 @@ impl AgentBackend for AetherBackend {
         };
         let blocked: Vec<AetherAgentId> = std::iter::once(&root)
             .chain(&beneath)
-            .filter(|agent| is_blocked_for_inspection(agent))
+            // A resume only unpauses a paused agent: its block waits for that.
+            .filter(|agent| is_blocked_for_inspection(agent) && !agent.paused)
             .map(|agent| agent.id.clone())
             .collect();
         let mut resumed = Vec::with_capacity(blocked.len());
         for agent in blocked {
             let key = format!("{idempotency_key}:{agent}");
             trigger_note(&client, &agent, note, &key).await?;
-            match client.resume(&agent).await {
+            match client.resume(&agent, &format!("{key}:resume")).await {
                 Ok(()) => resumed.push(agent),
                 // Someone else may have resumed it since the tree was read.
                 Err(refusal) => match client.get_agent(&agent).await {
@@ -1048,6 +1097,113 @@ impl AgentBackend for AetherBackend {
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError> {
         let task = self.link.client()?.get_task(task).await?;
         Ok(task_outcome(&task))
+    }
+
+    async fn tree_pause(&self, root: &AetherAgentId) -> Result<TreePause, ArchonError> {
+        let client = self.link.client()?;
+        // An archived helper still links what it delegated: Aether's subtree
+        // pause and resume reach through it, so this read does too.
+        let read = match tree_of(&client, root, true).await {
+            // Only the lead's own read says it is gone; the listing of its
+            // helpers failing says nothing of what is paused beneath it.
+            Err(ArchonError::NotFound(what)) => Err(ArchonError::Aether(format!(
+                "the agents beneath {root} could not be listed: {what} not found"
+            ))),
+            read => read,
+        };
+        let Some((lead, beneath)) = read? else {
+            return Err(ArchonError::NotFound(format!("aether agent {root}")));
+        };
+        assert_eq!(lead.id, *root, "the tree read is of the agent asked about");
+        assert!(
+            beneath.iter().all(|agent| agent.id != *root),
+            "the root is read once"
+        );
+        Ok(pause_of(std::iter::once(&lead).chain(&beneath)))
+    }
+
+    async fn pause_tree(
+        &self,
+        agent: &AetherAgentId,
+        key: &str,
+    ) -> Result<Vec<AetherAgentId>, ArchonError> {
+        self.link.client()?.pause_tree(agent, key).await
+    }
+
+    async fn resume_paused(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        self.link.client()?.resume(agent, key).await
+    }
+
+    async fn resume_tree(&self, agent: &AetherAgentId, key: &str) -> Result<(), ArchonError> {
+        match self.link.client()?.resume_tree(agent, key).await {
+            // Every member ended or was resumed by someone else: nothing is left to lift.
+            Err(error) if error.to_string().contains(NOTHING_PAUSED) => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn agent_turn(&self, agent: &AetherAgentId) -> Result<AgentTurnState, ArchonError> {
+        let found = self.link.client()?.get_agent(agent).await?;
+        if found.id != *agent {
+            return Err(ArchonError::Protocol(format!(
+                "asked for agent {agent}, Aether answered {}",
+                found.id
+            )));
+        }
+        let state = agent_state(&found);
+        let turn = match state.as_str() {
+            "running" => AgentTurn::Running,
+            "ready" | "waiting" => AgentTurn::Idle,
+            "completed" | "failed" => AgentTurn::Ended,
+            "cancelled" | "imported" => AgentTurn::Gone,
+            // Never guessed: a turn Archon cannot read is no turn it may act on.
+            _ => {
+                return Err(ArchonError::Protocol(format!(
+                    "Aether shows agent {agent} in state {state:?}, which says nothing of its turn"
+                )));
+            }
+        };
+        Ok(AgentTurnState {
+            turn,
+            session: found.engine_session.is_some(),
+            task: found.current_task.clone(),
+        })
+    }
+
+    async fn reopen(
+        &self,
+        agent: &AetherAgentId,
+        message: &str,
+        key: &str,
+    ) -> Result<archon_core::ports::Reopened, ArchonError> {
+        let woken = self.link.client()?.reopen(agent, message, key).await?;
+        assert_eq!(woken.id, *agent, "Aether woke the agent asked for");
+        // A keyed replay repeats this answer: a refusal, never one to ask again.
+        let Some(task) = woken.current_task.clone() else {
+            return Err(ArchonError::Aether(format!(
+                "Aether woke {agent} on no task; a wake names the task it opened"
+            )));
+        };
+        // Past its resume window Aether drops the session, as a keyed replay
+        // shows too: the next turn starts from the checkpoint.
+        Ok(archon_core::ports::Reopened {
+            task,
+            session: woken.engine_session.is_some(),
+        })
+    }
+
+    async fn ended_in_text(&self, task: &AetherTaskId) -> Result<bool, ArchonError> {
+        let record = self.link.client()?.get_task(task).await?;
+        if record.id != *task {
+            return Err(ArchonError::Protocol(format!(
+                "asked for task {task}, Aether answered {}",
+                record.id
+            )));
+        }
+        Ok(matches!(
+            &record.status,
+            TaskStatus::Completed { result } if result.ended_without_completion
+        ))
     }
 
     async fn review_outcome(
@@ -1176,10 +1332,18 @@ impl AgentBackend for AetherBackend {
         let client = self.link.client()?;
         let exhausted = |agent: &Agent| block_reason(agent) == Some("exhausted");
         trigger_note(&client, to, note, idempotency_key).await?;
-        if !exhausted(&client.get_agent(to).await?) {
+        let told = client.get_agent(to).await?;
+        if !exhausted(&told) {
             return Ok(());
         }
-        match client.resume(to).await {
+        // A resume only unpauses a paused agent: its hold waits for that.
+        if told.paused {
+            return Err(ArchonError::Unavailable(format!(
+                "agent {to} is paused; its quota hold is lifted once it is resumed"
+            )));
+        }
+        let resume_key = format!("{idempotency_key}:resume");
+        match client.resume(to, &resume_key).await {
             Ok(()) => Ok(()),
             // Its probe may have run, or someone resumed it, since it was read.
             Err(refusal) => match client.get_agent(to).await {
@@ -1440,6 +1604,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_s_pause_sorts_who_can_act_from_who_ended_under_a_subtree_pause() {
+        // As Aether serializes it: `paused_via` is left out of a pause of one agent.
+        let paused = |id: &str, state: &str, via: Option<&str>| -> Agent {
+            let mut value = crate::fake::agent(id, None);
+            value["status"] = serde_json::json!({"state": state});
+            value["paused"] = serde_json::json!(true);
+            if let Some(via) = via {
+                value["paused_via"] = serde_json::json!(via);
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let tree = [
+            paused("agt_lead", "ready", Some("agt_lead")),
+            paused("agt_alone", "waiting", None),
+            paused("agt_ended", "completed", Some("agt_lead")),
+            paused("agt_failed", "failed", Some("agt_node")),
+            paused("agt_ended_alone", "completed", None),
+            paused("agt_cancelled", "cancelled", Some("agt_lead")),
+            held("agt_running", Some("agt_lead"), "running"),
+            held("agt_spent", Some("agt_lead"), "blocked"),
+            held("agt_done", Some("agt_lead"), "completed"),
+        ];
+        let found = pause_of(tree.iter());
+        let named = |members: &[PausedMember]| -> Vec<(String, Option<String>)> {
+            let pair =
+                |m: &PausedMember| (m.agent.to_string(), m.via.as_ref().map(|v| v.to_string()));
+            members.iter().map(pair).collect()
+        };
+        let lead = Some("agt_lead".to_owned());
+        assert_eq!(
+            named(&found.paused),
+            [
+                ("agt_lead".to_owned(), lead.clone()),
+                ("agt_alone".to_owned(), None)
+            ]
+        );
+        let unpaused: Vec<&str> = found.unpaused.iter().map(|a| a.as_str()).collect();
+        assert_eq!(unpaused, ["agt_running", "agt_spent"]);
+        assert_eq!(
+            named(&found.stamped),
+            [
+                ("agt_ended".to_owned(), lead),
+                ("agt_failed".to_owned(), Some("agt_node".to_owned())),
+            ],
+            "a pause of one agent alone lapses with its end; a cancelled one is not woken"
+        );
+    }
+
+    #[test]
     fn a_subtree_reaches_through_ended_agents_and_leaves_strangers_out() {
         let id = |raw: &str| AetherAgentId::parse(raw).unwrap();
         let agents = [
@@ -1511,6 +1724,17 @@ mod tests {
             !inspected.held && inspected.inspection,
             "an agent blocked for inspection waits for nothing: {inspected:?}"
         );
+
+        child.status = serde_json::json!({"state": "completed"});
+        child.paused = true;
+        child.paused_via = Some(lead.id.clone());
+        let stamped = tree_pulse(&lead, std::slice::from_ref(&child));
+        assert!(
+            !stamped.held,
+            "an ended helper's pause stamp holds no running lead: {stamped:?}"
+        );
+        child.status = serde_json::json!({"state": "running"});
+        assert!(tree_pulse(&lead, std::slice::from_ref(&child)).held);
     }
 
     #[test]

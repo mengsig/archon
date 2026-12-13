@@ -1,9 +1,23 @@
 # Upgrading Archon
 
-How to move an installed Archon to a newer release, and what each release
-that needs more than `archon update --yes` changes. The update command
-itself is in [install.md](install.md#updating), and every release's changes
-are in the [changelog](../CHANGELOG.md).
+Run `archon update` for the whole upgrade, including Aether and the daemon
+handover. The first Aether start after a schema bump backs up and migrates
+the store. It can take minutes, and Archon reports progress while it waits.
+See [Updating](install.md#updating) for the command and
+the [changelog](../CHANGELOG.md) for release changes. The notes below cover
+this upgrade and earlier releases.
+
+## From 1.7.1 to 1.7.2
+
+For the automatic upgrade, run `archon update --yes --version v1.7.2`.
+For a manual upgrade, run `aether update --version v1.5.6`, restart aetherd,
+then upgrade Archon. Aether 1.5.6 is the tested pairing. Compatible
+installations of Aether 1.5.4 and 1.5.5 also work.
+Archon protocol is 30. Archon has no store migration for this upgrade.
+
+A pipeline pause saved by 1.7.1 still pauses dispatch only after the upgrade.
+Reissue the pipeline pause with `archon pause --pipeline <name>` to also hold
+its running stage agents.
 
 ## From 1.7.0 to 1.7.1
 

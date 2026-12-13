@@ -69,6 +69,8 @@ pub(super) fn all() -> Vec<ToolDefinition> {
         design_history(),
         design_recipe(),
         withdraw_question(),
+        resume_agent(),
+        fail_stage(),
     ]
 }
 
@@ -860,8 +862,8 @@ fn refresh_item() -> ToolDefinition {
 fn pause_target() -> Value {
     object(
         json!({
-            "scope": {"type": "string", "enum": ["global", "repo", "pipeline"]},
-            "name": {"type": "string", "description": "The repository or pipeline; left out for `global`."},
+            "scope": {"type": "string", "enum": ["global", "repo", "pipeline", "item"]},
+            "name": {"type": "string", "description": "The repository, pipeline or `qi_…` item id; left out for `global`."},
         }),
         &["scope"],
     )
@@ -872,7 +874,8 @@ fn pause() -> ToolDefinition {
         "pause",
         "Pause dispatch",
         "Stop starting new work, everywhere or per repository or pipeline; running agents finish \
-         their stage. resume undoes it.",
+         their stage. A pipeline or item pause also pauses its running agents in Aether with \
+         their context. resume undoes it and continues them where they were.",
         pause_target(),
         false,
     )
@@ -885,6 +888,41 @@ fn resume() -> ToolDefinition {
         "Undo a pause (same scope and name).",
         pause_target(),
         false,
+    )
+}
+
+fn resume_agent() -> ToolDefinition {
+    define(
+        "resume_agent",
+        "Resume a stage agent",
+        "Wake a running stage's agent with a message, e.g. after a stage_ended_in_text \
+         trigger: it continues the same stage in its worktree and conversation. Past Aether's \
+         resume window it restarts from its checkpoint, and the reply says so.",
+        object(
+            json!({
+                "agent": {"type": "string", "description": "The stage agent's `agt_…` id."},
+                "message": {"type": "string", "description": "What it should do next."},
+            }),
+            &["agent", "message"],
+        ),
+        false,
+    )
+}
+
+fn fail_stage() -> ToolDefinition {
+    define(
+        "fail_stage",
+        "Fail a stage",
+        "Fail the stage whose agent ended in text while it still owed a record \
+         (stage_ended_in_text).",
+        object(
+            json!({
+                "agent": {"type": "string", "description": "The stage agent's `agt_…` id."},
+                "reason": {"type": "string"},
+            }),
+            &["agent", "reason"],
+        ),
+        true,
     )
 }
 

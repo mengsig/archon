@@ -244,6 +244,8 @@ fn leave_worktree(
         let saved = switch_worker(path, checked_out, branch, start, fork)?;
         return Ok(Left::Switched(saved));
     }
+    let kept = crate::reaper::kept_services_for_role_move(path)?;
+    super::refuse_service_move(path, &kept)?;
     let aside = set_aside(common, admin, path, checked_out, submodules, !born, false)?;
     debug_assert_eq!(aside.unborn, !born);
     Ok(Left::SetAside(aside))

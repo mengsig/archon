@@ -1536,12 +1536,13 @@ async fn reserve_fresh(
         ctx.collecting.contains(id),
         "the fresh retry holds its item"
     );
-    let tree = WorktreeManager::new(
+    let manager = WorktreeManager::new(
         ctx.paths.worktrees.clone(),
         ctx.config.worktrees.branch_prefix.clone(),
-    )
-    .path_for(&repo.name, id);
+    );
+    let tree = manager.path_for(&repo.name, id);
     assert!(tree.starts_with(&ctx.paths.worktrees), "an item worktree");
+    manager.check_fresh_services(&tree)?;
     crate::compose::tear_down(ctx, id, &tree, "before its fresh retry").await?;
     Ok(Reserved { repo, _mark: mark })
 }

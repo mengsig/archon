@@ -142,6 +142,14 @@ fn action_request(tool: &str, args: &mut Args) -> Result<Request, ToolError> {
         },
         "pause" => Request::Pause(pause_target(args)?),
         "resume" => Request::Resume(pause_target(args)?),
+        "resume_agent" => Request::ResumeAgent {
+            agent: args.required("agent")?,
+            message: args.required_text("message")?,
+        },
+        "fail_stage" => Request::FailStage {
+            agent: args.required("agent")?,
+            reason: args.required_text("reason")?,
+        },
         "notify" => Request::Notify {
             kind: args.required("kind")?,
             text: args.required_text("text")?,
@@ -658,14 +666,19 @@ fn pause_target(args: &mut Args) -> Result<PauseTarget, ToolError> {
         ("global", Some(_)) => Err(args.error("name", "must be omitted when scope is `global`")),
         ("repo", Some(name)) => Ok(PauseTarget::Repo {
             name: RepoRef(name),
+            hard: false,
         }),
         ("pipeline", Some(name)) => Ok(PauseTarget::Pipeline { name }),
-        ("repo" | "pipeline", None) => {
+        ("item", Some(name)) => match QueueItemId::parse(&name) {
+            Ok(item) => Ok(PauseTarget::Item { item }),
+            Err(error) => Err(args.error("name", format_args!("is not an item id: {error}"))),
+        },
+        ("repo" | "pipeline" | "item", None) => {
             Err(args.error("name", format_args!("is required when scope is `{scope}`")))
         }
         (other, _) => Err(args.error(
             "scope",
-            format_args!("is {other:?}; expected one of global, repo, pipeline"),
+            format_args!("is {other:?}; expected one of global, repo, pipeline, item"),
         )),
     }
 }

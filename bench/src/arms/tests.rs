@@ -299,6 +299,7 @@ fn succeeded(repo: &RepoId, branch: &str, minute: i64) -> ItemDetail {
         aether_run: None,
         workspace: "/w".into(),
         team_root: None,
+        kept_services: Vec::new(),
         branch: branch.into(),
         state: RunState::Succeeded { summary },
         cost_usd: 0.0,
@@ -932,6 +933,7 @@ fn settle_text_blames_the_harness_only_for_unexplained_cancels() {
             summary: "Fixed window.".into(),
             artifacts: Vec::new(),
             structured: None,
+            ended_without_completion: false,
         },
     };
     let (answer, error) = aether::settle_text(&done, &messages, false);

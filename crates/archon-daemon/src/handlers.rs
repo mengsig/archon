@@ -33,6 +33,7 @@ pub(crate) use settings::{overlay, settings_change};
 mod retry_autonomy;
 mod revise;
 mod settings;
+mod stage_agents;
 mod stages;
 mod steer;
 mod timing_report;
@@ -404,6 +405,13 @@ fn orchestrators_alone(
     for_an_agent(client, caller) && !request.is_read_only() && !stage_message
 }
 
+/// Whether the operator's own `archon` CLI or TUI on this host makes the call:
+/// not an agent's forwarded one, an MCP client or a paired device of any role.
+fn operator_at_host(client: ClientKind, by: SteeredBy) -> bool {
+    let own = client == ClientKind::ArchonCli && by == SteeredBy::Operator;
+    own && crate::design::current_device().is_none()
+}
+
 /// Whether a request is made for an agent: over MCP, or forwarded for one
 /// by any client.
 fn for_an_agent(client: ClientKind, caller: Option<&AetherAgentId>) -> bool {
@@ -531,8 +539,39 @@ pub(crate) async fn route(
         Request::RepoList => repos::list(ctx).await,
         Request::RepoRemove { repo } => repos::remove(ctx, &repo).await,
         Request::RepoUpdate { repo, patch } => repos::update(ctx, &repo, patch).await,
-        Request::Pause(target) => control::pause(ctx, client, target, true).await,
-        Request::Resume(target) => control::pause(ctx, client, target, false).await,
+        // Boxed: a pause's pass over the agents would grow every request's future.
+        Request::Pause(target) => {
+            Box::pin(control::pause(
+                ctx,
+                operator_at_host(client, by),
+                target,
+                true,
+            ))
+            .await
+        }
+        Request::Resume(target) => {
+            Box::pin(control::pause(
+                ctx,
+                operator_at_host(client, by),
+                target,
+                false,
+            ))
+            .await
+        }
+        // Boxed: settling a stage would otherwise grow every request's future.
+        Request::ResumeAgent { agent, message } => {
+            let by_orchestrator = by == SteeredBy::Orchestrator;
+            Box::pin(stage_agents::resume_agent(
+                ctx,
+                &agent,
+                &message,
+                by_orchestrator,
+            ))
+            .await
+        }
+        Request::FailStage { agent, reason } => {
+            Box::pin(stage_agents::fail_stage(ctx, &agent, &reason)).await
+        }
         Request::Autonomy { repo } => autonomy::view(ctx, repo.as_ref()).await,
         Request::SetDirective {
             text,
@@ -617,6 +656,7 @@ async fn handle_adaptive(
         Request::UpdateLesson { lesson, patch } => lessons::update(ctx, &lesson, patch).await,
         Request::LessonsWhy { item } => lessons::why(ctx, &item).await,
         Request::LessonStats { repo } => lessons::stats(ctx, repo.as_ref()).await,
+        Request::PruneLessons(prune) => lessons::prune(ctx, &prune).await,
         Request::LearningCorrect(correction) => learning::correct(ctx, correction).await,
         Request::LearningWhy { item } => learning::why(ctx, &item).await,
         Request::LearningUndo { feedback } => learning::undo(ctx, &feedback).await,

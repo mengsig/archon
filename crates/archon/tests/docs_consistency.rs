@@ -111,6 +111,46 @@ fn the_architecture_cites_the_protocol_versions() {
     );
 }
 
+#[test]
+fn release_1_7_2_explains_preexisting_pipeline_pauses() {
+    let upgrading = read("docs/upgrading.md");
+    let upgrade = section(&upgrading, "## From 1.7.1 to 1.7.2");
+    assert!(
+        upgrade.contains("pauses dispatch only")
+            && upgrade.contains("`archon pause --pipeline <name>`"),
+        "the upgrade notes tell operators to reissue a pipeline pause"
+    );
+}
+
+#[test]
+fn release_1_7_2_distinguishes_manual_and_automatic_update_order() {
+    let changelog = read("CHANGELOG.md");
+    let release = changelog.split_once("## 1.7.2").unwrap().1;
+    let release = release.split_once("## 1.7.1").unwrap().0;
+    let release = release.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        release.contains("manual upgrade")
+            && release.contains("restart aetherd, then upgrade Archon")
+            && release.contains("replaces the Archon binary first, runs the Aether updater"),
+        "the changelog states both upgrade orders"
+    );
+}
+
+#[test]
+fn shared_handover_warns_about_restarts_by_the_aether_updater() {
+    let install = read("docs/install.md");
+    let updating = section(&install, "## Updating");
+    let shared = updating.split_once("In shared mode").unwrap().1;
+    let handover = shared.split("\n\n").next().unwrap();
+    assert!(
+        handover.contains("Aether updater runs with `--yes`")
+            && handover.contains("older unmanaged Aether")
+            && handover.contains("under the same user")
+            && handover.contains("may interrupt other clients"),
+        "the shared-mode handover documents the effect on other clients"
+    );
+}
+
 /// The field names of every `deny_unknown_fields` struct in `source`.
 fn config_keys(source: &str) -> Vec<(String, String)> {
     let mut keys = Vec::new();

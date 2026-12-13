@@ -41,11 +41,12 @@ engine CLI ([Claude Code](https://code.claude.com/docs/en/quickstart) or
 [Codex](https://github.com/openai/codex)) that you have logged in to, and
 the [GitHub CLI](https://cli.github.com/) for pull requests.
 [Lavish](https://github.com/kunchenguid/lavish-axi) review pages are
-optional. Update with `archon update`, which also updates Aether and
-restarts what runs it once you agree; `archon` offers the same when a newer
-release exists. Other methods, every program Archon
-can use, and building from source are in
-[Installing Archon](docs/install.md).
+optional. Run `archon update` for the whole upgrade. It updates Aether and
+hands over the daemons and orchestrator. Bare `archon` offers the same
+upgrade when a newer release exists. The first Aether start after a schema
+bump can take minutes to back up and migrate the store. Archon shows its
+startup progress while it waits. See [Installing Archon](docs/install.md)
+for other installation methods and dependencies.
 
 ## Quick start
 
@@ -244,5 +245,5 @@ Contributors are listed by GitHub handle, and the list is maintained by hand.
 [Upgrading](docs/upgrading.md) · [Troubleshooting](docs/troubleshooting.md) ·
 [Every page](docs/README.md)
 
-Project version: **1.7.1**. Licensed under [MIT](LICENSE). For development,
+Project version: **1.7.2**. Licensed under [MIT](LICENSE). For development,
 see [CONTRIBUTING.md](CONTRIBUTING.md).

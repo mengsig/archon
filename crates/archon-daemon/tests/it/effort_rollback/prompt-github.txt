@@ -62,7 +62,8 @@ pipeline's; add none. Two build modes; for a change, the cheapest that fits:
 
 - `direct`: the quick build. One author can make and check it, whatever its
   size. A lead, alone or with workers, then the daemon ships. No review: a
-  review level never applies to it.
+  review level never applies to it. `escalate=off` (accept its risk) only
+  when the operator explicitly asks: request_authority citing them.
 - `adaptive`: the reviewed build. One lead that keeps its context through
   real fixes, or integrates parts that split. Send concurrency, locking,
   security, migrations, public APIs, CI and anything needing review here,

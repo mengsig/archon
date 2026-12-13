@@ -11,7 +11,7 @@ use archon_core::Timestamp;
 use archon_core::aether_ids::{AetherAgentId, AetherRunId};
 use archon_core::autonomy::ToolsMode;
 use archon_core::catalog::{StageKind, WorkspaceMode};
-use archon_core::config::{BuildCache, Config};
+use archon_core::config::{BuildCache, Config, ReviewStrategy};
 use archon_core::cost::ItemBudget;
 use archon_core::deadline;
 use archon_core::delegation::Narrowed;
@@ -112,6 +112,14 @@ pub(crate) struct StoredSpawn {
     /// stored the spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_reviewers: Option<Vec<ModelChoice>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_reviews: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidenced_reviews: bool,
+    /// The review strategy this spawn's contract was rendered with; `None` on
+    /// spawns stored before role-based verification existed (treated as `Legacy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_strategy: Option<ReviewStrategy>,
     /// What a woken agent is retuned to before its findings: its slot held to
     /// the stored plan and the policy's cap, where that differs from what it
     /// ran. `None` when it runs on as it is, or 1.6.3 stored the spawn.
@@ -143,6 +151,12 @@ impl StoredSpawn {
             None => contract::stated_reviewers(&self.request.instructions)?,
         };
         Some(named).filter(|named| !named.is_empty())
+    }
+
+    /// The review strategy this spawn runs under. Pre-existing spawns without a
+    /// recorded strategy default to [`ReviewStrategy::Legacy`].
+    pub(crate) fn effective_review_strategy(&self) -> ReviewStrategy {
+        self.review_strategy.unwrap_or(ReviewStrategy::Legacy)
     }
 }
 
@@ -917,6 +931,22 @@ impl Target<'_> {
             Err(error) => format!("none: the repository's model policy cannot be read ({error})"),
         };
         let depth = self.config.limits.max_delegation_depth;
+        if plan.refuses_review {
+            assert!(
+                plan.reviewers.is_none(),
+                "a build-only stage owes no reviewer"
+            );
+            let rules = contract::build_only_delegation_rules(
+                plan.workspace,
+                &models,
+                depth,
+                effort.sized(),
+            );
+            let workers = workers
+                .map(contract::build_only_worker_rule)
+                .unwrap_or_default();
+            return format!("{contract}{rules}{workers}");
+        }
         let rules = contract::delegation_rules(
             plan.workspace,
             &models,
@@ -944,7 +974,16 @@ fn reviewer_rules(
         plan.allow_delegation,
         "an agent owing reviewers delegates them"
     );
+    let uses_explicit = archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
     let rules = match policy {
+        Ok(policy) if uses_explicit && plan.role_reviews => contract::roles_reviewer_rules(
+            Some(named),
+            &plan.choice.model,
+            policy,
+            (&target.config.review, target.catalog),
+            target.governed,
+            effort.sized(),
+        ),
         Ok(policy) => contract::governed_reviewer_rules(
             Some(named),
             &plan.choice.model,
@@ -1143,6 +1182,8 @@ fn reserve_one(
     let intent = (target.references, plan.reports_requirements || observes);
     super::acceptance::attach(store, target.item, &mut request, intent)?;
     omit_oversized_references(&mut request)?;
+    let uses_explicit = plan.reviewers.is_some()
+        && archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
     let mut spawn = StoredSpawn {
         request,
         timeout_minutes: plan.timeout_minutes,
@@ -1162,6 +1203,9 @@ fn reserve_one(
         deadline_warned: false,
         effort_contract: Some(effort),
         issued_reviewers: plan.reviewers.clone(),
+        explicit_reviews: uses_explicit,
+        evidenced_reviews: uses_explicit && !plan.role_reviews,
+        review_strategy: plan.role_reviews.then_some(ReviewStrategy::Roles),
         wake_retune,
         review_findings: None,
         item_deadline: target.item.deadline,
@@ -1420,13 +1464,24 @@ fn delegation_policy(target: &Target<'_>, plan: &SpawnPlan) -> Option<Narrowed> 
     let Some(named) = plan.reviewers.as_deref() else {
         return Some(narrowed);
     };
-    let mut models = contract::reviewer_models(
-        Some(named),
-        &plan.choice.model,
-        &policy,
-        (&target.config.review, target.catalog),
-        target.governed,
-    );
+    let uses_explicit = archon_pipeline::spec::uses_explicit_reviews(&target.run.pipeline);
+    let mut models = if uses_explicit && plan.role_reviews {
+        contract::roles_reviewer_models(
+            Some(named),
+            &plan.choice.model,
+            &policy,
+            (&target.config.review, target.catalog),
+            target.governed,
+        )
+    } else {
+        contract::reviewer_models(
+            Some(named),
+            &plan.choice.model,
+            &policy,
+            (&target.config.review, target.catalog),
+            target.governed,
+        )
+    };
     // A planned reviewer the policy has since denied is exempt from nothing;
     // the watchdog cancels a reviewer on it, as for any denied model.
     models.retain(|model| policy.permits_model(model));

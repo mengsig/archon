@@ -15,7 +15,8 @@ use archon_core::error::ArchonError;
 use archon_core::id::PipelineRunId;
 use archon_core::pull_request::OntoPullRequest;
 use archon_core::repo::Repo;
-use archon_core::run::{PipelineRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
+use archon_pipeline::review::CapFindings;
 use archon_pipeline::{RunDriver, ShipOutcome, ShipPlan};
 use archon_queue::Store;
 use chrono::{DateTime, Utc};
@@ -25,7 +26,7 @@ use super::super::{
     FollowUp, RunTable, ShipRetry, descendants, fast_check, gh, initiative_ship, recover,
     repo_identity, restack, settle,
 };
-use super::{auto_merge, checks, evidence, existing, gate, pr_checks, remote, risk};
+use super::{auto_merge, checks, evidence, existing, gate, pr_checks, remote, review_cap, risk};
 use crate::context::DaemonContext;
 use crate::resolve;
 
@@ -75,6 +76,8 @@ pub(in crate::executor) fn queue(
 /// A claimed delivery: what to ship, from where and how.
 struct Claimed {
     plan: ShipPlan,
+    cap: Option<CapFindings>,
+    review_strategy: archon_core::config::ReviewStrategy,
     run: PipelineRun,
     /// `None` when the item's repository is no longer registered.
     repo: Option<Repo>,
@@ -111,7 +114,13 @@ pub(in crate::executor) async fn deliver(
         Some(outcome) => Ok(Carried::Done(outcome, None)),
         None => fresh(ctx, &claimed, gate).await,
     };
-    let Claimed { plan, run, .. } = claimed;
+    let Claimed {
+        plan,
+        run,
+        cap,
+        review_strategy,
+        ..
+    } = claimed;
     let mut table = ctx.runs.lock().await;
     let released = table.shipping.remove(run_id);
     assert!(released, "a claimed delivery is in flight until it ends");
@@ -130,6 +139,14 @@ pub(in crate::executor) async fn deliver(
     };
     table.ships.remove(run_id);
     let result = match delivered {
+        Ok(ShipOutcome::Shipped {
+            pr_url: Some(_), ..
+        }) if review_strategy == archon_core::config::ReviewStrategy::Legacy
+            && cap.is_some_and(|cap| !cap.fix_round && !cap.blockers.is_empty()) =>
+        {
+            let stages = ctx.store.lock().await.stage_runs(&run.id)?;
+            recover::resume_run(ctx, &mut table, run, &stages).await
+        }
         Ok(outcome) => apply(ctx, &mut table, run, outcome).await,
         Err(error) => retry_or_fail(ctx, &mut table, run, &plan, error).await,
     };
@@ -149,7 +166,7 @@ async fn claim(
     let Some(plan) = table.ships.get(run_id).cloned() else {
         return Ok(None);
     };
-    let store = ctx.store.lock().await;
+    let mut store = ctx.store.lock().await;
     if !table.ship_retries.contains_key(run_id)
         && let Some(retry) = load_retry(&store, run_id)?
     {
@@ -172,14 +189,25 @@ async fn claim(
         gate::Status::Idle => None,
         gate::Status::Finished(verdict) => Some(verdict),
     };
-    let recorded = store
-        .kv_get(&ship_key(run_id))?
-        .map(|raw| serde_json::from_str::<ShipOutcome>(&raw))
-        .transpose()
-        .map_err(|e| ArchonError::Corrupt(format!("delivery outcome of run {run_id}: {e}")))?;
     let item = store.item(&run.item)?;
+    let cap = delivery_cap(&store, &run, &plan.record_stage)?;
+    let review_strategy = if table
+        .drivers
+        .get(run_id)
+        .is_some_and(|d| d.spec().verifies_with_roles())
+    {
+        archon_core::config::ReviewStrategy::Roles
+    } else {
+        archon_core::config::ReviewStrategy::Legacy
+    };
+    let recorded = recorded_outcome(&store, run_id)?;
+    if let Some(outcome) = &recorded {
+        seal_capped_delivery(&mut store, &run, review_strategy, cap.as_ref(), outcome)?;
+    }
     let claimed = Claimed {
         plan,
+        cap,
+        review_strategy,
         repo: repo_of(&store, &run)?,
         stacked_on: super::super::onto::reviewed_ancestry_pass(&store, &item)?,
         onto: item.onto,
@@ -195,6 +223,34 @@ async fn claim(
     let unclaimed = table.shipping.insert(run_id.clone());
     assert!(unclaimed, "a run has one delivery in flight");
     Ok(Some(claimed))
+}
+
+fn completed_record<'a>(stages: &'a [StageRun], record_stage: &str) -> Option<&'a StageRun> {
+    stages
+        .iter()
+        .rev()
+        .find(|stage| stage.stage_id == record_stage && stage.state == StageState::Completed)
+}
+
+fn delivery_cap(
+    store: &Store,
+    run: &PipelineRun,
+    record_stage: &str,
+) -> Result<Option<CapFindings>, ArchonError> {
+    if !archon_pipeline::spec::uses_explicit_reviews(&run.pipeline) {
+        return Ok(None);
+    }
+    assert!(
+        !record_stage.is_empty(),
+        "a delivery names its record stage"
+    );
+    let stages = store.stage_runs(&run.id)?;
+    let Some(record) = completed_record(&stages, record_stage) else {
+        return Ok(None);
+    };
+    assert_eq!(record.run, run.id, "the record belongs to the delivery");
+    Ok(CapFindings::read(record.structured.as_ref())
+        .filter(|cap| cap.fix_round || review_cap::needs_draft(cap)))
 }
 
 /// The repository of `run`'s item; `None` once it is unregistered.
@@ -232,6 +288,9 @@ async fn fresh(
     let mut store = ctx.store.lock().await;
     // Delivery into an existing pull request never merges it.
     let owes_merge = claimed.vars.get("ship.auto_merge").map(String::as_str) == Some("true")
+        && !observed
+            .as_ref()
+            .is_some_and(|pr| claimed.cap.is_some() && pr.is_draft)
         && claimed.onto.is_none();
     if let ShipOutcome::Shipped {
         pr_url: Some(url),
@@ -252,7 +311,22 @@ async fn fresh(
             ctx.coordination.changed.notify_one();
         }
     }
-    persist(&mut store, run, plan, &outcome, observed.as_deref())?;
+    // Sealed before the outcome persists; a replay of a recorded one seals it too.
+    seal_capped_delivery(
+        &mut store,
+        run,
+        claimed.review_strategy,
+        claimed.cap.as_ref(),
+        &outcome,
+    )?;
+    let outcome = persist(
+        &mut store,
+        run,
+        plan,
+        &outcome,
+        observed.as_deref(),
+        claimed.cap.as_ref(),
+    )?;
     store.kv_delete(&retry_key(&run.id))?;
     Ok(Carried::Done(outcome, None))
 }
@@ -270,6 +344,7 @@ async fn carry_out(
     let Some(repo) = claimed.repo.clone() else {
         return refused("the item's repository is no longer registered with Archon".into());
     };
+    review_cap::reconcile_ready(ctx, run).await?;
     let pushes = pushes(&claimed.vars)?;
     let (base, draft) = {
         let store = ctx.store.lock().await;
@@ -334,20 +409,42 @@ async fn open_for_delivery(
         plan.body.clone()
     };
     let body = archon_pipeline::pr_body(&body, run.item.as_str(), repo.attribution);
+    let managed = !draft
+        && claimed.cap.as_ref().is_some_and(|cap| {
+            if claimed.review_strategy == archon_core::config::ReviewStrategy::Roles {
+                review_cap::has_blockers(cap)
+            } else {
+                review_cap::needs_draft(cap)
+            }
+        });
+    let body = if managed {
+        review_cap::owned_body(ctx, run, &body).await?
+    } else {
+        body
+    };
+    if claimed.cap.as_ref().is_some_and(review_cap::has_blockers) {
+        review_cap::draft_branch(ctx, repo, run).await?;
+    }
     let request = remote::Request {
         branch: &run.branch,
         base,
         title: &plan.record.title,
         body: &body,
-        draft,
+        draft: draft || managed,
     };
-    let pr = match deliver_pr(ctx, run, repo, &commit, request).await? {
+    let mut pr = match deliver_pr(ctx, run, repo, &commit, request).await? {
         Ok(pr) => pr,
         Err(error) => return Ok(Carried::Done(ShipOutcome::Failed { error }, None)),
     };
+    if managed {
+        review_cap::remember_draft(ctx, run, &pr).await?;
+    }
     let url = pr.url.clone();
     let against = format!("`{base}`");
     let risk = label(ctx, claimed, repo, &url, checked, against, false).await?;
+    if let Some(cap) = &claimed.cap {
+        pr = review_cap::publish(ctx, repo, run, &pr, cap, draft, &commit).await?;
+    }
     let outcome = ShipOutcome::Shipped {
         commit,
         pr_url: Some(url),
@@ -372,8 +469,13 @@ async fn into_existing(
         crate::worktree::stack::is_commit_id(&commit),
         "the checked commit"
     );
-    let (outcome, observed) = match existing::deliver(ctx, repo, onto, &commit).await? {
-        Ok(pr) => {
+    let blocked = claimed
+        .cap
+        .as_ref()
+        .filter(|cap| review_cap::has_blockers(cap))
+        .map(|_| &claimed.run);
+    let (outcome, observed) = match existing::deliver(ctx, repo, onto, &commit, blocked).await? {
+        Ok(mut pr) => {
             let url = onto.pr.url();
             let head = onto.head_sha.get(..12).unwrap_or(&onto.head_sha);
             let against = format!(
@@ -381,6 +483,9 @@ async fn into_existing(
                 onto.pr.url()
             );
             let risk = label(ctx, claimed, repo, &url, &checked, against, true).await?;
+            if let Some(cap) = &claimed.cap {
+                pr = review_cap::publish(ctx, repo, &claimed.run, &pr, cap, false, &commit).await?;
+            }
             let outcome = ShipOutcome::Shipped {
                 commit,
                 pr_url: Some(url),
@@ -418,6 +523,7 @@ async fn label(
     let labelling = risk::Labelling {
         assessment: plan.risk.clone(),
         onto,
+        preserve_body: claimed.cap.is_some(),
         diff: checked.diff.as_ref(),
         against,
         checks: &plan.record.checks,
@@ -723,42 +829,75 @@ fn persist(
     plan: &ShipPlan,
     outcome: &ShipOutcome,
     observed: Option<&gh::PullRequest>,
-) -> Result<(), ArchonError> {
+    cap: Option<&CapFindings>,
+) -> Result<ShipOutcome, ArchonError> {
     if let ShipOutcome::Shipped { pr_url, commit, .. } = outcome {
-        if let Some(url) = pr_url {
-            assert!(url.starts_with("https://"), "a pull request GitHub listed");
-        }
-        let stages = store.stage_runs(&run.id)?;
-        let wrote = |s: &&archon_core::run::StageRun| {
-            s.stage_id == plan.record_stage && s.state == StageState::Completed
-        };
-        let Some(record) = stages.iter().rev().find(wrote) else {
-            // A local delivery without a record is still delivered; its
-            // merge then says it has no commit to land.
-            if pr_url.is_none() {
-                return store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?);
-            }
-            return Err(ArchonError::Protocol(format!(
-                "run {} ships a record no completed `{}` stage wrote",
-                run.id, plan.record_stage
-            )));
-        };
-        let mut stage = record.clone();
-        let data = stage.structured.take();
-        let mut data = data
-            .and_then(|d| d.as_object().cloned())
-            .unwrap_or_default();
-        match pr_url {
-            Some(url) => data.insert("pr_url".into(), url.clone().into()),
-            None => data.insert(LOCAL_COMMIT_KEY.into(), commit.clone().into()),
-        };
-        stage.structured = Some(data.into());
-        store.upsert_stage_run(&stage)?;
+        persist_record(store, run, plan, pr_url.as_deref(), commit, cap.is_some())?;
         if let Some(url) = pr_url {
             super::super::pull_requests::record_delivery(store, &run.id, url, observed)?;
+            if let Some(cap) = cap.filter(|cap| review_cap::has_blockers(cap)) {
+                if !cap.fix_round {
+                    return Ok(outcome.clone());
+                }
+                let blocked = ShipOutcome::Failed {
+                    error: format!(
+                        "BLOCKED: Review blockers remain after the fix round. See the draft at {url}."
+                    ),
+                };
+                store.kv_set(&ship_key(&run.id), &serde_json::to_string(&blocked)?)?;
+                return Ok(blocked);
+            }
         }
     }
-    store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)
+    if let ShipOutcome::Shipped { pr_url: None, .. } = outcome
+        && cap.is_some_and(review_cap::has_blockers)
+    {
+        // The review note on the record stage lists the open blockers.
+        let branch = &run.branch;
+        tracing::warn!(run = %run.id, %branch, "delivered with open review blockers");
+    }
+    store.kv_set(&ship_key(&run.id), &serde_json::to_string(outcome)?)?;
+    Ok(outcome.clone())
+}
+
+fn persist_record(
+    store: &mut Store,
+    run: &PipelineRun,
+    plan: &ShipPlan,
+    url: Option<&str>,
+    commit: &str,
+    capped: bool,
+) -> Result<(), ArchonError> {
+    let stages = store.stage_runs(&run.id)?;
+    let Some(mut stage) = completed_record(&stages, &plan.record_stage).cloned() else {
+        if url.is_none() && !capped {
+            return Ok(());
+        }
+        return Err(ArchonError::Protocol(format!(
+            "run {} ships a record no completed `{}` stage wrote",
+            run.id, plan.record_stage
+        )));
+    };
+    assert_eq!(stage.run, run.id, "the record belongs to the delivery");
+    assert!(
+        crate::worktree::stack::is_commit_id(commit),
+        "the checked commit"
+    );
+    let mut data = match stage.structured.take() {
+        Some(serde_json::Value::Object(data)) => data,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(url) = url {
+        assert!(url.starts_with("https://"), "a pull request GitHub listed");
+        if capped {
+            data.insert("commit".into(), commit.into());
+        }
+        data.insert("pr_url".into(), url.into());
+    } else {
+        data.insert(LOCAL_COMMIT_KEY.into(), commit.into());
+    }
+    stage.structured = Some(data.into());
+    store.upsert_stage_run(&stage)
 }
 
 /// Let the driver finish the run with `outcome`, which is persisted.
@@ -816,7 +955,14 @@ async fn retry_or_fail(
     let outcome = ShipOutcome::Failed {
         error: format!("delivery failed {failures} times, last with: {error}"),
     };
-    persist(&mut *ctx.store.lock().await, &run, plan, &outcome, None)?;
+    persist(
+        &mut *ctx.store.lock().await,
+        &run,
+        plan,
+        &outcome,
+        None,
+        None,
+    )?;
     apply(ctx, table, run, outcome).await
 }
 
@@ -889,17 +1035,58 @@ pub(in crate::executor) fn delivering(
 
 /// Feed `driver` the delivery outcome persisted for `run`, if any.
 pub(in crate::executor) fn replay(
-    store: &Store,
+    store: &mut Store,
     run: &PipelineRunId,
     driver: &mut RunDriver,
 ) -> Result<(), ArchonError> {
-    let key = ship_key(run);
-    let Some(raw) = store.kv_get(&key)? else {
+    let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(());
     };
-    let outcome: ShipOutcome =
-        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
+    if matches!(outcome, ShipOutcome::Shipped { .. }) && driver.spec().verifies_with_roles() {
+        let run = store.run(run)?;
+        let record = driver
+            .spec()
+            .ship_record_stage()
+            .expect("a daemon delivery");
+        let cap = delivery_cap(store, &run, &record.id)?;
+        let roles = archon_core::config::ReviewStrategy::Roles;
+        seal_capped_delivery(store, &run, roles, cap.as_ref(), &outcome)?;
+    }
     driver.record_ship(outcome)
+}
+
+/// A roles delivery shipped with open blockers at the review cap spends the
+/// item's review budget, whether it shipped now or replays a recorded outcome.
+fn seal_capped_delivery(
+    store: &mut Store,
+    run: &PipelineRun,
+    strategy: archon_core::config::ReviewStrategy,
+    cap: Option<&CapFindings>,
+    outcome: &ShipOutcome,
+) -> Result<(), ArchonError> {
+    if strategy != archon_core::config::ReviewStrategy::Roles
+        || !cap.is_some_and(review_cap::has_blockers)
+        || !matches!(outcome, ShipOutcome::Shipped { .. })
+    {
+        return Ok(());
+    }
+    let budget = super::super::review::budget::load(store, &run.item)?;
+    if budget.draft_delivered {
+        return Ok(());
+    }
+    super::super::review::budget::mark_draft_delivered(store, &run.item)
+}
+
+fn recorded_outcome(
+    store: &Store,
+    run: &PipelineRunId,
+) -> Result<Option<ShipOutcome>, ArchonError> {
+    let key = ship_key(run);
+    store
+        .kv_get(&key)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))
 }
 
 /// The commit `run` shipped, while its delivery outcome is still kept.
@@ -907,12 +1094,9 @@ pub(crate) fn shipped_commit(
     store: &Store,
     run: &PipelineRunId,
 ) -> Result<Option<String>, ArchonError> {
-    let key = ship_key(run);
-    let Some(raw) = store.kv_get(&key)? else {
+    let Some(outcome) = recorded_outcome(store, run)? else {
         return Ok(None);
     };
-    let outcome: ShipOutcome =
-        serde_json::from_str(&raw).map_err(|e| ArchonError::Corrupt(format!("kv {key}: {e}")))?;
     Ok(match outcome {
         ShipOutcome::Shipped { commit, .. } => {
             assert!(!commit.is_empty(), "a shipped outcome names its commit");

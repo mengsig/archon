@@ -46,7 +46,7 @@ async fn stream(
 ) -> Result<(), ArchonError> {
     // Subscribe before reading the store, so nothing appended in between is missed.
     let mut live = ctx.feed.subscribe();
-    let last_seq = ctx.store.lock().await.last_feed_seq()?;
+    let last_seq = ctx.read_store().await?.last_feed_seq()?;
     let subscribed = Reply::Subscribed {
         id: sub.id,
         last_seq,
@@ -84,7 +84,14 @@ async fn catch_up(
     cursor: &mut u64,
 ) -> Result<bool, ArchonError> {
     loop {
-        let batch = ctx.store.lock().await.feed_after(*cursor, CATCH_UP_BATCH)?;
+        let batch = ctx
+            .read_store()
+            .await?
+            .feed_after(*cursor, CATCH_UP_BATCH)?;
+        assert!(
+            batch.len() <= CATCH_UP_BATCH,
+            "catch-up reads one bounded batch"
+        );
         let done = batch.len() < CATCH_UP_BATCH;
         for item in batch {
             assert!(

@@ -18,7 +18,7 @@ use archon_core::merge::{
 use archon_core::notify::{AnswerVia, NotificationKind, Question};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
-use archon_core::run::{StageRun, StageState};
+use archon_core::run::{PipelineRun, StageRun, StageState};
 use archon_queue::Store;
 use archon_queue::store::stacks::StackParent;
 
@@ -156,11 +156,11 @@ fn shipped(store: &Store, id: &QueueItemId) -> Result<Shipped, ArchonError> {
     if item.onto.is_some() {
         return reviewed_pull_request(item, run, repo, &stages);
     }
-    let Some((pr_url, head)) = delivered(&stages).or_else(|| {
-        (repo.ship == ShipMode::Local)
-            .then(|| local_delivery(store, &run, &stages))
-            .flatten()
-    }) else {
+    let delivery = match (delivered(&stages), repo.ship) {
+        (None, ShipMode::Local) => local_delivery(&store.run(&run)?, &stages)?,
+        (delivery, _) => delivery,
+    };
+    let Some((pr_url, head)) = delivery else {
         let why = match repo.ship {
             ShipMode::Local => "left no commit on its branch to merge",
             ShipMode::Pr => "delivered no pull request: its pipeline opened none",
@@ -334,23 +334,25 @@ fn later_delivery(
     let QueueState::Succeeded { run, .. } = &fix.state else {
         return Ok(None);
     };
-    let Some(finished) = store.run(run)?.finished_at else {
+    let run = store.run(run)?;
+    let Some(finished) = run.finished_at.filter(|finished| *finished > delivered_at) else {
         return Ok(None);
     };
-    let stages = store.stage_runs(run)?;
-    let found = match delivery.starts_with(LOCAL_REF_PREFIX) {
-        true => local_delivery(store, run, &stages),
-        false => delivered(&stages),
+    let stages = store.stage_runs(&run.id)?;
+    let found = match delivery.strip_prefix(LOCAL_REF_PREFIX) {
+        Some(branch) if branch == run.branch => local_delivery(&run, &stages)?,
+        Some(_) => None,
+        None => delivered(&stages),
     };
     let Some((url, head)) = found else {
         return Ok(None);
     };
     assert!(is_commit_id(&head), "checked by the delivery's reader");
-    if url != delivery || finished <= delivered_at {
+    if url != delivery {
         return Ok(None);
     }
     // The review setting proves nothing: a ship agent may skip the review.
-    let verified = store.run_review(run)?;
+    let verified = store.run_review(&run.id)?;
     let handed_in = super::refresh::handed_in(&stages, verified.as_ref());
     let proven = fix.autonomy.review != ReviewLevel::None
         && handed_in.is_some_and(|(commit, _)| commit == head);
@@ -374,18 +376,42 @@ fn delivered(stages: &[StageRun]) -> Option<(String, String)> {
 /// `(local:<branch>, commit)` of a `ship = local` delivery: the commit its
 /// delivery recorded, which the branch must still end at.
 fn local_delivery(
-    store: &Store,
-    run: &PipelineRunId,
+    run: &PipelineRun,
     stages: &[StageRun],
-) -> Option<(String, String)> {
-    let commit = stages
+) -> Result<Option<(String, String)>, ArchonError> {
+    let Some((record, commit)) = stages
         .iter()
         .rev()
         .filter(|s| s.state == StageState::Completed)
-        .find_map(|s| s.structured.as_ref()?.get(LOCAL_COMMIT_KEY)?.as_str())?;
-    let branch = store.run(run).ok()?.branch;
-    (is_commit_id(commit) && !branch.is_empty())
-        .then(|| (format!("{LOCAL_REF_PREFIX}{branch}"), commit.to_owned()))
+        .find_map(|s| Some((s, s.structured.as_ref()?.get(LOCAL_COMMIT_KEY)?.as_str()?)))
+    else {
+        return Ok(None);
+    };
+    if !is_commit_id(commit) || run.branch.is_empty() {
+        return Ok(None);
+    }
+    assert_eq!(
+        record.run, run.id,
+        "the record belongs to the local delivery"
+    );
+    assert_eq!(
+        record.state,
+        StageState::Completed,
+        "the record was delivered"
+    );
+    if archon_pipeline::spec::uses_explicit_reviews(&run.pipeline)
+        && archon_pipeline::review::CapFindings::read(record.structured.as_ref())
+            .is_some_and(|cap| !cap.blockers.is_empty())
+    {
+        return Err(ArchonError::InvalidTransition(format!(
+            "run {} left branch `{}` with open review blockers at the cap",
+            run.id, run.branch
+        )));
+    }
+    Ok(Some((
+        format!("{LOCAL_REF_PREFIX}{}", run.branch),
+        commit.to_owned(),
+    )))
 }
 
 /// The branch the pull request must target; `Err` refuses the merge.

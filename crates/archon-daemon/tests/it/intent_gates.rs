@@ -16,11 +16,8 @@ use archon_queue::store::keys;
 use serde_json::json;
 use sha2::Digest;
 
-/// The release smoke's brief, as the operator sent it.
-const BRIEF: &str = "Implement `retry_budget.py` according to `SPEC.md`. Preserve the documented \
-                     API, handle every specified error and boundary case, and add focused tests. \
-                     The existing tests cover basics only. Use the Python standard library and \
-                     commit your work.";
+const BRIEF: &str = "Update `inventory.py` so the stock report includes empty shelves. \
+                     Cover the change in `test_inventory.py`.";
 
 /// Inbox message `seq` the orchestrator received from the operator, as the
 /// pump records it: its words and the digests of its attached images.
@@ -37,18 +34,18 @@ async fn operator_said(h: &Harness, seq: u64, words: &str, images: &[&str]) {
     }
 }
 
-/// The ledger the smoke's orchestrator wrote itself from [`BRIEF`].
+/// A ledger the orchestrator inferred from [`BRIEF`].
 fn invented_ledger() -> ApprovedIntent {
-    serde_json::from_value(json!({"id":"intent-retry-budget-v1","version":1,
+    serde_json::from_value(json!({"id":"intent-stock-report-v1","version":1,
         "source":{"kind":"inbox","seq":2},"operator_words":BRIEF,"artifacts":[],"images":[],
         "requirements":[
-            {"id":"R1","images":[],"kind":"behaviour","owner":"operator","text":"Implement retry_delay exactly per SPEC.md: signature, keyword-only args, defaults, return int or None."},
-            {"id":"R2","images":[],"kind":"behaviour","owner":"operator","text":"Validate all arguments before any early return; ints only (no bool/float)."}]}))
+            {"id":"R1","images":[],"kind":"behaviour","owner":"operator","text":"Have count_items return a dictionary keyed by shelf label."},
+            {"id":"R2","images":[],"kind":"behaviour","owner":"operator","text":"Sort shelf labels alphabetically."}]}))
     .unwrap()
 }
 
 #[tokio::test]
-async fn the_release_smoke_plain_brief_on_one_model_runs_with_no_intent_gate() {
+async fn a_plain_brief_on_one_model_runs_with_no_intent_gate() {
     let mut config = Config::default();
     config.review.auto_repair = false;
     config.models.allow = vec![common::MODEL.parse().unwrap()];
@@ -59,7 +56,7 @@ async fn the_release_smoke_plain_brief_on_one_model_runs_with_no_intent_gate() {
     operator_said(&h, 2, BRIEF, &[]).await;
     let mut excerpt = invented_ledger();
     excerpt.requirements.truncate(1);
-    excerpt.requirements[0].text = "add focused tests".into();
+    excerpt.requirements[0].text = "the stock report includes empty shelves".into();
     for ledger in [invented_ledger(), excerpt] {
         let refused = h.orchestrator(Request::ApproveIntent(ledger)).await;
         let error = refused.unwrap_err().to_string();
@@ -72,7 +69,7 @@ async fn the_release_smoke_plain_brief_on_one_model_runs_with_no_intent_gate() {
     for choices in plan.0.values_mut() {
         *choices = vec![common::choice(common::MODEL, Effort::Medium)];
     }
-    let request = serde_json::from_value(json!({"repo":common::REPO_NAME,"pipeline":common::PIPELINE,"title":"retry budget","brief":BRIEF,"model_plan":plan})).unwrap();
+    let request = serde_json::from_value(json!({"repo":common::REPO_NAME,"pipeline":common::PIPELINE,"title":"include empty shelves","brief":BRIEF,"model_plan":plan})).unwrap();
     let Reply::Item(item) = h.cli(Request::Enqueue(request)).await.unwrap() else {
         panic!("item")
     };

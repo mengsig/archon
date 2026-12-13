@@ -311,7 +311,11 @@ pub(super) async fn scan(
         .map_or(policy.fallback, |h| h.check.max(policy.fallback));
     let kept = chrono::Duration::from_std(longest * 2).expect("minutes fit a duration");
     ctx.activity.prune(now - kept);
-    let waiting = Waiting::read(ctx).await?;
+    let leads = stages
+        .iter()
+        .filter_map(|stage| stage.aether_agent.as_ref())
+        .collect();
+    let waiting = Waiting::read(&*ctx.store.lock().await, &leads)?;
     let mut stalled = Vec::new();
     for stage in stages {
         assert_eq!(stage.state, StageState::Running, "only running stages scan");
@@ -555,22 +559,16 @@ fn forget_settled(store: &mut Store, prefix: &str) -> Result<(), ArchonError> {
 
 /// The runs and items an operator gate or question holds open.
 struct Waiting {
-    /// Agents with an open question: one may have moved on to a later attempt.
+    /// Waiting agents may have moved on to a later attempt.
     askers: BTreeSet<AetherAgentId>,
     runs: BTreeSet<PipelineRunId>,
     items: BTreeSet<QueueItemId>,
 }
 
 impl Waiting {
-    async fn read(ctx: &DaemonContext) -> Result<Self, ArchonError> {
-        let store = ctx.store.lock().await;
-        let askers = crate::clarifications::records(&store, None, true)?
-            .into_iter()
-            .filter(|r| r.deadline > archon_core::now())
-            .map(|r| r.agent)
-            .collect();
+    fn read(store: &Store, leads: &BTreeSet<&AetherAgentId>) -> Result<Self, ArchonError> {
         Ok(Self {
-            askers,
+            askers: crate::clarifications::waiting_askers(store, leads)?,
             runs: store.open_gates()?.into_iter().map(|g| g.run).collect(),
             items: store
                 .questions(true)?

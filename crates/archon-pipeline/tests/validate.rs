@@ -756,8 +756,8 @@ fn adaptive_declares_the_review_its_lead_holds_and_round_trips() {
         .collect();
     assert_eq!(
         holders,
-        ["adaptive", "direct", "review", "swarm"],
-        "the rest gate their review"
+        ["adaptive", "review", "swarm"],
+        "direct holds none; the rest gate their review"
     );
 }
 
@@ -792,7 +792,7 @@ fn only_the_review_lead_records_its_verdict_and_its_prompt_says_so() {
         .review_duty(unreviewed.stage("review").unwrap())
         .unwrap();
     assert!(!duty.records_verdict, "at level none nothing is reviewed");
-    for building in ["adaptive", "direct", "swarm"] {
+    for building in ["adaptive", "swarm"] {
         let spec = catalog.get(building).unwrap();
         let holder = spec
             .file
@@ -828,7 +828,8 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "no `Co-Authored-By` or \"Generated with\" line",
         "Delegate the reviewers your contract asks for on the committed change with `wait: false`",
         "never see each other's findings",
-        "full test suite once (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
+        "pull-request test tier once, never its release tier (the fast checks where your Checks section says so), and follow your contract's `wait_for` rule",
+        "which the reviewer reads and does not rerun",
         "With no reviewer asked for, that run is the whole of this step",
         "never end your turn while a check runs",
         "the exact base and head commits (`{{base_commit}}` and `git rev-parse HEAD`",
@@ -836,11 +837,12 @@ fn adaptive_prices_what_it_delegates_and_records_what_ships() {
         "never because a tree that passed was committed",
         "for any commit after a pass: Archon delivers only commits a passing reviewer read",
         "Only the first whole-change read takes as many reviewers as your contract asks",
-        "(`base` the head the earlier reviews read), given the open findings",
+        "given every open ID and its original evidence",
         "Pass on your contract's bounds for reviewers and its blocking class",
         "Use leaf workers unless a bounded subproblem benefits from another level allowed by the contract",
         "Settle disputed findings with evidence",
-        "An unresolved blocking finding, a failed check",
+        "Before the round cap, an unresolved blocking finding fails",
+        "A failed check or a required review you could not run also fails",
         "Advice left open fails nothing",
         "Archon delivers your commits as they are. Do not push.",
         "the ship record and, where reviewers were asked for, the review record",
@@ -967,7 +969,7 @@ fn direct_implement_contract_carries_every_rubric_level_and_the_reason() {
 }
 
 /// `direct` escalates on what a change risks and reaches into, not on its
-/// size, and its reviewers return the verdict Archon checks.
+/// size; swarm's fix re-check reads only the fix.
 #[test]
 fn direct_escalates_on_risk_not_size() {
     let catalog = Catalog::builtin();
@@ -976,11 +978,7 @@ fn direct_escalates_on_risk_not_size() {
     assert!(!prompt.contains("few hundred lines"), "{prompt}");
     assert!(prompt.contains("Size alone is no risk"), "{prompt}");
     assert!(
-        prompt.contains("the verdict your contract shows"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("its blocking class and its one-reviewer re-review of only the fix"),
+        prompt.contains("Run the pull-request checks, not the release tier"),
         "{prompt}"
     );
     let integrate = &catalog.get("swarm").unwrap().prompts["integrate.md"];
@@ -992,13 +990,79 @@ fn direct_escalates_on_risk_not_size() {
     let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
     let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
     for said in [
-        "each re-review is ONE new agent that reads only the fix",
+        "Each re-review verifies the fix delta and listed trivial commits",
         "No new whole-change read is owed",
-        "After three failed rounds, follow the contract's cap rule",
+        "After three reviewed heads, end the loop and submit the ship record",
         "only blocking findings fail; the rest are follow-ups",
     ] {
         assert!(build.contains(said), "missing {said:?} in {build}");
     }
+}
+
+/// A lead that finishes after one pass misses rules its request cites, and a
+/// default process once overrode a request's "without sub-agents": both
+/// building prompts, as rendered, put the request first and re-read it before committing.
+#[test]
+fn building_leads_self_check_the_request_and_obey_its_constraints() {
+    let catalog = Catalog::builtin();
+    let direct_once =
+        "Reread no code you hold; that never applies to the request or what it cites.";
+    let adaptive_once = "read code once, and hand a child what you know instead of having it \
+                         read again. This never applies to the request or what it cites.";
+    for (pipeline, prompt, commit_step, read_once) in [
+        ("direct", "implement.md", "6. Commit on", direct_once),
+        ("adaptive", "build.md", "5. **Commit**", adaptive_once),
+    ] {
+        let text = &catalog.get(pipeline).unwrap().prompts[prompt];
+        let mut vars: BTreeMap<String, String> = template::placeholders(text)
+            .expect("parses")
+            .into_iter()
+            .map(|placeholder| (placeholder.clone(), format!("<{placeholder}>")))
+            .collect();
+        vars.insert("task.brief".into(), "Fix it without sub-agents.".into());
+        let rendered = template::render(text, &vars).expect("renders");
+        let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        let precedence = flat
+            .find("Explicit constraints in the request (")
+            .unwrap_or_else(|| panic!("{pipeline}: no precedence line: {flat}"));
+        let first_step = flat.find("1. ").expect("numbered steps");
+        assert!(
+            precedence < first_step,
+            "{pipeline}: the request's constraints head the process"
+        );
+        assert!(flat.contains("override this process and your contract's default"));
+        assert!(
+            flat.contains(read_once),
+            "{pipeline}: reading once is for code only"
+        );
+        assert!(
+            flat.contains("reread no code you hold") || pipeline == "direct",
+            "{pipeline}: the sizing step rereads no code"
+        );
+        assert!(!flat.contains("reread nothing you hold"), "{pipeline}");
+        let check = flat
+            .find("Self-check before committing")
+            .unwrap_or_else(|| panic!("{pipeline}: no self-check step"));
+        assert!(
+            check < flat.find(commit_step).expect("a commit step"),
+            "{pipeline}: the self-check comes before the commit"
+        );
+        for said in [
+            "re-read the request and every spec, doc or example it cites",
+            "rule by rule against your diff and tests",
+            "list each rule not yet met, fix it and rerun the affected tests",
+        ] {
+            assert!(
+                flat.to_lowercase().contains(said),
+                "{pipeline} lacks {said:?}"
+            );
+        }
+    }
+    let build = &catalog.get("adaptive").unwrap().prompts["build.md"];
+    let build = build.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(build.contains(
+        "**Delegate what pays,** unless the request forbids sub-agents or workers: then build alone"
+    ));
 }
 
 #[test]
@@ -1223,15 +1287,38 @@ fn direct_routes_risky_work_to_adaptive() {
     let catalog = Catalog::builtin();
     let spec = catalog.get("direct").expect("direct loads");
     let notes = spec.file.nudges.notes.as_deref().expect("direct has notes");
-    assert!(notes.contains("use adaptive"), "{notes}");
-    assert!(notes.contains("concurrency, locking, security or a migration"));
+    assert!(notes.contains("goes to adaptive"), "{notes}");
+    assert!(notes.contains("No review: review levels apply to adaptive"));
+    for risk in [
+        "concurrency",
+        "locking",
+        "security",
+        "migrations",
+        "public APIs",
+        "CI",
+    ] {
+        assert!(notes.contains(risk), "notes lack {risk}");
+    }
     let nudge = spec.stage("implement").unwrap().nudge.as_deref().unwrap();
     assert!(nudge.contains("re-queue that on adaptive"), "{nudge}");
-    let prompt = &spec.prompts["implement.md"];
-    for risk in ["concurrency", "locking", "security", "a migration"] {
+    let prompt = spec.prompts["implement.md"]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for risk in [
+        "concurrency",
+        "locking",
+        "security",
+        "migration",
+        "public API",
+        "CI",
+    ] {
         assert!(nudge.contains(risk), "nudge lacks {risk}");
         assert!(prompt.contains(risk), "prompt lacks {risk}");
     }
-    let prompt = &spec.prompts["implement.md"];
     assert!(prompt.contains("re-queue on adaptive"), "{prompt}");
+    assert!(
+        !prompt.contains("reviewer"),
+        "the quick build names no reviewer"
+    );
 }

@@ -51,6 +51,8 @@ pub fn augment(spec: &PipelineSpec) -> Result<PipelineSpec, ArchonError> {
             min_tier: Some(Tier::Balanced),
             tier: Some(Tier::Strong),
             allow_delegation: false,
+            reviewers: None,
+            workers: None,
             nudge: None,
             on_fail: None,
             roles: Vec::new(),
@@ -615,6 +617,8 @@ mod tests {
             );
             assert_eq!(augment(&added).unwrap().file.stages, added.file.stages);
             let at = added.stage_index(STAGE).unwrap();
+            assert_eq!(added.forbids_item_review(), original.forbids_item_review());
+            assert!(!added.file.stages[at].refuses_review());
             assert!(
                 added.file.stages[at + 1..]
                     .iter()

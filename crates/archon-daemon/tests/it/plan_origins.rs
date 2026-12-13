@@ -189,6 +189,7 @@ async fn a_retry_that_keeps_the_plan_keeps_its_origins() {
     };
     h.cli(cancel).await.expect("cancel");
     let retry = Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -340,6 +341,7 @@ async fn a_retry_with_a_plan_pins_what_it_names_for_the_one_who_retried() {
     };
     h.cli(cancel).await.expect("cancel");
     let retry = Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: Some(named_model("implement", REVIEW_MODEL)),
         model_reasons: None,

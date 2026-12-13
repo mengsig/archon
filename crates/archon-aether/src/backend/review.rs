@@ -1,0 +1,487 @@
+//! Select a reviewer's final text before interpreting any verdict.
+
+use archon_core::Timestamp;
+use archon_core::aether_ids::{AetherAgentId, AetherTaskId};
+use archon_core::error::ArchonError;
+use archon_core::ports::RoleResultReader;
+use archon_core::run::StageOutcome;
+use serde_json::{Value, json};
+
+use super::{AetherClient, EventQuery, review_event_seq, task_outcome};
+
+pub(super) async fn outcome(
+    client: &AetherClient,
+    agent: &AetherAgentId,
+    task: &AetherTaskId,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<Option<StageOutcome>, ArchonError> {
+    let completed = match client.get_task(task).await {
+        Ok(record) => {
+            if record.id != *task || record.owner.as_ref().is_some_and(|owner| owner != agent) {
+                return Err(ArchonError::Protocol(format!(
+                    "unexpected task for reviewer {agent}"
+                )));
+            }
+            match task_outcome(&record) {
+                Some(done @ StageOutcome::Completed { .. }) => {
+                    Some(with_assignment(done, &record.objective))
+                }
+                other => return Ok(other),
+            }
+        }
+        Err(ArchonError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let mut messages = Assistant::new(client, query(agent, task, "agent.message"), agent, task);
+    let message = match messages.next().await {
+        Ok(message) => message,
+        Err(ArchonError::NotFound(_)) if completed.is_some() => return Ok(completed),
+        Err(error) => return Err(error),
+    };
+    let Some(message) = message else {
+        return completed.map(Some).ok_or_else(|| {
+            ArchonError::NotFound(format!("no result or final message for {agent}"))
+        });
+    };
+    match completed {
+        Some(completed) => latest_word(&mut messages, completed, message, roles)
+            .await
+            .map(Some),
+        None => select(None, None, &message).map(Some),
+    }
+}
+
+fn query(agent: &AetherAgentId, task: &AetherTaskId, kind: &str) -> EventQuery {
+    EventQuery {
+        agent: Some(agent.clone()),
+        task: Some(task.clone()),
+        types: vec![kind.into()],
+        ..Default::default()
+    }
+}
+
+/// The completed task's result, or the later message (newest first from `latest`)
+/// whose text replaces it; under role review only a valid warm re-check result does.
+async fn latest_word(
+    messages: &mut Assistant<'_>,
+    completed: StageOutcome,
+    latest: Value,
+    roles: Option<&dyn RoleResultReader>,
+) -> Result<StageOutcome, ArchonError> {
+    let (client, agent, task) = (messages.client, messages.agent, messages.task);
+    let events = match client
+        .latest_events_raw(query(agent, task, "task.completed"), 1)
+        .await
+    {
+        Ok(events) => events,
+        Err(ArchonError::NotFound(_)) => return Ok(completed),
+        Err(error) => return Err(error),
+    };
+    let Some(event) = events.first() else {
+        return Ok(completed);
+    };
+    review_event_seq(event, agent, task, "task.completed")?;
+    // Without a proven order the task result wins.
+    let Some(order) = event_order(event) else {
+        return Ok(completed);
+    };
+    let Some(reader) = roles else {
+        return select(Some(completed), Some(order), &latest);
+    };
+    let reviewed = role_review(&completed, reader).await?;
+    match messages.past_chat(latest, reviewed, order, reader).await {
+        Ok(Some((summary, data))) => Ok(StageOutcome::Completed {
+            summary,
+            structured: Some(data),
+        }),
+        Ok(None) | Err(ArchonError::NotFound(_)) => Ok(completed),
+        Err(error) => Err(error),
+    }
+}
+
+/// A completed role review: the canonical role its labels name, and the heads a later
+/// warm result may start from (the recorded head when the daemon reads the verdict,
+/// then each accepted warm head). With no anchor, the first valid result repairs it.
+struct RoleReview {
+    role: Option<String>,
+    anchors: Vec<String>,
+}
+
+async fn role_review(
+    completed: &StageOutcome,
+    reader: &dyn RoleResultReader,
+) -> Result<RoleReview, ArchonError> {
+    let StageOutcome::Completed {
+        summary,
+        structured,
+    } = completed
+    else {
+        unreachable!("only a completed task holds a role verdict");
+    };
+    let reviewed = match reader.read(summary, structured.as_ref()).await? {
+        Ok(read) => RoleReview {
+            role: Some(read.role),
+            anchors: vec![read.head],
+        },
+        Err(unread) => RoleReview {
+            role: unread.role,
+            anchors: Vec::new(),
+        },
+    };
+    assert!(
+        reviewed.anchors.iter().all(|head| !head.is_empty()),
+        "an anchor is a resolved head"
+    );
+    assert!(
+        reviewed.role.as_ref().is_none_or(|role| !role.is_empty()),
+        "a named role is canonical"
+    );
+    Ok(reviewed)
+}
+
+const RESULT_LINE: &str = "Review result:";
+
+/// What a later message does to a recorded role verdict.
+#[derive(Debug)]
+enum Recheck {
+    /// A valid warm result for this role from an anchored head; carries its resolved head.
+    Replaces(String, Value, String),
+    /// Chat, an unreadable message, or no `Review result:` line.
+    Stands,
+    /// A `Review result:` the daemon would not record for this review; it replaces nothing.
+    Rejected(String),
+}
+
+async fn recheck(
+    message: &Value,
+    reviewed: &RoleReview,
+    reader: &dyn RoleResultReader,
+) -> Result<Recheck, ArchonError> {
+    let Ok(summary) = message_text(message) else {
+        return Ok(Recheck::Stands);
+    };
+    let explicit = summary
+        .lines()
+        .any(|line| line.trim_start().starts_with(RESULT_LINE));
+    if !explicit {
+        return Ok(Recheck::Stands);
+    }
+    let Some(role) = reviewed.role.as_deref() else {
+        let why = "the recorded verdict's role labels name no verification role";
+        return Ok(Recheck::Rejected(why.into()));
+    };
+    if reviewed.anchors.is_empty() && summary.trim().lines().count() != 2 {
+        return Ok(Recheck::Rejected(
+            "to repair an unreadable review, reply with only the Review result and VERDICT lines"
+                .into(),
+        ));
+    }
+    let data = match warm_role_result(&summary, role) {
+        Ok(data) => data,
+        Err(error) => return Ok(Recheck::Rejected(error.to_string())),
+    };
+    let read = match reader.read(&summary, Some(&data)).await? {
+        Ok(read) => read,
+        Err(unread) => return Ok(Recheck::Rejected(unread.why)),
+    };
+    assert!(!read.head.is_empty(), "a read result names its head");
+    if read.role != role {
+        let why = format!("a {} result cannot replace a {role} verdict", read.role);
+        return Ok(Recheck::Rejected(why));
+    }
+    let base = read.base.expect("a warm result states its base");
+    if !reviewed.anchors.is_empty() && !reviewed.anchors.contains(&base) {
+        let why = format!("its range starts at {base}, which this reviewer never reviewed");
+        return Ok(Recheck::Rejected(why));
+    }
+    Ok(Recheck::Replaces(summary, data, read.head))
+}
+
+/// The newest valid warm result among later messages, read oldest first so each range
+/// must start at the recorded head or an earlier accepted one; `None` when none replaces it.
+async fn chain(
+    mut reviewed: RoleReview,
+    oldest_first: &[Value],
+    reader: &dyn RoleResultReader,
+) -> Result<Option<(String, Value)>, ArchonError> {
+    let mut newest = None;
+    for message in oldest_first {
+        match recheck(message, &reviewed, reader).await? {
+            Recheck::Replaces(summary, data, head) => {
+                reviewed.anchors.push(head);
+                newest = Some((summary, data));
+            }
+            Recheck::Stands => {}
+            Recheck::Rejected(why) => tracing::warn!(
+                agent = %message["agent_id"], seq = %message["seq"], role = ?reviewed.role,
+                %why, "a Review result line is not a valid role result; it replaces no verdict"
+            ),
+        }
+    }
+    Ok(newest)
+}
+
+fn message_text(message: &Value) -> Result<String, ArchonError> {
+    let blocks = message["kind"]["content"]
+        .as_array()
+        .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message content".into()))?;
+    blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            b["text"]
+                .as_str()
+                .ok_or_else(|| ArchonError::Protocol("unreadable reviewer message text".into()))
+        })
+        .collect()
+}
+
+/// The `Review head:`, `Review base:` and `Review role:` (or `Verification role:`) lines
+/// of an objective, also as list items or with Markdown emphasis; quoted lines are examples.
+pub(super) fn assignment(objective: &str) -> Value {
+    let mut range = json!({});
+    for (key, labels) in [
+        ("head", &["Review head:"][..]),
+        ("base", &["Review base:"]),
+        ("role", &["Review role:", "Verification role:"]),
+    ] {
+        let labelled = |line: &str| {
+            let plain = line.replace(['`', '*'], "");
+            let plain = plain.trim_start().trim_start_matches(['-', ' ']);
+            labels
+                .iter()
+                .find_map(|label| plain.strip_prefix(label))
+                .map(|value| value.trim().to_owned())
+        };
+        if let Some(value) = objective.lines().find_map(labelled) {
+            assert!(!value.contains('\n'), "one objective line holds one value");
+            // Roles keep their text: `VerificationRole::parse` reads multi-word names.
+            let value = if key == "role" {
+                &value
+            } else {
+                commit_of(&value)
+            };
+            range[key] = value.into();
+        }
+    }
+    range
+}
+
+/// The commit a `head` or `base` line binds: its first word when that is a whole hex id of 7
+/// to 40 digits, ignoring commentary after it. Otherwise the line keeps its text and is refused.
+fn commit_of(value: &str) -> &str {
+    // No punctuation is trimmed: `<sha>^`, `<sha>:` or `<sha>..` name other objects.
+    let first = value.split_whitespace().next().unwrap_or(value);
+    let is_commit = (7..=40).contains(&first.len()) && first.chars().all(|c| c.is_ascii_hexdigit());
+    if is_commit { first } else { value }
+}
+
+fn with_assignment(mut result: StageOutcome, objective: &str) -> StageOutcome {
+    let StageOutcome::Completed { structured, .. } = &mut result else {
+        unreachable!("only a completed task contributes review coordinates");
+    };
+    if let Some(data) = structured.as_mut().and_then(Value::as_object_mut) {
+        data.remove("assigned_range");
+        data.remove("assigned_role");
+    }
+    let range = assignment(objective);
+    if let Some(role) = range["role"].as_str().filter(|s| !s.is_empty()) {
+        let data = structured.get_or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        // Only `assigned_role`: a copied `role` would mask a disagreeing nested label.
+        data["assigned_role"] = role.into();
+    }
+    for key in ["head", "base"] {
+        let Some(value) = range[key].as_str() else {
+            continue;
+        };
+        let data = structured.get_or_insert_with(|| json!({}));
+        if !data.is_object() {
+            *data = json!({});
+        }
+        if data[key].is_null() {
+            data[key] = value.into();
+        } else if data[key].as_str() != Some(value) {
+            if !data["assigned_range"].is_object() {
+                data["assigned_range"] = json!({});
+            }
+            data["assigned_range"][key] = value.into();
+        }
+    }
+    result
+}
+
+/// Walks a reviewer's assistant messages on one task, newest first, a page at a time.
+struct Assistant<'a> {
+    client: &'a AetherClient,
+    query: EventQuery,
+    agent: &'a AetherAgentId,
+    task: &'a AetherTaskId,
+    before: u64,
+    page: std::collections::VecDeque<Value>,
+    last_page: bool,
+}
+
+impl<'a> Assistant<'a> {
+    const PAGE: usize = 16;
+
+    fn new(
+        client: &'a AetherClient,
+        query: EventQuery,
+        agent: &'a AetherAgentId,
+        task: &'a AetherTaskId,
+    ) -> Self {
+        Self {
+            client,
+            query,
+            agent,
+            task,
+            before: u64::MAX,
+            page: Default::default(),
+            last_page: false,
+        }
+    }
+
+    /// The valid warm result among the messages after the task result (seq `order`),
+    /// from `latest` back, that replaces `reviewed`; `None` when none does.
+    async fn past_chat(
+        &mut self,
+        latest: Value,
+        reviewed: RoleReview,
+        order: u64,
+        reader: &dyn RoleResultReader,
+    ) -> Result<Option<(String, Value)>, ArchonError> {
+        assert!(order > 0, "a task result has an event sequence");
+        let mut later = Vec::new();
+        let mut message = latest;
+        while let Some(seq) = event_order(&message).filter(|&seq| seq > order) {
+            later.push(message);
+            let Some(older) = self.next().await? else {
+                break;
+            };
+            let older_seq = event_order(&older);
+            assert!(
+                older_seq.is_none_or(|older| older < seq),
+                "messages walk newest first"
+            );
+            message = older;
+        }
+        later.reverse();
+        chain(reviewed, &later, reader).await
+    }
+
+    async fn next(&mut self) -> Result<Option<Value>, ArchonError> {
+        loop {
+            let Some(event) = self.page.pop_front() else {
+                if self.last_page {
+                    return Ok(None);
+                }
+                let page = self
+                    .client
+                    .events_before_raw(self.before, self.query.clone(), Self::PAGE)
+                    .await?;
+                self.last_page = page.len() < Self::PAGE;
+                self.page = page.into();
+                continue;
+            };
+            let seq = review_event_seq(&event, self.agent, self.task, "agent.message")?;
+            if seq >= self.before {
+                return Err(ArchonError::Protocol(
+                    "review messages are not in descending order".into(),
+                ));
+            }
+            self.before = seq;
+            if event["kind"]["role"] == "assistant" {
+                return Ok(Some(event));
+            }
+        }
+    }
+}
+
+fn event_order(event: &Value) -> Option<u64> {
+    event["at"].as_str()?.parse::<Timestamp>().ok()?;
+    event["seq"].as_u64().filter(|&seq| seq > 0)
+}
+
+fn select(
+    completed: Option<StageOutcome>,
+    task_order: Option<u64>,
+    message: &Value,
+) -> Result<StageOutcome, ArchonError> {
+    // The event sequence orders events even when their clocks tie or move backward.
+    let newer = event_order(message)
+        .zip(task_order)
+        .is_some_and(|(message, result)| message > result);
+    let completed = match completed {
+        Some(result) if !newer => return Ok(result),
+        other => other,
+    };
+    let (previous, mut structured) = match completed {
+        Some(StageOutcome::Completed {
+            summary,
+            structured,
+        }) => (Some(summary), structured),
+        Some(_) => unreachable!("only a completed reviewer supplies a result"),
+        None => (None, None),
+    };
+    let summary = message_text(message)?;
+    if let Some(data) = structured.as_mut().and_then(Value::as_object_mut)
+        && let Some(previous) = previous
+    {
+        let decision = |text: &str| match text.trim_end().lines().next_back().map(str::trim) {
+            Some(
+                "VERDICT: PASS" | "VERDICT: ACCEPTED" | "VERDICT: ACCEPTED_WITH_RECOMMENDATIONS",
+            ) => Some(true),
+            Some("VERDICT: FAIL" | "VERDICT: BLOCKED") => Some(false),
+            _ => None,
+        };
+        if decision(&previous)
+            .zip(decision(&summary))
+            .is_some_and(|(a, b)| a != b)
+        {
+            // Keep the review coordinates so a repair targets the same head.
+            data.remove("findings");
+            data.remove("resolved_findings");
+            data.remove("trivial_commits");
+        }
+    }
+    Ok(StageOutcome::Completed {
+        summary,
+        structured,
+    })
+}
+
+// A later message belongs to the same session, but its review range and findings
+// describe the new task. Never inherit either from the completed task.
+fn warm_role_result(summary: &str, assigned_role: &str) -> Result<Value, ArchonError> {
+    let mut lines = summary.trim_end().lines().rev();
+    let verdict = lines
+        .next()
+        .map(str::trim)
+        .filter(|line| line.starts_with("VERDICT:"));
+    let raw = lines
+        .next()
+        .and_then(|line| line.trim().strip_prefix("Review result: "));
+    let Some(raw) = raw.filter(|_| verdict.is_some()) else {
+        return Err(ArchonError::Protocol(
+            "warm reviewer must supply the fixed range and findings in a Review result line".into(),
+        ));
+    };
+    let mut data: Value = serde_json::from_str(raw)
+        .map_err(|err| ArchonError::Protocol(format!("invalid warm review result: {err}")))?;
+    // The daemon's reader judges the outcome and findings; a warm range needs both ends.
+    if !data.is_object() || !data["base"].is_string() || !data["head"].is_string() {
+        return Err(ArchonError::Protocol(
+            "a warm review result names its base and head".into(),
+        ));
+    }
+    let fields = data.as_object_mut().expect("checked to be an object");
+    fields.remove("assigned_range");
+    fields.insert("assigned_role".into(), assigned_role.into());
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests;

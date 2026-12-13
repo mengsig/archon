@@ -30,7 +30,7 @@ async fn local() -> Harness {
     h
 }
 
-/// A `direct` change whose review owes one reviewer, `onto` the target given.
+/// An `adaptive` change whose review owes one reviewer, `onto` the target given.
 fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> EnqueueRequest {
     EnqueueRequest {
         intent: None,
@@ -38,7 +38,7 @@ fn request(title: &str, onto: Option<OntoTarget>, depends_on: &[&QueueItem]) -> 
         stage_timeouts: Default::default(),
         deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
-        pipeline: Some("direct".into()),
+        pipeline: Some("adaptive".into()),
         title: title.into(),
         brief: format!("brief for {title}"),
         priority: Default::default(),

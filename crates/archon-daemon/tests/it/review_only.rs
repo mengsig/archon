@@ -716,6 +716,7 @@ async fn a_review_a_running_stack_depends_on_is_never_retried() {
     let item = stacked_on(&h, &review, &head).await;
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: review.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -1461,6 +1462,7 @@ fn amend(item: &QueueItem, text: &str) -> Request {
 
 fn retry_with(item: &QueueItem, text: Option<&str>) -> Request {
     Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

@@ -53,14 +53,19 @@ pub const BUILTINS: &[BuiltinPipeline] = &[
     builtin!("design-doc", ["research.md", "critique.md", "report.md"]),
 ];
 
-/// The pipeline an enqueue that names none runs: it takes every review level.
+/// The pipeline an enqueue that names none and asks for no review runs: the
+/// quick build, at review level none.
 pub const DEFAULT_PIPELINE: &str = "direct";
+
+/// The pipeline an enqueue that names none but asks for a review runs: the
+/// reviewed build, which takes every review level.
+pub const REVIEWED_PIPELINE: &str = "adaptive";
 
 /// Built-ins 1.1.0 removed, each with what replaces it.
 pub const RETIRED: &[(&str, &str)] = &[
     ("quick-pr", "direct with review none"),
-    ("default-pr-review", "direct with review standard"),
-    ("strict-pr-review", "direct with review strict"),
+    ("default-pr-review", "adaptive with review standard"),
+    ("strict-pr-review", "adaptive with review strict"),
     (
         "team-pr",
         "adaptive, or docs/examples/pipelines/team-pr as a user pipeline",

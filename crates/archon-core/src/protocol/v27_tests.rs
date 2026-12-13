@@ -6,8 +6,8 @@ use serde_json::json;
 use super::*;
 
 #[test]
-fn the_version_is_27_and_an_enqueue_without_a_deadline_still_reads() {
-    assert_eq!(PROTOCOL_VERSION, 27);
+fn an_enqueue_without_a_deadline_still_reads() {
+    const { assert!(PROTOCOL_VERSION >= 27, "27 added the item deadline") };
     let old = json!({"repo": "demo", "pipeline": null, "title": "t", "brief": "b",
         "budget_usd": null, "idempotency_key": null});
     let request: EnqueueRequest = serde_json::from_value(old).expect("an older enqueue");

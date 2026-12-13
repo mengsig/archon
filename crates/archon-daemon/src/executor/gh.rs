@@ -473,7 +473,7 @@ pub(crate) async fn text(binary: &Path, repo: &Repo, args: &[&str]) -> Result<St
 }
 
 /// The stdout of `ran`, which was `doing`, or why it failed.
-fn succeeded(ran: Ran, doing: &str) -> Result<String, ArchonError> {
+pub(super) fn succeeded(ran: Ran, doing: &str) -> Result<String, ArchonError> {
     if ran.ok {
         return Ok(ran.stdout);
     }

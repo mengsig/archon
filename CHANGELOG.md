@@ -1,6 +1,101 @@
 # Changelog
 
-## Unreleased
+## 1.7.1
+
+Released 2026-12-10.
+
+Archon 1.7.1 makes `direct` a build-only pipeline and `adaptive` the reviewed
+mode, and makes review rounds converge. It is released with **Aether 1.5.3**
+(the Aether 1.5.0 runtime plus its wait fixes, Aether protocol 26), and
+requires Aether 1.5.3 or later. Archon protocol is 28. There is no store
+migration.
+
+### Upgrading
+
+Upgrade Aether first when `aether --version` is older than 1.5.3: run
+`aether update --version v1.5.3`, then restart aetherd. An Aether at 1.5.3
+or later needs no change. Then run `archon update --yes --version v1.7.1`.
+
+### Benchmark
+
+Hard set v3. The official v3.1 grader re-graded the same Haiku 5.5 run of
+Archon 1.7.1 over Aether 1.5.3 (110 paired blocks):
+
+| Arm | v3.1 grader | Raw v3 grader (buggy) |
+| --- | ---: | ---: |
+| Archon 1.7.1 over Aether 1.5.3 | 107/110 (97.3%) | 50 |
+| Native Claude Code | 95/110 (86.4%) | 48 |
+
+Archon 1.7.1 over next (31 blocks) passed 30/31 (96.8%) on the v3.1
+grader. Aether 1.5.3 alone was not in that run; its own v3.1 figure is
+330/378 (87.3%), from a separate, unpaired run.
+
+The raw v3 grader (buggy) counts the release gate recorded: Haiku 5.5, 109
+blocks, Archon 50, native 47, Aether 1.5.3 46; Luna, 40 blocks, Archon 14,
+native 18, Aether 1.5.3 15. The runs were stopped at 109 Haiku and 40 Luna
+blocks by operator decision. Per block on Haiku, Archon cost $0.158
+(notional API-equivalent) and 409 s, native $0.040 and 155 s. On Luna,
+Archon took about 1030 s per block, native 132 s. An earlier audit
+re-grade of the raw runs, before the v3.1 grader, counted Archon 85 against
+native 76 on Haiku and 17 against 18 on Luna. Details are in
+[bench/results-release-1.7.1/README.md](bench/results-release-1.7.1/README.md).
+
+### Known issue
+
+In the raw v3 runs, 17 of the Haiku and 4 of the Luna failures are one
+loop: a reviewer
+ends without a structured result, the repair message goes to the reviewer
+that already finished, and Archon delegates the reviewers again. They count
+as failures. 1.7.2 fixes it.
+
+### Changed
+
+- **Two build modes: `direct` is the quick build, `adaptive` the
+  high-quality one.** `direct` no longer holds a review. Its lead builds
+  alone or with balanced workers (medium effort, at most 2 at once), never
+  delegates a reviewer, and Archon opens a ready (non-draft) pull request.
+  The implement stage declares `reviewers = "never"`. Its gate refuses a
+  review record and the watchdog cancels reviewer-role children. This
+  policy follows the stage through switches, insertions and recovery.
+  Explicit requests for standard or strict review on direct point to adaptive.
+  Protocol 28 carries an optional autonomy confirmation on retries, so a
+  retry with incompatible settings is refused. Direct ignores default review levels. Queued and running legacy direct
+  items drop retired reviewer choices and record any level decrease.
+  A refresh of a reviewed direct owner uses built-in adaptive when review
+  is still due. Atomic initiative members still open draft pull requests.
+
+### Fixed
+
+- Role review refusals identify the unreadable reviewers and explain how to
+  obtain their structured decisions. A resolution may be `<ID>: <evidence>`,
+  and a flagless object under `resolved_findings` counts as resolved. A delta
+  reviewed before its base counts once that base's review lands. An adaptive
+  resolution with no `head` resolves at the reviewed head, so a final pass
+  carries its non-blocking findings as follow-ups. Blocker state no longer
+  depends on ledger order: a delta's named resolution counts in every order,
+  and a blocker a review of the same or a newer head lists as unresolved
+  stays open, also against a silent whole-change acceptance.
+- Immediate and timed clarification fallbacks use a durable, keyed note.
+  The daemon retries delivery after a lost receipt, disconnect or restart,
+  and keeps the asking stage exempt from the stall watchdog until Aether
+  acknowledges the note.
+- Review rounds converge. A reviewer outage no longer fails finished work:
+  committed work is delivered after a re-check, and a readable verdict is kept.
+  Whole-change acceptance resolves stale blockers, and the review cap delivers
+  with a note. A fix counts on every merged line, a blocker's state does not
+  depend on the order of reviews, and review head and base lines are read for
+  their commit only. Repaired review records are accepted, and a refusal names
+  the missing evidence.
+- A reviewed direct owner that is refreshed reads its earlier reviews again
+  instead of starting over.
+- Daemon tests that failed on a deep worktree path or a busy host now pass,
+  and review outages settle without bypassing a refusal.
+
+### Documentation
+
+- The pipeline, install and guide pages describe `direct` as build-only and
+  `adaptive` as the reviewed mode, and the two check tiers: a fast pull
+  request tier and the full release tier.
 
 ## 1.7.0
 

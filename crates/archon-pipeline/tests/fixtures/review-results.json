@@ -1,0 +1,33 @@
+{
+  "note": "Synthetic reviewer verdicts delivered as JSON in the summary.",
+  "reviewers": [
+    {
+      "agent": "reviewer-01",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"000001700000000000000000000000000000000a\",\"base\":\"000001800000000000000000000000000000000a\",\"findings\":[]}",
+        "artifacts": []
+      }
+    },
+    {
+      "agent": "reviewer-02",
+      "result": {
+        "summary": "{\"verdict\":\"fail\",\"head\":\"000001700000000000000000000000000000000a\",\"base\":\"000001800000000000000000000000000000000a\",\"findings\":[{\"file\":\"inventory.py\",\"line\":27,\"severity\":\"medium\",\"finding\":\"Empty shelf labels are rendered as \\\"None\\\" instead of \\\"Unassigned\\\". Include an unlabeled shelf in the test.\"}]}",
+        "artifacts": []
+      }
+    },
+    {
+      "agent": "reviewer-03",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"000001900000000000000000000000000000000a\",\"base\":\"000001700000000000000000000000000000000a\",\"findings\":[]}",
+        "artifacts": []
+      }
+    },
+    {
+      "agent": "reviewer-04",
+      "result": {
+        "summary": "{\"verdict\":\"pass\",\"head\":\"000001900000000000000000000000000000000a\",\"base\":\"000001800000000000000000000000000000000a\",\"findings\":[]}",
+        "artifacts": []
+      }
+    }
+  ]
+}

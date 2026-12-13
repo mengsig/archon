@@ -592,6 +592,39 @@ impl PlannedPlan {
         true
     }
 
+    /// Retire a family of plan keys together with their origins and sizing.
+    pub fn remove_keys_ending_with(&mut self, suffix: &str) -> bool {
+        assert!(!suffix.is_empty(), "a retired family has a suffix");
+        let keys: Vec<_> = self
+            .model_plan
+            .0
+            .keys()
+            .filter(|key| key.ends_with(suffix))
+            .cloned()
+            .collect();
+        let mut changed = !keys.is_empty();
+        for key in keys {
+            self.remove_key(&key);
+        }
+        if let Some(origins) = &mut self.model_origins
+            && origins.entries.keys().any(|key| key.ends_with(suffix))
+        {
+            // Orphan origins were already invalid. Preserve that status after removal.
+            **origins = PlanOrigins::of_no_item();
+            changed = true;
+        }
+        if let Some(sizing) = &mut self.effort_sizing {
+            let entries = sizing.keys.len();
+            sizing.keys.retain(|key, _| !key.ends_with(suffix));
+            changed |= sizing.keys.len() != entries;
+            if sizing.keys.is_empty() && entries > 0 {
+                self.effort_sizing = None;
+            }
+        }
+        debug_assert!(!self.model_plan.0.keys().any(|key| key.ends_with(suffix)));
+        changed
+    }
+
     /// Steer every choice of `key` to the `model` and `effort` named: each
     /// named field becomes explicit by `by`, even when it keeps its value.
     /// `None` when the plan has no such key.

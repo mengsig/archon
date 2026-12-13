@@ -122,13 +122,9 @@ pub async fn send(
     })
 }
 
-/// A ship comment of the same (item, run) recorded before this one.
+/// A comment already recorded for this item, run and purpose.
 fn earlier_intent(row: &OutboxRow) -> Result<Posted, ArchonError> {
-    assert_eq!(
-        row.intent.purpose,
-        OutboxPurpose::Ship,
-        "only ship rows are shared"
-    );
+    assert!(row.intent.item.is_some() && row.intent.run.is_some());
     match &row.state {
         OutboxState::Posted {
             comment_id, url, ..
@@ -139,7 +135,7 @@ fn earlier_intent(row: &OutboxRow) -> Result<Posted, ArchonError> {
                 .unwrap_or_else(|| fallback_url(&row.intent.target, *comment_id)),
         }),
         OutboxState::Pending { .. } => Err(ArchonError::Unavailable(format!(
-            "this run's ship comment is already recorded as {}; archond posts it at most once",
+            "this run's comment is already recorded as {}; archond posts it at most once",
             row.intent.token
         ))),
     }

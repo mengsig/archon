@@ -732,6 +732,7 @@ async fn a_restack_fix_and_its_item_never_run_at_once() {
     finish_item(&h, &child.id).await;
     let retried = h
         .cli(Request::RetryItem {
+            autonomy: None,
             item: child.id.clone(),
             model_plan: None,
             model_reasons: None,

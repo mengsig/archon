@@ -274,7 +274,7 @@ impl Confirmation {
 }
 
 pub(super) fn reviewers<'a>(
-    lead: &'a AetherAgentId,
+    lead: &AetherAgentId,
     beneath: &'a [Descendant],
 ) -> impl Iterator<Item = &'a Descendant> {
     beneath

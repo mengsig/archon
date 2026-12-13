@@ -8,7 +8,7 @@ use archon_daemon::executor;
 use serde_json::{Value, json};
 
 use crate::common::{Harness, MODEL, REVIEW_MODEL};
-use crate::executor::adaptive_item;
+use crate::executor::structured_review_item;
 
 const HEAD: &str = "0000003abcdef";
 
@@ -38,7 +38,7 @@ fn refused(h: &Harness, lead: &AetherAgentId, reviewer: &AetherAgentId) -> Optio
 #[tokio::test]
 async fn a_reviewer_delegated_after_a_fail_of_the_same_head_needs_a_scenario() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);
@@ -68,7 +68,7 @@ async fn a_reviewer_delegated_after_a_fail_of_the_same_head_needs_a_scenario() {
 #[tokio::test]
 async fn a_fail_read_late_still_precedes_the_reviewer_delegated_after_it() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);
@@ -101,7 +101,7 @@ async fn a_fail_read_late_still_precedes_the_reviewer_delegated_after_it() {
 #[tokio::test]
 async fn a_grandchild_moves_no_reviewer_delegated_after_a_fail() {
     let h = Harness::new().await;
-    adaptive_item(&h).await;
+    structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let lead = lead.aether_agent.clone().expect("a lead agent");
     let first = h.backend.delegate(&lead, REVIEW_MODEL);

@@ -92,6 +92,10 @@ pub struct SpawnPlan {
     /// Set when the agent owes reviewers: the models the plan names for them,
     /// empty when the item's current model policy alone bounds them.
     pub reviewers: Option<Vec<ModelChoice>>,
+    /// The agent's review runs verification roles (`[review] strategy = "roles"`).
+    pub role_reviews: bool,
+    /// Whether the stage forbids reviewer children.
+    pub refuses_review: bool,
     /// What the agent's workers may run on, should it delegate; `None` leaves
     /// them to Aether's rule for a lead without a policy.
     pub workers: Option<archon_core::delegation::WorkerPolicy>,
@@ -218,8 +222,7 @@ struct Position {
 #[derive(Debug, Clone)]
 struct Recorded {
     record: ShipRecord,
-    /// The line Archon wrote for the review the record stage holds.
-    review: Option<String>,
+    review: Option<Box<review::Evidence>>,
     risk: risk::Proposal,
     evidence: crate::evidence::Evidence,
     /// The highest risk call of the latest review stage that passed after
@@ -228,6 +231,13 @@ struct Recorded {
 }
 
 impl Position {
+    fn record_repair(&self) -> RecordRepair {
+        match self.repaired.contains(&self.stage) {
+            true => RecordRepair::Spent,
+            false => RecordRepair::Open,
+        }
+    }
+
     /// The first stage's first attempt, recorded in `entries`; with
     /// `approved`, the stage after the propose stage, as if it passed so.
     fn first(entries: &mut [u32], approved: Option<&ApprovedProposal>) -> Self {
@@ -997,6 +1007,28 @@ impl RunDriver {
             if !missing.is_empty() || members.iter().any(|m| !m.state.is_terminal()) {
                 return Replay::Await { at, missing };
             }
+            if let [member] = members.as_slice()
+                && !self.spec.verifies_with_roles()
+                && let Some((url, _)) = slots
+                    .get(&(stage.id.as_str(), at.attempt - 1, 0))
+                    .and_then(|previous| review::cap_draft(previous))
+                && (!review::CapFindings::read(member.structured.as_ref())
+                    .is_some_and(|cap| cap.fix_round)
+                    || gate::check_records(self.spec.owed(stage), member.structured.as_ref())
+                        .is_err())
+            {
+                let detail = match &member.state {
+                    StageState::Failed { error } => error,
+                    _ => member
+                        .summary
+                        .as_deref()
+                        .unwrap_or("No reviewed ship record"),
+                };
+                let error = format!(
+                    "BLOCKED: The fix round did not settle the blockers in {url}. {detail}"
+                );
+                return self.stop_failed(at.stage, "", &error, "");
+            }
             if let Some(replay) = self.decide_group(&mut at, &mut counts, &members) {
                 return replay;
             }
@@ -1014,6 +1046,25 @@ impl RunDriver {
     ) -> Option<Replay> {
         let stage = &self.spec.file.stages[at.stage];
         let owed = self.spec.owed(stage);
+        // Under roles a delivered draft is final: no automatic fix round.
+        if let [member] = members
+            && !self.spec.verifies_with_roles()
+            && let Some((url, cap)) = review::cap_draft(member)
+        {
+            assert!(owed.ship_record);
+            let commit = ShipRecord::read(member.structured.as_ref())
+                .expect("the draft was delivered")
+                .commit;
+            let blockers = gate::clip(&cap.blockers.join("\n"), gate::MAX_FEEDBACK_CHARS);
+            let feedback = format!(
+                "Archon delivered draft {url} with open blockers. Run one fix round. \
+                 Ask one reviewer to read the fix delta from {commit} to the new head. \
+                 Submit the ship record with any remaining findings.\n\n{blockers}"
+            );
+            at.repaired.insert(at.stage);
+            at.enter(at.stage, &mut counts.entries, feedback);
+            return None;
+        }
         if let Some(target) = self.redo_target(stage) {
             let [member] = members else {
                 panic!("a redo request comes from a single integrator");
@@ -1325,7 +1376,7 @@ impl RunDriver {
             });
         }
         // A steer's goto can pass the record stage by: then nothing is proved.
-        if at.record.is_none() {
+        let Some(record) = &at.record else {
             return stop(RunState::Failed {
                 stage_id: SHIP_STEP.to_owned(),
                 error: format!(
@@ -1334,7 +1385,7 @@ impl RunDriver {
                     record_stage.id
                 ),
             });
-        }
+        };
         match &self.shipped {
             None => Replay::AwaitShip {
                 plan: self.ship_plan(at, record_stage, summary),
@@ -1345,6 +1396,14 @@ impl RunDriver {
             }),
             Some(shipped) => {
                 let line = shipped.lines().expect("a delivery that shipped says where");
+                let summary = match record.review.as_deref() {
+                    Some(review::Evidence::Unreviewed { note })
+                        if !summary.lines().any(|line| line == note) =>
+                    {
+                        format!("{note}\n\n{summary}")
+                    }
+                    _ => summary,
+                };
                 stop(RunState::Succeeded {
                     summary: format!("{summary}\n\n{line}"),
                 })
@@ -1381,6 +1440,7 @@ impl RunDriver {
             .filter(|stage| !is_report(stage))
             .filter_map(|stage| Some((stage.id.as_str(), passed(stage)?)))
             .collect();
+        let review = review.map(|evidence| evidence.line());
         let added = BodyAdditions {
             review: review.as_deref(),
             later: &later,
@@ -1494,11 +1554,7 @@ impl RunDriver {
 
     fn spawns(&self, at: &Position, fans: &[u32]) -> Vec<EngineAction> {
         let stage = &self.spec.file.stages[at.stage];
-        let choices = self
-            .plan
-            .choices_for(&stage.id)
-            .filter(|c| !c.is_empty())
-            .expect("RunDriver::new checked the plan names every stage");
+        let choices = self.stage_choices(stage);
         let mode = self.spec.file.pipeline.workspace;
         let context =
             sections::context(&self.spec, stage, &at.feedback, &at.previous, &at.approved);
@@ -1506,17 +1562,13 @@ impl RunDriver {
         let owed = self.spec.owed(stage);
         let resume = (keep && at.attempt > 1 && !at.feedback.trim().is_empty())
             .then(|| sections::resume_message(stage, at.attempt, &at.feedback, owed));
-        // The daemon advises within the policy current when it spawns.
         let reviewers = owed
             .review
             .is_some_and(|duty| duty.reviewers > 0)
             .then(|| self.plan.reviewer_choices().unwrap_or_default().to_vec());
         let workers = self.spec.worker_policy(stage, &self.plan);
         let reports_requirements = crate::acceptance::reports_requirements(&self.spec, &stage.id);
-        let record_repair = match at.repaired.contains(&at.stage) {
-            true => RecordRepair::Spent,
-            false => RecordRepair::Open,
-        };
+        let record_repair = at.record_repair();
         fans.iter()
             .map(|&fan| {
                 assert!(fan < stage.fan_out, "slot {fan} outside fan_out");
@@ -1542,19 +1594,27 @@ impl RunDriver {
                         self.experiments.as_deref(),
                     ),
                     timeout_minutes: stage.timeout_minutes,
-                    // The run's reviewers are agents the stage delegates to.
                     allow_delegation: stage.allow_delegation || reviewers.is_some(),
                     workspace: mode,
                     team,
                     keep,
                     resume: resume.clone(),
                     reviewers: reviewers.clone(),
+                    role_reviews: owed.review.is_some_and(|duty| duty.role_based),
+                    refuses_review: owed.refuses_review,
                     workers: workers.clone(),
                     reports_requirements,
                     record_repair,
                 })
             })
             .collect()
+    }
+
+    fn stage_choices(&self, stage: &StageSpec) -> &[ModelChoice] {
+        self.plan
+            .choices_for(&stage.id)
+            .filter(|choices| !choices.is_empty())
+            .expect("RunDriver::new checked the plan names every stage")
     }
 
     fn spawn_prompt(
@@ -1853,7 +1913,7 @@ fn note_record(at: &mut Position, members: &[&StageRun], duty: Option<ReviewDuty
 }
 
 /// The record stage's passed member's ship record and risk proposal, with
-/// the line Archon wrote for the review it holds as `duty`.
+/// the review evidence it holds as `duty`.
 fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let [member] = members else {
         panic!("validated: one agent writes the ship record")
@@ -1862,7 +1922,7 @@ fn passed_record(members: &[&StageRun], duty: Option<ReviewDuty>) -> Recorded {
     let record = ShipRecord::read(structured).expect("the gate passed only with the record");
     let review = duty.map(|duty| {
         let held = review::Evidence::read(structured, duty);
-        held.expect("the gate passed only with the review").line()
+        Box::new(held.expect("the gate passed only with the review"))
     });
     Recorded {
         record,

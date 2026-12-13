@@ -260,17 +260,17 @@ mod tests {
     fn minimum_release_is_checked_even_when_protocols_overlap() {
         let needed = Requirement::own();
         let mut aether = Served {
-            version: "aether 1.5.0".into(),
+            version: "aether 1.5.2".into(),
             min: 17,
             max: 26,
         };
         let (ok, line) = verdict("archon 1.6.5", needed.clone(), Some(&aether));
         assert!(
-            !ok && line.contains("1.5.0") && line.contains("1.5.1"),
+            !ok && line.contains("1.5.2") && line.contains("1.5.3"),
             "{line}"
         );
         assert!(line.contains("aether update"));
-        aether.version = "aether 1.5.1".into();
+        aether.version = "aether 1.5.3".into();
         assert!(verdict("archon 1.6.5", needed, Some(&aether)).0);
     }
 

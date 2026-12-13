@@ -30,7 +30,8 @@ claims to verify against the repository and executed checks.
 
 1. Confirm the worktree is clean. Discover the complete repository check
    commands from its contributor docs, README, Makefile, manifests and CI.
-   Run the full suite, characterization tests, build, lint and applicable
+   Run the pull-request test tier (never a release tier unless the brief
+   asks), characterization tests, build, lint and applicable
    format/type checks. Record exact commands, results and failure evidence.
    Confirm characterization tests are included, run and pass unchanged.
 2. Compare tests with the original baseline and characterization commits.

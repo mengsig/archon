@@ -104,6 +104,7 @@ fn restart_control_is_a_protocol_27_feature_beside_update_handover() {
             .unwrap()
             .features
     };
+    assert_eq!(at(27), served.map(str::to_owned));
     assert_eq!(at(PROTOCOL_VERSION), served.map(str::to_owned));
     assert!(
         at(26).is_empty(),

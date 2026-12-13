@@ -38,26 +38,38 @@ pub fn parse_states(states: &[String]) -> anyhow::Result<Vec<String>> {
 /// The item `text` names: a whole id, or the start of one, either with or
 /// without `qi_` and in any case. archond resolves a start in one request.
 pub async fn resolve_item(client: &ArchonClient, text: &str) -> anyhow::Result<QueueItemId> {
-    let prefix = queue_item_prefix(text)?;
+    resolve_item_call(client, text).await?
+}
+
+/// Keep the client failure separate from the result of resolving the argument.
+pub async fn resolve_item_call(
+    client: &ArchonClient,
+    text: &str,
+) -> Result<anyhow::Result<QueueItemId>, archon_core::ArchonError> {
+    let prefix = match queue_item_prefix(text) {
+        Ok(prefix) => prefix,
+        Err(error) => return Ok(Err(error.into())),
+    };
     if let Ok(id) = QueueItemId::parse(&prefix) {
         assert_eq!(id.as_str(), prefix, "a whole id is kept as stored");
-        return Ok(id);
+        return Ok(Ok(id));
     }
     let item = match client
-        .request(Request::ResolveItem {
+        .call(Request::ResolveItem {
             prefix: prefix.clone(),
         })
         .await?
     {
-        Reply::Item(item) => item,
-        other => return Err(unexpected(&other, "item")),
+        Ok(Reply::Item(item)) => item,
+        Ok(other) => return Ok(Err(unexpected(&other, "item"))),
+        Err(error) => return Ok(Err(archon_client::refusal_error(error).into())),
     };
     assert!(
         item.id.as_str().starts_with(&prefix),
         "archond resolved {prefix} to {}",
         item.id
     );
-    Ok(item.id)
+    Ok(Ok(item.id))
 }
 
 pub async fn fetch_status(client: &ArchonClient) -> anyhow::Result<DaemonStatus> {

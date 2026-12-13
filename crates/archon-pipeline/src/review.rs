@@ -1,6 +1,10 @@
 //! The review a pipeline declares one of its stages holds (ARCHITECTURE §8.2): what its
 //! agent must put on record, what Archon checked of it, and the line later stages get.
 
+mod explicit;
+pub mod roles;
+pub use explicit::{explicit_blocker, explicit_verdict, stated_range};
+
 use std::collections::BTreeSet;
 
 use archon_core::run::{
@@ -11,7 +15,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::record::{RecordError, Refusal, Remedy};
+use crate::ship::ShipRecord;
 use crate::spec::ReviewDuty;
+
+/// Full commit IDs a reviewer lists for independent verification on a later head.
+pub fn trivial_commits(record: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(field) = record.and_then(|r| r.get("trivial_commits")) else {
+        return Ok(Vec::new());
+    };
+    let list = field
+        .as_array()
+        .ok_or("trivial_commits must be an array of full hashes")?;
+    list.iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|hash| {
+                    matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "each trivial_commits entry must be a full commit hash".into())
+        })
+        .collect()
+}
 
 /// Most reviewers one record may name: more is a lead listing its tree.
 pub const MAX_NAMED_REVIEWERS: usize = 12;
@@ -39,7 +65,13 @@ const REVIEWER_CORRECTIONS: &str = "reviewer_id_corrections";
 const REVIEWED_HEAD: &str = "reviewed_head";
 /// Where the whole pull request a review item passed started, from GitHub's base.
 const REVIEWED_FORK: &str = "reviewed_fork";
-const ARCHON_KEYS: [&str; 13] = [
+const CAP_NOTE: &str = "archon_cap_note";
+const CAP_FINDINGS: &str = "archon_cap_findings";
+const UNREVIEWED: &str = "archon_unreviewed";
+const ARCHON_KEYS: [&str; 16] = [
+    UNREVIEWED,
+    CAP_NOTE,
+    CAP_FINDINGS,
     REVIEWED_HEAD,
     REVIEWED_FORK,
     REVIEWER_AGENTS,
@@ -66,6 +98,8 @@ pub struct Reviewer {
 /// A reviewer's own verdict, from the JSON result of its task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
+    /// A readable decision whose reported diff could not be established.
+    pub coverage_error: Option<String>,
     pub pass: bool,
     /// The commit it read the change at.
     pub head: String,
@@ -79,6 +113,8 @@ pub struct Verdict {
     pub blocking_findings: Vec<String>,
     pub listed_findings: Vec<ReviewFinding>,
     pub resolved_findings: Vec<String>,
+    /// Commits the reviewer made after reading its assigned head.
+    pub trivial_commits: Vec<String>,
 }
 
 /// A listed finding, optionally referring to an ID from an earlier review.
@@ -455,24 +491,45 @@ impl Verdict {
             .flatten()
             .map(ReviewFinding::from_value)
             .collect();
+        let read = Self::from_findings(
+            pass,
+            head,
+            base,
+            listed_findings,
+            listed.is_some(),
+            resolved,
+        );
+        if pass && !read.pass {
+            return Err("its verdict passes but lists a blocking finding".to_owned());
+        }
+        Ok(read)
+    }
+
+    fn from_findings(
+        pass: bool,
+        head: String,
+        base: Option<String>,
+        listed_findings: Vec<ReviewFinding>,
+        has_list: bool,
+        resolved: Option<&Value>,
+    ) -> Self {
         let blocking_findings: Vec<_> = listed_findings
             .iter()
             .filter(|f| f.blocking)
             .map(|f| f.description.clone())
             .collect();
-        if pass && !blocking_findings.is_empty() {
-            return Err("its verdict passes but lists a blocking finding".to_owned());
-        }
         let resolved_findings = ReviewFinding::resolved(resolved);
         let read = Self {
-            pass,
+            coverage_error: None,
+            pass: pass && blocking_findings.is_empty(),
             head,
             base,
-            findings: listed.map(Vec::len),
-            blocking: listed.map(|_| blocking_findings.len()),
+            findings: has_list.then_some(listed_findings.len()),
+            blocking: has_list.then_some(blocking_findings.len()),
             blocking_findings,
             listed_findings,
             resolved_findings,
+            trivial_commits: Vec::new(),
         };
         assert!(
             read.blocking <= read.findings,
@@ -483,7 +540,7 @@ impl Verdict {
             read.findings.unwrap_or(0),
             "one description per listed finding"
         );
-        Ok(read)
+        read
     }
 }
 
@@ -773,6 +830,10 @@ fn commit_of(value: Option<&Value>) -> Option<String> {
 pub(crate) enum Evidence {
     /// Reviewers Archon found in Aether passed the change as it stands.
     Passed { reviewers: Vec<Reviewer> },
+    /// The adaptive review reached its last head with findings still open.
+    Capped { note: String },
+    /// Review infrastructure failed after the build committed its work.
+    Unreviewed { note: String },
     /// No review ran, for the stated reason.
     Skipped { reason: String },
     /// The run's review level is `none`: nothing was asked for.
@@ -789,6 +850,23 @@ impl Evidence {
         );
         if duty.reviewers == 0 {
             return Ok(Self::NotAsked);
+        }
+        if !duty.records_verdict
+            && let Some(note) = unreviewed(structured)
+        {
+            return Ok(Self::Unreviewed {
+                note: note.to_owned(),
+            });
+        }
+        if duty.explicit_verdict
+            && let Some(note) = structured
+                .and_then(|s| s.get("review"))
+                .and_then(|r| r.get(CAP_NOTE))
+                .and_then(Value::as_str)
+        {
+            return Ok(Self::Capped {
+                note: note.to_owned(),
+            });
         }
         let needed = duty.reviewers as usize;
         // Refused before its reason is asked for, which no reason would answer.
@@ -807,7 +885,7 @@ impl Evidence {
                 REVIEW_SHAPE,
             )
             .remedied_by(Remedy::Work)),
-            Self::Passed { .. } | Self::Skipped { .. } | Self::NotAsked => Ok(evidence),
+            _ => Ok(evidence),
         }
     }
 
@@ -850,6 +928,8 @@ impl Evidence {
                     .collect();
                 format!("REVIEW: pass, by {}", named.join(", "))
             }
+            Self::Capped { note } => format!("REVIEW: capped: {note}"),
+            Self::Unreviewed { note } => note.clone(),
             Self::Skipped { reason } => format!("REVIEW: skipped: {reason}"),
             Self::NotAsked => "REVIEW: none, as this item's review level asks".to_owned(),
         }
@@ -1024,6 +1104,83 @@ pub(crate) fn names_no_reviewer(structured: &Value) -> bool {
     !agents.any(|agent| !one_line(agent).is_empty())
 }
 
+/// Findings carried by the daemon's ordinary delivery path at the cap.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapFindings {
+    #[serde(default)]
+    pub before_cap: bool,
+    pub blockers: Vec<String>,
+    pub follow_ups: Vec<String>,
+    pub fix_round: bool,
+}
+
+impl CapFindings {
+    pub fn read(structured: Option<&Value>) -> Option<Self> {
+        serde_json::from_value(structured?.get("review")?.get(CAP_FINDINGS)?.clone()).ok()
+    }
+}
+
+/// The preceding draft delivery that calls for one fix round.
+pub fn cap_draft(stage: &archon_core::run::StageRun) -> Option<(&str, CapFindings)> {
+    let data = stage.structured.as_ref()?;
+    let url = data.get("pr_url")?.as_str()?;
+    let cap = CapFindings::read(Some(data))?;
+    (stage.state == archon_core::run::StageState::Completed
+        && !cap.fix_round
+        && !cap.blockers.is_empty())
+    .then_some((url, cap))
+}
+
+pub fn previous_cap_draft<'a>(
+    stages: &'a [archon_core::run::StageRun],
+    stage: &archon_core::run::StageRun,
+) -> Option<(&'a str, &'a Value, CapFindings)> {
+    stages.iter().rev().find_map(|previous| {
+        (previous.stage_id == stage.stage_id
+            && previous.fan_index == stage.fan_index
+            && previous.attempt.checked_add(1) == Some(stage.attempt))
+        .then_some(())?;
+        let (url, cap) = cap_draft(previous)?;
+        Some((url, previous.structured.as_ref()?, cap))
+    })
+}
+
+/// Attach advisory delivery to a verified pass without changing its status or coverage.
+pub fn record_publication(structured: &mut Value, findings: CapFindings) {
+    assert!(findings.blockers.is_empty());
+    assert!(structured["review"][REVIEWER_AGENTS].is_array());
+    structured["review"][CAP_FINDINGS] = serde_json::json!(findings);
+}
+
+/// Record the daemon's cap decision for the normal ship-record gate.
+pub fn record_cap(structured: &mut Value, note: String, findings: CapFindings) {
+    assert!(structured.is_object());
+    assert!(!note.is_empty());
+    structured["review"] =
+        serde_json::json!({ "verdict": "fail", (CAP_NOTE): note, (CAP_FINDINGS): findings });
+}
+
+/// Record a review infrastructure failure on a committed build's ship record.
+pub fn record_unreviewed(structured: &mut Value, note: &str, verified_pass: bool) {
+    assert!(ShipRecord::read(Some(structured)).is_ok());
+    assert!(!note.trim().is_empty() && !note.contains('\n'));
+    let publication = verified_pass
+        .then(|| CapFindings::read(Some(structured)))
+        .flatten();
+    structured["review"] = serde_json::json!({ (UNREVIEWED): note });
+    if let Some(publication) = publication {
+        assert!(
+            publication.blockers.is_empty(),
+            "a verified pass has no blockers"
+        );
+        structured["review"][CAP_FINDINGS] = serde_json::json!(publication);
+    }
+}
+
+pub fn unreviewed(structured: Option<&Value>) -> Option<&str> {
+    structured?.get("review")?.get(UNREVIEWED)?.as_str()
+}
+
 /// Put Archon's finding on a result's review, replacing whatever its agent
 /// wrote there: the reviewers it found, or why they do not make the pass.
 pub fn record_check(structured: &mut Value, found: Option<Result<Vec<Reviewer>, Refusal>>) {
@@ -1071,6 +1228,7 @@ pub fn record_reads(structured: &mut Value, reads: &[(String, Verdict)]) {
             "head": v.head,
             "base": v.base,
             "findings": v.findings,
+            "trivial_commits": v.trivial_commits,
         })
     });
     review.insert(REVIEWER_VERDICTS.into(), entries.collect());
@@ -1207,16 +1365,22 @@ mod tests {
     }
 
     const ONE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
+        role_based: false,
         reviewers: 1,
         may_skip: false,
         records_verdict: false,
     };
     const ONE_OR_SKIP: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
+        role_based: false,
         reviewers: 1,
         may_skip: true,
         records_verdict: false,
     };
     const THREE: ReviewDuty = ReviewDuty {
+        explicit_verdict: false,
+        role_based: false,
         reviewers: 3,
         may_skip: false,
         records_verdict: false,
@@ -1391,6 +1555,18 @@ mod tests {
         let read = first_read(&line, None).unwrap();
         assert!(read.pass && read.head == HEAD && read.base.as_deref() == Some("1234567abc"));
         assert_eq!(read.findings, None);
+    }
+
+    #[test]
+    fn list_fence_examples_preserve_leading_json_verdicts() {
+        let example = "\n\n- ```text\n    clean\n    ```";
+        let pass = json!({"verdict": "pass", "head": HEAD, "findings": []});
+        let fail =
+            json!({"verdict": "fail", "head": HEAD, "findings": [{"title": "Build crashes"}]});
+
+        assert!(first_read(&format!("{pass}{example}"), None).unwrap().pass);
+        let error = first_read(&format!("{fail}{example}"), Some(&pass)).unwrap_err();
+        assert!(error.contains("or JSON verdict does not"), "{error}");
     }
 
     #[test]
@@ -2124,6 +2300,7 @@ mod tests {
     fn what_each_reviewer_returned_is_recorded_and_shown() {
         let mut result = json!({"review": {"verdict": "pass"}});
         let read = Verdict {
+            coverage_error: None,
             pass: false,
             head: HEAD.into(),
             base: None,
@@ -2132,6 +2309,7 @@ mod tests {
             blocking_findings: vec!["a".into(), "b".into(), "c".into()],
             listed_findings: Vec::new(),
             resolved_findings: Vec::new(),
+            trivial_commits: Vec::new(),
         };
         record_reads(&mut result, &[("agt_r".into(), read)]);
         record_corrections(&mut result, &["agt_x -> agt_r".to_owned()]);
@@ -2437,10 +2615,9 @@ mod tests {
     }
 
     #[test]
-    fn luna_auto_completed_reviews_carry_json_in_the_summary() {
+    fn auto_completed_reviews_carry_json_in_the_summary() {
         let capture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/luna-review-results.json"))
-                .unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/review-results.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 4);
         for (review, pass) in reviews.iter().zip([true, false, true, true]) {
@@ -2456,9 +2633,9 @@ mod tests {
     }
 
     #[test]
-    fn luna_reviews_that_write_out_their_complete_task_call_are_read() {
+    fn reviews_that_write_out_their_complete_task_call_are_read() {
         let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-wrapped-review-results.json"
+            "../tests/fixtures/wrapped-review-results.json"
         ))
         .unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
@@ -2544,15 +2721,10 @@ mod tests {
         assert!(read.pass && read.head == "abcdef1");
     }
 
-    /// Every reviewer result the 1.4.11 release gate refused on Luna, as
-    /// recorded: a JSON verdict followed by a `VERDICT:` line or plain checks
-    /// now reads, and every other form stays refused.
     #[test]
-    fn luna_reviews_refused_at_the_1_4_11_gate_read_as_they_state() {
-        let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-1.4.11-gate-refusals.json"
-        ))
-        .unwrap();
+    fn gate_review_results_keep_their_expected_outcomes() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gate-refusals.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 12);
         for review in reviews {
@@ -2575,15 +2747,10 @@ mod tests {
         }
     }
 
-    /// The reviewer results the 1.4.11 re-gate refused on Luna: the verdict
-    /// word that passes with follow-ups reads, and the two shapes that are no
-    /// verdict stay refused for archond's note to the lead to answer.
     #[test]
-    fn luna_reviews_refused_at_the_1_4_11_regate_read_as_they_state() {
-        let capture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/luna-1.4.11-regate-refusals.json"
-        ))
-        .unwrap();
+    fn regate_accepts_the_follow_up_verdict_and_refuses_unreadable_shapes() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/regate-refusals.json")).unwrap();
         let reviews = capture["reviewers"].as_array().unwrap();
         assert_eq!(reviews.len(), 3);
         for review in reviews {

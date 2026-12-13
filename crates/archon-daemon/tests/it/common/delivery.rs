@@ -39,7 +39,17 @@ if [ "$1 $2" = "pr edit" ] && [ "$4" != "--base" ]; then
     shift 3
     while [ $# -gt 0 ]; do
         case "$1" in
-        --body-file) cat > "$state/body-$n" ;;
+        --body-file)
+            python3 -c 'import pathlib,sys; body=sys.stdin.read(); assert len(body)<=65536; pathlib.Path(sys.argv[1]).write_text(body)' "$state/body-$n" || exit 1
+            if [ -f "$state/head-after-note" ] && grep -q '^<!-- archon:review-cap-note:' "$state/body-$n"; then
+                mv "$state/head-after-note" "$state/view-head"
+            fi
+            if [ -f "$state/lose-blocker-note-reply" ] && grep -q '^<!-- archon:review-cap-note:' "$state/body-$n"; then
+                rm "$state/lose-blocker-note-reply"
+                echo "HTTP 502: Bad Gateway" >&2
+                exit 1
+            fi
+            ;;
         --add-label)
             grep -qxF "$2" "$state/labels" 2>/dev/null || { echo "'$2' not found" >&2; exit 1; }
             printf '%s\n' "$2" >> "$state/labels-$n" ;;
@@ -70,6 +80,29 @@ if [ "$1 $2 $4 $5" = "pr view --json url,baseRefName,baseRefOid" ]; then
 fi
 if [ "$1 $2 $4 $5" = "pr view --json id,number,url,state,headRefName,headRefOid,baseRefName,body,isDraft,reviewDecision,createdAt,mergedAt,isCrossRepository,headRepository,headRepositoryOwner" ]; then
     shown="$state/headed-${3##*/}.json"
+    if [ ! -f "$shown" ]; then
+        python3 -c '
+import json,pathlib,subprocess,sys
+s=pathlib.Path(sys.argv[1])
+n=int(sys.argv[2])
+for file in s.glob("pr-*"):
+    number,base,head=file.read_text().split()
+    if int(number)==n:
+        override=s/"view-head"
+        origin=pathlib.Path((s/"origin-path").read_text())
+        oid=override.read_text() if override.exists() else None
+        if oid is None and origin.is_dir():
+            oid=subprocess.check_output(["git", "--git-dir", str(origin), "for-each-ref",
+                "--format=%(objectname)", f"refs/heads/{head}"], text=True).strip()
+        print(json.dumps(dict(url=f"https://github.com/o/r/pull/{n}",number=n,baseRefName=base,headRefOid=oid or None,
+            headRefName=head,state="OPEN",body=(s/f"body-{n}").read_text(),
+            isDraft=(s/f"draft-{n}").exists(),isCrossRepository=False)))
+        break
+else:
+    sys.exit("GraphQL: Could not resolve to a PullRequest")
+' "$state" "${3##*/}"
+        exit $?
+    fi
     [ -f "$shown" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
     now=OPEN
     [ -f "$state/merged" ] && now=MERGED
@@ -116,8 +149,8 @@ case "$1 $2" in
     pr="$(slot "$4")"
     [ -f "$pr" ] || { printf '[]'; exit 0; }
     read -r number base head < "$pr"
-    printf '[{"url":"https://github.com/o/r/pull/%s","number":%s,"headRefName":"%s","state":"OPEN","baseRefName":"%s"}]' \
-        "$number" "$number" "$head" "$base"
+    python3 -c 'import json,pathlib,sys; s=pathlib.Path(sys.argv[1]); n,base,head=sys.argv[2:]; b=s/f"body-{n}"; print(json.dumps([dict(url=f"https://github.com/o/r/pull/{n}", number=int(n),headRefName=head,state="OPEN",baseRefName=base,body=b.read_text() if b.exists() else "",isDraft=(s/f"draft-{n}").exists())]))' \
+        "$state" "$number" "$base" "$head"
     ;;
 "pr create")
     [ "$3 $5 $7 $9 ${10}" = "--base --head --title --body-file -" ] || exit 2
@@ -128,6 +161,7 @@ case "$1 $2" in
     printf '%s' "$8" > "$state/title"
     cat > "$state/body"
     cp "$state/body" "$state/body-$number"
+    [ "${11}" = "--draft" ] && touch "$state/draft-$number"
     if [ -f "$state/create-refusal" ]; then
         cat "$state/create-refusal" >&2
         rm "$state/create-refusal"
@@ -139,6 +173,20 @@ case "$1 $2" in
         exit 1
     fi
     printf 'https://github.com/o/r/pull/%s\n' "$number"
+    ;;
+"pr ready")
+    draft="$state/draft-${3##*/}"
+    if [ -f "$state/head-at-ready" ]; then mv "$state/head-at-ready" "$state/view-head"; fi
+    if [ "$4" = "--undo" ]; then touch "$draft"; else rm "$draft"; fi
+    if [ -f "$state/lose-moved-ready" ]; then
+        head=$(cat "$state/lose-moved-ready")
+        rm "$state/lose-moved-ready"
+        origin=$(cat "$state/origin-path")
+        git --git-dir "$origin" update-ref "refs/heads/$head" "$(cat "$state/view-head")" || exit 1
+        echo "HTTP 502: lost observation" > "$state/fail-pr-view"
+        echo "HTTP 502: lost ready reply" >&2
+        exit 1
+    fi
     ;;
 "pr edit")
     [ "$4" = "--base" ] || exit 2
@@ -186,6 +234,39 @@ case "$1 $2" in
     cat "$state/checks"
     ;;
 "api --hostname")
+    if [ "$4 $5" = "--method POST" ] && [ "$6" = "repos/o/r/issues" ] && [ -f "$state/no-issue-creation" ]; then
+        echo "HTTP 403: Issues permission denied" >&2
+        exit 1
+    fi
+    case "$4 $5" in
+    '--paginate repos/'*'/issues'*|'--method POST')
+        python3 -c '
+import json,pathlib,sys
+s=pathlib.Path(sys.argv[1])
+mode=sys.argv[2]
+files=sorted(s.glob("review-issue-*.json"))
+if mode=="--paginate":
+    marker=json.loads(sys.argv[3].split(" == ")[-1].split(") | ")[0])
+    for path in files:
+        entry=json.loads(path.read_text())
+        if entry["body"].splitlines()[0]==marker:
+            print(entry["url"])
+else:
+    body=json.load(sys.stdin)["body"]
+    assert len(body)<=65536
+    url="https://github.com/o/r/issues/2"
+    (s/f"review-issue-{len(files)+1}.json").write_text(json.dumps(dict(body=body,url=url)))
+    if (s/"lose-review-reply").exists():
+        (s/"lose-review-reply").unlink()
+        sys.exit("HTTP 502: Bad Gateway")
+    if sys.argv[4].endswith("/comments"):
+        print(json.dumps(dict(id=42,html_url="https://github.com/o/r/pull/7#issuecomment-42")))
+    else:
+        print(url)
+' "$state" "$4" "$7" "$6"
+        exit $?
+        ;;
+    esac
     case "$4" in repos/*/check-runs/*/annotations) ;; *) exit 2 ;; esac
     cat "$state/annotations" 2>/dev/null || printf '[]'
     ;;
@@ -206,6 +287,11 @@ impl FakeGh {
         let binary = &h.ctx.config.github.binary;
         let state = binary.parent().expect("beside the binary").join("gh-state");
         std::fs::create_dir_all(&state).expect("gh state");
+        std::fs::write(
+            state.join("origin-path"),
+            origin_of(h).as_os_str().as_encoded_bytes(),
+        )
+        .expect("fixture origin path");
         let script = STATEFUL_GH
             .replace("@LOGIN@", FAKE_LOGIN)
             .replace("@TOKEN@", FAKE_TOKEN);
@@ -260,6 +346,53 @@ impl FakeGh {
     /// lookup that follows are lost.
     pub fn lose_next_create_reply(&self) {
         std::fs::write(self.state.join("lose-create-reply"), "").expect("marker");
+    }
+
+    pub fn lose_next_review_reply(&self) {
+        std::fs::write(self.state.join("lose-review-reply"), "").unwrap();
+    }
+
+    pub fn deny_issue_creation(&self) {
+        std::fs::write(self.state.join("no-issue-creation"), "").unwrap();
+    }
+
+    pub fn lose_moved_ready_reply(&self, branch: &str) {
+        std::fs::write(self.state.join("lose-moved-ready"), branch).unwrap();
+    }
+
+    pub fn move_head_when_marking_ready(&self, head: &str, during_ready: bool) {
+        let when = if during_ready {
+            "head-at-ready"
+        } else {
+            "head-after-note"
+        };
+        std::fs::write(self.state.join(when), head).unwrap();
+    }
+
+    pub fn lose_next_blocker_note_reply(&self) {
+        std::fs::write(self.state.join("lose-blocker-note-reply"), "").unwrap();
+    }
+
+    pub fn draft(&self, number: u64, value: bool) {
+        let path = self.state.join(format!("draft-{number}"));
+        if value {
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    pub fn is_draft(&self, number: u64) -> bool {
+        self.state.join(format!("draft-{number}")).exists()
+    }
+
+    pub fn review_entry(&self, name: &str) -> String {
+        let raw = std::fs::read_to_string(self.state.join(format!("review-{name}.json")))
+            .unwrap_or_else(|why| panic!("{name}: {why}. Calls: {:?}", self.calls()));
+        serde_json::from_str::<Value>(&raw).unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     /// A pull request open already for `branch`, onto `base`.
@@ -437,6 +570,22 @@ pub fn pass_by(reviewers: &[AetherAgentId]) -> Value {
     json!({"review": {"verdict": "pass", "reviewers": named}})
 }
 
+/// An evidenced failure on the example change, suitable for either round.
+pub fn blocker(title: impl AsRef<str>) -> Value {
+    json!({
+        "title": title.as_ref(), "blocking": true, "category": "correctness",
+        "failure_scenario": "A retry with an empty record loses its pending write.",
+        "path": "change.txt", "line": 1,
+        "trace": "empty record -> retry -> pending write discarded",
+        "suggested_patch": "Preserve the pending write on retry.", "siblings": [],
+        "severity": "major", "impact": "Pending writes are lost."
+    })
+}
+
+pub fn closure(id: &str, head: &Value) -> Value {
+    json!({"id":id, "head":head, "evidence":"The retry test preserves the pending write."})
+}
+
 /// A reviewer's own result: `verdict` on the commit `built` records.
 pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     let StageOutcome::Completed {
@@ -446,7 +595,11 @@ pub fn verdict_on(built: &StageOutcome, verdict: &str) -> Value {
     else {
         panic!("a completed change: {built:?}")
     };
-    json!({"verdict": verdict, "head": record["commit"], "findings": []})
+    let findings: Vec<_> = (verdict == "fail")
+        .then(|| blocker("broken invariant"))
+        .into_iter()
+        .collect();
+    json!({"verdict": verdict, "head": record["commit"], "findings": findings})
 }
 
 /// `stage` completing with a new change, its ship record and a pass naming

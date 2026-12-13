@@ -268,6 +268,7 @@ async fn open_pull_request(
     let labelling = risk::Labelling {
         assessment: promotion_risk(watch, promoted.merges),
         onto: false,
+        preserve_body: false,
         diff: promoted.diff.as_ref(),
         against: format!("`{}`", watch.release),
         checks: &checks,

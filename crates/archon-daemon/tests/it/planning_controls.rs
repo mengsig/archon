@@ -230,6 +230,7 @@ async fn retrying_with_above_default_effort_requires_a_reason() {
     .await
     .unwrap();
     let retry = |reasons| Request::RetryItem {
+        autonomy: None,
         item: queued.id.clone(),
         model_plan: Some(draft("implement", Some(Effort::High))),
         model_reasons: reasons,
@@ -246,13 +247,13 @@ async fn retrying_with_above_default_effort_requires_a_reason() {
 const REVIEWER: &str = "claude-code/claude-haiku-5-5";
 
 fn reviewer_enqueue() -> Request {
-    let Request::Enqueue(mut request) = enqueue(draft("implement", None), None) else {
+    let Request::Enqueue(mut request) = enqueue(draft("build", None), None) else {
         unreachable!()
     };
-    request.pipeline = Some("direct".into());
+    request.pipeline = Some("adaptive".into());
     request.autonomy.review = Some(archon_core::autonomy::ReviewLevel::Standard);
     request.model_plan.0.insert(
-        "implement.review".into(),
+        "build.review".into(),
         vec![ModelChoiceDraft {
             model: Some(REVIEWER.parse().unwrap()),
             effort: Some(Effort::Low),
@@ -267,7 +268,7 @@ async fn reviewer_keys_pass_through_enqueue_and_reach_the_stage_contract() {
     let h = Harness::new().await;
     let queued = item(&h, reviewer_enqueue()).await;
     assert_eq!(
-        queued.model_plan.0["implement.review"][0].model.to_string(),
+        queued.model_plan.0["build.review"][0].model.to_string(),
         REVIEWER
     );
     h.dispatch().await;
@@ -285,6 +286,8 @@ async fn unnamed_reviewers_receive_the_profile_in_the_spawn_contract() {
     let mut config = archon_core::config::Config::default();
     config.review.default_tier = Tier::Strong;
     config.review.default_effort = Effort::Medium;
+    // The legacy gate names each reviewer's model; roles leave it to the lead.
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     let h = Harness::with_config(config).await;
     h.set_catalog(ModelCatalog::new(vec![
         CatalogModel {
@@ -302,9 +305,9 @@ async fn unnamed_reviewers_receive_the_profile_in_the_spawn_contract() {
     let Request::Enqueue(mut request) = reviewer_enqueue() else {
         unreachable!()
     };
-    request.model_plan.0.remove("implement.review");
+    request.model_plan.0.remove("build.review");
     let queued = item(&h, Request::Enqueue(request)).await;
-    assert!(!queued.model_plan.0.contains_key("implement.review"));
+    assert!(!queued.model_plan.0.contains_key("build.review"));
     h.dispatch().await;
     let requests = h.backend.requests();
     assert_eq!(requests.len(), 1);
@@ -371,9 +374,9 @@ async fn a_running_runs_timeout_steer_applies_to_the_next_spawn() {
 const BLIND_REVIEWER: &str = "codex/gpt-6-luna";
 
 fn blind_reviewers() -> ModelPlanDraft {
-    let mut plan = draft("implement", None);
+    let mut plan = draft("build", None);
     plan.0.insert(
-        "implement.review".into(),
+        "build.review".into(),
         vec![ModelChoiceDraft {
             model: Some(BLIND_REVIEWER.parse().unwrap()),
             effort: Some(Effort::Low),
@@ -457,7 +460,7 @@ async fn update_refuses_a_blind_reviewer_plan_on_a_budgeted_item() {
     assert_names_the_fixes(&message);
     let kept = h.item(&queued.id).await;
     assert_eq!(
-        kept.model_plan.0["implement.review"][0].model.to_string(),
+        kept.model_plan.0["build.review"][0].model.to_string(),
         REVIEWER
     );
 }
@@ -475,6 +478,7 @@ async fn retry_refuses_a_new_blind_reviewer_plan_on_a_budgeted_item() {
     let message = refusal(
         &h,
         Request::RetryItem {
+            autonomy: None,
             item: queued.id.clone(),
             model_plan: Some(blind_reviewers()),
             model_reasons: None,

@@ -143,16 +143,20 @@ async fn a_model_steered_onto_a_paused_item_is_the_model_dispatch_runs() {
 
 #[tokio::test]
 async fn an_update_item_model_plan_and_reviewer_plan_pin_their_models_through_dispatch() {
-    let h = harness().await;
+    // The legacy gate names each reviewer's model; roles leave it to the lead.
+    let mut config = Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
+    let h = Harness::with_config(config).await;
+    h.set_catalog(catalog()).await;
     h.cli(Request::Pause(global())).await.expect("pause");
-    let plan = balanced(&["implement", "implement.review"]);
-    let item = enqueue(&h, "direct", plan, "review=standard").await;
-    let reviewer = &item.model_plan.0["implement.review"][0];
+    let plan = balanced(&["build", "build.review"]);
+    let item = enqueue(&h, "adaptive", plan, "review=standard").await;
+    let reviewer = &item.model_plan.0["build.review"][0];
     assert!(reviewer.tier.is_some(), "the reviewers ask by tier");
 
     let pinned = serde_json::json!({
-        "implement": [{"model": FAST, "effort": "low"}],
-        "implement.review": [{"model": FAST, "effort": "low"}],
+        "build": [{"model": FAST, "effort": "low"}],
+        "build.review": [{"model": FAST, "effort": "low"}],
     });
     let patch = ItemPatch {
         model_plan: Some(serde_json::from_value(pinned).unwrap()),
@@ -165,10 +169,7 @@ async fn an_update_item_model_plan_and_reviewer_plan_pin_their_models_through_di
     let Ok(Reply::Item(updated)) = h.cli(request).await else {
         panic!("the update is taken");
     };
-    assert_eq!(
-        updated.model_plan.0["implement.review"],
-        [fast(Effort::Low)]
-    );
+    assert_eq!(updated.model_plan.0["build.review"], [fast(Effort::Low)]);
 
     resume_and_dispatch(&h, &item.id).await;
     let spawned = h.backend.requests().pop().expect("the implementer");
@@ -181,7 +182,7 @@ async fn an_update_item_model_plan_and_reviewer_plan_pin_their_models_through_di
         spawned.instructions
     );
     let stored = h.item(&item.id).await;
-    assert_eq!(stored.model_plan.0["implement.review"], [fast(Effort::Low)]);
+    assert_eq!(stored.model_plan.0["build.review"], [fast(Effort::Low)]);
 }
 
 #[tokio::test]

@@ -151,7 +151,11 @@ pub(in crate::executor) fn prior_handoff(
             "The last review read `{head}`. Review the new delta if that head is still an ancestor.\n"
         ));
     }
-    let rule = "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash.";
+    let rule = if archon_pipeline::spec::uses_explicit_reviews(&store.run(&stage.run)?.pipeline) {
+        "Verify every open ID against the reviewed head. Return resolved_findings objects with id, head, and code or test evidence. Leave missing evidence unresolved. Glance over the whole change for newly evidenced major defects with material impact."
+    } else {
+        "Return confirmed fixes as IDs in `resolved_findings`. Keep the `id` on each finding still open. A reviewer fails only on a defect in the commits it reads, or an open finding left unfixed: a new finding in code a pass already read is `\"blocking\": false`. A new blocking finding states its concrete failure in `failure_scenario`: the input and the wrong result or crash."
+    };
     if delegates_review {
         objective.push_str(
             "Give the next reviewer this list or its file path and the instructions below.\n",

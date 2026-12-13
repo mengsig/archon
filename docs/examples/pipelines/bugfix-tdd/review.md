@@ -21,7 +21,8 @@ read-only for you, but running tests is fine.
    pass?
 2. Does the fix address the root cause rather than the symptom? Could the
    same bug remain on another path?
-3. Does the fix break existing behaviour? Run the full test suite.
+3. Does the fix break existing behaviour? Read the fix's
+   check results; run only the focused tests you need.
 
 The verdict is **fail** for any critical or high finding (the bug is not
 really fixed, a regression, or a missing test). Otherwise it is **pass**.

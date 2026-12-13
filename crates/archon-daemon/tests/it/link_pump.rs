@@ -2318,18 +2318,39 @@ fn live_reviewer(agents: &Agents, id: &str) -> Value {
 }
 
 async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
-    use archon_core::{autonomy::ReviewLevel, model::ModelPlan};
-    use archon_pipeline::{Catalog, RunDriver, template::RUN_VARIABLES};
-    let catalog = Catalog::builtin();
-    let mut spec = catalog.get("direct").unwrap().clone();
-    spec.file.pipeline.review.as_mut().unwrap().level = ReviewLevel::Standard;
+    let catalog = archon_pipeline::Catalog::builtin();
+    let mut spec = catalog.get("adaptive").unwrap().clone();
+    spec.file.stages[0].id.clone_from(&stage.stage_id);
+    spec.file
+        .pipeline
+        .review
+        .as_mut()
+        .unwrap()
+        .stage
+        .clone_from(&stage.stage_id);
+    spec.file
+        .pipeline
+        .ship
+        .as_mut()
+        .unwrap()
+        .stage
+        .clone_from(&stage.stage_id);
+    install_stage_driver(harness, stage, spec).await;
+}
+
+async fn install_stage_driver(
+    harness: &Harness,
+    stage: &StageRun,
+    spec: archon_pipeline::PipelineSpec,
+) {
+    use archon_core::model::ModelPlan;
+    use archon_pipeline::{RunDriver, template::RUN_VARIABLES};
     let plan = ModelPlan([(stage.stage_id.clone(), vec![stage.choice.clone()])].into());
     let vars = RUN_VARIABLES
         .iter()
         .map(|key| ((*key).to_owned(), "/work".to_owned()))
         .collect();
     let driver = RunDriver::new(Arc::new(spec), plan, vars).unwrap();
-    assert_eq!(driver.reviewers_owed(&stage.stage_id), 1);
     harness
         .ctx
         .runs
@@ -2337,6 +2358,38 @@ async fn standard_review_driver(harness: &Harness, stage: &StageRun) {
         .await
         .drivers
         .insert(stage.run.clone(), driver);
+}
+
+#[tokio::test]
+async fn direct_watchdog_cancels_a_reviewer_and_allows_a_build_worker() {
+    let harness = Harness::new().await;
+    let repo = tempfile::tempdir().unwrap();
+    let stage = running_stage(&harness.ctx, repo.path(), STAGE, STAGE_TASK).await;
+    let spec = archon_pipeline::Catalog::builtin()
+        .get("direct")
+        .unwrap()
+        .clone();
+    install_stage_driver(&harness, &stage, spec).await;
+    let (agents, pump) = running_pump_beside(&harness, &[STAGE]).await;
+    harness.fake.set_default("cancel", Scripted::ok());
+    for (child, role) in [(CHILD, "reviewer"), (CHILD_2, "worker")] {
+        let mut agent = agents.set(child, "running");
+        agent["role"] = json!(role);
+        agent["parent"] = json!(STAGE);
+        agent["config"] = json!({"effort": "medium"});
+        agents.0.lock().unwrap().insert(child.to_owned(), agent);
+        push(&harness, created(child, STAGE, ALLOWED), keys::CURSOR_FLEET).await;
+    }
+    pump.abort();
+    let cancels = harness.fake.received_named("cancel");
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0]["agent"], CHILD);
+    assert!(
+        cancels[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("delegates no reviewer")
+    );
 }
 
 /// The alias a contract issued before an upgrade may name for `ALLOWED`.

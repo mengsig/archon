@@ -852,6 +852,7 @@ async fn item_override_needs_verified_consent_and_preserves_the_repository_ceili
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,

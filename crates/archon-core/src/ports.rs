@@ -328,6 +328,36 @@ pub struct CheckedOn {
     pub aliases: std::collections::BTreeMap<ModelRef, ModelRef>,
 }
 
+/// A role reviewer's result as the daemon reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRead {
+    /// The canonical verification role, such as `code_reviewer`.
+    pub role: String,
+    /// The reviewed commit, resolved to its full id.
+    pub head: String,
+    /// The start of the reviewed range, resolved to its full id, when one is stated.
+    pub base: Option<String>,
+}
+
+/// A role result the daemon would record as infrastructure: why, and the canonical
+/// role its labels name when they name one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleUnread {
+    pub role: Option<String>,
+    pub why: String,
+}
+
+/// Reads a role reviewer's result by the daemon's rules, its range resolved in the
+/// repository.
+#[async_trait]
+pub trait RoleResultReader: Send + Sync {
+    async fn read(
+        &self,
+        summary: &str,
+        structured: Option<&serde_json::Value>,
+    ) -> Result<Result<RoleRead, RoleUnread>, ArchonError>;
+}
+
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
     /// Create and start a stage agent. Safe to retry with the same
@@ -513,6 +543,25 @@ pub trait AgentBackend: Send + Sync {
 
     /// `None` while the task is still open; the settled outcome otherwise.
     async fn task_outcome(&self, task: &AetherTaskId) -> Result<Option<StageOutcome>, ArchonError>;
+
+    /// The final text of a settled reviewer, using task-scoped history when available.
+    /// `roles` reads role results under the role strategy; `None` keeps the latest text.
+    async fn review_outcome(
+        &self,
+        _agent: &AetherAgentId,
+        task: &AetherTaskId,
+        _roles: Option<&dyn RoleResultReader>,
+    ) -> Result<Option<StageOutcome>, ArchonError> {
+        self.task_outcome(task).await
+    }
+
+    /// Range named by the task objective, including when the reviewer failed before reporting.
+    async fn review_assignment(
+        &self,
+        _task: &AetherTaskId,
+    ) -> Result<serde_json::Value, ArchonError> {
+        Ok(serde_json::Value::Null)
+    }
 
     /// Model that settled a review task, when the execution history is available.
     async fn review_model(

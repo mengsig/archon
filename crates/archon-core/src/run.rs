@@ -1389,6 +1389,11 @@ pub fn review_tally_key(stage: &StageRunId) -> String {
     format!("review_rounds:{stage}")
 }
 
+/// The item shares its review budget across stages, attempts and pipeline runs.
+pub fn review_budget_key(item: &QueueItemId) -> String {
+    format!("review_budget:{item}")
+}
+
 /// The most of a field of `structured.review` that Archon reads: a verdict,
 /// a reviewer's model or a skip reason is one line of a summary.
 pub const MAX_REVIEW_FIELD_CHARS: usize = 400;
@@ -1442,6 +1447,8 @@ impl TalliedFails {
     reason = "a field nothing reads still holds the tally to its shape"
 )]
 struct StoredTally {
+    #[serde(default)]
+    review_order: Vec<TalliedAgent>,
     fails: Vec<StoredFail>,
     #[serde(default)]
     told: bool,
@@ -3034,11 +3041,13 @@ mod tests {
             "reports": [{"pass": false}],
             "prior_findings": [{"blocking": true}],
             "confirm": {"base": "abc1234", "head": "def1234"},
-            "stopped": "ESCALATE: failed confirmation"
+            "stopped": "ESCALATE: failed confirmation",
+            "review_order": ["agt_01JB000000000000000000000R"]
         });
         let decoded = TalliedFails::try_from(tally.clone()).unwrap();
         assert_eq!(decoded.reviewers(), 1);
         for (key, invalid) in [
+            ("review_order", serde_json::json!(["not-an-agent"])),
             ("reports", serde_json::json!(true)),
             ("prior_findings", serde_json::json!([0])),
             ("confirm", serde_json::json!([])),

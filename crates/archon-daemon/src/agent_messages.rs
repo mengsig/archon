@@ -148,12 +148,6 @@ fn record_question(
         crate::clarifications::prepare(store, stage, text, options, minutes, unanswerable)?;
     let key = crate::clarifications::key(&record.id);
     let raw = serde_json::to_string(&record)?;
-    // A question resolved at once is told in this reply, so no note repeats it.
-    let delivered = crate::clarifications::delivered_key(&record.id);
-    let mut updates = vec![(key.as_str(), raw.as_str())];
-    if record.resolution.is_some() {
-        updates.push((delivered.as_str(), "true"));
-    }
     let message = stage_message(
         store,
         agent,
@@ -162,7 +156,7 @@ fn record_question(
         record.describe(),
     )?;
     // A question always wakes the orchestrator, so the switch is moot.
-    let receipt = triggers::record_message(store, message, &updates, false)?;
+    let receipt = triggers::record_message(store, message, &[(&key, &raw)], false)?;
     Ok((receipt, record))
 }
 

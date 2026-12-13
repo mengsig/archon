@@ -54,14 +54,6 @@ pub(crate) async fn submit(
             "submit_verdict requires Aether caller metadata (send_caller_meta = true)".into(),
         )
     })?;
-    if sent
-        .structured
-        .is_some_and(|structured| !structured.is_object())
-    {
-        return Err(ArchonError::Invalid(
-            "submit_verdict: `structured` must be an object, as `complete_task` takes it".into(),
-        ));
-    }
     let deadline = tokio::time::Instant::now() + BINDING_GRACE;
     loop {
         // Listening before the store is read: a binding recorded between the
@@ -146,6 +138,14 @@ fn standing(
             Standing::Refused
         });
     };
+    if sent
+        .structured
+        .is_some_and(|structured| !structured.is_object())
+    {
+        return Err(ArchonError::Invalid(
+            "submit_verdict: `structured` must be an object, as `complete_task` takes it".into(),
+        ));
+    }
     let contract = contract(table, &stage)?;
     if contract.owed.requires_records() && records_can_pass(store, &stage, sent, contract.verdict)?
     {

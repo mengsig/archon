@@ -366,6 +366,23 @@ fn removing_a_key_drops_its_origins() {
     assert_eq!(planned.unattributed_fields(&item), 0);
 }
 
+#[test]
+fn retiring_reviewer_keys_removes_orphan_origins_without_trusting_the_rest() {
+    let item = QueueItemId::new();
+    let mut planned = enqueued(&item);
+    let origins = planned.model_origins.as_mut().unwrap();
+    origins.entries.insert("old.review".into(), Vec::new());
+    assert!(planned.fault(&item).is_some());
+    assert!(planned.remove_keys_ending_with(".review"));
+    assert!(!planned.remove_keys_ending_with(".review"));
+    assert_all(
+        &planned,
+        &item,
+        PlanSource::Unattributed,
+        "corrupt before retirement",
+    );
+}
+
 /// S1: origins that do not fit vouch for nothing after a key is dropped
 /// either, whether the dropped key or another one held the fault.
 #[test]

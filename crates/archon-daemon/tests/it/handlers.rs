@@ -540,6 +540,7 @@ async fn a_retry_takes_a_new_plan_and_keeps_the_worktree() {
     let item = h.enqueue("second try").await;
     h.dispatch().await;
     let retry = |plan: Option<ModelPlan>| Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: plan.map(Into::into),
         model_reasons: None,

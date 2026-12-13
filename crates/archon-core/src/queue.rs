@@ -310,14 +310,18 @@ impl QueueItem {
                 "brief_append is empty; give the text to add to the brief".into(),
             ));
         }
-        let before = self.brief.len();
         let mut brief = self.brief.trim_end().to_owned();
+        // Trailing whitespace goes, so the kept text is what must survive.
+        let kept = brief.len();
         if !brief.is_empty() {
             brief.push_str("\n\n");
         }
         let stamp = at.format("%Y-%m-%d %H:%M UTC");
         brief.push_str(&format!("## Amendment ({stamp})\n\n{text}\n"));
-        assert!(brief.len() > before, "an amendment adds to the brief");
+        assert!(
+            brief.len() > kept && brief.starts_with(self.brief.trim_end()),
+            "an amendment adds to the brief it keeps"
+        );
         assert!(
             brief.ends_with(&format!("{text}\n")),
             "the amendment comes last"
@@ -604,6 +608,21 @@ mod tests {
         empty.brief = String::new();
         empty.amend_brief("first words", at).unwrap();
         assert!(empty.brief.starts_with("## Amendment"), "{}", empty.brief);
+    }
+
+    /// A brief padded with more whitespace than the amendment adds still takes it.
+    #[test]
+    fn a_brief_with_long_trailing_whitespace_takes_an_amendment() {
+        let mut it = item();
+        it.brief = format!("b{}", " \n".repeat(200));
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-29T14:03:00Z")
+            .unwrap()
+            .to_utc();
+        it.amend_brief("short", at).unwrap();
+        assert_eq!(
+            it.brief,
+            "b\n\n## Amendment (2026-09-29 14:03 UTC)\n\nshort\n"
+        );
     }
 
     #[test]

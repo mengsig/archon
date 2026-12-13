@@ -48,7 +48,12 @@ pub(super) async fn steer(
         return items::update(ctx, id, patch, by.into()).await;
     }
     let item = ctx.store.lock().await.item(id)?;
-    revise::prepare(ctx, &item, &knobs, Ceiling::Enforced).await?;
+    // The update runs after the switch, so its knobs are read on the target.
+    if let Some(target) = &steer.switch_pipeline {
+        revise::check_switch(ctx, &item, &knobs, target).await?;
+    } else {
+        revise::prepare(ctx, &item, &knobs, Ceiling::Enforced).await?;
+    }
     // With sizing off, the steer is delivered before the update is stored, as in 1.6.3.
     if ctx.config.models.effort_sizing() && matches!(item.state, QueueState::Running { .. }) {
         // Boxed: the handlers' dispatch future holds this one inline.

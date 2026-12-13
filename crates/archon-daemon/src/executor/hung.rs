@@ -27,6 +27,7 @@ pub(super) const KEY_PREFIX: &str = "hung_tool:";
 /// with runs of whitespace folded.
 const LONG_CHECKS: &[&str] = &[
     "make ci",
+    "make pr-test",
     "gh run watch",
     "make check",
     "make test",
@@ -414,6 +415,8 @@ mod tests {
     fn a_long_foreground_check_gets_the_longer_limit() {
         for command in [
             "make ci",
+            "make pr-test",
+            "make release-test",
             "CARGO_TARGET_DIR=x cargo  test -p archon",
             "npx playwright test --project=chromium",
             "cargo bench -p archon-queue",

@@ -20,7 +20,7 @@ use archon_core::plan_origin::{Authority, PlanSource, PlanWriter};
 use archon_core::queue::{QueueItem, QueueState};
 use archon_core::repo::{Repo, ShipMode};
 use archon_core::run::{PipelineRun, StageOutcome};
-use archon_pipeline::{Refusal, Remedy};
+use archon_pipeline::{PipelineSpec, Refusal, Remedy};
 use archon_queue::store::stacks::Refresh;
 
 use super::dependencies::is_plain_branch;
@@ -47,8 +47,6 @@ pub(crate) async fn refresh_item(
         Some(onto) => onto.head_ref.clone(),
         None => base_for(ctx, &owner, &run, &env).await?,
     };
-    let catalog = crate::learned::request_catalog(ctx).await?;
-    let (mut prepared, daemon_ships) = refresh_owner(ctx, &owner, &env, &catalog, (asked, by))?;
     let child_head = match repo.ship == ShipMode::Pr && run.shipped {
         true => check_pr_open(ctx, &repo, &run).await?,
         false => None,
@@ -70,32 +68,70 @@ pub(crate) async fn refresh_item(
     };
     // Only a ship record archond checks may stand in for a reviewer: an agent
     // that ships by itself is never held to the merge.
-    let reviewed = daemon_ships && reviewed_tip(ctx, &owner.id, &fresh).await?;
-    if reviewed {
-        prepared.autonomy.review = refresh_review(prepared.autonomy.review, &fresh.conflicts);
-    }
+    let (prepared, pipeline, reviewed) = refresh_target(ctx, &env, &owner, &fresh).await?;
+    let catalog = crate::learned::request_catalog(ctx).await?;
+    let prepared = refresh_owner(ctx, (prepared, &pipeline), &env, &catalog, (asked, by))?;
     let refresh = Refresh {
         base,
         sha: fresh.sha,
         from: reviewed.then_some(fresh.from),
     };
-    let queued = {
-        let _table = ctx.runs.lock().await;
-        let mut store = ctx.store.lock().await;
-        let now = store.item(id)?;
-        let last = store.runs_for_item(id)?.pop();
-        if now.state != owner.state || last.as_ref().map(|r| &r.id) != Some(&run.id) {
-            return Err(ArchonError::InvalidTransition(format!(
-                "{id} changed while its refresh was prepared; ask again"
-            )));
-        }
-        store.enqueue_refresh(&prepared, &run, &refresh)?
-    };
+    let queued = enqueue_refresh(ctx, &owner, &run, &prepared, &refresh).await?;
     assert!(!queued.state.is_terminal(), "a refresh still to run");
     let review = queued.autonomy.review;
     tracing::info!(item = %id, refresh = %queued.id, base = %refresh.base, sha = %refresh.sha, %review, "refresh queued");
     ctx.dispatch.notify_one();
     Ok(queued)
+}
+
+async fn refresh_target(
+    ctx: &DaemonContext,
+    env: &RepoEnv,
+    owner: &QueueItem,
+    fresh: &Fresh,
+) -> Result<(QueueItem, PipelineSpec, bool), ArchonError> {
+    let pipelines = env.catalog()?;
+    let own = pipelines.get(&owner.pipeline)?;
+    let reviewed = own.ship_record_stage().is_some() && reviewed_tip(ctx, &owner.id, fresh).await?;
+    let mut prepared = owner.clone();
+    if reviewed {
+        prepared.autonomy.review = refresh_review(owner.autonomy.review, &fresh.conflicts);
+    }
+    let pipeline = if own.forbids_item_review() && prepared.autonomy.review != ReviewLevel::None {
+        prepared.autonomy.review = owner.autonomy.review;
+        prepared.pipeline = archon_pipeline::builtin::REVIEWED_PIPELINE.to_owned();
+        let target = pipelines.get(&prepared.pipeline)?;
+        if target.source != archon_core::catalog::PipelineSource::Builtin {
+            return Err(ArchonError::Invalid(format!(
+                "refresh of {} needs the built-in adaptive pipeline for {} review, but an override is active",
+                owner.id, prepared.autonomy.review
+            )));
+        }
+        target
+    } else {
+        own
+    };
+    Ok((prepared, pipeline.clone(), reviewed))
+}
+
+async fn enqueue_refresh(
+    ctx: &DaemonContext,
+    owner: &QueueItem,
+    run: &PipelineRun,
+    prepared: &QueueItem,
+    refresh: &Refresh,
+) -> Result<QueueItem, ArchonError> {
+    let _table = ctx.runs.lock().await;
+    let mut store = ctx.store.lock().await;
+    let now = store.item(&owner.id)?;
+    let last = store.runs_for_item(&owner.id)?.pop();
+    if now.state != owner.state || last.as_ref().map(|r| &r.id) != Some(&run.id) {
+        return Err(ArchonError::InvalidTransition(format!(
+            "{} changed while its refresh was prepared; ask again",
+            owner.id
+        )));
+    }
+    store.enqueue_refresh(prepared, run, refresh)
 }
 
 /// `owner` as it stands once refreshed in place, with an `onto` item frozen
@@ -226,22 +262,21 @@ fn refresh_timeouts(
 /// timeout: never the owner's own, which were chosen for other work.
 fn refresh_owner(
     ctx: &DaemonContext,
-    owner: &QueueItem,
+    (mut item, base): (QueueItem, &PipelineSpec),
     env: &RepoEnv,
     catalog: &archon_core::model_tier::ModelCatalog,
     (asked, by): (Asked, Authority),
-) -> Result<(QueueItem, bool), ArchonError> {
-    let mut item = owner.clone();
+) -> Result<QueueItem, ArchonError> {
     item.autonomy.proposal = ProposalMode::Off;
     item.autonomy.report = ReportMode::Off;
-    let (base, spec) = knobs::item_specs(env, &item)?;
-    knobs::check_ceiling(&env.autonomy(ctx), env, &base, item.autonomy)?;
+    let spec = knobs::augment_item(base, &item)?;
+    knobs::check_ceiling(&env.autonomy(ctx), env, base, item.autonomy)?;
     crate::handlers::check_reasons(&spec, asked.model_reasons.as_ref())?;
     crate::handlers::check_stage_timeouts(ctx, &spec, &asked.stage_timeouts)?;
     let policy = env.resolved_policy(ctx);
     let weights = env.provider_weights(&ctx.config);
     let quota = crate::quota::view(ctx);
-    let route = knobs::ItemRoute::new(owner).by(weights.as_ref(), quota.as_ref());
+    let route = knobs::ItemRoute::new(&item).by(weights.as_ref(), quota.as_ref());
     let tiers = knobs::TierScope::new(&ctx.config, &policy, catalog).routed(route);
     let max_tier = env.max_default_tier(&ctx.config);
     let fallback = knobs::default_choice(&ctx.config, tiers, max_tier, &spec);
@@ -250,7 +285,7 @@ fn refresh_owner(
         knobs::EffortFill::of(&ctx.config, &policy),
     );
     // Built fresh from the request and the refresh's own fill, never from the owner's origins.
-    let mut writer = PlanWriter::new(&owner.id, archon_core::now());
+    let mut writer = PlanWriter::new(&item.id, archon_core::now());
     if let Some(draft) = asked.model_plan.filter(|draft| !draft.0.is_empty()) {
         let reasons = asked.model_reasons.as_ref();
         let given = knobs::resolve_plan(&spec, draft.clone(), reasons, tiers)?;
@@ -258,7 +293,7 @@ fn refresh_owner(
     }
     let tiered = knobs::fill_stage_tiers(tiers, max_tier, &spec, writer.plan().clone());
     writer.filled(tiered, (PlanSource::Tier, PlanSource::Fallback));
-    let fallen = knobs::fill_static_stages(&base, &spec, writer.plan().clone(), fallback)?;
+    let fallen = knobs::fill_static_stages(base, &spec, writer.plan().clone(), fallback)?;
     writer.filled(fallen, (PlanSource::Fallback, PlanSource::Fallback));
     // No diff size: a refresh is sized from what it records itself.
     let sizer = (&ctx.config, &policy);
@@ -279,7 +314,7 @@ fn refresh_owner(
         }
     }
     crate::handlers::check_plan(ctx, env, &spec, &item.model_plan)?;
-    Ok((item, spec.ship_record_stage().is_some()))
+    Ok(item)
 }
 
 /// The branch a refresh brings `owner` up to: the repository's base for a

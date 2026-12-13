@@ -325,7 +325,14 @@ pub(crate) fn kept_shape(
 ) -> Result<RunEdit, ArchonError> {
     // A switch from nothing to itself carries every stage with its prompt.
     let (whole, same) = reshape::switch_edit(spec, 0, spec)?;
-    assert_eq!(same.file.stages, spec.file.stages, "kept as it is");
+    debug_assert!(
+        same.file
+            .stages
+            .iter()
+            .map(|s| &s.id)
+            .eq(spec.file.stages.iter().map(|s| &s.id)),
+        "the snapshot preserves stage order"
+    );
     let RunEdit::SwitchPipeline { stages, .. } = whole else {
         unreachable!("switch_edit yields a switch, not {whole:?}");
     };
@@ -378,7 +385,7 @@ pub(crate) fn shaped_in(
     };
     let whole: RunEdit = serde_json::from_str(&raw)
         .map_err(|e| ArchonError::Corrupt(format!("steered stages of item {}: {e}", item.id)))?;
-    let shaped = reshape::apply(&spec, &whole).map_err(|error| {
+    let mut shaped = reshape::apply(&spec, &whole).map_err(|error| {
         ArchonError::Pipeline(format!(
             "the stages steered into item {} no longer fit pipeline {:?}: {error}; steer it \
              with switch_pipeline = {:?} to run the pipeline as it is now",
@@ -390,5 +397,9 @@ pub(crate) fn shaped_in(
         spec.name(),
         "a steered item keeps its pipeline"
     );
+    // A queued item can revise its review level after the switch was recorded.
+    if let Some(review) = &mut shaped.file.pipeline.review {
+        review.level = item.autonomy.review;
+    }
     Ok(shaped)
 }

@@ -531,7 +531,7 @@ async fn a_session_needs_the_cookie_and_a_forged_one_is_cleared() {
 
 /// The web app may speak 23 to 27; 28 is refused with the range accepted.
 #[tokio::test]
-async fn the_web_app_connects_at_23_to_27_and_28_is_refused_with_the_range() {
+async fn the_web_app_connects_at_23_to_28_and_29_is_refused_with_the_range() {
     let listener = Listener::start().await;
     let cookie = listener.pair().await;
     for (version, features) in [
@@ -540,6 +540,7 @@ async fn the_web_app_connects_at_23_to_27_and_28_is_refused_with_the_range() {
         (25, serde_json::json!(["changes", "enqueue_advice"])),
         (26, serde_json::json!(["changes", "enqueue_advice"])),
         (27, serde_json::json!(["changes", "enqueue_advice"])),
+        (28, serde_json::json!(["changes", "enqueue_advice"])),
     ] {
         let mut socket = listener.upgrade(&cookie).await;
         let welcome = exchange(&mut socket, hello(version)).await;
@@ -559,7 +560,7 @@ async fn the_web_app_connects_at_23_to_27_and_28_is_refused_with_the_range() {
     let error = &refusal["result"]["Err"];
     assert_eq!(error["code"], "incompatible", "{refusal}");
     let message = error["message"].as_str().unwrap();
-    assert!(message.contains("accepts 23 to 27"), "{message}");
+    assert!(message.contains("accepts 23 to 28"), "{message}");
     assert_eq!(close_code(&mut socket).await, 1008);
 }
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::common::delivery::{change, record};
 use crate::common::{Harness, REVIEW_MODEL};
-use crate::executor::adaptive_item;
+use crate::executor::structured_review_item;
 use crate::review_convergence::assert_ends_after_the_bound;
 use crate::review_rounds::{fail, finish, handle, read_tally, reporter, retry_on_branch_of};
 
@@ -52,10 +52,10 @@ async fn two_blockers(h: &Harness, lead: &StageRun, head: &Value) -> (AetherAgen
     (reviewer, ids)
 }
 
-/// The first lead of an adaptive item and its workspace.
+/// The first lead of a structured-review item and its workspace.
 async fn led() -> (Harness, archon_core::queue::QueueItem, StageRun, PathBuf) {
     let h = Harness::new().await;
-    let item = adaptive_item(&h).await;
+    let item = structured_review_item(&h).await;
     let lead = h.running().await.remove(0);
     let workspace = h.ctx.store.lock().await.run(&lead.run).unwrap().workspace;
     (h, item, lead, workspace)

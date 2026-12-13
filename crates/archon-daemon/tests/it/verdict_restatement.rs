@@ -96,7 +96,7 @@ async fn forwarded(
     }
 }
 
-async fn forwarded_reply(
+pub(crate) async fn forwarded_reply(
     h: &Harness,
     agent: &AetherAgentId,
     request: Request,

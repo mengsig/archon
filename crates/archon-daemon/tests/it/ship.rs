@@ -3,6 +3,9 @@
 //! the pull request found or opened once, a restart mid-delivery, the review
 //! level an item asks for, `direct`, and a stage that escalates.
 
+mod local_cap;
+mod review_delivery;
+
 use crate::common;
 
 use std::path::Path;
@@ -89,6 +92,41 @@ async fn create_transport_failure_is_retried() {
     assert_eq!(gh.count("pr create"), 2);
 }
 
+/// `direct`, the quick build, opens a normal pull request for an item that
+/// belongs to no atomic initiative: nothing reviews it and nothing drafts it.
+#[tokio::test]
+async fn a_direct_item_opens_a_ready_pull_request() {
+    let h = Harness::with_config(Default::default()).await;
+    add_origin(&h);
+    let gh = FakeGh::install(&h);
+    let (item, _) = started(&h, "direct").await;
+    assert_eq!(
+        item.autonomy.review,
+        ReviewLevel::None,
+        "direct holds no review"
+    );
+    assert_eq!(item.initiative, None, "no atomic initiative drafts it");
+    settle_changed(&h, json!({})).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert_eq!(gh.count("pr create"), 1);
+    assert!(!gh.is_draft(1), "{:?}", gh.calls());
+}
+
+/// A `direct` record carrying a `review` object gets its stage's repair turn:
+/// the quick build takes no review.
+#[tokio::test]
+async fn a_direct_record_with_a_review_is_refused() {
+    let (h, gh) = delivering().await;
+    let (item, _) = started(&h, "direct").await;
+    let review = json!({"review": {"verdict": "pass", "reviewers": ["agt_x"]}});
+    let stage = h.running().await.remove(0);
+    let outcome = shipped_by(&h, &stage, "Changed it; cargo test passes", review).await;
+    h.settle_running(|_| outcome.clone()).await;
+    h.dispatch().await;
+    in_repair_turn(&h, &item, "this stage takes no review").await;
+    assert_eq!(gh.count("pr create"), 0, "nothing ships before the rewrite");
+}
+
 #[tokio::test]
 async fn listed_pr_wins_over_create_validation_failure() {
     let (h, gh) = delivering().await;
@@ -97,6 +135,424 @@ async fn listed_pr_wins_over_create_validation_failure() {
     settle_changed(&h, json!({})).await;
     assert!(succeeded(&h, &item).await.contains(PR_ONE));
     assert_eq!(gh.count("pr create"), 1);
+}
+
+#[tokio::test]
+async fn capped_follow_ups_survive_lost_create_and_issue_replies() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, false, &["tighten the help text".into()]).await;
+    gh.lose_next_create_reply();
+    let head = built["commit"].as_str().unwrap().to_owned();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    gh.lose_next_review_reply();
+    retry_cap_delivery(&mut h, &run).await;
+    assert!(gh.review_entry("issue-1").contains("tighten the help text"));
+
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    let verified = h
+        .ctx
+        .store
+        .lock()
+        .await
+        .run_review(&run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.head, head);
+    assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr create"), 1);
+    assert_eq!(gh.count("api --hostname github.com --method POST"), 1);
+    assert!(gh.pr_labels(1).1.contains("tighten the help text"));
+}
+
+#[tokio::test]
+async fn the_cap_never_readies_a_fourth_unreviewed_head() {
+    for titles in [vec![], vec!["extra note".into()]] {
+        let h = Harness::new().await;
+        let gh = FakeGh::install(&h);
+        let item = crate::executor::adaptive_item(&h).await;
+        let run = h.run(&item.id).await;
+        capped_review(&h, &run, false, &titles).await;
+        let fourth = change(&run.workspace);
+        settle_with(&h, fourth).await;
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .run_review(&run.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fourth_completed_review_cannot_authorize_delivery() {
+    for forget_first in [false, true] {
+        let h = Harness::new().await;
+        let gh = FakeGh::install(&h);
+        let item = crate::executor::adaptive_item(&h).await;
+        let run = h.run(&item.id).await;
+        let lead = h.running().await.remove(0);
+        let agent = lead.aether_agent.as_ref().unwrap();
+        capped_review(&h, &run, false, &[]).await;
+        if forget_first {
+            let readers = h.ctx.backend.descendants(agent).await.unwrap();
+            executor::reviewer_settled(&h.ctx, agent, &readers[2].agent)
+                .await
+                .unwrap();
+            h.backend.forget_delegated(&readers[0].agent);
+        }
+        let fourth = change(&run.workspace);
+        cap_read(
+            &h,
+            &lead,
+            json!({"head":fourth["commit"], "verdict":"pass", "findings":[]}),
+        );
+        settle_with(&h, fourth).await;
+        assert_eq!(gh.count("pr create"), 0);
+        assert!(
+            h.ctx
+                .store
+                .lock()
+                .await
+                .run_review(&run.id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn passing_advisories_on_a_reused_pr_keep_the_existing_body_and_verified_head() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.remove(0);
+    let mut built = change(&run.workspace);
+    built["pr"]["body"] = "x".repeat(31000).into();
+    cap_read(
+        &h,
+        &lead,
+        json!({"head":built["commit"],"verdict":"pass","findings":[{"blocking":false,"title":"clarify the example"}]}),
+    );
+    gh.open(&run.branch, "main");
+    let original = "Operator context\n\n```html\n<!-- archon-risk -->\nKeep the release criteria\n<!-- /archon-risk -->\n```";
+    gh.label_pr(7, &[], original);
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(
+        gh.count("api --hostname github.com --paginate repos/o/r/issues"),
+        0
+    );
+    let body = gh.pr_labels(7).1;
+    assert!(body.contains(original) && body.contains("clarify the example"));
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&run.id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_long_operator_body_survives_ordinary_advisory_publication() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.remove(0);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &lead,
+        json!({"head":built["commit"],"verdict":"pass","findings":[{"title":"clarify example","blocking":false}]}),
+    );
+    let original = format!(
+        "{}\n```html\n<!-- archon-risk -->\nOperator acceptance criteria\n<!-- /archon-risk -->\n```",
+        "x".repeat(60_000)
+    );
+    gh.open(&run.branch, "main");
+    gh.label_pr(7, &[], &original);
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(gh.pr_labels(7).1, original);
+    assert!(gh.review_entry("issue-1").contains("clarify example"));
+    assert!(gh.review_entry("issue-2").contains("/issues/2"));
+}
+
+#[tokio::test]
+async fn capped_issue_link_fits_a_full_operator_draft_and_ignores_example_markers() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, false, &["update the documentation".into()]).await;
+    let marker = format!("<!-- archon:review-cap-draft:{} -->", run.id);
+    let manual =
+        format!("{marker}\n\n> {marker}\n\n```html\n{marker}\n```\n\n<pre>\n{marker}\n</pre>");
+    let padding = "x".repeat(65_536 - manual.chars().count() - 2);
+    gh.open(&run.branch, "main");
+    gh.draft(7, true);
+    gh.label_pr(7, &[], &format!("{manual}\n\n{padding}"));
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains("/pull/7"));
+    assert_eq!(gh.count("pr create"), 0);
+    assert_eq!(gh.count("pr ready"), 0);
+    assert!(gh.is_draft(7), "{:?}", gh.calls());
+    let body = gh.pr_labels(7).1;
+    assert!(
+        body.contains("https://github.com/o/r/issues/2")
+            || gh
+                .review_entry("issue-2")
+                .contains("https://github.com/o/r/issues/2")
+    );
+    assert!(body.contains(&marker));
+}
+
+#[tokio::test]
+async fn capped_blockers_publish_a_draft_then_one_fix_round_and_blocker_notice() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let titles = (0..45)
+        .map(|i| format!("drops the tail {i}: {}", "x".repeat(100)))
+        .collect::<Vec<_>>();
+    let built = capped_review(&h, &run, true, &titles).await;
+    let head = built["commit"].clone();
+    gh.open(&run.branch, "main");
+    let operator_body = format!(
+        "{}\n```html\n<!-- archon-summary -->\nOperator release criteria\n<!-- /archon-summary -->\n```",
+        "x".repeat(65_400)
+    );
+    gh.label_pr(7, &[], &operator_body);
+    gh.lose_next_review_reply();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(7), "{:?}", gh.calls());
+    assert!(h.running().await.is_empty(), "fix waits for the note");
+    let origin = origin_of(&h);
+    let initial = full_review_findings(&origin, &gh.review_entry("issue-1"));
+    retry_cap_delivery(&mut h, &run).await;
+    assert_eq!(gh.pr_labels(7).1, operator_body);
+    let note = gh.review_entry("issue-1");
+    assert_eq!(note.matches("## Review blockers").count(), 1);
+    assert!(note.contains("drops the tail") && initial.contains("drops the tail 44"));
+    assert_eq!(full_review_findings(&origin, &note), initial);
+    let refs = git(&origin, &["for-each-ref", "refs/archon/evidence/"]);
+    assert_eq!(refs.lines().count(), 1);
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":head, "verdict":"fail",
+        "findings":[common::delivery::blocker("second blocker")]}),
+    );
+    settle_with(&h, built).await;
+    assert!(failed(&h, &item).await.contains("/pull/7"));
+    assert!(h.running().await.is_empty());
+    assert_eq!(h.notices(NotificationKind::Blocker).await.len(), 1);
+    assert!(gh.is_draft(7));
+    assert_eq!(gh.count("pr ready"), 1, "only the conversion to draft");
+    assert_eq!(gh.pr_labels(7).1, operator_body);
+    let update = gh.review_entry("issue-3");
+    assert_eq!(update.matches("## Review blockers").count(), 1);
+    assert!(full_review_findings(&origin, &update).contains("second blocker"));
+    assert_eq!(gh.review_entry("issue-1"), note);
+}
+
+#[tokio::test]
+async fn a_lost_inline_blocker_note_reply_keeps_the_operator_text_on_retry() {
+    let mut h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    gh.open(&run.branch, "main");
+    let original = "Operator acceptance criteria\n\n```html\n<!-- archon-evidence -->\nKeep this example\n<!-- /archon-evidence -->\n```";
+    gh.label_pr(7, &[], original);
+    gh.lose_next_blocker_note_reply();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(7));
+    assert!(h.running().await.is_empty());
+    retry_cap_delivery(&mut h, &run).await;
+    let body = gh.pr_labels(7).1;
+    assert_eq!(body.matches("## Review blockers").count(), 1);
+    assert!(body.contains(original));
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
+}
+
+#[tokio::test]
+async fn capped_blocker_note_publishes_when_origin_rejects_evidence_refs() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let origin = origin_of(&h);
+    git(
+        &origin,
+        &["config", "receive.hideRefs", "refs/archon/evidence/"],
+    );
+    let titles = (0..45)
+        .map(|i| format!("finding {i}: {}", "x".repeat(100)))
+        .collect::<Vec<_>>();
+    let built = capped_review(&h, &run, true, &titles).await;
+    settle_with(&h, built).await;
+
+    assert!(gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 0);
+    let body = gh.pr_labels(1).1;
+    assert!(body.contains("## Review blockers"));
+    let artifact = format!("review-findings-{}.txt", run.id);
+    assert!(body.contains(&artifact));
+    let full = std::fs::read_to_string(
+        h.ctx
+            .paths
+            .artifacts()
+            .join(item.id.as_str())
+            .join(artifact),
+    )
+    .unwrap();
+    assert!(full.contains("finding 44"));
+    assert_eq!(h.running().await.pop().unwrap().attempt, 2);
+}
+
+fn full_review_findings(origin: &Path, body: &str) -> String {
+    let commit = body
+        .split_once("/blob/")
+        .unwrap()
+        .1
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(commit.len(), 40);
+    let text = git(origin, &["show", &format!("{commit}:review-findings.txt")]);
+    assert!(!text.is_empty());
+    text
+}
+
+#[tokio::test]
+async fn capped_draft_becomes_ready_after_its_fix_delta_passes() {
+    let h = Harness::new().await;
+    let gh = FakeGh::install(&h);
+    let item = crate::executor::adaptive_item(&h).await;
+    let run = h.run(&item.id).await;
+    let lead = h.running().await.pop().unwrap();
+    let agent = lead.aether_agent.as_ref().unwrap();
+    let built = capped_review(&h, &run, true, &["drops the tail".into()]).await;
+    let readers = h.ctx.backend.descendants(agent).await.unwrap();
+    assert_eq!(readers.len(), 3);
+    executor::reviewer_settled(&h.ctx, agent, &readers[2].agent)
+        .await
+        .unwrap();
+    let base = built["commit"].clone();
+    settle_with(&h, built).await;
+    assert!(gh.is_draft(1));
+    let body = gh.pr_labels(1).1;
+    let id = format!("{}:1", readers[2].agent);
+    assert!(body.contains(&id), "the draft lists the blocker to resolve");
+    let padding = "x".repeat(65_536 - body.chars().count() - 2);
+    gh.label_pr(1, &[], &format!("{body}\n\n{padding}"));
+    gh.fail_next("pr view", "HTTP 502: Bad Gateway");
+    let fix = h.running().await.pop().unwrap();
+    assert_eq!(fix.attempt, 2);
+    let built = change(&run.workspace);
+    cap_read(
+        &h,
+        &fix,
+        json!({"head":built["commit"], "base":base, "verdict":"pass", "findings":[], "resolved_findings":[common::delivery::closure(&id, &built["commit"])]}),
+    );
+    h.backend.forget_delegated(&readers[0].agent);
+    settle_with(&h, built).await;
+    let saved = h.ctx.store.lock().await.stage_run(&fix.id).unwrap();
+    assert!(
+        matches!(
+            h.state(&item.id).await,
+            archon_core::queue::QueueState::Succeeded { .. }
+        ),
+        "{:?} {:?}",
+        saved.state,
+        saved.structured
+    );
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(!gh.is_draft(1));
+    assert_eq!(gh.count("pr ready"), 1);
+    assert!(!gh.pr_labels(1).1.contains("## Review blockers"));
+    assert!(h.notices(NotificationKind::Blocker).await.is_empty());
+}
+
+async fn capped_review(h: &Harness, run: &PipelineRun, blocking: bool, titles: &[String]) -> Value {
+    let lead = h.running().await.pop().unwrap();
+    for round in 1..=3 {
+        let built = change(&run.workspace);
+        let findings = if round == 3 {
+            Value::Array(
+                titles
+                    .iter()
+                    .map(|title| {
+                        if blocking {
+                            common::delivery::blocker(title)
+                        } else {
+                            json!({"title":title, "blocking":false})
+                        }
+                    })
+                    .collect(),
+            )
+        } else if round == 2 && blocking {
+            let mut advisory = common::delivery::blocker("bounded retry");
+            advisory.as_object_mut().unwrap().remove("severity");
+            json!([advisory])
+        } else {
+            json!([])
+        };
+        let verdict = if round >= 2 && blocking {
+            "fail"
+        } else {
+            "pass"
+        };
+        cap_read(
+            h,
+            &lead,
+            json!({"head":built["commit"], "verdict":verdict, "findings":findings}),
+        );
+        if round == 3 {
+            return built;
+        }
+    }
+    unreachable!("the cap is three reads")
+}
+
+fn cap_read(h: &Harness, stage: &StageRun, result: Value) {
+    let reviewer = h
+        .backend
+        .delegate(stage.aether_agent.as_ref().unwrap(), REVIEW_MODEL);
+    h.backend.complete_delegated(&reviewer, result);
+}
+
+async fn retry_cap_delivery(h: &mut Harness, run: &PipelineRun) {
+    let key = format!("ship_retry:{}", run.id);
+    assert!(h.kv(&key).await.is_some(), "the delivery is held for retry");
+    let due = json!({"failures":1, "next_at":"2000-01-01T00:00:00Z"});
+    h.ctx
+        .store
+        .lock()
+        .await
+        .kv_set(&key, &due.to_string())
+        .unwrap();
+    h.restart();
+    executor::recover(&h.ctx).await.unwrap();
+    h.dispatch().await;
 }
 
 /// A harness whose repository has an `origin` and whose `gh` keeps the pull
@@ -987,8 +1443,8 @@ async fn a_short_hash_that_names_no_such_object_is_refused() {
     assert!(gh.calls().is_empty());
 }
 
-/// `direct` is the cheapest path: no model plan, one leaf agent, no review,
-/// and a pull request archond opened.
+/// `direct` is the quick build: no model plan, one lead that may delegate
+/// workers but no reviewer, no review, and a pull request archond opened.
 #[tokio::test]
 async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     let (h, gh) = delivering().await;
@@ -996,13 +1452,10 @@ async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     assert_eq!(item.autonomy.review, ReviewLevel::None);
     let request = h.backend.requests().remove(0);
     assert_eq!(request.labels["archon.stage"], "implement");
-    assert!(
-        request.leaf,
-        "with no review to delegate, it delegates nothing"
-    );
+    assert!(!request.leaf, "its lead may delegate workers");
     assert!(request.instructions.contains("\n## Ship record\n"));
+    assert!(request.instructions.contains("\n## Build only\n"));
     assert!(!request.instructions.contains("## Review on record"));
-    assert!(!request.instructions.contains("## Delegation"));
 
     settle_changed(&h, json!({})).await;
     let summary = succeeded(&h, &item).await;
@@ -1012,8 +1465,8 @@ async fn direct_runs_one_agent_from_enqueue_to_pull_request() {
     assert!(pushed(&origin_of(&h), &run.branch).is_some());
     let (_, body) = gh.created();
     assert!(
-        body.contains("REVIEW: none, as this item's review level asks"),
-        "{body}"
+        !body.contains("REVIEW:"),
+        "the quick build names no review: {body}"
     );
 }
 
@@ -1162,16 +1615,8 @@ async fn a_strict_review_whose_whole_reads_all_failed_ships_on_one_delta_pass() 
 /// the lead's stage, and nothing is delivered.
 #[tokio::test]
 async fn too_few_reviewers_for_the_level_fail_the_item() {
-    for (named, why) in [
-        (
-            2,
-            "it names 2 reviewer(s), and this item's review level needs 3",
-        ),
-        (
-            3,
-            "it names reviewer agt_stranger2, which is not an agent the lead delegated to",
-        ),
-    ] {
+    for named in [2, 3] {
+        let why = TOO_FEW;
         let (h, gh) = delivering().await;
         let item = enqueue(&h, "adaptive", asking(ReviewLevel::Strict))
             .await
@@ -1261,8 +1706,14 @@ async fn a_verdict_on_an_amended_commit_is_superseded_by_a_review_of_the_amend()
             summary: "Built; amended; reviewed".into(),
             structured: Some(amended),
         };
-        h.backend
-            .complete_delegated(&second, verdict_on(&amended, "pass"));
+        let mut verified = verdict_on(&amended, "pass");
+        if first_verdict == "fail" {
+            verified["resolved_findings"] = json!([common::delivery::closure(
+                &format!("{first}:1"),
+                &verified["head"]
+            )]);
+        }
+        h.backend.complete_delegated(&second, verified);
         h.settle_running(|_| amended.clone()).await;
         h.dispatch().await;
 
@@ -1327,45 +1778,117 @@ async fn a_refused_review_is_no_pass_for_the_leads_model() {
     );
 }
 
-/// `direct` holds its review too: asked for one, its agent may delegate, is
-/// told to, and Archon checks the reviewer like any lead's.
+/// `direct` is the quick build and holds no review: an enqueue asking it for
+/// one is refused and pointed at `adaptive`; none or no level is taken.
 #[tokio::test]
-async fn direct_delegates_a_reviewer_when_the_item_asks_for_one() {
+async fn direct_refuses_a_review_level_and_names_adaptive() {
     let (h, gh) = delivering().await;
-    let item = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+    for level in [ReviewLevel::Standard, ReviewLevel::Strict] {
+        let refused = enqueue(&h, "direct", asking(level))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("only builds and holds no review"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("use `adaptive` for reviewed work"),
+            "{refused}"
+        );
+    }
+    let none = enqueue(&h, "direct", asking(ReviewLevel::None))
         .await
         .unwrap();
+    assert_eq!(none.autonomy.review, ReviewLevel::None);
     h.dispatch().await;
     let request = h.backend.requests().remove(0);
-    assert!(!request.leaf, "its reviewer is an agent it delegates to");
-    assert!(request.instructions.contains("\n## Review on record\n"));
-
-    let unreviewed = h.running().await.remove(0);
-    let alone = shipped_by(&h, &unreviewed, "Changed it", json!({})).await;
-    h.settle_running(|_| alone.clone()).await;
-    h.dispatch().await;
-    // Its one repair turn names no reviewer either.
-    let repair = h.running().await.remove(0);
-    assert_eq!(repair.attempt, 2, "the repair turn");
-    let alone = shipped_by(&h, &repair, "Changed it", json!({})).await;
-    h.settle_running(|_| alone.clone()).await;
-    h.dispatch().await;
-    let error = failed(&h, &item).await;
-    assert!(
-        error.contains("the review this pipeline declares is not on record"),
-        "{error}"
-    );
+    assert!(!request.leaf, "its lead may delegate workers");
+    assert!(!request.instructions.contains("\n## Review on record\n"));
+    assert!(request.instructions.contains("\n## Build only\n"));
     assert!(gh.calls().is_empty());
+}
 
-    let again = enqueue(&h, "direct", asking(ReviewLevel::Standard))
+#[tokio::test]
+async fn reviewers_trivial_commit_is_listed_and_verified_in_the_next_delta() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "adaptive", asking(ReviewLevel::Standard))
         .await
         .unwrap();
     h.dispatch().await;
-    let (_, reviewers) = settle_reviewed_by(&h, 1, 1).await;
-    succeeded(&h, &again).await;
-    let (_, body) = gh.created();
-    let line = format!("REVIEW: pass, by {REVIEW_MODEL} (agent {})", reviewers[0]);
-    assert!(body.contains(&line), "{body}");
+    let stage = h.running().await.remove(0);
+    let run = h.run(&item.id).await;
+    let first = change(&run.workspace);
+    std::fs::write(run.workspace.join("notes.md"), "Corrected spelling.").unwrap();
+    git(&run.workspace, &["add", "notes.md"]);
+    git(&run.workspace, &["commit", "-qm", "correct spelling"]);
+    let built = record(&run.workspace);
+    let listed = json!([built["commit"]]);
+    let initial = crate::review_rounds::reporter(
+        &h,
+        &stage,
+        json!({
+            "verdict":"pass","head":first["commit"],"findings":[], "trivial_commits":listed
+        }),
+    );
+    crate::review_rounds::handle(&h, &initial).await;
+    let tally = crate::review_rounds::read_tally(&h, &stage).await;
+    assert_eq!(tally["reports"][0]["trivial_commits"], listed);
+    assert!(gh.calls().is_empty());
+    cap_read(
+        &h,
+        &stage,
+        json!({
+            "verdict":"pass","head":built["commit"],"base":first["commit"],"findings":[]
+        }),
+    );
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert_eq!(gh.count("pr create"), 1);
+}
+
+#[tokio::test]
+async fn a_delta_delivers_a_new_nit_as_a_follow_up() {
+    let (h, gh) = delivering().await;
+    let item = enqueue(&h, "adaptive", asking(ReviewLevel::Standard))
+        .await
+        .unwrap();
+    h.dispatch().await;
+    let lead = h.running().await.remove(0);
+    let workspace = h.run(&item.id).await.workspace;
+    let first = change(&workspace);
+    let mut built = change(&workspace);
+    let failed = crate::review_rounds::fail(
+        &h,
+        &lead,
+        &first["commit"],
+        None,
+        json!([common::delivery::blocker("retry loses write")]),
+    );
+    crate::review_rounds::handle(&h, &failed).await;
+    let id = format!("{}:1", failed.agent.unwrap());
+    cap_read(
+        &h,
+        &lead,
+        json!({
+            "verdict":"fail","head":built["commit"],"base":first["commit"],
+            "resolved_findings":[common::delivery::closure(&id, &built["commit"])],
+            "findings":[{"blocking":true, "category":"style", "title":"rename unchanged helper"}]
+        }),
+    );
+    built["review"] = json!({"verdict":"fail"});
+    settle_with(&h, built).await;
+    assert!(succeeded(&h, &item).await.contains(PR_ONE));
+    assert!(gh.pr_labels(1).1.contains("rename unchanged helper"));
+    assert!(
+        h.ctx
+            .store
+            .lock()
+            .await
+            .run_review(&lead.run)
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// A stage that finds the work needs another shape hands the item back: it
@@ -1470,6 +1993,7 @@ async fn a_shipped_item_retried_delivers_into_its_pull_request_again() {
     let shipped = git(&h.repo, &["rev-parse", &first.branch]);
 
     let retry = Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -1781,6 +2305,7 @@ async fn every_builtin_runs_without_a_model_plan_or_a_ship_agent() {
 /// [`delivering`], with the automatic repair retry on or off.
 async fn delivering_repairing(auto_repair: bool) -> (Harness, FakeGh) {
     let mut config = archon_core::config::Config::default();
+    config.review.strategy = archon_core::config::ReviewStrategy::Legacy;
     config.review.auto_repair = auto_repair;
     let h = Harness::with_config(config).await;
     h.add_pipeline(REVIEWED, REVIEWED_TOML);
@@ -1794,7 +2319,8 @@ async fn brief_of(h: &Harness, item: &QueueItem) -> String {
 }
 
 const REPAIR_OPENING: &str = "Automatic repair (archond retries a refused record once).";
-const TOO_FEW: &str = "it names 2 reviewer(s), and this item's review level needs 3";
+const TOO_FEW: &str =
+    "only 2 completed reviewer(s) returned a readable verdict and this item's review level needs 3";
 
 /// A strict item whose lead names 2 of the 3 reviewers it owes is refused.
 async fn refused_lead(h: &Harness, strict: &QueueItem) {

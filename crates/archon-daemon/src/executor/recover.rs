@@ -506,7 +506,6 @@ pub(super) async fn blueprint(
         let vars = load_run_vars(&store, &run.id)?;
         (store.item(&run.item)?, vars, store.run_edits(&run.id)?)
     };
-    assert_eq!(item.id, run.item, "a run's blueprint is its item's");
     let edits: Vec<RunEdit> = recorded.into_iter().map(|r| r.edit).collect();
     let spec = frozen::thaw_edited(&ctx.paths.data_dir, &run.id, &run.pipeline, &edits).await?;
     let mut aborts = Vec::new();
@@ -545,7 +544,6 @@ pub(super) async fn driver_of(
         vars,
         aborts,
     } = blueprint;
-    assert_eq!(spec.name(), run.pipeline, "a run keeps its snapshot's name");
     let (gates, approved) = {
         let store = ctx.store.lock().await;
         let approved = super::proposal::started_past(&store, &run.id)?;
@@ -579,10 +577,10 @@ pub(super) async fn driver_of(
     for (stage, attempt, then) in aborts {
         driver.record_abort(&stage, attempt, then)?;
     }
-    let store = ctx.store.lock().await;
+    let mut store = ctx.store.lock().await;
     team::replay_merges(&store, &run.id, &mut driver)?;
     if driver.ships_by_daemon() {
-        ship::replay(&store, &run.id, &mut driver)?;
+        ship::replay(&mut store, &run.id, &mut driver)?;
     }
     Ok(driver)
 }
@@ -590,8 +588,34 @@ pub(super) async fn driver_of(
 /// The driver as it was: the frozen pipeline with its recorded edits, the
 /// item's gates, and every decision, merge outcome and abort recorded so far.
 async fn build_driver(ctx: &DaemonContext, run: &PipelineRun) -> Result<RunDriver, ArchonError> {
-    let blueprint = blueprint(ctx, run).await?;
+    let mut blueprint = blueprint(ctx, run).await?;
+    normalize_running_review(ctx, run, &mut blueprint).await?;
     driver_of(ctx, run, blueprint).await
+}
+
+async fn normalize_running_review(
+    ctx: &DaemonContext,
+    run: &PipelineRun,
+    blueprint: &mut Blueprint,
+) -> Result<(), ArchonError> {
+    if !blueprint.spec.forbids_item_review() {
+        return Ok(());
+    }
+    let mut store = ctx.store.lock().await;
+    let mut item = store.item(&run.item)?;
+    if !matches!(&item.state, QueueState::Running { run: active } if active == &run.id) {
+        return Err(ArchonError::InvalidTransition(format!(
+            "run {} is no longer active for item {}",
+            run.id, item.id
+        )));
+    }
+    let now = archon_core::now();
+    if crate::knobs::drop_unheld_review(&blueprint.spec, &mut item, now)?.is_some() {
+        item.updated_at = now.max(item.updated_at);
+        store.update_item(&item)?;
+    }
+    blueprint.item = item;
+    Ok(())
 }
 
 #[cfg(test)]

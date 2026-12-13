@@ -46,12 +46,18 @@ async fn ceiling(h: &Harness, list: &str) {
     h.cli(request).await.expect("repo update");
 }
 
+/// An item on `direct`, the quick build, which holds no review.
 async fn enqueue(h: &Harness, autonomy: AutonomyPatch) -> QueueItem {
+    enqueue_on(h, "direct", autonomy).await
+}
+
+/// An item on `pipeline`; `adaptive` takes a review level per item.
+async fn enqueue_on(h: &Harness, pipeline: &str, autonomy: AutonomyPatch) -> QueueItem {
     let request = EnqueueRequest {
         intent: None,
         onto: None,
         repo: Some(RepoRef(REPO_NAME.into())),
-        pipeline: Some("direct".into()),
+        pipeline: Some(pipeline.into()),
         title: "a change".into(),
         brief: "brief".into(),
         priority: Default::default(),
@@ -108,7 +114,7 @@ async fn web_item_changes_obey_every_ceiling_without_partial_writes() {
         "review=strict,proposal=lavish,report=before-pr,merge=manual,tools=guarded",
     )
     .await;
-    let item = enqueue(&h, AutonomyPatch::default()).await;
+    let item = enqueue_on(&h, "adaptive", AutonomyPatch::default()).await;
     for steer in [false, true] {
         for knob in [
             "review=none",
@@ -138,7 +144,7 @@ async fn web_item_changes_obey_every_ceiling_without_partial_writes() {
 async fn web_cannot_set_privileged_knobs_even_when_the_ceiling_allows_them() {
     let (h, _gh) = delivering().await;
     ceiling(&h, "merge=auto,tools=yolo").await;
-    let item = enqueue(&h, AutonomyPatch::default()).await;
+    let item = enqueue_on(&h, "adaptive", AutonomyPatch::default()).await;
     for steer in [false, true] {
         for knob in ["merge=auto", "tools=yolo"] {
             let before = h.item(&item.id).await;
@@ -333,7 +339,10 @@ async fn a_running_item_takes_merge_and_tools_but_not_stages_it_started_without(
 async fn a_succeeded_item_turns_on_auto_merge_only_at_the_reviewed_head() {
     let (h, gh) = delivering().await;
     ceiling(&h, "merge=auto").await;
-    let (item, head) = shipped(&h, AutonomyPatch::default()).await;
+    // On `adaptive`, whose review level an item may ask for, at none.
+    let item = enqueue_on(&h, "adaptive", knobs("review=none")).await;
+    h.dispatch().await;
+    let head = deliver(&h, &item).await;
     gh.show(&head, "MERGEABLE", green());
 
     let patch = ItemPatch {
@@ -448,7 +457,7 @@ async fn an_item_with_no_pull_request_takes_no_auto_merge() {
 #[tokio::test]
 async fn steer_item_takes_autonomy_alone_or_with_a_note_and_refuses_above_the_ceiling() {
     let (h, _gh) = delivering().await;
-    let item = enqueue(&h, AutonomyPatch::default()).await;
+    let item = enqueue_on(&h, "adaptive", AutonomyPatch::default()).await;
     let steer = |autonomy: &str, note: Option<&str>| Request::SteerItem {
         item: item.id.clone(),
         steer: Steer {
@@ -484,24 +493,20 @@ async fn steer_item_takes_autonomy_alone_or_with_a_note_and_refuses_above_the_ce
 #[tokio::test]
 async fn restaging_keeps_explicit_reviewer_choices_and_reasons() {
     let (h, _gh) = delivering().await;
-    let item = enqueue(&h, knobs("review=standard")).await;
+    let item = enqueue_on(&h, "adaptive", knobs("review=standard")).await;
     let reviewers = vec![archon_core::model::ModelChoice {
         model: common::MODEL.parse().unwrap(),
         effort: archon_core::model::Effort::Low,
         tier: None,
     }];
     let mut plan = item.model_plan.plan().clone();
-    plan.0.insert("implement.review".into(), reviewers.clone());
+    plan.0.insert("build.review".into(), reviewers.clone());
     h.cli(Request::UpdateItem {
         item: item.id.clone(),
         patch: ItemPatch {
             model_plan: Some(plan.into()),
             model_reasons: Some(
-                [(
-                    "implement.review".into(),
-                    "Use the selected reviewer".into(),
-                )]
-                .into(),
+                [("build.review".into(), "Use the selected reviewer".into())].into(),
             ),
             ..Default::default()
         },
@@ -509,9 +514,9 @@ async fn restaging_keeps_explicit_reviewer_choices_and_reasons() {
     .await
     .unwrap();
     let revised = updated(&h, &item, "proposal=lavish").await;
-    assert_eq!(revised.model_plan.0["implement.review"], reviewers);
+    assert_eq!(revised.model_plan.0["build.review"], reviewers);
     assert_eq!(
-        revised.model_reasons.unwrap()["implement.review"],
+        revised.model_reasons.unwrap()["build.review"],
         "Use the selected reviewer"
     );
 }

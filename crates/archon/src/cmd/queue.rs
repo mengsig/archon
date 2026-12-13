@@ -116,6 +116,7 @@ async fn retry(
         false => format!("Queued {item} again."),
     };
     let request = Request::RetryItem {
+        autonomy: None,
         item,
         model_plan: files.0.as_deref().map(crate::cmd::read_map).transpose()?,
         model_reasons: files.1.as_deref().map(crate::cmd::read_map).transpose()?,

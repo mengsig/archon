@@ -90,6 +90,7 @@ async fn reasons_persist_get_item_and_clear_only_when_the_plan_is_replaced() {
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: None,
         model_reasons: None,
@@ -107,6 +108,7 @@ async fn reasons_persist_get_item_and_clear_only_when_the_plan_is_replaced() {
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: Some(plan().into()),
         model_reasons: replacement.clone(),
@@ -124,6 +126,7 @@ async fn reasons_persist_get_item_and_clear_only_when_the_plan_is_replaced() {
     .await
     .unwrap();
     h.cli(Request::RetryItem {
+        autonomy: None,
         item: item.id.clone(),
         model_plan: Some(plan().into()),
         model_reasons: None,
@@ -154,6 +157,7 @@ async fn invalid_reasons_write_nothing_through_all_three_requests() {
                 },
             },
             Request::RetryItem {
+                autonomy: None,
                 item: item.id.clone(),
                 model_plan: None,
                 model_reasons: bad.clone(),

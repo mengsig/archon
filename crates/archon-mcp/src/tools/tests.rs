@@ -92,7 +92,7 @@ pub(super) fn samples() -> Vec<(&'static str, Value)> {
         ),
         (
             "retry_item",
-            json!({"item": qi(), "model_plan": plan(), "model_reasons": {"implement": "Retry with more reasoning"}, "fresh": true, "stage_timeouts": {"implement": 90}, "brief_append": "Do Y.", "idempotency_key": "retry-1"}),
+            json!({"item": qi(), "autonomy": {"review": "none"}, "model_plan": plan(), "model_reasons": {"implement": "Retry with more reasoning"}, "fresh": true, "stage_timeouts": {"implement": 90}, "brief_append": "Do Y.", "idempotency_key": "retry-1"}),
         ),
         (
             "refresh_item",
@@ -269,11 +269,11 @@ fn submit_verdict_carries_the_result_and_its_answer_says_what_to_do_next() {
         "{restated:?}"
     );
     assert!(refusal("submit_verdict", json!({"structured": {}})).contains("summary"));
-    // `complete_task` takes an object, so nothing else is read as a result.
+    // The daemon applies the caller's record contract after binding its stage.
     for not_an_object in [json!([{"verdict": "pass"}]), json!("pass"), json!(1)] {
         let args = json!({"summary": "VERDICT: PASS", "structured": not_an_object});
-        let refused = refusal("submit_verdict", args);
-        assert!(refused.contains("`structured` is invalid"), "{refused}");
+        assert!(matches!(to_request("submit_verdict", args).unwrap(),
+            Request::SubmitVerdict {structured: Some(data), ..} if data == not_an_object));
     }
     let definition = definition("submit_verdict").expect("defined");
     assert!(!definition.read_only, "it records the one ask");
@@ -802,6 +802,7 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
     let plain = to_request("retry_item", json!({"item": id})).unwrap();
     let expected = Request::RetryItem {
         item: item.clone(),
+        autonomy: None,
         model_plan: None,
         model_reasons: None,
         fresh: false,
@@ -828,6 +829,38 @@ fn retries_default_to_the_old_worktree_and_amendments_alone_are_a_change() {
     };
     assert_eq!(patch.brief_append.as_deref(), Some("Do Y."));
     assert_eq!(patch.model_plan, None);
+}
+
+#[test]
+fn retry_autonomy_reaches_the_daemon_for_validation() {
+    for level in [
+        ReviewLevel::None,
+        ReviewLevel::Standard,
+        ReviewLevel::Strict,
+    ] {
+        let request = to_request(
+            "retry_item",
+            json!({ "item": qi(), "autonomy": { "review": level } }),
+        )
+        .expect("the daemon checks review against the item's effective pipeline");
+        let Request::RetryItem { autonomy, .. } = request else {
+            panic!("expected a retry, got {request:?}");
+        };
+        let patch = autonomy.expect("the request retains autonomy");
+        assert_eq!(patch.review, Some(level));
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            json!({ "review": level })
+        );
+    }
+    let malformed = refusal(
+        "retry_item",
+        json!({ "item": qi(), "autonomy": { "review": "fast" } }),
+    );
+    assert!(
+        malformed.contains("`autonomy`") && malformed.contains("fast"),
+        "{malformed}"
+    );
 }
 
 pub(super) fn item(state: QueueState) -> QueueItem {

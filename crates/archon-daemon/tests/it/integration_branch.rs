@@ -27,15 +27,24 @@ async fn delivering() -> (Harness, FakeGh) {
     (h, gh)
 }
 
-/// Enqueue a `direct` change whose review owes one reviewer.
+/// Enqueue an `adaptive` change whose review owes one reviewer.
 async fn enqueue(h: &Harness, title: &str) -> QueueItem {
+    enqueue_on(h, ("adaptive", Some(ReviewLevel::Standard)), title).await
+}
+
+/// Enqueue a change on `pipeline` at `review`, or the pipeline's own level.
+async fn enqueue_on(
+    h: &Harness,
+    (pipeline, review): (&str, Option<ReviewLevel>),
+    title: &str,
+) -> QueueItem {
     let request = EnqueueRequest {
         intent: None,
         onto: None,
         stage_timeouts: Default::default(),
         deadline: None,
         repo: Some(RepoRef(REPO_NAME.into())),
-        pipeline: Some("direct".into()),
+        pipeline: Some(pipeline.into()),
         title: title.into(),
         brief: "brief".into(),
         priority: Default::default(),
@@ -46,7 +55,7 @@ async fn enqueue(h: &Harness, title: &str) -> QueueItem {
         budget_usd: None,
         idempotency_key: None,
         autonomy: AutonomyPatch {
-            review: Some(ReviewLevel::Standard),
+            review,
             ..AutonomyPatch::default()
         },
         origin: None,
@@ -192,7 +201,8 @@ async fn a_stale_local_base_leaves_the_prompt_naming_the_fork_commit() {
     let upstream = advance_origin(&h, "next", "integrated.txt");
     integrate_into(&h, "next").await;
 
-    let item = enqueue(&h, "diff from the fork").await;
+    // `direct`'s prompt names the commit its branch forked from.
+    let item = enqueue_on(&h, ("direct", None), "diff from the fork").await;
     h.dispatch().await;
     let run = h.run(&item.id).await;
     let fork = git(
@@ -202,10 +212,7 @@ async fn a_stale_local_base_leaves_the_prompt_naming_the_fork_commit() {
     assert_eq!(fork, upstream, "the branch forked from origin/next");
     let requests = requests_of(&h, &item);
     let prompt = &requests[0].objective;
-    assert!(
-        prompt.contains(&format!("the base (`{upstream}`) and head commits")),
-        "{prompt}"
-    );
+    assert!(prompt.contains(&format!("past `{upstream}`")), "{prompt}");
     assert!(!prompt.contains(&stale), "{prompt}");
     assert!(!prompt.contains("merge-base next"), "{prompt}");
     assert_eq!(git(&h.repo, &["rev-parse", "next"]), stale, "never moved");

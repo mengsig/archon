@@ -13,13 +13,13 @@ ceiling. Agents run on [Aether](https://github.com/mengsig/aether).
   the CLI, or mention `@archon` on a watched GitHub repository. The
   orchestrator answers code questions from its own copy of your
   repositories and queues every change as an item.
-- **Pipelines with real gates.** Fourteen built-in pipelines, from a single
-  agent with no reviewer to a lead with three independent ones, or your own
-  in TOML. A failed gate sends the findings back to the implementer, which
-  keeps its context through the fix.
-- **`archond` ships, not an agent.** It delivers only the tree the reviewers
-  read, made under your git identity, pushes without ever forcing, and
-  opens or reuses the pull request; a restart never opens a second one.
+- **Pipelines with real gates.** Fourteen built-in pipelines include a quick
+  `direct` build with optional workers and a reviewed `adaptive` build.
+  You can also define pipelines in TOML.
+- **Daemon delivery.** `archond` checks the recorded tree and git identity,
+  pushes the commit, and opens or reuses its pull request. A direct build
+  opens a ready pull request. Atomic initiative members stay in draft until
+  every member passes.
 - **Steer without restarting.** Amend the brief, change a model, budget or
   deadline, or insert, remove or switch the stages still to run.
 - **Stacks and initiatives.** An item that depends on another is stacked on
@@ -74,7 +74,7 @@ models`, [choose another](docs/configuration.md#select-an-available-model).
 
 > In repository example, add a short guide to the existing test commands, with one reviewer. Run each command it names and open a pull request. Do not merge.
 
-The orchestrator queues it on `direct` at review level `standard`: one agent
+The orchestrator queues it on `adaptive` at review level `standard`: a lead
 writes and checks the guide, has it reviewed independently, and Archon ships
 it; the orchestrator reports the pull request. Answer its questions in
 place. `/quit` leaves and the work continues. `archon say "…"` sends one
@@ -114,9 +114,19 @@ standing directives, Lavish, GitHub, questions and lessons.
 - **Pipeline:** the stages an item runs, each an agent with its own prompt.
   A **gate** holds the run on stage verdicts or your approval, and can send
   it back to fix.
+- **Build modes:** `direct` is the quick build: a lead builds, alone or
+  with workers, with no review, and Archon opens a ready pull request.
+  `adaptive` is the high-quality build, reviewed at the item's level. Risky
+  work (concurrency, locking, security, migrations, public APIs, CI) and
+  anything that needs review goes to `adaptive`.
 - **Review level:** `none`, `standard` or `strict`. With no pipeline named
-  an item runs `direct`. `direct`, `adaptive` and `swarm` delegate no, one
-  or three reviewers as the item's level asks. Any other pipeline's level follows its
+  an item runs `adaptive` if it asks for `standard` or `strict`, `direct` if
+  it asks for `none`, and with no level the repository's or configured
+  default pipeline, else `direct`. `adaptive` and `swarm` delegate the
+  reviewers the item's level asks for: none, one by default, more at
+  `strict`.
+  The level never applies to `direct`: it always runs at `none`, and a
+  higher level on it is refused. Any other pipeline's level follows its
   gated stages, not a reviewer count: a gated review or test stage makes it
   `standard`, both make it `strict`, so `refactor` is `strict` with one
   reviewer.
@@ -159,7 +169,7 @@ standing directives, Lavish, GitHub, questions and lessons.
 
 | Pipeline | Stages | Independent checking |
 | --- | --- | --- |
-| `direct` | one agent implements, checks and commits: a fix, a feature, tests, docs or an upgrade | as the item's level asks; none by default |
+| `direct` | the quick build: a lead, alone or with workers, implements, checks and commits a fix, a feature, tests, docs or an upgrade | none; a review level never applies |
 | `adaptive` | one lead builds, delegates and integrates | as the item's level asks; one reviewer by default |
 | `swarm` | a strong planner splits the change into tasks, cheap workers build them in parallel, a strong lead integrates | as the item's level asks; one reviewer by default |
 | `refactor`, `performance` | baseline or measure → change → verify → review | a test gate and one reviewer |
@@ -234,5 +244,5 @@ Contributors are listed by GitHub handle, and the list is maintained by hand.
 [Upgrading](docs/upgrading.md) · [Troubleshooting](docs/troubleshooting.md) ·
 [Every page](docs/README.md)
 
-Project version: **1.7.0**. Licensed under [MIT](LICENSE). For development,
+Project version: **1.7.1**. Licensed under [MIT](LICENSE). For development,
 see [CONTRIBUTING.md](CONTRIBUTING.md).

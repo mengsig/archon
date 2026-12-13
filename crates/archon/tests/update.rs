@@ -394,14 +394,14 @@ fn yes_updates_aether_and_restarts_nothing_when_archond_is_not_running() {
         &installed.releases(),
         "v9.9.9",
         &target(),
-        &archon_script("9.9.9").replace("0.9.0", "1.5.1"),
+        &archon_script("9.9.9").replace("0.9.0", "1.5.3"),
         true,
     );
     let updating = r#"#!/bin/sh
 case "$1" in
 --version)
-    if [ -f "$0.updated" ]; then echo "aether 1.5.1"; else echo "aether 1.5.0"; fi ;;
-update) [ "$*" = "update --yes --version v1.5.1" ] || exit 65; touch "$0.updated" ;;
+    if [ -f "$0.updated" ]; then echo "aether 1.5.3"; else echo "aether 1.5.2"; fi ;;
+update) [ "$*" = "update --yes --version v1.5.3" ] || exit 65; touch "$0.updated" ;;
 *) exit 64 ;;
 esac"#;
     write_script(&installed.path("tools/aether"), updating);
@@ -410,7 +410,7 @@ esac"#;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(installed.version(), "archon 9.9.9");
     assert!(
-        stdout.contains("Updated Aether from aether 1.5.0 to aether 1.5.1."),
+        stdout.contains("Updated Aether from aether 1.5.2 to aether 1.5.3."),
         "{stdout}"
     );
     assert!(
@@ -421,13 +421,13 @@ esac"#;
 
 #[test]
 fn yes_never_pins_an_aether_at_or_above_the_required_release() {
-    for version in ["1.5.1", "1.5.2", "1.6.0", "1.10.0"] {
+    for version in ["1.5.3", "1.5.4", "1.6.0", "1.10.0"] {
         let installed = Installed::new();
         publish(
             &installed.releases(),
             "v9.9.9",
             &target(),
-            &archon_script("9.9.9").replace("0.9.0", "1.5.1"),
+            &archon_script("9.9.9").replace("0.9.0", "1.5.3"),
             true,
         );
         let updating = aether_script(16, 17)
@@ -510,7 +510,7 @@ fn wait_until(condition: impl Fn() -> bool, problem: &str) {
 
 fn blocking_aether(installed: &Installed) {
     let script = aether_script(16, 17)
-        .replace("aether 0.9.0", "aether 1.5.1")
+        .replace("aether 0.9.0", "aether 1.5.3")
         .replace(
             "*) exit 64",
             r#"update)
@@ -1141,7 +1141,7 @@ fn an_aether_failure_is_reported_and_resumes_without_looking_up_the_release_agai
         &archon_script(CURRENT),
         true,
     );
-    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.1");
+    let old = aether_script(16, 17).replace("aether 0.9.0", "aether 1.5.3");
     write_script(&installed.path("tools/aether"), &old);
     let out = installed.update(&["--yes"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
